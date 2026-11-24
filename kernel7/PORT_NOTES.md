@@ -543,6 +543,11 @@ Stage 1 does not load any PMIC driver.
 | 0009 | ARM: configs: solis_defconfig | |
 | 0010 | watchdog: mtk_wdt: reset through TOPRGU before PSCI on MT6739 | §3.3, §3.4; added after trial 1 |
 | 0011 | watchdog: mtk_wdt: log TOPRGU state around reloads | diagnostics for trial 3 (§4.5); not meant for upstream |
+| 0012 | soc: mediatek: pwrap: preserve bootloader config on MT6739 warm handover | checks `INIT_DONE2[0]`, `WACS2_RDATA[21]`, FSM idle; skips cold init & preserves LK regs |
+| 0013 | Input: mtk-pmic-keys: enable MT6357 release IRQ and harden reset setup | sets `.key_release_irq = true`, checks debounce read, strict `TOP_RST_MISC` readback |
+| 0014 | mmc: block: add `default_ro_main` boot parameter for read-only bring-up | calls `set_disk_ro()` before `add_disk_fwnode()` for main user area |
+| 0015 | ARM: dts: mediatek: solis-lite-stage2: add empty `mmc0` pinctrl states | satisfies `mtk-sd` `default`/`state_uhs` lookup without altering LK pad config |
+| 0016 | ARM: configs: solis_defconfig: Stage 2 eMMC read-only guard and 64 minors | `CONFIG_MMC_BLOCK_MINORS=64` + `mmcblk.default_ro_main=1` on `CONFIG_CMDLINE` |
 
 All new/changed C files compile without warnings at `W=1`; checkpatch is clean on
 the new files. No binding YAML was written for the clock, pinctrl, pwrap and I2C
@@ -1163,3 +1168,18 @@ Verified live over USB RNDIS (`172.16.42.1`) and interactive telnet:
 - **I2C1 + ET6034A LEDs:** `i2c-1=i2c-mt65xx`, `1-0023=leds-et6034a`, all 15 LEDs registered and driven smoothly (`i2c=191/0/0/0` IRQs by 41 s, zero errors).
 - **USB RNDIS + HTTP + telnet + ACM:** `1d6b:0104` enumerated at high speed, DHCP leased `172.16.42.2/24`, **189/189 consecutive ICMP pings (`0.18–0.36 ms` RTT, 0% loss)** across 95 s of automated watching (`uptime: 131 s`), 6/6 HTTP fetches of `index.txt` + `dmesg.txt` succeeded, live 28.8 KiB `clk_summary` captured over telnet, and `touch /run/stay-up` cancelled the 600 s failsafe deadline cleanly.
 - **Next milestone:** Stage 2 audit & trial (`boot_mainline7_stage2.img`: eMMC, pinctrl/GPIO, MT6357 power button & RTC) and optional Wi-Fi integration once `wifi7/` completes review.
+
+### Trial 4 — revision 7 stage 2 image from the `recovery` partition (LIVE SUCCESS)
+
+After Codex's initial Stage 2 audit returned `FIX-FIRST` on Revision 6 (`4c5aa771…`), Revision 7 fixed all four findings (Patches 0012–0016: empty `mmc0` pinctrl dummy states, `mtk-pmic-keys` MT6357 `key_release_irq` + strict `TOP_RST_MISC` readback/error propagation, `mtk-pmic-wrap` MT6739 warm-handover preservation, and `mmcblk.default_ro_main=1` before `add_disk_fwnode()`), rebuilt 2× reproducibly (`boot_mainline7_stage2.img`, `9,433,088` bytes, sha256 `a019680aa41ad0216dedf2289b68b6d6dc01439b069e364a62edcc0ec85f9b07`), and received Codex **`GO`** for Trial #4.
+
+Clean `reboot` from live Stage 1 dropped mainline in **1.0 s** (confirming Patch 0010 TOPRGU fast reset) and returned to rooted stock Android in 21.4 s. After verifying `para` BCB clean (`75d35621…`, all-zero first 64 bytes), flashing `recovery`, and verifying exact SHA-256 readback, `reboot recovery` brought Stage 2 online in 18.0 s. Captures saved locally (gitignored) in `logs_trial4/`: `dmesg_{0,1}.txt`, `index_{0,1}.txt`, `stage2_live_checks.txt`, `stage2_emmc_verify.txt`, `host_ping.txt`.
+
+Verified live over USB RNDIS (`172.16.42.1`):
+
+- **eMMC (`11230000.mmc` / SK Hynix `H8G4a2` 7.28 GiB):** Bound cleanly at **8-bit MMC High-Speed, 48.0 MHz** (`actual clock: 47999984 Hz`, 3.0 V VCC, 1.8 V signaling). Published read-only from birth (`mmcblk0: mmc0:0001 H8G4a2 7.28 GiB (ro)`, `ro=1`, `force_ro=1`). All **34 GPT partitions** (`mmcblk0p1`..`mmcblk0p34`, including `mmcblk0p33` `userdata` at 5.38 GiB) plus `mmcblk0boot0`/`boot1` (`ro=1`) and `mmcblk0rpmb` enumerated cleanly. Read-only DMA integrity verified: reading 9.4 MiB from `/dev/mmcblk0p2` (`recovery`) returned SHA-256 `a019680aa41ad0216dedf2289b68b6d6dc01439b069e364a62edcc0ec85f9b07` — **bit-exact match** to the flashed image.
+- **pinctrl / GPIO / EINT (`10005000.pinctrl`):** `gpiochip0: 169 GPIOs, pinctrl_paris` bound cleanly; virtual `gpio-168` wired to `mt-eint 182 Level` for `mt6358-irq`.
+- **PMIC wrapper (`1000d000.pwrap`):** Warm handover passed (`INIT_DONE2=0x1`, `WACS2_RDATA=0x80705721`), preserving LK's `WDT_UNIT=0xf`, `WDT_SRC=0xffffffff/ffffffff`, `TIMER_EN=0x1`, `INT_EN=0xffffffff`, `INT1_EN=0xffffffff` (one stale `int1=0x800000` cleared at probe, 0 thereafter).
+- **MT6357 power key (`mt6357-keys` / `/dev/input/event0`):** `TOP_RST_MISC (0x14c)` read `0x1225` (LK had `PWRKEY_RST_EN=1`, `RST_TD=1`), updated & verified readback `0x225` (`PWRKEY_RST_EN=1`, `RST_TD=0`, mask `0x3300`). Both press (`mt6358-irq 48`) and release (`mt6358-irq 50`) IRQs registered cleanly. *(Physical short-press down/up check pending user press.)*
+- **MT6357 RTC (`mt6357-rtc` / `rtc0`):** Advancing monotonically at 1 Hz across live samples (`3688905213` at 0.06 s → `3688905218` → `3688905221` → `3688905224` → `3688905234` → `3688905323` at 110.01 s). *(Note: reads year `2086` = `2026 + 60` because stock MTK RTC uses a `1968` epoch base vs mainline `mt6397-rtc`'s `1900` base.)*
+- **Stability & networking:** 994 MiB RAM (`958 MiB` free), zero deferred probes, **30/30 pings (`0.312 ms` avg, 0% loss)**, watchdog reloading cleanly (`counter 0xe6f2a -> 0xf81fa`).

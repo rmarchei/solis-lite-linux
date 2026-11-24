@@ -136,6 +136,16 @@ while :; do
 	fi
 	[ "$now_ok" = 1 ] && prev=$now
 
+	# Catch any eMMC block devices that finish probing asynchronously after rc
+	for b in /sys/class/block/mmcblk*; do
+		[ -e "$b/ro" ] || continue
+		if [ "$(cat "$b/ro" 2>/dev/null)" = "0" ]; then
+			blockdev --setro "/dev/${b##*/}" 3>&- 2>/dev/null \
+				&& mlog "set /dev/${b##*/} read-only" \
+				|| mlog "WARNING: failed to set /dev/${b##*/} read-only"
+		fi
+	done
+
 	if [ ! -e /run/solis-usb-ready ]; then
 		if /etc/solis/usb-gadget 3>&-; then
 			: > /run/solis-usb-ready

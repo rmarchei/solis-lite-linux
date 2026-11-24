@@ -149,7 +149,10 @@ CONFIG_ARM_APPENDED_DTB=n
 # No "earlycon": the early 8250 writer waits for the transmitter without a
 # timeout, so a UART that is not clocked would hang the boot before any log
 # exists.  Add it by hand when working with a UART adapter attached.
-CONFIG_CMDLINE="console=ttyS0,921600n8 rdinit=/init clk_ignore_unused regulator_ignore_unused watchdog.stop_on_reboot=0 panic=5 oops=panic softlockup_panic=1 workqueue.watchdog_thresh=10 rcupdate.rcu_cpu_stall_timeout=10 loglevel=7 printk.devkmsg=on"
+# mmcblk.default_ro_main=1: expose eMMC user area (mmcblk0 and GPT partitions)
+# read-only before add_disk_fwnode() during bring-up trials so there is no
+# writable window from first exposure.  Remove once ready to write userdata.
+CONFIG_CMDLINE="console=ttyS0,921600n8 rdinit=/init clk_ignore_unused regulator_ignore_unused watchdog.stop_on_reboot=0 mmcblk.default_ro_main=1 panic=5 oops=panic softlockup_panic=1 workqueue.watchdog_thresh=10 rcupdate.rcu_cpu_stall_timeout=10 loglevel=7 printk.devkmsg=on"
 CONFIG_CMDLINE_FORCE=y
 CONFIG_CPU_IDLE=y
 CONFIG_ARM_CPUIDLE=y
@@ -230,6 +233,7 @@ CONFIG_CHARGER_BQ256XX=y
 # --- eMMC
 CONFIG_MMC=y
 CONFIG_MMC_BLOCK=y
+CONFIG_MMC_BLOCK_MINORS=64
 CONFIG_MMC_MTK=y
 
 # --- USB: MUSB dual-role controller + T-PHY, gadget through configfs

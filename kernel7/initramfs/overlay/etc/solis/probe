@@ -40,7 +40,10 @@ while :; do
 	prev=$now
 
 	if [ $((i % 5)) = 0 ]; then
-		plog "up=$now monitor n/up='$hb' age=$age wdt=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null) load=$(cut -d' ' -f1-4 /proc/loadavg 2>/dev/null) $(counters)"
+		extra=
+		[ -r /sys/class/rtc/rtc0/since_epoch ] && extra="$extra rtc=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null)"
+		[ -r /sys/class/block/mmcblk0/ro ] && extra="$extra mmc0_ro=$(cat /sys/class/block/mmcblk0/ro 2>/dev/null)"
+		plog "up=$now monitor n/up='$hb' age=$age wdt=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null) load=$(cut -d' ' -f1-4 /proc/loadavg 2>/dev/null)$extra $(counters)"
 	fi
 
 	if [ "$age" != - ] && [ "$age" -ge 6 ] && [ "$dumps" -lt 2 ] && [ $((i - last_dump)) -ge 5 ]; then

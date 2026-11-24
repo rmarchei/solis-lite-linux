@@ -43,7 +43,11 @@ report "musb/phy drivers" "$(for d in /sys/bus/platform/devices/*usb* /sys/bus/p
 report "deferred probes" "$(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n' ' ')"
 w=/sys/class/watchdog/watchdog0
 report "watchdog" "$(cat $w/identity 2>/dev/null) state $(cat $w/state 2>/dev/null) status $(cat $w/status 2>/dev/null) timeout $(cat $w/timeout 2>/dev/null)s; $(ls /dev/watchdog* 2>/dev/null | tr '\n' ' ')"
-report "irqs" "arch_timer $(irq_counts arch_timer) i2c $(irq_counts '[.]i2c') musb $(irq_counts musb) uart $(irq_counts ttyS)"
+report "irqs" "arch_timer $(irq_counts arch_timer) i2c $(irq_counts '[.]i2c') musb $(irq_counts musb) uart $(irq_counts ttyS) mmc $(irq_counts mmc) pwrap $(irq_counts pwrap) eint $(irq_counts eint) pmic $(irq_counts mt6397) keys $(irq_counts pmic-keys)"
+report "gpio" "$(ls /sys/class/gpio 2>/dev/null | grep '^gpiochip' | tr '\n' ' ')"
+report "rtc" "$(for r in /sys/class/rtc/rtc*; do [ -e "$r" ] && echo "${r##*/}=$(cat "$r/date" 2>/dev/null) $(cat "$r/time" 2>/dev/null) epoch=$(cat "$r/since_epoch" 2>/dev/null)"; done | tr '\n' ' ')"
+report "input" "$(for e in /sys/class/input/event*; do [ -e "$e" ] && echo "${e##*/}=$(cat "$e/device/name" 2>/dev/null)"; done | tr '\n' ' ')"
+report "mmc" "$(for b in /sys/class/block/mmcblk*; do [ -e "$b" ] && echo "${b##*/}(ro=$(cat "$b/ro" 2>/dev/null),sz=$(cat "$b/size" 2>/dev/null))"; done | tr '\n' ' ')"
 for c in mainpll univpll msdcpll axi_sel i2c_sel usb_top_sel infra_i2c1 infra_ap_dma infra_icusb; do
 	[ -d "/sys/kernel/debug/clk/$c" ] || continue
 	report "clk $c" "rate $(cat /sys/kernel/debug/clk/$c/clk_rate 2>/dev/null) enable $(cat /sys/kernel/debug/clk/$c/clk_enable_count 2>/dev/null) prepare $(cat /sys/kernel/debug/clk/$c/clk_prepare_count 2>/dev/null)"
