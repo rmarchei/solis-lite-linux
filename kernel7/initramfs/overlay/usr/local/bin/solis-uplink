@@ -1,0 +1,7 @@
+#!/bin/sh
+# Use the USB host as gateway (the host has to forward/NAT for 172.16.42.0/24),
+# e.g. to run "apk update && apk add dropbear" from the initramfs.
+. /etc/solis.conf
+ip route replace default via "$HOST_IP" dev usb0
+echo "nameserver ${1:-1.1.1.1}" > /etc/resolv.conf
+echo "default route via $HOST_IP, DNS ${1:-1.1.1.1}"

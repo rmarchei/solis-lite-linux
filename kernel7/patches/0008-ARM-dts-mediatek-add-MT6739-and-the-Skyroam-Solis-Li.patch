@@ -1,0 +1,776 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 13:14:22 +0100
+Subject: [PATCH] ARM: dts: mediatek: add MT6739 and the Skyroam Solis Lite
+
+Stage 1 (mt6739-skyroam-solis-lite.dts) leaves PMIC, charger and GPIO
+alone; stage 2 adds pinctrl, the PMIC wrapper and the MT6357 key and RTC.
+---
+ arch/arm/boot/dts/mediatek/Makefile           |   2 +
+ .../mt6739-skyroam-solis-lite-stage2.dts      |  64 +++
+ .../mediatek/mt6739-skyroam-solis-lite.dts    | 379 ++++++++++++++++++
+ arch/arm/boot/dts/mediatek/mt6739.dtsi        | 283 +++++++++++++
+ 4 files changed, 728 insertions(+)
+ create mode 100644 arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+ create mode 100644 arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+ create mode 100644 arch/arm/boot/dts/mediatek/mt6739.dtsi
+
+diff --git a/arch/arm/boot/dts/mediatek/Makefile b/arch/arm/boot/dts/mediatek/Makefile
+index 37c4cded0..29a32f551 100644
+--- a/arch/arm/boot/dts/mediatek/Makefile
++++ b/arch/arm/boot/dts/mediatek/Makefile
+@@ -1,5 +1,7 @@
+ # SPDX-License-Identifier: GPL-2.0
+ dtb-$(CONFIG_ARCH_MEDIATEK) += \
++	mt6739-skyroam-solis-lite.dtb \
++	mt6739-skyroam-solis-lite-stage2.dtb \
+ 	mt2701-evb.dtb \
+ 	mt6572-jty-d101.dtb \
+ 	mt6572-lenovo-a369i.dtb \
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+new file mode 100644
+index 000000000..2dc8abc8c
+--- /dev/null
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -0,0 +1,64 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * Skyroam Solis Lite, bring-up stage 2: stage 1 plus the eMMC controller, the
++ * pin controller (GPIO and external interrupts), the PMIC wrapper and the
++ * MT6357 power key and RTC.
++ *
++ * Not for the first boot.  What this adds on top of stage 1:
++ *  - mtk-sd re-initialises the eMMC controller and the card (identification
++ *    and bus configuration commands; nothing mounts or writes the medium);
++ *  - pinctrl-mt6739 masks all external interrupts when it probes;
++ *  - the PMIC wrapper driver rewrites its watchdog, timer and interrupt
++ *    enable registers (values as for MT8365);
++ *  - the MT6357 key driver rewrites the long-press reset control of the PMIC.
++ *    The properties below reproduce the vendor setting (power key alone,
++ *    RST_TD 0), which is what makes "hold the button to hard-reset" work.
++ *    Do not change them unless you have another way to reset the device.
++ *
++ * Still not touched: MT6357 regulators (driver not built), the BQ25601
++ * charger, GPIO direction/levels.
++ */
++
++#include "mt6739-skyroam-solis-lite.dts"
++#include <dt-bindings/input/input.h>
++
++/ {
++	aliases {
++		mmc0 = &mmc0;
++	};
++};
++
++&mmc0 {
++	status = "okay";
++};
++
++&pinctrl {
++	status = "okay";
++};
++
++&pwrap {
++	status = "okay";
++
++	pmic {
++		compatible = "mediatek,mt6357";
++		/* EINT 182 is an internal line, it has no pad */
++		interrupts-extended = <&pinctrl 182 IRQ_TYPE_LEVEL_HIGH>;
++		interrupt-controller;
++		#interrupt-cells = <2>;
++
++		keys {
++			compatible = "mediatek,mt6357-keys";
++			mediatek,long-press-mode = <1>;
++			power-off-time-sec = <0>;
++
++			key-power {
++				linux,keycodes = <KEY_POWER>;
++				wakeup-source;
++			};
++		};
++
++		rtc {
++			compatible = "mediatek,mt6357-rtc";
++		};
++	};
++};
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+new file mode 100644
+index 000000000..ff91c29b3
+--- /dev/null
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+@@ -0,0 +1,379 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * Skyroam Solis Lite (S018L, board Y3919A, vendor project sr39_solis2_lite)
++ *
++ * Headless LTE hotspot: MT6739, MT6357 PMIC, 1 GiB RAM, 8 GiB eMMC, one
++ * button, a USB-C port and 15 LEDs behind an ET6034A on I2C1.
++ *
++ * Bring-up stage 1: nothing here touches the PMIC, the charger or the eMMC
++ * (its controller is left disabled).  See mt6739-skyroam-solis-lite-stage2.dts
++ * for the eMMC, PMIC and GPIO part.
++ */
++
++/dts-v1/;
++
++#include "mt6739.dtsi"
++
++/ {
++	model = "Skyroam Solis Lite";
++	compatible = "skyroam,solis-lite", "mediatek,mt6739";
++
++	aliases {
++		serial0 = &uart0;
++		i2c1 = &soc_i2c1;
++	};
++
++	/*
++	 * LK requires /chosen to exist (it asserts when it cannot set
++	 * linux,initrd-start there) and replaces bootargs with its own string;
++	 * the kernel is built with CONFIG_CMDLINE_FORCE and ignores it.
++	 */
++	chosen {
++		stdout-path = "serial0:921600n8";
++	};
++
++	/* Placeholder, LK rewrites reg to the real 1 GiB */
++	memory@40000000 {
++		device_type = "memory";
++		reg = <0 0x40000000 0 0x20000000>;
++	};
++
++	/*
++	 * LK appends its own children here (ATF, modem, SPM/MCUPM firmware,
++	 * framebuffer, ...) and marks the ones the kernel must not map.
++	 */
++	reserved-memory {
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		/*
++		 * 0x44400000-0x444fffff is the vendor kernel's crash-log megabyte:
++		 *
++		 *   0x44400000  64 KiB   MediaTek "ram_console"
++		 *   0x44410000 316 KiB   pstore: 79 oops records of 4 KiB
++		 *   0x4445f000 256 KiB   pstore console 1 (vendor kernel log,
++		 *                        /sys/fs/pstore/console-ramoops there)
++		 *   0x4449f000 256 KiB   pstore console 2 (console-ramoops-2 there)
++		 *   0x444df000   4 KiB   pstore ftrace
++		 *   0x444e0000  64 KiB   pstore pmsg
++		 *   0x444f0000  64 KiB   mini ram dump
++		 *
++		 * (layout from the vendor ramoops_probe; mainline orders its zones
++		 * differently and has one console, so it cannot simply be given the
++		 * whole pstore range).  All of it stays reserved and unmapped, and
++		 * mainline's ramoops is exactly the vendor's second console zone:
++		 * same address, size and header, no ECC, no other zones.  What this
++		 * kernel logs can then be read under the vendor kernel as
++		 * console-ramoops-2, and the vendor kernel's own last log (console
++		 * 1) is not touched.
++		 */
++		vendor-ram-console@44400000 {
++			reg = <0 0x44400000 0 0x10000>;
++			no-map;
++		};
++
++		vendor-pstore@44410000 {
++			reg = <0 0x44410000 0 0x8f000>;
++			no-map;
++		};
++
++		ramoops@4449f000 {
++			compatible = "ramoops";
++			reg = <0 0x4449f000 0 0x40000>;
++			console-size = <0x40000>;
++			record-size = <0>;
++			ftrace-size = <0>;
++			pmsg-size = <0>;
++			ecc-size = <0>;
++		};
++
++		vendor-pstore@444df000 {
++			reg = <0 0x444df000 0 0x11000>;
++			no-map;
++		};
++
++		vendor-minirdump@444f0000 {
++			reg = <0 0x444f0000 0 0x10000>;
++			no-map;
++		};
++	};
++
++	/* LK's modem loader looks this node up by compatible */
++	md_attr_node {
++		compatible = "mediatek,md_attr_node";
++	};
++
++	/*
++	 * eMMC supplies (used from stage 2 on).  Both rails are switched on by
++	 * the boot chain, which loads the kernel from the eMMC, and are left
++	 * alone: there is no MT6357 regulator driver yet.
++	 */
++	reg_vemc: regulator-vemc {
++		compatible = "regulator-fixed";
++		regulator-name = "vemc";
++		regulator-min-microvolt = <3000000>;
++		regulator-max-microvolt = <3000000>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	reg_vio18: regulator-vio18 {
++		compatible = "regulator-fixed";
++		regulator-name = "vio18";
++		regulator-min-microvolt = <1800000>;
++		regulator-max-microvolt = <1800000>;
++		regulator-always-on;
++		regulator-boot-on;
++	};
++
++	/*
++	 * Landing zone for the vendor ODM overlay.
++	 *
++	 * LK merges the overlay stored in the odmdtbo partition into whatever
++	 * device tree is appended to the kernel, and stops with an ASSERT if
++	 * that fails.  The overlay addresses its targets through 37 labels of
++	 * the vendor tree, so every one of them has to resolve here.  They are
++	 * pointed (see /__symbols__ below) at these empty nodes, which have no
++	 * compatible and are not below a bus: whatever the overlay puts into
++	 * them is never turned into a device.
++	 *
++	 * libufdt resolves a label to a path and then needs that node's
++	 * phandle; the vendor-labels list exists only to make dtc emit one for
++	 * every node (the tree is deliberately not built with -@, which would
++	 * also export the labels of the real devices to the overlay).
++	 */
++	vendor-overlay-sink {
++		vendor-labels = <&ovl_accdet>, <&ovl_apuart0>, <&ovl_audgpio>,
++				<&ovl_auxadc>, <&ovl_bat_gm30>, <&ovl_bat_gm30_2_0>, <&ovl_charger>,
++				<&ovl_chosen>, <&ovl_consys>, <&ovl_dsi_te>, <&ovl_gpio_usage_mapping>,
++				<&ovl_gse_1>, <&ovl_i2c0>, <&ovl_i2c1>, <&ovl_i2c2>, <&ovl_i2c3>,
++				<&ovl_i2c4>, <&ovl_i2c5>, <&ovl_irq_nfc>, <&ovl_irtx_pwm>,
++				<&ovl_kd_camera_hw1>, <&ovl_keypad>, <&ovl_main_pmic>,
++				<&ovl_mrdump_ext_rst>, <&ovl_mt_pmic_vcama_ldo_reg>,
++				<&ovl_mt_pmic_vcamd_ldo_reg>, <&ovl_mt_pmic_vcamio_ldo_reg>,
++				<&ovl_mt_pmic_vldo28_ldo_reg>, <&ovl_mt_pmic_vsim1_ldo_reg>,
++				<&ovl_mt_pmic_vsim2_ldo_reg>, <&ovl_mtkfb>, <&ovl_nfc>, <&ovl_odm>,
++				<&ovl_otg_iddig>, <&ovl_pio>, <&ovl_pmic_clock_buffer_ctrl>, <&ovl_touch>;
++
++		ovl_accdet: accdet { };
++		ovl_apuart0: apuart0 { };
++		ovl_audgpio: audgpio { };
++		ovl_auxadc: auxadc { };
++		ovl_bat_gm30: bat_gm30 { };
++		ovl_bat_gm30_2_0: bat_gm30_2_0 { };
++		ovl_charger: charger { };
++		ovl_chosen: vendor-chosen { };
++		ovl_consys: consys { };
++		ovl_dsi_te: dsi_te { };
++		ovl_gpio_usage_mapping: gpio_usage_mapping { };
++		ovl_gse_1: gse_1 { };
++		ovl_i2c0: i2c0 { };
++		ovl_i2c1: i2c1 { };
++		ovl_i2c2: i2c2 { };
++		ovl_i2c3: i2c3 { };
++		ovl_i2c4: i2c4 { };
++		ovl_i2c5: i2c5 { };
++		ovl_irq_nfc: irq_nfc { };
++		ovl_irtx_pwm: irtx_pwm { };
++		ovl_kd_camera_hw1: kd_camera_hw1 { };
++		ovl_keypad: keypad { };
++		ovl_main_pmic: main_pmic { };
++		ovl_mrdump_ext_rst: mrdump_ext_rst { };
++		ovl_mt_pmic_vcama_ldo_reg: mt_pmic_vcama_ldo_reg { };
++		ovl_mt_pmic_vcamd_ldo_reg: mt_pmic_vcamd_ldo_reg { };
++		ovl_mt_pmic_vcamio_ldo_reg: mt_pmic_vcamio_ldo_reg { };
++		ovl_mt_pmic_vldo28_ldo_reg: mt_pmic_vldo28_ldo_reg { };
++		ovl_mt_pmic_vsim1_ldo_reg: mt_pmic_vsim1_ldo_reg { };
++		ovl_mt_pmic_vsim2_ldo_reg: mt_pmic_vsim2_ldo_reg { };
++		ovl_mtkfb: mtkfb { };
++		ovl_nfc: nfc { };
++		ovl_odm: odm { };
++		ovl_otg_iddig: otg_iddig { };
++		ovl_pio: pio { };
++		ovl_pmic_clock_buffer_ctrl: pmic_clock_buffer_ctrl { };
++		ovl_touch: touch { };
++	};
++
++	/* The complete set of names LK's libufdt can resolve in this tree */
++	__symbols__ {
++		accdet = "/vendor-overlay-sink/accdet";
++		apuart0 = "/vendor-overlay-sink/apuart0";
++		audgpio = "/vendor-overlay-sink/audgpio";
++		auxadc = "/vendor-overlay-sink/auxadc";
++		bat_gm30 = "/vendor-overlay-sink/bat_gm30";
++		bat_gm30_2_0 = "/vendor-overlay-sink/bat_gm30_2_0";
++		charger = "/vendor-overlay-sink/charger";
++		chosen = "/vendor-overlay-sink/vendor-chosen";
++		consys = "/vendor-overlay-sink/consys";
++		dsi_te = "/vendor-overlay-sink/dsi_te";
++		gpio_usage_mapping = "/vendor-overlay-sink/gpio_usage_mapping";
++		gse_1 = "/vendor-overlay-sink/gse_1";
++		i2c0 = "/vendor-overlay-sink/i2c0";
++		i2c1 = "/vendor-overlay-sink/i2c1";
++		i2c2 = "/vendor-overlay-sink/i2c2";
++		i2c3 = "/vendor-overlay-sink/i2c3";
++		i2c4 = "/vendor-overlay-sink/i2c4";
++		i2c5 = "/vendor-overlay-sink/i2c5";
++		irq_nfc = "/vendor-overlay-sink/irq_nfc";
++		irtx_pwm = "/vendor-overlay-sink/irtx_pwm";
++		kd_camera_hw1 = "/vendor-overlay-sink/kd_camera_hw1";
++		keypad = "/vendor-overlay-sink/keypad";
++		main_pmic = "/vendor-overlay-sink/main_pmic";
++		mrdump_ext_rst = "/vendor-overlay-sink/mrdump_ext_rst";
++		mt_pmic_vcama_ldo_reg = "/vendor-overlay-sink/mt_pmic_vcama_ldo_reg";
++		mt_pmic_vcamd_ldo_reg = "/vendor-overlay-sink/mt_pmic_vcamd_ldo_reg";
++		mt_pmic_vcamio_ldo_reg = "/vendor-overlay-sink/mt_pmic_vcamio_ldo_reg";
++		mt_pmic_vldo28_ldo_reg = "/vendor-overlay-sink/mt_pmic_vldo28_ldo_reg";
++		mt_pmic_vsim1_ldo_reg = "/vendor-overlay-sink/mt_pmic_vsim1_ldo_reg";
++		mt_pmic_vsim2_ldo_reg = "/vendor-overlay-sink/mt_pmic_vsim2_ldo_reg";
++		mtkfb = "/vendor-overlay-sink/mtkfb";
++		nfc = "/vendor-overlay-sink/nfc";
++		odm = "/vendor-overlay-sink/odm";
++		otg_iddig = "/vendor-overlay-sink/otg_iddig";
++		pio = "/vendor-overlay-sink/pio";
++		pmic_clock_buffer_ctrl = "/vendor-overlay-sink/pmic_clock_buffer_ctrl";
++		touch = "/vendor-overlay-sink/touch";
++	};
++};
++
++&uart0 {
++	status = "okay";
++};
++
++/* Also carries the BQ25601 charger at 0x6a, which is left to itself here */
++&soc_i2c1 {
++	clock-frequency = <400000>;
++	status = "okay";
++
++	/*
++	 * reg is the output number used by the vendor tree ("data" of its
++	 * et6034a,<name> nodes); labels are the vendor LED names.  The vendor
++	 * driver caps the state LEDs at 20/255, the others are not capped.
++	 */
++	led-controller@23 {
++		compatible = "etek,et6034a";
++		reg = <0x23>;
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		led@0 {
++			reg = <0>;
++			label = "state_bar7";
++			max-brightness = <20>;
++		};
++
++		led@1 {
++			reg = <1>;
++			label = "state_bar6";
++			max-brightness = <20>;
++		};
++
++		led@2 {
++			reg = <2>;
++			label = "state_bar5";
++			max-brightness = <20>;
++		};
++
++		led@3 {
++			reg = <3>;
++			label = "state_bar4";
++			max-brightness = <20>;
++		};
++
++		led@4 {
++			reg = <4>;
++			label = "state_bar3";
++			max-brightness = <20>;
++		};
++
++		led@5 {
++			reg = <5>;
++			label = "state_bar2";
++			max-brightness = <20>;
++		};
++
++		led@6 {
++			reg = <6>;
++			label = "state_bar1";
++			max-brightness = <20>;
++		};
++
++		/* Blinks as soon as clocks, I2C and this driver work */
++		led@7 {
++			reg = <7>;
++			label = "state_bar0";
++			max-brightness = <20>;
++			linux,default-trigger = "heartbeat";
++		};
++
++		led@8 {
++			reg = <8>;
++			label = "signal_white";
++		};
++
++		led@9 {
++			reg = <9>;
++			label = "signal_red";
++		};
++
++		led@a {
++			reg = <10>;
++			label = "data_white";
++		};
++
++		led@b {
++			reg = <11>;
++			label = "data_red";
++		};
++
++		led@c {
++			reg = <12>;
++			label = "wifi_red";
++		};
++
++		led@d {
++			reg = <13>;
++			label = "wifi_white";
++		};
++
++		/*
++		 * No "panic" trigger: the chip is behind I2C, which cannot be
++		 * driven from the panic path.  A frozen heartbeat is the sign.
++		 */
++		led@e {
++			reg = <14>;
++			label = "state_red";
++			max-brightness = <20>;
++		};
++	};
++};
++
++&u2phy {
++	status = "okay";
++};
++
++&usb {
++	dr_mode = "peripheral";
++	status = "okay";
++};
++
++/*
++ * The eMMC controller is described but stays off in stage 1: probing it would
++ * already send configuration commands to the card and bring in a clock
++ * consumer (and possibly MSDCPLL) that has not been validated.  Stage 2
++ * enables it.  The settings are conservative on purpose: 8-bit high speed at
++ * whatever source clock the bootloader left, no HS200/HS400 (those need
++ * MSDCPLL reprogramming and pad tuning not validated on this SoC with mtk-sd).
++ */
++&mmc0 {
++	bus-width = <8>;
++	max-frequency = <50000000>;
++	cap-mmc-highspeed;
++	non-removable;
++	no-sd;
++	no-sdio;
++	vmmc-supply = <&reg_vemc>;
++	vqmmc-supply = <&reg_vio18>;
++	status = "disabled";
++};
+diff --git a/arch/arm/boot/dts/mediatek/mt6739.dtsi b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+new file mode 100644
+index 000000000..c82bcbc04
+--- /dev/null
++++ b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+@@ -0,0 +1,283 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * MediaTek MT6739 (4x Cortex-A53, run here in AArch32 state)
++ *
++ * Addresses and interrupt numbers come from the vendor device tree of a
++ * MT6739 product (Linux 4.4.95), the register level details of the drivers
++ * from that product's kernel binary.
++ *
++ * The root node uses two address and two size cells although nothing lives
++ * above 4 GiB: the vendor bootloader (LK) rewrites /memory and creates
++ * /reserved-memory children with 64-bit values unconditionally.
++ *
++ * Labels: LK also applies the vendor's ODM overlay to this tree, and that
++ * overlay refers to nodes by label (i2c0..i2c5, pio, apuart0, ...).  Board
++ * files route those names to inert nodes, so the I2C controllers here are
++ * labelled soc_i2cN to stay out of that namespace.
++ */
++
++#include <dt-bindings/clock/mediatek,mt6739-clk.h>
++#include <dt-bindings/interrupt-controller/arm-gic.h>
++#include <dt-bindings/interrupt-controller/irq.h>
++#include <dt-bindings/phy/phy.h>
++
++/ {
++	compatible = "mediatek,mt6739";
++	interrupt-parent = <&sysirq>;
++	#address-cells = <2>;
++	#size-cells = <2>;
++
++	cpus {
++		#address-cells = <1>;
++		#size-cells = <0>;
++
++		cpu0: cpu@0 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a53";
++			reg = <0>;
++			enable-method = "psci";
++		};
++
++		cpu1: cpu@1 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a53";
++			reg = <1>;
++			enable-method = "psci";
++		};
++
++		cpu2: cpu@2 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a53";
++			reg = <2>;
++			enable-method = "psci";
++		};
++
++		cpu3: cpu@3 {
++			device_type = "cpu";
++			compatible = "arm,cortex-a53";
++			reg = <3>;
++			enable-method = "psci";
++		};
++	};
++
++	/* ATF v1.3 (MediaTek); CPU_ON/OFF and SYSTEM_RESET via SMC */
++	psci {
++		compatible = "arm,psci-0.2";
++		method = "smc";
++	};
++
++	clk26m: oscillator-26m {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <26000000>;
++		clock-output-names = "clk26m";
++	};
++
++	clk32k: oscillator-32k {
++		compatible = "fixed-clock";
++		#clock-cells = <0>;
++		clock-frequency = <32000>;
++		clock-output-names = "clk32k";
++	};
++
++	/*
++	 * The system counter runs at 13 MHz and is started by the firmware,
++	 * which however leaves CNTFRQ unprogrammed (vendor DT does the same).
++	 */
++	timer {
++		compatible = "arm,armv8-timer";
++		interrupt-parent = <&gic>;
++		interrupts = <GIC_PPI 13 IRQ_TYPE_LEVEL_LOW>,
++			     <GIC_PPI 14 IRQ_TYPE_LEVEL_LOW>,
++			     <GIC_PPI 11 IRQ_TYPE_LEVEL_LOW>,
++			     <GIC_PPI 10 IRQ_TYPE_LEVEL_LOW>;
++		clock-frequency = <13000000>;
++	};
++
++	soc {
++		compatible = "simple-bus";
++		#address-cells = <2>;
++		#size-cells = <2>;
++		ranges;
++
++		gic: interrupt-controller@c000000 {
++			compatible = "arm,gic-v3";
++			reg = <0 0x0c000000 0 0x40000>,
++			      <0 0x0c080000 0 0x200000>;
++			interrupt-parent = <&gic>;
++			interrupts = <GIC_PPI 9 IRQ_TYPE_LEVEL_HIGH>;
++			interrupt-controller;
++			#interrupt-cells = <3>;
++		};
++
++		topckgen: clock-controller@10000000 {
++			compatible = "mediatek,mt6739-topckgen", "syscon";
++			reg = <0 0x10000000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		infracfg: clock-controller@10001000 {
++			compatible = "mediatek,mt6739-infracfg-ao", "syscon";
++			reg = <0 0x10001000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		/*
++		 * TOPRGU.  LK leaves the watchdog armed (10 s, dual stage)
++		 * when it starts the kernel, so this driver must be built in.
++		 */
++		watchdog: watchdog@10007000 {
++			compatible = "mediatek,mt6739-wdt", "mediatek,mt6589-wdt";
++			reg = <0 0x10007000 0 0x1000>;
++		};
++
++		/*
++		 * GPIO and external interrupt controller.  reg: GPIO base,
++		 * the seven IOCFG blocks, then the EINT block.
++		 */
++		pinctrl: pinctrl@10005000 {
++			compatible = "mediatek,mt6739-pinctrl";
++			reg = <0 0x10005000 0 0x1000>,
++			      <0 0x10002000 0 0x200>,
++			      <0 0x10002200 0 0x200>,
++			      <0 0x10002400 0 0x200>,
++			      <0 0x10002600 0 0x200>,
++			      <0 0x10002800 0 0x200>,
++			      <0 0x10002a00 0 0x200>,
++			      <0 0x10002c00 0 0x200>,
++			      <0 0x1000b000 0 0x1000>;
++			reg-names = "iocfg0", "iocfg1", "iocfg2", "iocfg3",
++				    "iocfg4", "iocfg5", "iocfg6", "iocfg7",
++				    "eint";
++			gpio-controller;
++			#gpio-cells = <2>;
++			gpio-ranges = <&pinctrl 0 0 169>;
++			interrupt-controller;
++			#interrupt-cells = <2>;
++			interrupts = <GIC_SPI 167 IRQ_TYPE_LEVEL_HIGH>;
++			status = "disabled";
++		};
++
++		apmixedsys: clock-controller@1000c000 {
++			compatible = "mediatek,mt6739-apmixedsys", "syscon";
++			reg = <0 0x1000c000 0 0x1000>;
++			#clock-cells = <1>;
++		};
++
++		pwrap: pwrap@1000d000 {
++			compatible = "mediatek,mt6739-pwrap";
++			reg = <0 0x1000d000 0 0x1000>;
++			reg-names = "pwrap";
++			interrupts = <GIC_SPI 175 IRQ_TYPE_LEVEL_HIGH>;
++			clocks = <&infracfg CLK_INFRA_PMIC_AP>,
++				 <&infracfg CLK_INFRA_PMIC_TMR>;
++			clock-names = "spi", "wrap";
++			status = "disabled";
++		};
++
++		sysirq: interrupt-controller@10200620 {
++			compatible = "mediatek,mt6739-sysirq",
++				     "mediatek,mt6577-sysirq";
++			reg = <0 0x10200620 0 0x20>;
++			interrupt-parent = <&gic>;
++			interrupt-controller;
++			#interrupt-cells = <3>;
++		};
++
++		uart0: serial@11002000 {
++			compatible = "mediatek,mt6739-uart",
++				     "mediatek,mt6577-uart";
++			reg = <0 0x11002000 0 0x400>;
++			interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&topckgen CLK_TOP_UART_SEL>,
++				 <&infracfg CLK_INFRA_UART0>;
++			clock-names = "baud", "bus";
++			status = "disabled";
++		};
++
++		soc_i2c0: i2c@11007000 {
++			compatible = "mediatek,mt6739-i2c";
++			reg = <0 0x11007000 0 0x1000>,
++			      <0 0x11000100 0 0x80>;
++			interrupts = <GIC_SPI 84 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg CLK_INFRA_I2C0>,
++				 <&infracfg CLK_INFRA_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		soc_i2c1: i2c@11008000 {
++			compatible = "mediatek,mt6739-i2c";
++			reg = <0 0x11008000 0 0x1000>,
++			      <0 0x11000180 0 0x80>;
++			interrupts = <GIC_SPI 85 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg CLK_INFRA_I2C1>,
++				 <&infracfg CLK_INFRA_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		soc_i2c2: i2c@11009000 {
++			compatible = "mediatek,mt6739-i2c";
++			reg = <0 0x11009000 0 0x1000>,
++			      <0 0x11000200 0 0x80>;
++			interrupts = <GIC_SPI 86 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg CLK_INFRA_I2C2>,
++				 <&infracfg CLK_INFRA_AP_DMA>;
++			clock-names = "main", "dma";
++			clock-div = <5>;
++			#address-cells = <1>;
++			#size-cells = <0>;
++			status = "disabled";
++		};
++
++		usb: usb@11200000 {
++			compatible = "mediatek,mt6739-musb", "mediatek,mtk-musb";
++			reg = <0 0x11200000 0 0x1000>;
++			interrupts = <GIC_SPI 73 IRQ_TYPE_LEVEL_LOW>;
++			interrupt-names = "mc";
++			clocks = <&infracfg CLK_INFRA_ICUSB>,
++				 <&topckgen CLK_TOP_USB_TOP_SEL>,
++				 <&topckgen CLK_TOP_UNIVPLL3_D4>;
++			clock-names = "main", "mcu", "univpll";
++			phys = <&u2port0 PHY_TYPE_USB2>;
++			status = "disabled";
++		};
++
++		mmc0: mmc@11230000 {
++			compatible = "mediatek,mt6739-mmc", "mediatek,mt8183-mmc";
++			reg = <0 0x11230000 0 0x1000>,
++			      <0 0x11cd0000 0 0x1000>;
++			interrupts = <GIC_SPI 79 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&topckgen CLK_TOP_MSDC50_0_SEL>,
++				 <&infracfg CLK_INFRA_MSDC0>,
++				 <&infracfg CLK_INFRA_MSDC0_CLK>;
++			clock-names = "source", "hclk", "source_cg";
++			status = "disabled";
++		};
++
++		/* T-PHY v1; the USB 2.0 port bank sits at +0x800 */
++		u2phy: t-phy@11cc0000 {
++			compatible = "mediatek,mt6739-tphy",
++				     "mediatek,generic-tphy-v1";
++			reg = <0 0x11cc0000 0 0x800>;
++			#address-cells = <2>;
++			#size-cells = <2>;
++			ranges;
++			status = "disabled";
++
++			u2port0: usb-phy@11cc0800 {
++				reg = <0 0x11cc0800 0 0x100>;
++				clocks = <&clk26m>;
++				clock-names = "ref";
++				#phy-cells = <1>;
++			};
++		};
++	};
++};
+-- 
+2.56.0
+

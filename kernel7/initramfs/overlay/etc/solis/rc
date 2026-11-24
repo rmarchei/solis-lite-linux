@@ -1,0 +1,53 @@
+#!/bin/sh
+# One-shot system setup, run by busybox init before anything else.
+. /etc/solis/functions
+
+hostname solis
+log "userspace up, kernel $(uname -r)"
+# LED map of this image (the kernel itself blinks state_bar0 as heartbeat; if
+# that blinking stops the kernel has hung or panicked):
+#   state_bar1  userspace started
+#   state_bar2  USB services ready: gadget bound, serial port, network, DHCP, telnet
+#   state_bar3  + data_white: a USB host has configured the gadget
+#   signal_red  short flash every 2 s: the hard reboot deadline is armed
+led state_bar1 20
+
+# This image never mounts the eMMC.  In stage 1 the controller is disabled and
+# no mmc block device exists at all.  Where one does exist (stage 2), flag it
+# read-only so that nothing typed into a shell writes to it by accident; this
+# is a guard against accidents, the kernel has initialised the card by then.
+for b in /sys/class/block/mmcblk*; do
+	[ -e "$b" ] || continue
+	blockdev --setro "/dev/${b##*/}" 2>/dev/null
+done
+log "block devices: $(ls /sys/class/block 2>/dev/null | tr '\n' ' ')"
+
+# Keep a copy of what the previous boot left in this kernel's pstore zone.
+# Nothing is deleted from pstore.
+mkdir -p /run/pstore-prev /run/www
+cp /sys/fs/pstore/* /run/pstore-prev/ 2>/dev/null
+log "pstore from previous boot: $(ls /run/pstore-prev 2>/dev/null | tr '\n' ' ')"
+
+ip link set lo up
+
+# Probe report.  It goes to the kernel log and therefore to pstore, so it can be
+# read under stock Android even when neither LEDs nor USB work.
+report() {
+	log "report: $1: $2"
+}
+report "i2c adapters" "$(for a in /sys/bus/i2c/devices/i2c-*; do [ -e "$a" ] && echo "${a##*/}=$(cat "$a/name" 2>/dev/null)"; done | tr '\n' ' ')"
+report "i2c devices" "$(for d in /sys/bus/i2c/devices/*-00*; do [ -e "$d" ] && echo "${d##*/}=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)"; done | tr '\n' ' ')"
+report "leds" "$(ls /sys/class/leds 2>/dev/null | wc -l) ($(cat /sys/class/leds/state_bar0/trigger 2>/dev/null | sed 's/.*\[\(.*\)\].*/state_bar0 trigger \1/'))"
+report "udc" "$(ls /sys/class/udc 2>/dev/null | tr '\n' ' ')"
+report "musb/phy drivers" "$(for d in /sys/bus/platform/devices/*usb* /sys/bus/platform/devices/*t-phy* /sys/bus/platform/devices/*musb*; do [ -e "$d" ] && echo "${d##*/}=$(basename "$(readlink "$d/driver" 2>/dev/null)" 2>/dev/null)"; done | sort -u | tr '\n' ' ')"
+report "deferred probes" "$(cat /sys/kernel/debug/devices_deferred 2>/dev/null | tr '\n' ' ')"
+w=/sys/class/watchdog/watchdog0
+report "watchdog" "$(cat $w/identity 2>/dev/null) state $(cat $w/state 2>/dev/null) status $(cat $w/status 2>/dev/null) timeout $(cat $w/timeout 2>/dev/null)s; $(ls /dev/watchdog* 2>/dev/null | tr '\n' ' ')"
+report "irqs" "arch_timer $(irq_counts arch_timer) i2c $(irq_counts '[.]i2c') musb $(irq_counts musb) uart $(irq_counts ttyS)"
+for c in mainpll univpll msdcpll axi_sel i2c_sel usb_top_sel infra_i2c1 infra_ap_dma infra_icusb; do
+	[ -d "/sys/kernel/debug/clk/$c" ] || continue
+	report "clk $c" "rate $(cat /sys/kernel/debug/clk/$c/clk_rate 2>/dev/null) enable $(cat /sys/kernel/debug/clk/$c/clk_enable_count 2>/dev/null) prepare $(cat /sys/kernel/debug/clk/$c/clk_prepare_count 2>/dev/null)"
+done
+report "memory" "$(grep -E 'MemTotal|MemFree' /proc/meminfo | tr -s ' ' | tr '\n' ' ')"
+
+log "setup done; $(deadline_text)"

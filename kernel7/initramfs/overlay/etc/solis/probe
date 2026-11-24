@@ -1,0 +1,72 @@
+#!/bin/sh
+# Independent observer, respawned by init (added after trial 2).  It never
+# touches the watchdog, the LEDs or USB, so nothing it does can block on them.
+# Every 10 s it logs that user space and timers are alive, together with
+# counters that show which CPU and which device is still making progress.  If
+# the monitor's heartbeat file goes stale it logs where the monitor is and asks
+# the kernel for blocked tasks and per-CPU backtraces (twice at most).
+. /etc/solis/functions
+
+plog() {
+	log "probe[$$]: $*"
+}
+
+net_counts() {
+	echo "$(cat /sys/class/net/usb0/statistics/rx_packets 2>/dev/null)/$(cat /sys/class/net/usb0/statistics/tx_packets 2>/dev/null)"
+}
+
+counters() {
+	echo "irq/cpu timer=$(irq_counts arch_timer) resched=$(irq_counts Rescheduling) i2c=$(irq_counts '[.]i2c') musb=$(irq_counts musb) uart=$(irq_counts ttyS) usb0 rx/tx=$(net_counts)"
+}
+
+plog "start"
+i=0
+dumps=0
+last_dump=-100
+prev=
+while :; do
+	now=$(uptime_s)
+	case "$now" in '' | *[!0-9]*) now=0 ;; esac
+	hb=$(cat /run/solis-monitor.hb 2>/dev/null)
+	hb_up=${hb##* }
+	case "$hb_up" in
+	'' | *[!0-9]*) age=- ;;
+	*) age=$((now - hb_up)) ;;
+	esac
+
+	if [ -n "$prev" ] && [ $((now - prev)) -ge 5 ]; then
+		plog "woke late: $((now - prev))s since the previous 2s loop"
+	fi
+	prev=$now
+
+	if [ $((i % 5)) = 0 ]; then
+		plog "up=$now monitor n/up='$hb' age=$age wdt=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null) load=$(cut -d' ' -f1-4 /proc/loadavg 2>/dev/null) $(counters)"
+	fi
+
+	if [ "$age" != - ] && [ "$age" -ge 6 ] && [ "$dumps" -lt 2 ] && [ $((i - last_dump)) -ge 5 ]; then
+		dumps=$((dumps + 1))
+		last_dump=$i
+		mp=$(cat /run/solis-monitor.pid 2>/dev/null)
+		plog "MONITOR STALLED: heartbeat ${age}s old (last n/up '$hb'), dump $dumps of 2, monitor pid '$mp', starts $(cat /run/solis-monitor.starts 2>/dev/null)"
+		plog "$(counters)"
+		if [ -n "$mp" ] && [ -r "/proc/$mp/status" ]; then
+			plog "monitor $(grep -E '^(Name|State|voluntary_ctxt_switches|nonvoluntary_ctxt_switches)' "/proc/$mp/status" 2>/dev/null | tr -s '\t\n' '  ')wchan=$(cat "/proc/$mp/wchan" 2>/dev/null) last_cpu=$(cut -d' ' -f39 "/proc/$mp/stat" 2>/dev/null)"
+			cat "/proc/$mp/stack" 2>/dev/null | while read -r line; do
+				plog "monitor stack: $line"
+			done
+			for c in $(cat "/proc/$mp/task/$mp/children" 2>/dev/null); do
+				plog "monitor child $c: $(tr '\0' ' ' < "/proc/$c/cmdline" 2>/dev/null) state=$(cut -d' ' -f3 "/proc/$c/stat" 2>/dev/null) wchan=$(cat "/proc/$c/wchan" 2>/dev/null) last_cpu=$(cut -d' ' -f39 "/proc/$c/stat" 2>/dev/null)"
+			done
+		else
+			plog "monitor process is gone"
+		fi
+		plog "run queues: $(awk '/^cpu#/ { c = $1 } / [.]nr_running / { nr = $3 } / [.]curr->pid / { printf "%s nr_running %s curr pid %s; ", c, nr, $3 }' /sys/kernel/debug/sched/debug 2>/dev/null)"
+		plog "asking the kernel for blocked tasks (sysrq w) and CPU backtraces (sysrq l)"
+		echo w > /proc/sysrq-trigger
+		echo l > /proc/sysrq-trigger
+		plog "dump $dumps done; $(counters)"
+	fi
+
+	i=$((i + 1))
+	sleep 2
+done

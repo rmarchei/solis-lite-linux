@@ -1,0 +1,12 @@
+# Skyroam Solis Lite mainline bring-up image (busybox init)
+::sysinit:/etc/solis/rc
+# Watchdog, hard reboot deadline, USB gadget and LEDs
+::respawn:/etc/solis/monitor
+# Outside observer of the monitor (diagnostics, see the script)
+::respawn:/etc/solis/probe
+# Root shells on the USB CDC ACM port (/dev/ttyACM* on the host) and on UART0.
+# No tty field on purpose: the helper waits quietly until the device exists.
+::respawn:/etc/solis/shell-on ttyGS0 115200
+::respawn:/etc/solis/shell-on ttyS0 921600
+::ctrlaltdel:/sbin/reboot
+::shutdown:/bin/sync

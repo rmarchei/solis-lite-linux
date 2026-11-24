@@ -1,0 +1,4 @@
+#!/bin/sh
+# kd <symbol|addr>... : disassemble from the stock 4.4.95 kernel Image with symbols
+D="$(cd "$(dirname "$0")" && pwd)"
+exec "$D/venv/bin/python" "$D/kdis.py" --img "$D/../phase1/stock_Image" --base 0xc0008000 --syms "$D/../phase1/stock_kallsyms.txt" "$@"

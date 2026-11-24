@@ -1,0 +1,11 @@
+#!/bin/sh
+# shell-on <tty> <baud>: keep a root shell on a serial line that may not exist
+# yet (ttyGS0 appears only once the USB gadget is bound).
+tty=$1
+baud=$2
+while :; do
+	if [ -c "/dev/$tty" ]; then
+		/sbin/getty -n -l /etc/solis/shell -L "$baud" "$tty" vt100
+	fi
+	sleep 3
+done

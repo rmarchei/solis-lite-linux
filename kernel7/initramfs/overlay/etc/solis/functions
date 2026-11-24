@@ -1,0 +1,61 @@
+# Helpers shared by the bring-up scripts.
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+. /etc/solis.conf
+
+# HARD_DEADLINE_SECS has to be a plain number (0 = no deadline).  Anything else
+# is a broken setting and gets the default, never "no deadline".
+case "$HARD_DEADLINE_SECS" in
+'' | *[!0-9]*) HARD_DEADLINE_SECS=600 ;;
+esac
+
+log() {
+	echo "solis-init: $*" > /dev/kmsg 2>/dev/null
+}
+
+# led <name> <brightness>; silently does nothing if the LED is not there
+led() {
+	[ -w "/sys/class/leds/$1/brightness" ] && echo "$2" > "/sys/class/leds/$1/brightness" 2>/dev/null
+	return 0
+}
+
+led_trigger() {
+	[ -w "/sys/class/leds/$1/trigger" ] && echo "$2" > "/sys/class/leds/$1/trigger" 2>/dev/null
+	return 0
+}
+
+udc_state() {
+	cat /sys/class/udc/*/state 2>/dev/null | head -n1
+}
+
+# whole seconds since boot (monotonic, independent of when a script started)
+uptime_s() {
+	cut -d. -f1 /proc/uptime
+}
+
+# irq_counts <regex>: per-CPU totals ("cpu0/cpu1/...") of the /proc/interrupts
+# lines whose text matches, "none" if there is no such line.  Reading them never
+# blocks.  The heartbeat LED keeps the I2C count moving, so a count that stands
+# still means that device, or the CPU servicing it, has stopped.
+irq_counts() {
+	awk -v re="$1" '
+		NR == 1 { n = NF; next }
+		$0 ~ re { for (i = 1; i <= n; i++) c[i] += $(i + 1); hit = 1 }
+		END {
+			if (!hit) { printf "none"; exit }
+			for (i = 1; i <= n; i++) printf "%s%d", (i > 1 ? "/" : ""), c[i]
+		}' /proc/interrupts 2>/dev/null
+}
+
+stay_up() {
+	[ -e "$STAY_UP_FILE" ]
+}
+
+deadline_text() {
+	if [ "$HARD_DEADLINE_SECS" -le 0 ]; then
+		echo "no reboot deadline configured"
+	elif stay_up; then
+		echo "reboot deadline cancelled ($STAY_UP_FILE exists)"
+	else
+		echo "THIS IMAGE REBOOTS at ${HARD_DEADLINE_SECS}s uptime (now $(uptime_s)s) unless you run: touch $STAY_UP_FILE"
+	fi
+}

@@ -1,0 +1,176 @@
+#!/bin/sh
+# Background supervisor, respawned by init.  Every 2 seconds it
+#   - services the hardware watchdog (the kernel only does so for the first
+#     60 s, CONFIG_WATCHDOG_OPEN_TIMEOUT),
+#   - enforces the hard reboot deadline,
+#   - brings up the USB gadget and reflects its state on the LEDs,
+#   - publishes the kernel log for the built-in web server.
+# All state is derived from /proc/uptime and files in /run, so being
+# respawned neither resets the deadline nor repeats one-shot actions.
+#
+# Instrumented after trial 2, in which the watchdog stopped being serviced a
+# few seconds after boot without a single message.  Every watchdog write now
+# reports its real result, each step that could block is logged before and
+# after, and /etc/solis/probe watches this script from the outside through
+# /run/solis-monitor.hb.
+. /etc/solis/functions
+
+mlog() {
+	log "monitor[$$]: $*"
+}
+
+echo $$ > /run/solis-monitor.pid
+starts=$(cat /run/solis-monitor.starts 2>/dev/null)
+case "$starts" in '' | *[!0-9]*) starts=0 ;; esac
+starts=$((starts + 1))
+echo "$starts" > /run/solis-monitor.starts
+
+# Opening the watchdog takes it over from the kernel.  From here on a stalled
+# or dead monitor means a reset once the watchdog runs out.  Never write 'V' to
+# it: that would be the "magic close" that stops the watchdog.
+# The device can be opened only once.  "command exec" keeps the shell alive if
+# the open fails, the loop below retries, and the descriptor is closed for every
+# child that outlives a loop iteration (3>&-), so that a respawned monitor can
+# take the watchdog over again.
+wdt=0
+open_wdt() {
+	[ -c /dev/watchdog ] || return 1
+	command exec 3> /dev/watchdog || return 1
+	wdt=1
+}
+if open_wdt; then
+	mlog "start #$starts, /dev/watchdog opened"
+else
+	mlog "start #$starts, /dev/watchdog NOT opened"
+fi
+
+pets_ok=0
+pets_fail=0
+pet_rc=-
+pet() {
+	if [ "$wdt" != 1 ]; then
+		pet_rc=nofd
+		pets_fail=$((pets_fail + 1))
+		return 1
+	fi
+	echo -n k >&3
+	pet_rc=$?
+	if [ "$pet_rc" = 0 ]; then
+		pets_ok=$((pets_ok + 1))
+	else
+		pets_fail=$((pets_fail + 1))
+	fi
+	return "$pet_rc"
+}
+
+# LED write with a log line on either side
+mled() {
+	mlog "led $1 <- $2 ..."
+	if [ -w "/sys/class/leds/$1/brightness" ]; then
+		echo "$2" > "/sys/class/leds/$1/brightness"
+		mled_rc=$?
+	else
+		mled_rc=absent
+	fi
+	mlog "led $1 <- $2 done (rc $mled_rc)"
+}
+
+n=0
+linked=0
+prev=
+while :; do
+	now=$(uptime_s)
+	case "$now" in
+	'' | *[!0-9]*) now_ok=0 ;;
+	*) now_ok=1 ;;
+	esac
+
+	if [ "$HARD_DEADLINE_SECS" -gt 0 ] && ! stay_up; then
+		# Without a readable clock the deadline cannot be enforced, so that
+		# is handled exactly like the deadline itself: no more watchdog
+		# service, reboot.
+		if [ "$now_ok" = 0 ] || [ "$now" -ge "$HARD_DEADLINE_SECS" ]; then
+			if [ "$now_ok" = 0 ]; then
+				mlog "cannot read the uptime ('$now') while the hard deadline is armed: rebooting"
+			else
+				mlog "hard deadline (${HARD_DEADLINE_SECS}s) reached without $STAY_UP_FILE: rebooting"
+			fi
+			sync
+			# Stop servicing the watchdog first (plain close, no magic
+			# character): should the reboot not happen, it resets us.
+			[ "$wdt" = 1 ] && exec 3>&-
+			wdt=0
+			reboot -f
+			sleep 120
+			continue
+		fi
+		if [ ! -e /run/solis-deadline-led ]; then
+			: > /run/solis-deadline-led
+			mlog "arming the deadline indicator (signal_red timer trigger) ..."
+			led_trigger signal_red timer
+			echo 100 > /sys/class/leds/signal_red/delay_on 2>/dev/null
+			echo 1900 > /sys/class/leds/signal_red/delay_off 2>/dev/null
+			mlog "deadline indicator armed"
+		fi
+	elif [ -e /run/solis-deadline-led ]; then
+		rm -f /run/solis-deadline-led
+		led_trigger signal_red none
+		led signal_red 0
+		mlog "hard deadline cancelled: $STAY_UP_FILE exists"
+	fi
+
+	if [ "$wdt" != 1 ] && open_wdt; then
+		mlog "/dev/watchdog opened on retry"
+	fi
+	pet
+	echo "$n $now" > /run/solis-monitor.hb
+
+	# Heartbeat: every loop at first, then every 10 s, and whenever something
+	# is off (a failed watchdog write, a loop that came round late).
+	late=0
+	if [ "$now_ok" = 1 ] && [ -n "$prev" ] && [ $((now - prev)) -ge 5 ]; then
+		late=$((now - prev))
+	fi
+	if [ "$n" -lt 8 ] || [ $((n % 5)) = 0 ] || [ "$pet_rc" != 0 ] || [ "$late" != 0 ]; then
+		mlog "n=$n up=$now pet=$pet_rc ok=$pets_ok fail=$pets_fail late=$late udc=$(udc_state) irq i2c=$(irq_counts '[.]i2c') musb=$(irq_counts musb)"
+	fi
+	[ "$now_ok" = 1 ] && prev=$now
+
+	if [ ! -e /run/solis-usb-ready ]; then
+		if /etc/solis/usb-gadget 3>&-; then
+			: > /run/solis-usb-ready
+			mled state_bar2 20
+			mlog "USB services ready (ACM shell, RNDIS $DEV_IP, DHCP, telnet, HTTP)"
+		fi
+	fi
+
+	if [ "$(udc_state)" = configured ]; then
+		if [ "$linked" = 0 ]; then
+			linked=1
+			mlog "USB host configured the gadget"
+			mled state_bar3 20
+			mled data_white 40
+		fi
+	elif [ "$linked" = 1 ]; then
+		linked=0
+		mlog "USB host gone (udc state: $(udc_state))"
+		mled state_bar3 0
+		mled data_white 0
+	fi
+
+	if [ $((n % 5)) = 0 ]; then
+		[ "$n" -le 10 ] && mlog "log snapshot ..."
+		dmesg > /run/www/dmesg.txt 2>/dev/null
+		{
+			echo "Skyroam Solis Lite - mainline Linux bring-up image"
+			uname -a
+			echo "uptime: ${now} s, udc: $(udc_state)"
+			deadline_text
+			echo "files: dmesg.txt"
+		} > /run/www/index.txt 2>/dev/null
+		[ "$n" -le 10 ] && mlog "log snapshot done"
+	fi
+
+	n=$((n + 1))
+	sleep 2 3>&-
+done

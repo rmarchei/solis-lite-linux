@@ -1,0 +1,7 @@
+#!/bin/sh
+# Login program for the serial and telnet shells: say what this is, then sh.
+. /etc/solis/functions
+cat /etc/motd
+echo "  $(deadline_text)"
+echo
+exec /bin/sh -l

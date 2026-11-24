@@ -1,0 +1,7 @@
+
+Skyroam Solis Lite - mainline Linux bring-up image (initramfs only).
+Nothing here mounts or writes the eMMC.
+  dmesg | less                 kernel log        ls /run/pstore-prev   previous boot's pstore
+  ls /sys/class/leds           LEDs              cat /sys/kernel/debug/clk/clk_summary
+  solis-uplink                 route through the USB host (for apk)
+  reboot                       back to the bootloader

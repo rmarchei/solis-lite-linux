@@ -1,0 +1,370 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 13:14:22 +0100
+Subject: [PATCH] leds: add driver for the Etek ET6034A 15-channel I2C LED
+ driver
+
+---
+ .../bindings/leds/etek,et6034a.yaml           |  77 +++++++
+ .../devicetree/bindings/vendor-prefixes.yaml  |   2 +
+ drivers/leds/Kconfig                          |  13 ++
+ drivers/leds/Makefile                         |   1 +
+ drivers/leds/leds-et6034a.c                   | 213 ++++++++++++++++++
+ 5 files changed, 306 insertions(+)
+ create mode 100644 Documentation/devicetree/bindings/leds/etek,et6034a.yaml
+ create mode 100644 drivers/leds/leds-et6034a.c
+
+diff --git a/Documentation/devicetree/bindings/leds/etek,et6034a.yaml b/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
+new file mode 100644
+index 000000000..b00c5ad87
+--- /dev/null
++++ b/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
++%YAML 1.2
++---
++$id: http://devicetree.org/schemas/leds/etek,et6034a.yaml#
++$schema: http://devicetree.org/meta-schemas/core.yaml#
++
++title: Etek Microelectronics ET6034A 15-channel I2C LED driver
++
++maintainers:
++  - Linux LED subsystem <linux-leds@vger.kernel.org>
++
++description:
++  The ET6034A drives up to 15 LEDs with an individual 8-bit brightness
++  setting per output and is controlled over I2C.
++
++properties:
++  compatible:
++    const: etek,et6034a
++
++  reg:
++    maxItems: 1
++
++  "#address-cells":
++    const: 1
++
++  "#size-cells":
++    const: 0
++
++patternProperties:
++  "^led@[0-9a-e]$":
++    type: object
++    $ref: common.yaml#
++    unevaluatedProperties: false
++
++    properties:
++      reg:
++        description: Output number
++        minimum: 0
++        maximum: 14
++
++    required:
++      - reg
++
++required:
++  - compatible
++  - reg
++  - "#address-cells"
++  - "#size-cells"
++
++additionalProperties: false
++
++examples:
++  - |
++    i2c {
++        #address-cells = <1>;
++        #size-cells = <0>;
++
++        led-controller@23 {
++            compatible = "etek,et6034a";
++            reg = <0x23>;
++            #address-cells = <1>;
++            #size-cells = <0>;
++
++            led@7 {
++                reg = <7>;
++                label = "state_bar0";
++                max-brightness = <20>;
++                linux,default-trigger = "heartbeat";
++            };
++
++            led@e {
++                reg = <14>;
++                label = "state_red";
++                max-brightness = <20>;
++            };
++        };
++    };
+diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+index 9bee5cec0..7c8f1ca70 100644
+--- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
++++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
+@@ -571,6 +571,8 @@ patternProperties:
+     description: Beijing ESWIN Technology Group Co. Ltd.
+   "^etekmicro,.*":
+     description: Wuxi ETEK Micro-Electronics Co.,Ltd.
++  "^etek,.*":
++    description: Etek Microelectronics Co., Ltd.
+   "^ettus,.*":
+     description: NI Ettus Research
+   "^eukrea,.*":
+diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
+index d0d318223..a5b1007f8 100644
+--- a/drivers/leds/Kconfig
++++ b/drivers/leds/Kconfig
+@@ -214,6 +214,19 @@ config LEDS_CROS_EC
+ 	  To compile this driver as a module, choose M here: the module
+ 	  will be called leds-cros_ec.
+ 
++config LEDS_ET6034A
++	tristate "LED support for the Etek ET6034A 15-channel I2C LED driver"
++	depends on LEDS_CLASS
++	depends on I2C
++	select REGMAP_I2C
++	help
++	  This option enables support for the Etek Microelectronics ET6034A
++	  15-channel constant-current LED driver found for example in the
++	  Skyroam Solis Lite hotspot.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called leds-et6034a.
++
+ config LEDS_EL15203000
+ 	tristate "LED Support for Crane EL15203000"
+ 	depends on LEDS_CLASS
+diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
+index a68244bd5..b6c5730cb 100644
+--- a/drivers/leds/Makefile
++++ b/drivers/leds/Makefile
+@@ -107,6 +107,7 @@ obj-$(CONFIG_LEDS_EXPRESSWIRE)		+= leds-expresswire.o
+ # LED SPI Drivers
+ obj-$(CONFIG_LEDS_CR0014114)		+= leds-cr0014114.o
+ obj-$(CONFIG_LEDS_DAC124S085)		+= leds-dac124s085.o
++obj-$(CONFIG_LEDS_ET6034A)		+= leds-et6034a.o
+ obj-$(CONFIG_LEDS_EL15203000)		+= leds-el15203000.o
+ obj-$(CONFIG_LEDS_SPI_BYTE)		+= leds-spi-byte.o
+ 
+diff --git a/drivers/leds/leds-et6034a.c b/drivers/leds/leds-et6034a.c
+new file mode 100644
+index 000000000..8a82e9649
+--- /dev/null
++++ b/drivers/leds/leds-et6034a.c
+@@ -0,0 +1,213 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Etek Microelectronics ET6034A 15-channel I2C LED driver
++ *
++ * No public datasheet was available.  The register usage below is what the
++ * vendor driver of the Skyroam Solis Lite (MT6739, Linux 4.4.95) does with the
++ * chip; nothing else is known or assumed about it:
++ *
++ *   0x00       configuration: 0x00 = operating, 0x01 = software shutdown
++ *   0x01       written 0x3f to turn the outputs on, 0x00 on shutdown
++ *   0x02..0x09 brightness of outputs 0..7,  one byte each, 0 = off
++ *   0x0c..0x12 brightness of outputs 8..14, one byte each, 0 = off
++ *
++ * The vendor driver never reads the chip back, so neither does this one.
++ */
++
++#include <linux/i2c.h>
++#include <linux/leds.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/property.h>
++#include <linux/regmap.h>
++
++#define ET6034A_REG_CONFIG		0x00
++#define ET6034A_CONFIG_NORMAL		0x00
++#define ET6034A_CONFIG_SHUTDOWN		0x01
++#define ET6034A_REG_OUTPUT_EN		0x01
++#define ET6034A_OUTPUT_EN_ALL		0x3f
++#define ET6034A_REG_MAX			0x12
++
++#define ET6034A_NUM_LEDS		15
++#define ET6034A_INIT_RETRIES		3
++
++struct et6034a;
++
++struct et6034a_led {
++	struct led_classdev cdev;
++	struct et6034a *chip;
++	u8 reg;
++};
++
++struct et6034a {
++	struct regmap *regmap;
++	struct mutex lock;	/* serialises multi-register sequences */
++	struct et6034a_led leds[ET6034A_NUM_LEDS];
++};
++
++/* Output n lives at 0x02 + n for n < 8 and at 0x0c + (n - 8) above. */
++static u8 et6034a_led_reg(unsigned int output)
++{
++	return output < 8 ? 0x02 + output : 0x0c + (output - 8);
++}
++
++static int et6034a_all_off(struct et6034a *chip)
++{
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ET6034A_NUM_LEDS; i++) {
++		ret = regmap_write(chip->regmap, et6034a_led_reg(i), 0);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* Same sequence as the vendor probe: wake, enable outputs, everything dark. */
++static int et6034a_hw_init(struct et6034a *chip)
++{
++	int ret;
++
++	ret = regmap_write(chip->regmap, ET6034A_REG_CONFIG,
++			   ET6034A_CONFIG_NORMAL);
++	if (ret)
++		return ret;
++
++	ret = regmap_write(chip->regmap, ET6034A_REG_OUTPUT_EN,
++			   ET6034A_OUTPUT_EN_ALL);
++	if (ret)
++		return ret;
++
++	return et6034a_all_off(chip);
++}
++
++static int et6034a_brightness_set(struct led_classdev *cdev,
++				  enum led_brightness brightness)
++{
++	struct et6034a_led *led = container_of(cdev, struct et6034a_led, cdev);
++	struct et6034a *chip = led->chip;
++	int ret;
++
++	mutex_lock(&chip->lock);
++	ret = regmap_write(chip->regmap, led->reg, brightness);
++	mutex_unlock(&chip->lock);
++
++	return ret;
++}
++
++static const struct regmap_config et6034a_regmap_config = {
++	.reg_bits = 8,
++	.val_bits = 8,
++	.max_register = ET6034A_REG_MAX,
++};
++
++static int et6034a_probe(struct i2c_client *client)
++{
++	struct device *dev = &client->dev;
++	struct et6034a *chip;
++	unsigned int count = 0;
++	int ret, tries;
++
++	chip = devm_kzalloc(dev, sizeof(*chip), GFP_KERNEL);
++	if (!chip)
++		return -ENOMEM;
++
++	ret = devm_mutex_init(dev, &chip->lock);
++	if (ret)
++		return ret;
++
++	chip->regmap = devm_regmap_init_i2c(client, &et6034a_regmap_config);
++	if (IS_ERR(chip->regmap))
++		return PTR_ERR(chip->regmap);
++
++	i2c_set_clientdata(client, chip);
++
++	for (tries = 0; tries < ET6034A_INIT_RETRIES; tries++) {
++		ret = et6034a_hw_init(chip);
++		if (!ret)
++			break;
++	}
++	if (ret)
++		return dev_err_probe(dev, ret, "chip does not respond\n");
++
++	device_for_each_child_node_scoped(dev, child) {
++		struct led_init_data init_data = { .fwnode = child };
++		struct et6034a_led *led;
++		u32 output, max_brightness = LED_FULL;
++
++		ret = fwnode_property_read_u32(child, "reg", &output);
++		if (ret || output >= ET6034A_NUM_LEDS)
++			return dev_err_probe(dev, -EINVAL,
++					     "%pfw: invalid or missing reg\n",
++					     child);
++
++		if (count >= ET6034A_NUM_LEDS)
++			return dev_err_probe(dev, -EINVAL, "too many LEDs\n");
++
++		fwnode_property_read_u32(child, "max-brightness",
++					 &max_brightness);
++		if (max_brightness == 0 || max_brightness > LED_FULL)
++			max_brightness = LED_FULL;
++
++		led = &chip->leds[count++];
++		led->chip = chip;
++		led->reg = et6034a_led_reg(output);
++		led->cdev.max_brightness = max_brightness;
++		led->cdev.brightness_set_blocking = et6034a_brightness_set;
++
++		ret = devm_led_classdev_register_ext(dev, &led->cdev,
++						     &init_data);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "%pfw: failed to register LED\n",
++					     child);
++	}
++
++	/* The chip cannot be identified; getting here means it ACKed its setup */
++	dev_info(dev, "ET6034A initialised, %u LEDs registered\n", count);
++
++	return 0;
++}
++
++/* Vendor shutdown sequence: outputs dark, then software shutdown. */
++static void et6034a_shutdown(struct i2c_client *client)
++{
++	struct et6034a *chip = i2c_get_clientdata(client);
++
++	mutex_lock(&chip->lock);
++	regmap_write(chip->regmap, ET6034A_REG_CONFIG, ET6034A_CONFIG_NORMAL);
++	regmap_write(chip->regmap, ET6034A_REG_OUTPUT_EN, 0);
++	et6034a_all_off(chip);
++	regmap_write(chip->regmap, ET6034A_REG_CONFIG, ET6034A_CONFIG_SHUTDOWN);
++	regmap_write(chip->regmap, ET6034A_REG_OUTPUT_EN, 0);
++	mutex_unlock(&chip->lock);
++}
++
++static const struct of_device_id et6034a_of_match[] = {
++	{ .compatible = "etek,et6034a" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, et6034a_of_match);
++
++static const struct i2c_device_id et6034a_id[] = {
++	{ "et6034a" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(i2c, et6034a_id);
++
++static struct i2c_driver et6034a_driver = {
++	.driver = {
++		.name = "leds-et6034a",
++		.of_match_table = et6034a_of_match,
++	},
++	.probe = et6034a_probe,
++	.shutdown = et6034a_shutdown,
++	.id_table = et6034a_id,
++};
++module_i2c_driver(et6034a_driver);
++
++MODULE_DESCRIPTION("Etek ET6034A 15-channel I2C LED driver");
++MODULE_LICENSE("GPL");
+-- 
+2.56.0
+

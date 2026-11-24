@@ -1,0 +1,35 @@
+# Unit-specific backups, identifiers, and proprietary vendor binaries (NEVER COMMIT!)
+/dump/
+/hwparam.json
+/work/
+/ramdisk/
+/gpt_layout.txt
+
+# External tool checkouts and Python virtualenvs
+/mtkclient/
+/venv/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Mainline kernel7 downloads, extracted source tree, toolchain, build outputs, and unit captures
+/kernel6
+/kernel7/dl/
+/kernel7/src/
+/kernel7/toolchain/
+/kernel7/out/
+/kernel7/trial_images/
+/kernel7/phase1/
+/kernel7/logs_trial*/
+/kernel7/tools/venv/
+/kernel7/initramfs/alpine-root/
+/kernel7/*.img
+
+# Wi-Fi port work-in-progress (kept untracked until audited & separated from vendor firmware blobs)
+/wifi7/
+
+# Editor / OS junk
+*.swp
+*.swo
+*~
+.DS_Store
