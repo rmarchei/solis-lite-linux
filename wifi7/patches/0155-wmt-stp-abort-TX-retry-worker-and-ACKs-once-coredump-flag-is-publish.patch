@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 15:24:42 +0100
+Subject: [PATCH] wmt: stp: abort TX retry worker and ACKs once coredump flag
+ is published
+
+Close the remaining STP TX retransmission path after coredump start:
+1. Check stp_ctx_lock() return and STP_FW_COREDUMP_FLAG under stp_ctx_lock
+   in stp_do_tx_timeout(), stopping tx_timer and returning immediately without
+   emitting resync, retransmitting queued frames, or rearming tx_timer.
+2. Stop tx_timer inside stp_publish_coredump_flag() when value != 0, skip
+   queuing retry work in stp_tx_timeout_handler() once coredump is active,
+   and guard stp_send_ack() against emitting ACKs during coredump.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index ec916cc5977273fcb71c31f007d38bf59059bd9e..e8c513f232633d6edacb2ac3ff00e29ce16a5b56 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -686,6 +686,8 @@ static VOID stp_change_rx_state(mtkstp_parser_state next)
+ /* static void stp_tx_timeout_handler(void){ */
+ static void stp_tx_timeout_handler(ULONG data)
+ {
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0)
++		return;
+ 	stp_btm_notify_stp_retry_wq(STP_BTM_CORE(stp_core_ctx));
+ }
+ 
+@@ -701,7 +703,18 @@ VOID stp_do_tx_timeout(VOID)
+ 	if (!mtk_wcn_stp_is_sdio_mode())
+ 		mtk_wcn_consys_stp_btif_logger_ctrl(BTIF_DUMP_BTIF_IRQ);
+ 
+-	stp_ctx_lock(&stp_core_ctx);
++	if (stp_ctx_lock(&stp_core_ctx))
++		return;
++	/*
++	 * mainline port: never retransmit, emit resync, or rearm tx_timer once
++	 * firmware coredump start has been published under stp_ctx_lock.
++	 */
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0) {
++		STP_WARN_FUNC("stp_do_tx_timeout aborted while coredump active\n");
++		osal_timer_stop(&stp_core_ctx.tx_timer);
++		stp_ctx_unlock(&stp_core_ctx);
++		return;
++	}
+ #if STP_RETRY_OPTIMIZE
+ 	if ((g_retry_times != 0) && (stp_core_ctx.sequence.retry_times == 0)) {
+ 		STP_INFO_FUNC("STP TX timeout has been recoveryed by resend,record_retry_time(%d)\n", g_retry_times);
+@@ -1120,6 +1133,9 @@ static VOID stp_send_ack(UINT8 txAck, UINT8 nak)
+ 	UINT32 ret;
+ 	INT32 iStatus;
+ 
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0)
++		return;
++
+ 	mtkstp_header[0] = 0x80 + (0 << 3) + txAck;	/* stp_core_ctx.sequence.txack; */
+ 
+ 	if (fgEnableNak == 0)
+@@ -2529,6 +2545,8 @@ static VOID stp_publish_coredump_flag(UINT32 value)
+ 		STP_SET_FW_COREDUMP_FLAG(stp_core_ctx, value);
+ 		smp_mb();
+ 	}
++	if (value != 0)
++		osal_timer_stop(&stp_core_ctx.tx_timer);
+ 	stp_ctx_unlock_uninterruptible(&stp_core_ctx);
+ }
+ 

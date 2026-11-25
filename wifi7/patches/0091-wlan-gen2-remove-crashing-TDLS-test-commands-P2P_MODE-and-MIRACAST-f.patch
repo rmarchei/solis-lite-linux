@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:05:37 +0100
+Subject: [PATCH] wlan: gen2: remove crashing TDLS test commands; P2P_MODE and
+ MIRACAST fail cleanly
+
+- TDLS_CMD_TEST_PEER_ADD/PEER_UPDATE (iwpriv set_str_cmd 0_2_/0_3_)
+  called mtk_cfg80211_add_station()/TdlsexCfg80211TdlsOper() with
+  (void *)0x1 as the net_device: removed (compiled out). The remaining
+  TDLS_CMD_TEST_* unit-test commands, which inject frames into the RX/TX
+  paths and switch firmware checks off, are only accepted with
+  CONFIG_MTK_COMBO_WIFI_ENG_MODE; the TDLS configuration and information
+  commands are unchanged.
+- PRIV_CMD_P2P_MODE (iwpriv set_int): set_p2p_mode_handler() registers or
+  unregisters p2p0/ap0 and takes RTNL, while private wext ioctls already
+  run with RTNL held: self-deadlock (also in 4.4). It now returns
+  -EOPNOTSUPP; mode switching is done through /dev/wmtWifi only.
+- MIRACAST driver command: dereferenced prP2pFsmInfo, which is NULL
+  until P2P is launched; it now fails before allocating anything.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+index 8c2129d069f947642c27a9a8fe2e2865b8c4fab3..09d5aed54233b63c1aff944f34235720ae33ad2b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+@@ -37,7 +37,6 @@
+ static VOID TdlsCmdTestRxIndicatePkts(GLUE_INFO_T *prGlueInfo, struct sk_buff *prSkb);
+ 
+ #if TDLS_CFG_CMD_TEST
+-static void TdlsCmdTestAddPeer(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_32 u4InBufLen);
+ 
+ static void TdlsCmdTestChSwProhibitedBitSet(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_32 u4InBufLen);
+ 
+@@ -88,8 +87,6 @@ static void TdlsCmdTestTxFrame(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_3
+ static TDLS_STATUS
+ TdlsCmdTestTxFmeSetupReqBufTranslate(UINT_8 *pCmdBuf, UINT_32 u4BufLen, PARAM_CUSTOM_TDLS_CMD_STRUCT_T *prCmd);
+ 
+-static void TdlsCmdTestUpdatePeer(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_32 u4InBufLen);
+-
+ static void TdlsCmdTestNullRecv(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_32 u4InBufLen);
+ 
+ static VOID TdlsTimerTestDataContSend(ADAPTER_T *prAdapter, UINT_32 u4Param);
+@@ -228,6 +225,7 @@ do { \
+ 	u4PktLen += __Len; \
+ } while (0)
+ 
++#if 0	/* port: removed, see TdlsexCmd() */
+ /*----------------------------------------------------------------------------*/
+ /*! \brief  This routine is called to add a TDLS peer.
+ *
+@@ -264,6 +262,7 @@ static void TdlsCmdTestAddPeer(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_3
+ 	prWdev = prGlueInfo->prDevHandler->ieee80211_ptr;
+ 	mtk_cfg80211_add_station(prWdev->wiphy, (void *)0x1, rCmd.arRspAddr, &rCmd.rPeerInfo);
+ }
++#endif
+ 
+ /*----------------------------------------------------------------------------*/
+ /*! \brief  This routine is called to simulate to set the TDLS Prohibited bit.
+@@ -1726,6 +1725,7 @@ TdlsCmdTestTxFmeSetupReqBufTranslate(UINT_8 *pCmdBuf, UINT_32 u4BufLen, PARAM_CU
+ 	return TDLS_STATUS_SUCCESS;
+ }
+ 
++#if 0	/* port: removed, see TdlsexCmd() */
+ /*----------------------------------------------------------------------------*/
+ /*! \brief  This routine is called to update a TDLS peer.
+ *
+@@ -1767,6 +1767,7 @@ static void TdlsCmdTestUpdatePeer(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UIN
+ 	/* update */
+ 	TdlsexCfg80211TdlsOper(prWdev->wiphy, (void *)0x1, rCmd.arRspAddr, NL80211_TDLS_ENABLE_LINK);
+ }
++#endif
+ 
+ /*----------------------------------------------------------------------------*/
+ /*! \brief  This routine is called to receive a Null frame from the peer.
+@@ -4026,6 +4027,26 @@ VOID TdlsexCmd(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_32 u4InBufLen)
+ 	DBGLOG(TDLS, INFO, "<tdls_cmd> sub command = %u\n", (UINT32) u4Subcmd);
+ 	TdlsCmdTestFunc = NULL;
+ 
++	/*
++	 * port (hardening): the TDLS_CMD_TEST_* unit-test commands inject frames
++	 * into the RX/TX paths and switch firmware checks off; they are only
++	 * available with CONFIG_MTK_COMBO_WIFI_ENG_MODE. The configuration and
++	 * information commands stay.
++	 */
++	switch (u4Subcmd) {
++	case TDLS_CMD_MIB_UPDATE:
++	case TDLS_CMD_UAPSD_CONF:
++	case TDLS_CMD_CH_SW_CONF:
++	case TDLS_CMD_SETUP_CONF:
++	case TDLS_CMD_INFO:
++	case TDLS_CMD_KEY_INFO:
++		break;
++	default:
++		if (!CFG_WLAN_ENG_MODE)
++			return;
++		break;
++	}
++
+ 	/* handle different sub-command */
+ 	switch (u4Subcmd) {
+ #if TDLS_CFG_CMD_TEST		/* only for unit test */
+@@ -4047,17 +4068,11 @@ VOID TdlsexCmd(P_GLUE_INFO_T prGlueInfo, UINT_8 *prInBuf, UINT_32 u4InBufLen)
+ 		TdlsCmdTestFunc = TdlsCmdTestRvFrame;
+ 		break;
+ 
+-	case TDLS_CMD_TEST_PEER_ADD:
+-		/* simulate to add a TDLS peer */
+-		/* TdlsCmdTestAddPeer(prGlueInfo, prInBuf, u4InBufLen); */
+-		TdlsCmdTestFunc = TdlsCmdTestAddPeer;
+-		break;
+-
+-	case TDLS_CMD_TEST_PEER_UPDATE:
+-		/* simulate to update a TDLS peer */
+-		/* TdlsCmdTestUpdatePeer(prGlueInfo, prInBuf, u4InBufLen); */
+-		TdlsCmdTestFunc = TdlsCmdTestUpdatePeer;
+-		break;
++	/*
++	 * port: TDLS_CMD_TEST_PEER_ADD/PEER_UPDATE removed. They called the
++	 * cfg80211 station/TDLS ops with (void *)0x1 as the net_device
++	 * (oops as soon as the op dereferences it).
++	 */
+ 
+ 	case TDLS_CMD_TEST_DATA_FRAME:
+ 		/* simulate to send a data frame to the peer */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
+index 37259f4d8add3fbf43b3d8250656902050571aa5..4901babe2c26da21b789a73a62c804c4343db64c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
+@@ -2469,12 +2469,14 @@ _priv_set_int(IN struct net_device *prNetDev,
+ #if CFG_ENABLE_WIFI_DIRECT
+ 	case PRIV_CMD_P2P_MODE:
+ 		{
+-			/* no use, move to set_p2p_mode_handler() */
+-			PARAM_CUSTOM_P2P_SET_STRUCT_T p2pmode;
+-
+-			p2pmode.u4Enable = pu4IntBuf[1];
+-			p2pmode.u4Mode = pu4IntBuf[2];
+-			set_p2p_mode_handler(prNetDev, p2pmode);
++			/*
++			 * port: refused. set_p2p_mode_handler() registers or
++			 * unregisters p2p0/ap0, which takes RTNL, but private
++			 * wext ioctls run with RTNL held (self-deadlock, also in
++			 * 4.4). Mode switching on this port goes through
++			 * /dev/wmtWifi ("P"/"S"/"AP" writes) only.
++			 */
++			status = -EOPNOTSUPP;
+ #if 0
+ 			PARAM_CUSTOM_P2P_SET_STRUCT_T rSetP2P;
+ 			WLAN_STATUS rWlanStatus = WLAN_STATUS_SUCCESS;
+@@ -4412,6 +4414,11 @@ int priv_driver_set_miracast(IN struct net_device *prNetDev, IN char *pcCommand,
+ 	DBGLOG(REQ, LOUD, "argc is %i\n", i4Argc);
+ 
+ 	prAdapter = prGlueInfo->prAdapter;
++	/* port: rWfdConfigureSettings lives in the P2P FSM, allocated when P2P is launched */
++	if (!prAdapter->rWifiVar.prP2pFsmInfo) {
++		DBGLOG(REQ, WARN, "MIRACAST: P2P is not enabled\n");
++		return -1;
++	}
+ 	if (i4Argc >= 2) {
+ 		u4Ret = kalkStrtou32(apcArgv[1], 0, &ucMode); /* ucMode = kalStrtoul(apcArgv[1], NULL, 0); */
+ 		if (u4Ret)

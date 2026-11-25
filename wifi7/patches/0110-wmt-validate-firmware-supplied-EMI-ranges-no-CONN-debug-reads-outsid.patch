@@ -1,0 +1,404 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:17:07 +0100
+Subject: [PATCH] wmt: validate firmware-supplied EMI ranges; no CONN debug
+ reads outside the mapping or the domain
+
+Findings (Codex audit BLOCKER 5, internal M1):
+ - mtk_wcn_consys_emi_virt_addr_get() (mtk_wcn_consys_hw.c:837 at
+   0edc2e997) added any offset to the 343 KiB AP mapping of the EMI
+   window; the paged dump (stp_dbg_soc.c:216) and the paged trace (:384)
+   pass "firmware address - EMI base" from EMI words the firmware writes,
+   and the length is never checked against the mapping. Failing scenario:
+   a corrupted or malicious firmware writes an address outside the window
+   (or below the base: the subtraction wraps) during a coredump, and the
+   AP reads arbitrary kernel virtual memory or faults while reporting the
+   firmware fault.
+ - M1: the paged-dump clamp only limited the copy into the 32 KiB buffer;
+   dump_len itself stayed unclamped and the "coredump end" search
+   (strnstr) scanned past the buffer for a firmware length > 32 KiB.
+ - wmt_plat.h:223 / stp_dbg_soc.c read MCU debug CRs at 0x408/0x40c
+   through consys reg[0], whose DT resource (mt6739.dtsi:337) is only
+   0x200 bytes: a read past the ioremap()ed window. These and the CPUPCR
+   read are also done from debug/timeout paths regardless of whether the
+   CONN domain is powered.
+
+Fix:
+ - one helper, mtk_wcn_consys_emi_range_get(offset, len): the whole
+   range [offset, offset + len) must lie inside the mapped window before
+   any pointer arithmetic; on violation it logs once and returns NULL and
+   the caller skips the access. Every caller that turns an EMI/firmware
+   address into an AP pointer uses it: the paged dump and paged trace
+   (with their copy length), wmt_lib_get_fwinfor_from_emi() (exported, each
+   copy with its length), the dynamic-dump memcpy (5 x 8 bytes, both
+   copies), and all single control words (4 bytes, via
+   mtk_wcn_consys_emi_virt_addr_get()/wmt_plat_get_emi_virt_add()).
+ - the paged dump clamps dump_len once, right after the "< 0" check; an
+   over-long page is still reported and not sent, as on stock.
+ - debug CR reads are bounded by the mapped length of reg[0] (recorded at
+   probe); 0x408/0x40c are not read (the DT resource is not enlarged for
+   unverified registers). Debug CRs and CPUPCR are only read when CONN is
+   confirmed on and no fault is latched (otherwise 0, logged once).
+
+Relative to stock: identical for in-range data; out-of-range firmware data
+is skipped instead of dereferenced.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index bf7858786d85add8105f93e995ba81fca7538bb5..95d3c0ca5d4cf38ed6ca5309291927bd8a9e53f3 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -1978,10 +1978,17 @@ UINT8 *wmt_lib_get_fwinfor_from_emi(UINT8 section, UINT32 offset, UINT8 *buf, UI
+ 	p_consys_info = wmt_plat_get_emi_phy_add();
+ 	osal_assert(p_consys_info);
+ 
++	if (!buf || len == 0)	/* mainline port: nothing to copy */
++		return 0;
++	/*
++	 * Mainline port: every source range is checked against the EMI window
++	 * (wmt_plat_get_emi_virt_range()) before it is copied; the caller's
++	 * buffer must hold len bytes (section 0: at most 1024).
++	 */
+ 	if (section == 0) {
+-		pAddr = wmt_plat_get_emi_virt_add(0x0);
+ 		if (len > 1024)
+ 			len = 1024;
++		pAddr = wmt_plat_get_emi_virt_range(0x0, len);
+ 		if (!pAddr) {
+ 			WMT_ERR_FUNC("wmt-lib: get EMI virtual base address fail\n");
+ 		} else {
+@@ -1998,24 +2005,24 @@ UINT8 *wmt_lib_get_fwinfor_from_emi(UINT8 section, UINT32 offset, UINT8 *buf, UI
+ 			offset = 0x0;
+ 
+ 		if (offset + len > 32768) {
+-			pAddr = wmt_plat_get_emi_virt_add(offset + p_consys_info->paged_trace_off);
++			sublen1 = 0x7fff - offset;
++			sublen2 = len - sublen1;
++			pAddr = wmt_plat_get_emi_virt_range(offset + p_consys_info->paged_trace_off, sublen1);
+ 			if (!pAddr) {
+ 				WMT_ERR_FUNC("wmt-lib: get part1 EMI virtual base address fail\n");
+ 			} else {
+ 				WMT_INFO_FUNC("part1 vir addr(0x%p)\n", pAddr);
+-				sublen1 = 0x7fff - offset;
+ 				osal_memcpy_fromio(&buf[0], pAddr, sublen1);
+ 			}
+-			pAddr = wmt_plat_get_emi_virt_add(p_consys_info->paged_trace_off);
++			pAddr = wmt_plat_get_emi_virt_range(p_consys_info->paged_trace_off, sublen2);
+ 			if (!pAddr) {
+ 				WMT_ERR_FUNC("wmt-lib: get part2 EMI virtual base address fail\n");
+ 			} else {
+ 				WMT_INFO_FUNC("part2 vir addr(0x%p)\n", pAddr);
+-				sublen2 = len - sublen1;
+ 				osal_memcpy_fromio(&buf[sublen1], pAddr, sublen2);
+ 			}
+ 		} else {
+-			pAddr = wmt_plat_get_emi_virt_add(offset + p_consys_info->paged_trace_off);
++			pAddr = wmt_plat_get_emi_virt_range(offset + p_consys_info->paged_trace_off, len);
+ 			if (!pAddr) {
+ 				WMT_ERR_FUNC("wmt-lib: get EMI virtual base address fail\n");
+ 			} else {
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
+index 9856c2f1c565c7c953e1ac60a51dc24de39cfb5b..65dc91fdf59c6126c83ddeb4888626441442426c 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
+@@ -329,6 +329,7 @@ VOID wmt_plat_deep_idle_ctrl_cb_reg(deep_idle_ctrl_cb deep_idle_ctrl);
+ 
+ INT32 wmt_plat_soc_paldo_ctrl(ENUM_PALDO_TYPE ePt, ENUM_PALDO_OP ePo);
+ UINT8 *wmt_plat_get_emi_virt_add(UINT32 offset);
++UINT8 *wmt_plat_get_emi_virt_range(UINT32 offset, UINT32 len);	/* mainline port */
+ #if CONSYS_ENALBE_SET_JTAG
+ UINT32 wmt_plat_jtag_flag_ctrl(UINT32 en);
+ #endif
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
+index fd11ee0f1d2c8aa0e6f9203f44a402758c35b645..a52e08d140673c230e58221be3c75273addbd786 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
+@@ -146,6 +146,7 @@ static _osal_inline_ INT32 stp_dbg_soc_paged_dump(INT32 dump_sink)
+ 	UINT32 dump_phy_addr = 0;
+ 	PUINT8 dump_vir_addr = NULL;
+ 	INT32 dump_len = 0;
++	MTK_WCN_BOOL dump_too_long = MTK_WCN_BOOL_FALSE;
+ 	P_CONSYS_EMI_ADDR_INFO p_ecsi;
+ 	UINT64 start_ts = 0;
+ 	ULONG start_nsec = 0;
+@@ -222,30 +223,47 @@ static _osal_inline_ INT32 stp_dbg_soc_paged_dump(INT32 dump_sink)
+ 			break;
+ 		}
+ 
+-		dump_vir_addr = wmt_plat_get_emi_virt_add(dump_phy_addr - p_ecsi->emi_phy_addr);
+-		if (!dump_vir_addr) {
+-			STP_DBG_ERR_FUNC("get paged dump phy address fail\n");
+-			ret = -2;
+-			break;
+-		}
+ 		dump_len = wmt_plat_get_dump_info(p_ecsi->p_ecso->emi_apmem_ctrl_chip_sync_len);
+-		STP_DBG_DBG_FUNC("dump_phy_ddr(%08x),dump_vir_add(0x%p),dump_len(%d)\n",
+-				dump_phy_addr, dump_vir_addr, dump_len);
+ 
+ 		/* dump_len should not be negative */
+ 		if (dump_len < 0)
+ 			dump_len = 0;
++		/*
++		 * Mainline port: dump_len comes from the firmware's EMI area. Clamp it
++		 * once to the 32 KiB buffer, so the copy, the "coredump end" search
++		 * and the senders below never go past it (the vendor checked it
++		 * only after the copy, and passed the raw length to the search).
++		 * An over-long page is still reported and not sent, as on stock.
++		 */
++		if (dump_len > (INT32)sizeof(g_paged_dump_buffer)) {
++			STP_DBG_ERR_FUNC("dump len is over than 32K(%d), clamped\n", dump_len);
++			dump_len = sizeof(g_paged_dump_buffer);
++			dump_too_long = MTK_WCN_BOOL_TRUE;
++		} else {
++			dump_too_long = MTK_WCN_BOOL_FALSE;
++		}
+ 
+ 		/*
+-		 * move dump info according to dump_addr & dump_len. Mainline port:
+-		 * dump_len comes from the firmware's EMI area; the vendor checked
+-		 * it against the 32 KiB buffer only after the copy.
++		 * Mainline port: the firmware address minus the EMI base must give a
++		 * range inside the AP mapping of the EMI window (checked with the
++		 * length) before it becomes a pointer.
+ 		 */
+-		osal_memcpy_fromio(&g_paged_dump_buffer[0], dump_vir_addr,
+-				   min_t(INT32, dump_len, sizeof(g_paged_dump_buffer)));
++		dump_vir_addr = wmt_plat_get_emi_virt_range(dump_phy_addr - p_ecsi->emi_phy_addr,
++							    dump_len ? dump_len : 1);
++		if (!dump_vir_addr) {
++			STP_DBG_ERR_FUNC("paged dump address 0x%08x + %d outside the EMI window\n",
++					 dump_phy_addr, dump_len);
++			ret = -2;
++			break;
++		}
++		STP_DBG_DBG_FUNC("dump_phy_ddr(%08x),dump_vir_add(0x%p),dump_len(%d)\n",
++				dump_phy_addr, dump_vir_addr, dump_len);
++
++		/*move dump info according to dump_addr & dump_len */
++		osal_memcpy_fromio(&g_paged_dump_buffer[0], dump_vir_addr, dump_len);
+ 		/*stp_dbg_soc_emi_dump_buffer(&g_paged_dump_buffer[0], dump_len);*/
+ 
+-		if (dump_len <= 32 * 1024) {
++		if (dump_too_long == MTK_WCN_BOOL_FALSE) {
+ 			pr_err("coredump mode: %d!\n", dump_sink);
+ 			switch (dump_sink) {
+ 			case 0:
+@@ -274,7 +292,7 @@ static _osal_inline_ INT32 stp_dbg_soc_paged_dump(INT32 dump_sink)
+ 				return -1;
+ 			}
+ 		} else
+-			STP_DBG_ERR_FUNC("dump len is over than 32K(%d)\n", dump_len);
++			STP_DBG_ERR_FUNC("dump page longer than 32K: not sent\n");
+ 
+ 		g_paged_dump_len += dump_len;
+ 		STP_DBG_INFO_FUNC("dump len update(%d)\n", g_paged_dump_len);
+@@ -386,14 +404,17 @@ static _osal_inline_ INT32 stp_dbg_soc_paged_trace(VOID)
+ 		g_paged_trace_len = buffer_idx;
+ 		STP_DBG_INFO_FUNC("paged trace buffer addr(%08x),buffer_len(%d)\n", buffer_start,
+ 				buffer_idx);
+-		dump_vir_addr = wmt_plat_get_emi_virt_add(buffer_start - p_ecsi->emi_phy_addr);
++		/* mainline port: firmware address and length checked against the EMI window */
++		dump_len = buffer_idx < STP_DBG_PAGED_TRACE_SIZE ? buffer_idx : STP_DBG_PAGED_TRACE_SIZE;
++		dump_vir_addr = wmt_plat_get_emi_virt_range(buffer_start - p_ecsi->emi_phy_addr,
++							    dump_len ? dump_len : 1);
+ 		if (!dump_vir_addr) {
+-			STP_DBG_ERR_FUNC("get vir dump address fail\n");
++			STP_DBG_ERR_FUNC("paged trace address 0x%08x + %d outside the EMI window\n",
++					 buffer_start, dump_len);
+ 			ret = -2;
+ 			break;
+ 		}
+-		osal_memcpy_fromio(&g_paged_trace_buffer[0], dump_vir_addr,
+-				buffer_idx < STP_DBG_PAGED_TRACE_SIZE ? buffer_idx : STP_DBG_PAGED_TRACE_SIZE);
++		osal_memcpy_fromio(&g_paged_trace_buffer[0], dump_vir_addr, dump_len);
+ 		/*moving paged trace according to buffer_start & buffer_len */
+ 		do {
+ 			dump_len =
+@@ -479,16 +500,46 @@ UINT32 stp_dbg_soc_read_debug_crs(ENUM_CONNSYS_DEBUG_CR cr)
+ 
+ 	emi_phy_addr = mtk_wcn_consys_soc_get_emi_phy_add();
+ 
++	/*
++	 * Mainline port: the MCU debug CRs are in the CONN domain: read only when
++	 * CONN is confirmed on and no fault is latched, and only inside the
++	 * mapped reg[0] window (0x200 bytes in the DT: DEBUG_CR1/CR2 at 0x408/
++	 * 0x40c lie outside it and are not read; the resource is deliberately
++	 * not enlarged for unverified debug registers).
++	 */
++	if (cr != CONNSYS_EMI_REMAP && !mtk_wcn_mainline_conn_confirmed_on()) {
++		pr_info_once("[STP-DBG] CONNSYS debug CRs not read: CONN not confirmed on\n");
++		return 0;
++	}
+ 	if (conn_reg.mcu_base) {
++		UINT32 off;
++
+ 		switch (cr) {
+ 		case CONNSYS_CPU_CLK:
+-			return CONSYS_REG_READ(conn_reg.mcu_base + CONSYS_CPU_CLK_STATUS_OFFSET);
++			off = CONSYS_CPU_CLK_STATUS_OFFSET;
++			break;
+ 		case CONNSYS_BUS_CLK:
+-			return CONSYS_REG_READ(conn_reg.mcu_base + CONSYS_BUS_CLK_STATUS_OFFSET);
++			off = CONSYS_BUS_CLK_STATUS_OFFSET;
++			break;
+ 		case CONNSYS_DEBUG_CR1:
+-			return CONSYS_REG_READ(conn_reg.mcu_base + CONSYS_DBG_CR1_OFFSET);
++			off = CONSYS_DBG_CR1_OFFSET;
++			break;
+ 		case CONNSYS_DEBUG_CR2:
+-			return CONSYS_REG_READ(conn_reg.mcu_base + CONSYS_DBG_CR2_OFFSET);
++			off = CONSYS_DBG_CR2_OFFSET;
++			break;
++		default:
++			off = ~0U;
++			break;
++		}
++		if (off != ~0U) {
++			if (off + sizeof(UINT32) > conn_reg.mcu_size) {
++				pr_info_once("[STP-DBG] CONNSYS debug CR 0x%x outside the mapped 0x%zx bytes: not read\n",
++					     off, (size_t)conn_reg.mcu_size);
++				return 0;
++			}
++			return CONSYS_REG_READ(conn_reg.mcu_base + off);
++		}
++		switch (cr) {
+ 		case CONNSYS_EMI_REMAP:
+ 			if (emi_phy_addr->emi_remap_offset)
+ 				return CONSYS_REG_READ(conn_reg.topckgen_base +
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+index 7bd0368ca287c82185e324919ae00713294c9b43..84c7223a309b50e765d43e3d9a7002ce046ebc85 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+@@ -74,6 +74,7 @@
+ 
+ struct CONSYS_BASE_ADDRESS {
+ 	SIZE_T mcu_base;
++	SIZE_T mcu_size;	/* mainline port: mapped length of reg[0] */
+ 	SIZE_T ap_rgu_base;
+ 	SIZE_T topckgen_base;
+ 	SIZE_T spm_base;
+@@ -218,6 +219,7 @@ INT32 mtk_wcn_consys_hw_wifi_paldo_ctrl_wmt(UINT32 enable);	/* mainline port: WM
+ MTK_WCN_BOOL mtk_wcn_consys_hw_may_be_on(VOID);	/* mainline port: CONN reference held or fault latched */
+ INT32 mtk_wcn_consys_hw_state_show(VOID);
+ PUINT8 mtk_wcn_consys_emi_virt_addr_get(UINT32 ctrl_state_offset);
++PUINT8 mtk_wcn_consys_emi_range_get(UINT32 offset, UINT32 len);	/* mainline port: range-checked */
+ P_CONSYS_EMI_ADDR_INFO mtk_wcn_consys_soc_get_emi_phy_add(VOID);
+ UINT32 mtk_wcn_consys_read_cpupcr(VOID);
+ VOID mtk_wcn_force_trigger_assert_debug_pin(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index 9025aff82eb2912f9d77acc62c4cc6f0656fc5fc..d64ae39c568a2231380c088b5923f9868c4d12a3 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -1245,6 +1245,9 @@ static INT32 consys_read_reg_from_dts(struct platform_device *pdev)
+ 		}
+ 		/* registers base address */
+ 		conn_reg.mcu_base = (SIZE_T) base[0];
++		/* mainline port: debug reads are bounded by the mapped length */
++		of_address_to_resource(node, 0, &res);
++		conn_reg.mcu_size = resource_size(&res);
+ 		WMT_PLAT_DBG_FUNC("Get mcu register base(0x%zx)\n", conn_reg.mcu_base);
+ 		conn_reg.ap_rgu_base = (SIZE_T) base[1];
+ 		WMT_PLAT_DBG_FUNC("Get ap_rgu register base(0x%zx)\n", conn_reg.ap_rgu_base);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index 4e7ee3e0fd1ae5cc3b8a7dbeb38399035144f7b8..312e202208861062d66244dba79c93e65e6dba0a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -943,18 +943,34 @@ INT32 mtk_wcn_consys_hw_deinit(VOID)
+ 	return 0;
+ }
+ 
+-PUINT8 mtk_wcn_consys_emi_virt_addr_get(UINT32 ctrl_state_offset)
++/*
++ * Mainline port: the one place that turns an offset into the CONSYS EMI
++ * window (pEmibaseaddr: CONSYS_EMI_MEM_SIZE bytes at gConEmiPhyBase + 512 KiB,
++ * the firmware sees it at CONSYS_EMI_FW_PHY_BASE) into an AP pointer. Offsets
++ * and lengths often come from words the firmware wrote into EMI (paged dump
++ * and trace addresses); the vendor added them to the mapping unchecked. The
++ * whole range [offset, offset + len) must lie inside the mapping, otherwise
++ * NULL is returned (logged once) and the caller skips the access.
++ */
++PUINT8 mtk_wcn_consys_emi_range_get(UINT32 offset, UINT32 len)
+ {
+-	UINT8 *p_virtual_addr = NULL;
+-
+ 	if (!pEmibaseaddr) {
+ 		WMT_PLAT_ERR_FUNC("EMI base address is NULL\n");
+ 		return NULL;
+ 	}
+-	WMT_PLAT_DBG_FUNC("ctrl_state_offset(%08x)\n", ctrl_state_offset);
+-	p_virtual_addr = pEmibaseaddr + ctrl_state_offset;
++	if (len == 0 || offset >= CONSYS_EMI_MEM_SIZE || len > CONSYS_EMI_MEM_SIZE - offset) {
++		pr_err_once("[WMT-CONSYS-HW] EMI range 0x%x+0x%x outside the 0x%x-byte window: access skipped (logged once)\n",
++			    offset, len, (UINT32)CONSYS_EMI_MEM_SIZE);
++		return NULL;
++	}
++	WMT_PLAT_DBG_FUNC("emi offset(%08x) len(%u)\n", offset, len);
++	return pEmibaseaddr + offset;
++}
+ 
+-	return p_virtual_addr;
++/* single 32-bit control word */
++PUINT8 mtk_wcn_consys_emi_virt_addr_get(UINT32 ctrl_state_offset)
++{
++	return mtk_wcn_consys_emi_range_get(ctrl_state_offset, sizeof(UINT32));
+ }
+ 
+ INT32 mtk_wcn_consys_set_dbg_mode(UINT32 flag)
+@@ -981,7 +997,8 @@ INT32 mtk_wcn_consys_set_dynamic_dump(PUINT32 str_buf)
+ {
+ 	PUINT8 vir_addr = NULL;
+ 
+-	vir_addr = mtk_wcn_consys_emi_virt_addr_get(EXP_APMEM_CTRL_CHIP_DYNAMIC_DUMP);
++	vir_addr = mtk_wcn_consys_emi_range_get(EXP_APMEM_CTRL_CHIP_DYNAMIC_DUMP,
++						DYNAMIC_DUMP_GROUP_NUM * 8);
+ 	if (!vir_addr) {
+ 		WMT_PLAT_ERR_FUNC("get vir address fail\n");
+ 		return -2;
+@@ -1012,6 +1029,15 @@ P_CONSYS_EMI_ADDR_INFO mtk_wcn_consys_soc_get_emi_phy_add(VOID)
+ 
+ UINT32 mtk_wcn_consys_read_cpupcr(VOID)
+ {
++	/*
++	 * mainline port: the CPU PC register is in the CONN domain; do not read
++	 * it unless CONN is confirmed on and no fault is latched (debug paths
++	 * call this from timeouts and asserts at any time).
++	 */
++	if (!mtk_wcn_mainline_conn_confirmed_on()) {
++		pr_info_once("[WMT-CONSYS-HW] CPUPCR not read: CONN not confirmed on\n");
++		return 0;
++	}
+ 	if (wmt_consys_ic_ops->consys_ic_read_cpupcr)
+ 		return wmt_consys_ic_ops->consys_ic_read_cpupcr();
+ 	else
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+index 7b9944a35320798170d48cec856112073e7f4ef6..34a30050e08a9baf8e1439ce57a4790411314ba8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+@@ -1630,11 +1630,18 @@ UINT32 wmt_plat_soc_osc_en_ctrl(UINT32 en)
+ }
+ #endif
+ 
++/* mainline port: one 32-bit word; NULL if outside the EMI window */
+ UINT8 *wmt_plat_get_emi_virt_add(UINT32 offset)
+ {
+ 	return mtk_wcn_consys_emi_virt_addr_get(offset);
+ }
+ 
++/* mainline port: [offset, offset + len) inside the EMI window, else NULL */
++UINT8 *wmt_plat_get_emi_virt_range(UINT32 offset, UINT32 len)
++{
++	return mtk_wcn_consys_emi_range_get(offset, len);
++}
++
+ P_CONSYS_EMI_ADDR_INFO wmt_plat_get_emi_phy_add(VOID)
+ {
+ 	return mtk_wcn_consys_soc_get_emi_phy_add();
+@@ -1820,7 +1827,8 @@ INT32 wmt_plat_set_dynamic_dumpmem(PUINT32 str_buf)
+ {
+ 	PUINT8 vir_addr = NULL;
+ 
+-	vir_addr = mtk_wcn_consys_emi_virt_addr_get(EXP_APMEM_CTRL_CHIP_DYNAMIC_DUMP);
++	vir_addr = mtk_wcn_consys_emi_range_get(EXP_APMEM_CTRL_CHIP_DYNAMIC_DUMP,
++						DYNAMIC_DUMP_GROUP_NUM * 8);
+ 	if (!vir_addr) {
+ 		WMT_PLAT_ERR_FUNC("get vir address fail\n");
+ 		return -1;

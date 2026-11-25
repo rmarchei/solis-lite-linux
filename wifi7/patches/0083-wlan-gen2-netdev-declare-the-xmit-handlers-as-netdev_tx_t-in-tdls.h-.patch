@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:01:46 +0100
+Subject: [PATCH] wlan: gen2: netdev: declare the xmit handlers as netdev_tx_t
+ in tdls.h too
+
+tdls.h carries its own extern declarations of wlanHardStartXmit() and
+p2pHardStartXmit(); after the switch to netdev_tx_t they conflicted
+with the definitions (-Wenum-int-mismatch, 135 instances). No
+functional change.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/tdls.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/tdls.h
+index fd4f84ca38c63da1d077a18e431cb3e7e7353a44..e91a31ed0bf772822d08fad05f03d06bd6b8b93b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/tdls.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/tdls.h
+@@ -25,8 +25,8 @@
+ *                    E X T E R N A L   R E F E R E N C E S
+ ********************************************************************************
+ */
+-extern int wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev);
+-extern int p2pHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev);
++extern netdev_tx_t wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev);
++extern netdev_tx_t p2pHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev);
+ extern BOOLEAN flgTdlsTestExtCapElm;
+ extern UINT8 aucTdlsTestExtCapElm[];
+ /*******************************************************************************

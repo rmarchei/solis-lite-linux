@@ -1,0 +1,287 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:33:34 +0100
+Subject: [PATCH] misc: mediatek: wmt: route BSP headers through the shim, fix
+ shared headers
+
+Headers that the gen2 Wi-Fi driver also includes are touched as little as
+possible and keep all exported names, prototypes and struct layouts:
+
+ - osal_typedef.h: no longer pulls in the BSP <aee.h> (the WMT files that
+   raise AEE reports include <mtk_wcn_mainline.h> themselves, so wlan does
+   not get the shim through this header); the Android <linux/wakelock.h> is
+   replaced by <linux/device.h> (mainline wakeup-source API).
+ - mtk_wcn_cmb_stub.h: the poa (4.4.146) BSP header does not match the
+   alps-mp-o1 WMT code: typedef'd enums restored (tags kept, so both
+   "enum X" and "X" compile) and clock_fail_dump_cb removed from
+   CMB_STUB_CB so that sizeof() is 24 as checked by the stock wmt_drv.ko
+   (mtk_wcn_cmb_stub_reg: cmp size, #24); mtk_wcn_cmb_stub_do_reset()
+   declared.
+
+BSP-only includes replaced by <mtk_wcn_mainline.h>: <mtk_rtc.h> and the
+"CONFIG_RTC_DRV_MT6397" <linux/mfd/mt6397/rtc_misc.h> variant
+(wmt_detect_pwr.c, wmt_plat_alps.c), <sync_write.h> (mtk_wcn_consys_hw.h),
+the MMC core-internal <sdio_ops.h> (hif_sdio.h), conn_md_exp.h
+(wmt_idc.h). wmt_plat_alps.c: <linux/wakelock.h> -> <linux/device.h>.
+
+wmt_gpio: <linux/of_gpio.h> and of_get_named_gpio() are gone from 7.x and
+have no number-returning replacement that does not also request the line.
+The lookup only serves the external combo chip pin table of a
+"mediatek,connectivity-combo" node, which CONSYS SoCs do not have; a local
+wmt_of_get_named_gpio() reports every pin absent (-ENOENT), which is what
+the vendor code does when the property is missing.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect_pwr.c b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect_pwr.c
+index a4bcf460b2c444cb6e62e9788aad4631c9f5337c..a3555211e6fa92acbe0e61bc2fa659d3feaca1cb 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect_pwr.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect_pwr.c
+@@ -13,11 +13,12 @@
+ */
+ 
+ /* ALPS header files */
+-#ifndef CONFIG_RTC_DRV_MT6397
+-#include <mtk_rtc.h>
+-#else
+-#include <linux/mfd/mt6397/rtc_misc.h>
+-#endif
++/*
++ * Mainline port: BSP <mtk_rtc.h> (rtc_gpio_enable_32k) -> shim. The vendor
++ * "#ifdef CONFIG_RTC_DRV_MT6397" alternative named a BSP-only header; the
++ * mainline symbol of the same name means something else.
++ */
++#include <mtk_wcn_mainline.h>
+ 
+ #ifdef DFT_TAG
+ #undef DFT_TAG
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.c b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.c
+index 3525734722c927f3f657507273cf124fe36b190f..ba4874824ecdf94269db0c1b0d9a88f67458c8fb 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.c
+@@ -293,6 +293,19 @@ int __weak mt_get_gpio_ies_base(unsigned long pin)
+ 	return 0;
+ }
+ 
++/*
++ * Mainline port: of_get_named_gpio() (global GPIO number from a DT property)
++ * was removed together with <linux/of_gpio.h> and has no number-returning
++ * replacement that does not also request the line. It is only used for the
++ * external combo chip pin table of a "mediatek,connectivity-combo" node,
++ * which does not exist on CONSYS SoCs such as the MT6739; report every pin
++ * as absent, exactly as the vendor code does when the property is missing.
++ */
++static int wmt_of_get_named_gpio(const struct device_node *np, const char *propname, int index)
++{
++	return -ENOENT;
++}
++
+ INT32 wmt_gpio_init(struct platform_device *pdev)
+ {
+ 	INT32 iret = 0;
+@@ -311,7 +324,7 @@ INT32 wmt_gpio_init(struct platform_device *pdev)
+ 	gpio_ctrl_info.pinctrl_info = devm_pinctrl_get(&pdev->dev);
+ 	if (gpio_ctrl_info.pinctrl_info) {
+ 		for (i = 0; i < GPIO_PIN_ID_MAX; i++) {
+-			gpio_ctrl_info.gpio_ctrl_state[i].gpio_num = of_get_named_gpio(node,
++			gpio_ctrl_info.gpio_ctrl_state[i].gpio_num = wmt_of_get_named_gpio(node,
+ 					gpio_pin_name[i], 0);
+ 			if (gpio_ctrl_info.gpio_ctrl_state[i].gpio_num < 0)
+ 				gpio_ctrl_info.gpio_ctrl_state[i].gpio_num = DEFAULT_PIN_ID;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.h b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.h
+index 4e42dba212a15ef16b6a2a4fec379e3100f60fec..416ca41dea15f405422d648fb8a3ce3cf1784b77 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_gpio.h
+@@ -16,7 +16,7 @@
+ #define _WMT_GPIO_H_
+ 
+ #include <linux/of.h>
+-#include <linux/of_gpio.h>
++/* Mainline port: <linux/of_gpio.h> was removed, see wmt_gpio.c */
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/pinctrl/pinctrl.h>
+ #include <linux/gpio.h>
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h
+index dd4fb7561c805043c4873f291e0344b1d09e8a33..1edac2b194ec27eb2fcfd55a07e2a1f0e71badd8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h
+@@ -48,7 +48,8 @@
+ #include <linux/mmc/sdio_func.h>
+ #include <linux/mmc/sdio_ids.h>
+ #include <linux/mmc/sdio.h>
+-#include <sdio_ops.h>
++/* Mainline port: MMC core-internal <sdio_ops.h> (mmc_io_rw_direct) -> shim */
++#include <mtk_wcn_mainline.h>
+ 
+ #include <linux/mm.h>
+ #include <linux/firmware.h>
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal_typedef.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal_typedef.h
+index 2488e015a7a44fd743d67724b4cfe21106471853..b9a399cbeb572ecd742076656d6a3ba541367a75 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal_typedef.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal_typedef.h
+@@ -41,11 +41,14 @@
+ #include <linux/kthread.h>
+ #include <linux/jiffies.h>
+ #include <linux/slab.h>
+-#if defined(WMT_PLAT_ALPS) && WMT_PLAT_ALPS
+-#include <aee.h>
+-#endif
++/*
++ * Mainline port: the BSP <aee.h> (AEE exception API) is no longer pulled in
++ * here; the WMT files that report AEE exceptions include <mtk_wcn_mainline.h>
++ * themselves. <linux/wakelock.h> (Android-only) is replaced by the mainline
++ * wakeup-source API, which comes with <linux/device.h>.
++ */
+ #include <linux/kfifo.h>
+-#include <linux/wakelock.h>
++#include <linux/device.h>
+ #include <linux/log2.h>
+ #include <linux/atomic.h>
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_idc.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_idc.h
+index ad07a335bc365f2e7c5f6882e8c0e6f440c8dd9d..8144177c1e683829dfe5d1fee25dd4c58a94a768 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_idc.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_idc.h
+@@ -20,7 +20,8 @@
+ #if CFG_WMT_LTE_COEX_HANDLING
+ 
+ #include <connectivity_build_in_adapter.h>
+-#include "conn_md_exp.h"
++/* Mainline port: BSP conn_md_exp.h (conn_md bridge, ipc_ilm) -> shim */
++#include <mtk_wcn_mainline.h>
+ 
+ #define LTE_IDC_BUFFER_MAX_SIZE 1024
+ /*comment from firmware owner,max pckage num is 5,but should not happened*/
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+index 4de37d634ebd21bca308a47671d527a1a66f73bb..46d3b29cdedeab6bc8b568d0a8b0f1609fba5cec 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+@@ -20,7 +20,8 @@
+ #ifndef _MTK_WCN_CONSYS_HW_H_
+ #define _MTK_WCN_CONSYS_HW_H_
+ 
+-#include <sync_write.h>
++/* Mainline port: BSP <sync_write.h> (mt_reg_sync_writel) -> shim */
++#include <mtk_wcn_mainline.h>
+ /*#include <mt_reg_base.h>*/
+ #include "wmt_plat.h"
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+index 74390e501003a8dcb444cd8ee50ce0f45fbca3f4..c3dc9ff21987559342c494f16c66dd79c848843f 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+@@ -30,10 +30,8 @@
+ */
+ 
+ 
+-#ifdef CONFIG_PM_WAKELOCKS
+-#else
+-#include <linux/wakelock.h>
+-#endif
++/* Mainline port: Android <linux/wakelock.h> is gone; OSAL uses wakeup sources */
++#include <linux/device.h>
+ #define CFG_WMT_WAKELOCK_SUPPORT 1
+ 
+ #ifdef DFT_TAG
+@@ -49,11 +47,12 @@
+ #include <linux/delay.h>
+ 
+ /* ALPS header files */
+-#ifndef CONFIG_RTC_DRV_MT6397
+-#include <mtk_rtc.h>
+-#else
+-#include <linux/mfd/mt6397/rtc_misc.h>
+-#endif
++/*
++ * Mainline port: BSP <mtk_rtc.h> (rtc_gpio_enable_32k) -> shim. The vendor
++ * "#ifdef CONFIG_RTC_DRV_MT6397" alternative named a BSP-only header; the
++ * mainline symbol of the same name means something else.
++ */
++#include <mtk_wcn_mainline.h>
+ #ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
+ #include <mtk_6306_gpio.h>
+ #endif
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h b/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h
+index 7484df8a1bf9077d1630bab0c4f6704f5cc4b732..bc99d2be1dd69396387fa37dcc31a58003340451 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h
+@@ -17,6 +17,18 @@
+  *   Any definitions in this file will be shared among GLUE Layer and internal Driver Stack.
+ */
+ 
++/*
++ * Mainline port: this is the BSP mt-plat header from the Motorola MT6739
++ * 4.4.146 kernel (android-9-release-poa), adjusted to the alps-mp-o1.mp1
++ * WMT code that wmt_drv is built from (that code predates the poa header):
++ *  - the enums are typedef'd again (CMB_STUB_AIF_X, CMB_STUB_AIF_CTRL,
++ *    COMBO_FUNC_TYPE, COMBO_IF), keeping the enum tags so that both spellings
++ *    compile;
++ *  - CMB_STUB_CB has no clock_fail_dump_cb member: the stock wmt_drv.ko checks
++ *    p_stub_cb->size == 24 in mtk_wcn_cmb_stub_reg(), i.e. size + 5 callbacks;
++ *  - mtk_wcn_cmb_stub_do_reset() is declared (defined and exported by
++ *    wmt_drv, as in the stock module).
++ */
+ #ifndef _MTK_WCN_CMB_STUB_H_
+ #define _MTK_WCN_CMB_STUB_H_
+ 
+@@ -54,23 +66,23 @@
+ *                             D A T A   T Y P E S
+ ********************************************************************************
+ */
+-enum CMB_STUB_AIF_X {
++typedef enum CMB_STUB_AIF_X {
+ 	CMB_STUB_AIF_0 = 0,	/* 0000: BT_PCM_OFF & FM analog (line in/out) */
+ 	CMB_STUB_AIF_1 = 1,	/* 0001: BT_PCM_ON & FM analog (in/out) */
+ 	CMB_STUB_AIF_2 = 2,	/* 0010: BT_PCM_OFF & FM digital (I2S) */
+ 	CMB_STUB_AIF_3 = 3,	/* 0011: BT_PCM_ON & FM digital (I2S) (invalid in 73evb & 1.2 phone configuration) */
+ 	CMB_STUB_AIF_4 = 4, /* 0100: BT_I2S & FM disable in special projects, e.g. protea*/
+ 	CMB_STUB_AIF_MAX = 5,
+-};
++} CMB_STUB_AIF_X;
+ 
+ /*COMBO_CHIP_AUDIO_PIN_CTRL*/
+-enum CMB_STUB_AIF_CTRL {
++typedef enum CMB_STUB_AIF_CTRL {
+ 	CMB_STUB_AIF_CTRL_DIS = 0,
+ 	CMB_STUB_AIF_CTRL_EN = 1,
+ 	CMB_STUB_AIF_CTRL_MAX = 2,
+-};
++} CMB_STUB_AIF_CTRL;
+ 
+-enum COMBO_FUNC_TYPE {
++typedef enum COMBO_FUNC_TYPE {
+ 	COMBO_FUNC_TYPE_BT = 0,
+ 	COMBO_FUNC_TYPE_FM = 1,
+ 	COMBO_FUNC_TYPE_GPS = 2,
+@@ -78,14 +90,14 @@ enum COMBO_FUNC_TYPE {
+ 	COMBO_FUNC_TYPE_WMT = 4,
+ 	COMBO_FUNC_TYPE_STP = 5,
+ 	COMBO_FUNC_TYPE_NUM = 6
+-};
++} COMBO_FUNC_TYPE;
+ 
+-enum COMBO_IF {
++typedef enum COMBO_IF {
+ 	COMBO_IF_UART = 0,
+ 	COMBO_IF_MSDC = 1,
+ 	COMBO_IF_BTIF = 2,
+ 	COMBO_IF_MAX,
+-};
++} COMBO_IF;
+ 
+ typedef void (*wmt_bgf_eirq_cb) (void);
+ typedef int (*wmt_aif_ctrl_cb) (enum CMB_STUB_AIF_X, enum CMB_STUB_AIF_CTRL);
+@@ -114,7 +126,6 @@ typedef struct _CMB_STUB_CB_ {
+ 	wmt_thermal_query_cb thermal_query_cb;
+ 	wmt_deep_idle_ctrl_cb deep_idle_ctrl_cb;
+ 	wmt_func_do_reset wmt_do_reset_cb;
+-	wmt_clock_fail_dump_cb clock_fail_dump_cb;
+ } CMB_STUB_CB, *P_CMB_STUB_CB;
+ 
+ /*******************************************************************************
+@@ -153,6 +164,7 @@ extern int mt_combo_plt_exit_deep_idle(enum COMBO_IF src);
+  */
+ extern void mtk_wcn_cmb_stub_func_ctrl(unsigned int type, unsigned int on);
+ extern int mtk_wcn_cmb_stub_query_ctrl(void);
++extern int mtk_wcn_cmb_stub_do_reset(unsigned int type);
+ extern void mtk_wcn_cmb_stub_clock_fail_dump(void);
+ extern int board_sdio_ctrl(unsigned int sdio_port_num, unsigned int on);
+ extern int mtk_wcn_sdio_irq_flag_set(int falg);

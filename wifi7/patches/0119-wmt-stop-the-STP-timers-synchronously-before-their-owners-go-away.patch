@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:41:44 +0100
+Subject: [PATCH] wmt: stop the STP timers synchronously before their owners go
+ away
+
+Finding (audit, vendor extra): mtk_wcn_stp_deinit() never deleted
+stp_core_ctx.tx_timer and stp_btm_deinit() never deleted
+stp_btm->trigger_assert_timer.  An armed timer (Tx retry pending, or a
+host-triggered assert waiting for the firmware) fires after wmt_drv is
+unloaded - executing freed module text - or queues an op to the BTM
+thread that was just destroyed.  While here (same class):
+stp_dbg_core_dump_deinit() used a non-waiting timer_delete() after it
+had already freed the head buffer, so a dmp_timer handler running on
+another CPU could outlive the object and, at unload, the module.
+
+Fix: osal_timer_stop_sync() (timer_delete_sync()) on each:
+ - tx_timer first thing in mtk_wcn_stp_deinit(), before the BTM object
+   its handler notifies is torn down; it is set up unconditionally at
+   the top of mtk_wcn_stp_init(), the only path that leads to deinit
+   (stp_drv_init()/stp_drv_exit());
+ - trigger_assert_timer in stp_btm_deinit() before osal_thread_destroy();
+   it is set up in stp_btm_init() before anything there can fail, and
+   deinit returns early for a NULL object;
+ - dmp_timer first thing in stp_dbg_core_dump_deinit().
+All three callers run in process context (module exit, or the BTM /
+dump paths that already take sleepable locks), never from the timers'
+own handlers, which only set a flag and queue an op.
+
+Residual: nothing prevents a caller from re-arming tx_timer or
+trigger_assert_timer after the stop; at deinit time the WMT/STP users
+are already shut down (same assumption the vendor made for the PSM
+timer, which it does stop synchronously).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+index e4a8d2f929c83992ddce2af2ee28c9bf455119b6..ade0ec50e68d89cf41c0163691593529313fef53 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+@@ -623,6 +623,14 @@ INT32 stp_btm_deinit(MTKSTP_BTM_T *stp_btm)
+ 	if (!stp_btm)
+ 		return STP_BTM_OPERATION_FAIL;
+ 
++	/*
++	 * mainline port: the vendor never deleted the trigger-assert timer
++	 * (set up in stp_btm_init() before anything can fail); stop it, and
++	 * wait for a running handler, before the thread its handler queues
++	 * work to goes away.
++	 */
++	osal_timer_stop_sync(&stp_btm->trigger_assert_timer);
++
+ 	ret = osal_thread_destroy(&stp_btm->BTMd);
+ 	if (ret < 0) {
+ 		STP_BTM_ERR_FUNC("osal_thread_destroy FAILS\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 400dd8602db1e21a42d666a7535c242861b949dd..42f1bb75936ad71725f78e5660d2755f51346b66 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -1574,6 +1574,15 @@ INT32 mtk_wcn_stp_deinit(VOID)
+ {
+ 	INT32 i = 0;
+ 
++	/*
++	 * mainline port: the vendor never deleted the Tx retry timer, so an
++	 * armed one fired after wmt_drv was unloaded (or into the BTM object
++	 * torn down below: its handler queues a retry op to BTM).  Set up
++	 * unconditionally at the start of mtk_wcn_stp_init(), the only path
++	 * that leads here (stp_drv_init()/stp_drv_exit()).
++	 */
++	osal_timer_stop_sync(&stp_core_ctx.tx_timer);
++
+ 	sys_if_tx = NULL;
+ 	sys_event_set = NULL;
+ 	sys_event_tx_resume = NULL;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index dc29d243d04e48fe259511f2e55ed7e63e1456d4..3b94cb91b4abc9a82d4f26ed3813144310ad9f1d 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -235,12 +235,19 @@ static _osal_inline_ P_WCN_CORE_DUMP_T stp_dbg_core_dump_init(UINT32 timeout)
+ static _osal_inline_ INT32 stp_dbg_core_dump_deinit(P_WCN_CORE_DUMP_T dmp)
+ {
+ 	if (dmp) {
++		/*
++		 * mainline port: stop the timer first and wait for a running
++		 * handler; the vendor did a non-waiting stop after freeing the
++		 * head, so a handler running on another CPU could outlive dmp
++		 * (and, at unload, the module).  Process context: callers take
++		 * dmp_lock (sleepable) on the same paths.
++		 */
++		osal_timer_stop_sync(&dmp->dmp_timer);
+ 		if (dmp->p_head != NULL) {
+ 			osal_free(dmp->p_head);
+ 			dmp->p_head = NULL;
+ 		}
+ 		osal_sleepable_lock_deinit(&dmp->dmp_lock);
+-		osal_timer_stop(&dmp->dmp_timer);
+ 		osal_free(dmp);
+ 		dmp = NULL;
+ 	}

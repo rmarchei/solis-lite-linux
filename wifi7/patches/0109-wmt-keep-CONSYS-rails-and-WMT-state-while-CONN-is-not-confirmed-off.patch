@@ -1,0 +1,532 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:14:25 +0100
+Subject: [PATCH] wmt: keep CONSYS rails and WMT state while CONN is not
+ confirmed off
+
+Finding (Codex audit BLOCKER 2c): after a failed or unconfirmed CONN
+power-off, mtk_wcn_consys_hw_reg_ctrl() still switched all rails off
+(mtk_wcn_consys_hw.c:552 at 0edc2e997), opfunc_pwr_off() recorded
+DRV_STS_POWER_OFF "anyway" (wmt_core.c:1147) and wmt_ctrl_hw_pwr_off()
+cleared WMT_STAT_PWR. Failing scenario: the domain's power switch stays on
+(genpd rejects the off or one SPM ack stays set); vcn18/vcn33_bt are cut
+under a powered CONSYS, WMT believes CONSYS is off, and the next power-on
+runs on top of the stuck domain (the old code then also returned "already
+on" from wmt_ctrl_hw_pwr_on() after a failed reset).
+
+Fix, built on the latched CONN fault of the glue:
+ - reg_ctrl(): after the domain-off attempt (power-off path, power-on
+   rollback after a chip-ID/reset failure, and a power-on whose own off
+   path was not confirmed) the rails stock switches off only after the
+   domain is down stay as they are while CONN may be powered: the CORE vote
+   (vcn18, vcn33_bt), the clock-buffer request and, in TCXO mode, VCN28 and
+   its HW mode. Rails stock switches off with CONSYS powered (EFUSE, BT,
+   WIFI_WMT leftovers) are still released. The power-off returns -EIO.
+ - remove(): powers off; if CONN is still not confirmed off, only the
+   domain-independent votes are released; the CORE (and TCXO VCN28)
+   regulator handles stay enabled and are leaked by the regulator release
+   action with a loud message (no regulator_put() of an enabled consumer,
+   so no regulator-core WARN). The fault stays latched in the glue for the
+   next binding.
+ - BGF IRQ: freed once per power-on (a retried power-off called free_irq()
+   twice).
+ - wmt_ctrl: hw_pwr_off keeps WMT_STAT_PWR when CONSYS may be powered;
+   hw_pwr_on with WMT_STAT_PWR set and a fault latched first obtains a
+   confirmed power-off (or refuses) instead of returning "already on";
+   hw_rst drops WMT_STAT_PWR only if CONSYS is confirmed off.
+ - wmt_core: opfunc_pwr_off() and the HW_RST path record POWER_OFF only
+   when the platform confirms CONSYS off; otherwise WMT stays POWER_ON and
+   the next opfunc_pwr_on() retries the power-off first and refuses if it
+   is still not confirmed; the stp-init retry loop does not power on again
+   on top of an unconfirmed off.
+ - platform queries wmt_plat_consys_may_be_on()/wmt_plat_consys_fault(),
+   mtk_wcn_consys_hw_may_be_on().
+
+Relative to stock: stock had no failure path at all (infinite ack spins,
+power-off results ignored); with confirmed transitions the sequences and
+the rail order are unchanged.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index 6e94e1d9d34efe168dffafd2dd2768557a3a969a..5cf157229eb4a89d5748fc057c7ab778ace4768c 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -1048,6 +1048,14 @@ static INT32 opfunc_hif_conf(P_WMT_OP pWmtOp)
+ 
+ }
+ 
++/*
++ * Mainline port: set when HW_PWR_OFF could not confirm that CONSYS is off
++ * (CONN fault latched in the platform). WMT then stays in DRV_STS_POWER_ON
++ * instead of recording POWER_OFF, and the next power-on first retries the
++ * power-off.
++ */
++static MTK_WCN_BOOL g_pwr_off_unconfirmed = MTK_WCN_BOOL_FALSE;
++
+ static INT32 opfunc_pwr_on(P_WMT_OP pWmtOp)
+ {
+ 
+@@ -1056,6 +1064,21 @@ static INT32 opfunc_pwr_on(P_WMT_OP pWmtOp)
+ 	ULONG ctrlPa2;
+ 	INT32 retry = WMT_PWRON_RTY_DFT;
+ 
++	if (g_pwr_off_unconfirmed == MTK_WCN_BOOL_TRUE &&
++	    gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] == DRV_STS_POWER_ON) {
++		/* mainline port: the last power-off was not confirmed: retry it first */
++		WMT_WARN_FUNC("WMT-CORE: last power-off not confirmed, retrying it\n");
++		ctrlPa1 = 0;
++		ctrlPa2 = 0;
++		iRet = wmt_core_ctrl(WMT_CTRL_HW_PWR_OFF, &ctrlPa1, &ctrlPa2);
++		if (iRet || wmt_plat_consys_may_be_on() == MTK_WCN_BOOL_TRUE) {
++			WMT_ERR_FUNC("WMT-CORE: CONSYS still not confirmed off(%d), power-on refused\n", iRet);
++			return -1;
++		}
++		g_pwr_off_unconfirmed = MTK_WCN_BOOL_FALSE;
++		gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_OFF;
++	}
++
+ 	if (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] != DRV_STS_POWER_OFF) {
+ 		WMT_ERR_FUNC("WMT-CORE: already powered on, WMT DRV_STS_[0x%x]\n",
+ 			     gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT]);
+@@ -1090,8 +1113,12 @@ static INT32 opfunc_pwr_on(P_WMT_OP pWmtOp)
+ 		/* deinit stp */
+ 		iRet = wmt_core_stp_deinit();
+ 		iRet = opfunc_pwr_off(pWmtOp);
+-		if (iRet)
++		if (iRet) {
+ 			WMT_ERR_FUNC("WMT-CORE: opfunc_pwr_off fail during pwr_on retry\n");
++			/* mainline port: no retry on a CONSYS that is not confirmed off */
++			if (g_pwr_off_unconfirmed == MTK_WCN_BOOL_TRUE)
++				return -2;
++		}
+ 
+ 		if (retry-- > 0) {
+ 			WMT_INFO_FUNC("WMT-CORE: retry (%d)\n", retry);
+@@ -1150,7 +1177,18 @@ static INT32 opfunc_pwr_off(P_WMT_OP pWmtOp)
+ 	else
+ 		WMT_DBG_FUNC("HW_PWR_OFF ok\n");
+ 
+-	/*anyway, set to POWER_OFF state */
++	/*
++	 * vendor: "anyway, set to POWER_OFF state". Mainline port: not when the
++	 * platform could not confirm that CONSYS is off (CONN fault latched): stay
++	 * in POWER_ON, so the next power-on retries the power-off first
++	 * (opfunc_pwr_on()) instead of treating a possibly powered CONSYS as off.
++	 */
++	if (iRet && wmt_plat_consys_may_be_on() == MTK_WCN_BOOL_TRUE) {
++		WMT_ERR_FUNC("WMT-CORE: CONSYS not confirmed off, WMT stays POWER_ON\n");
++		g_pwr_off_unconfirmed = MTK_WCN_BOOL_TRUE;
++		return iRet;
++	}
++	g_pwr_off_unconfirmed = MTK_WCN_BOOL_FALSE;
+ 	gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_OFF;
+ 	return iRet;
+ 
+@@ -2069,9 +2107,17 @@ static INT32 opfunc_hw_rst(P_WMT_OP pWmtOp)
+ 
+     /*-->PesetCombo chip*/
+ 	iRet = wmt_core_ctrl(WMT_CTRL_HW_RST, &ctrlPa1, &ctrlPa2);
+-	if (iRet)
++	if (iRet) {
+ 		WMT_ERR_FUNC("WMT-CORE: -->[HW RST] fail iRet(%d)\n", iRet);
+-	else
++		/*
++		 * mainline port: power-off half not confirmed: CONSYS may be powered;
++		 * do not leave WMT in POWER_OFF (see opfunc_pwr_off()).
++		 */
++		if (wmt_plat_consys_may_be_on() == MTK_WCN_BOOL_TRUE) {
++			gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_ON;
++			g_pwr_off_unconfirmed = MTK_WCN_BOOL_TRUE;
++		}
++	} else
+ 		WMT_INFO_FUNC("WMT-CORE: -->[HW RST] ok\n");
+ 
+ 	/* 4  close stp */
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+index 28bc51b39948e60e92f249c87b7434af7ead8891..5a182021fbfa53b1bdede7828192eec26a3d40e9 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+@@ -344,6 +344,13 @@ INT32 wmt_ctrl_hw_pwr_off(P_WMT_CTRL_DATA pWmtCtrlData)
+ 	if (osal_test_and_clear_bit(WMT_STAT_PWR, &pDev->state)) {
+ 		WMT_DBG_FUNC("on->off\n");
+ 		iret = wmt_plat_pwr_ctrl(FUNC_OFF);
++		/*
++		 * Mainline port: a power-off that was not confirmed (CONN fault
++		 * latched) leaves CONSYS possibly powered: keep WMT_STAT_PWR, so a
++		 * retry runs the platform power-off again.
++		 */
++		if (iret && wmt_plat_consys_may_be_on() == MTK_WCN_BOOL_TRUE)
++			osal_set_bit(WMT_STAT_PWR, &pDev->state);
+ 	} else {
+ 		WMT_WARN_FUNC("already off\n");
+ 		iret = 0;
+@@ -359,19 +366,32 @@ INT32 wmt_ctrl_hw_pwr_on(P_WMT_CTRL_DATA pWmtCtrlData)
+ 	P_DEV_WMT pDev = &gDevWmt;
+ 
+ 	if (osal_test_and_set_bit(WMT_STAT_PWR, &pDev->state)) {
+-		WMT_WARN_FUNC("already on\n");
+-		iret = 0;
+-	} else {
+-		WMT_DBG_FUNC("off->on\n");
+-		iret = wmt_plat_pwr_ctrl(FUNC_ON);
++		if (wmt_plat_consys_fault() == MTK_WCN_BOOL_FALSE) {
++			WMT_WARN_FUNC("already on\n");
++			return 0;
++		}
+ 		/*
+-		 * Mainline port: a failed CONSYS power-on is now undone and reported;
+-		 * do not leave WMT_STAT_PWR set, or the next attempt would return
+-		 * "already on" without powering anything.
++		 * Mainline port: "on" only because an earlier power-off or reset
++		 * was not confirmed (CONN fault latched): obtain a confirmed
++		 * power-off first, or refuse.
+ 		 */
+-		if (iret)
+-			osal_clear_bit(WMT_STAT_PWR, &pDev->state);
++		WMT_WARN_FUNC("CONSYS not confirmed off last time: powering off first\n");
++		iret = wmt_plat_pwr_ctrl(FUNC_OFF);
++		if (iret) {
++			WMT_ERR_FUNC("power-on refused: CONSYS still not confirmed off(%d)\n", iret);
++			return iret;
++		}
+ 	}
++	WMT_DBG_FUNC("off->on\n");
++	iret = wmt_plat_pwr_ctrl(FUNC_ON);
++	/*
++	 * Mainline port: a failed CONSYS power-on is undone and reported; do not
++	 * leave WMT_STAT_PWR set, or the next attempt would return "already on"
++	 * without powering anything. If the failure latched a CONN fault, the
++	 * platform requires a confirmed power-off before the next power-on.
++	 */
++	if (iret)
++		osal_clear_bit(WMT_STAT_PWR, &pDev->state);
+ 
+ 	return iret;
+ }
+@@ -435,12 +455,14 @@ INT32 wmt_ctrl_hw_rst(P_WMT_CTRL_DATA pWmtCtrlData)
+ {
+ 	/*
+ 	 * Mainline port: report a reset without a confirmed power cycle (vendor
+-	 * returned 0). Either failure leaves CONSYS off (power-off done, or the
+-	 * power-on undone), so drop WMT_STAT_PWR as wmt_ctrl_hw_pwr_on() does.
++	 * returned 0). If the power-off half was not confirmed (CONN fault
++	 * latched), CONSYS may still be powered: WMT_STAT_PWR stays set and the
++	 * next power-on obtains a confirmed off first (wmt_ctrl_hw_pwr_on()).
++	 * Otherwise the failure left CONSYS off (power-on undone): drop it.
+ 	 */
+ 	INT32 iret = wmt_plat_pwr_ctrl(FUNC_RST);
+ 
+-	if (iret)
++	if (iret && wmt_plat_consys_may_be_on() == MTK_WCN_BOOL_FALSE)
+ 		osal_clear_bit(WMT_STAT_PWR, &gDevWmt.state);
+ 	return iret;
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
+index 6838c333774d1276aad6cca6a5e0a365623bf9aa..9856c2f1c565c7c953e1ac60a51dc24de39cfb5b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
+@@ -346,6 +346,13 @@ INT32 wmt_plat_get_dump_info(UINT32 offset);
+ UINT32 wmt_plat_get_soc_chipid(VOID);
+ UINT32 wmt_plat_soc_co_clock_flag_get(VOID);
+ INT32 wmt_plat_set_dbg_mode(UINT32 flag);
++/*
++ * mainline port: CONSYS power state as the platform knows it. may_be_on:
++ * a CONN reference is held or a CONN fault is latched (a power transition
++ * was not confirmed); fault: the latter only.
++ */
++MTK_WCN_BOOL wmt_plat_consys_may_be_on(VOID);
++MTK_WCN_BOOL wmt_plat_consys_fault(VOID);
+ INT32 wmt_plat_set_dynamic_dumpmem(PUINT32 buf);
+ #if CFG_WMT_LTE_COEX_HANDLING
+ INT32 wmt_plat_get_tdm_antsel_index(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+index e15a137a8851ad1b42a87f5db5e4e2f79df8619d..7bd0368ca287c82185e324919ae00713294c9b43 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+@@ -215,6 +215,7 @@ INT32 mtk_wcn_consys_hw_wifi_paldo_ctrl(UINT32 enable);
+ INT32 mtk_wcn_consys_hw_efuse_paldo_ctrl(UINT32 enable, UINT32 co_clock_type);
+ INT32 mtk_wcn_consys_hw_vcn28_ctrl(UINT32 enable, UINT32 gps);	/* mainline port: + gps (rail vote owner) */
+ INT32 mtk_wcn_consys_hw_wifi_paldo_ctrl_wmt(UINT32 enable);	/* mainline port: WMT-internal WIFI_PALDO */
++MTK_WCN_BOOL mtk_wcn_consys_hw_may_be_on(VOID);	/* mainline port: CONN reference held or fault latched */
+ INT32 mtk_wcn_consys_hw_state_show(VOID);
+ PUINT8 mtk_wcn_consys_emi_virt_addr_get(UINT32 ctrl_state_offset);
+ P_CONSYS_EMI_ADDR_INFO mtk_wcn_consys_soc_get_emi_phy_add(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index 864908ed428e4c8d60d29505fb926aabe1cfbfc4..4e7ee3e0fd1ae5cc3b8a7dbeb38399035144f7b8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -286,37 +286,6 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 	return iRet;
+ }
+ 
+-static VOID consys_rail_vote_release_all(VOID);
+-
+-static void mtk_wmt_remove(struct platform_device *pdev)
+-{
+-	/*
+-	 * Mainline port: CONN must be off (normal vendor power-off: domain, then
+-	 * rails) before the platform glue detaches the power domain and devres
+-	 * releases the regulators (soc-glue-notes.md section 5a, teardown).
+-	 */
+-	if (mtk_wcn_mainline_conn_pwr_is_on()) {
+-		WMT_PLAT_ERR_FUNC("CONSYS still powered at remove, powering off\n");
+-		mtk_wcn_consys_hw_pwr_off(gCoClockFlag);
+-	}
+-	/* no rail may still be enabled when devres puts the regulators */
+-	consys_rail_vote_release_all();
+-
+-	if (wmt_consys_ic_ops->consys_ic_need_store_pdev) {
+-		if (wmt_consys_ic_ops->consys_ic_need_store_pdev() == MTK_WCN_BOOL_TRUE)
+-			pm_runtime_disable(&pdev->dev);
+-	}
+-
+-	if (pEmibaseaddr) {
+-		iounmap(pEmibaseaddr);
+-		pEmibaseaddr = NULL;
+-	}
+-	mtk_wcn_mainline_consys_remove(pdev);
+-
+-	if (g_pdev)
+-		g_pdev = NULL;
+-}
+-
+ /*
+  * Mainline port: rail votes. The regulator framework WARNs on an unbalanced
+  * disable, which the vendor PMIC API did not; and several vendor paths can
+@@ -341,6 +310,58 @@ enum consys_rail_vote {
+ 	CONSYS_VOTE_NR
+ };
+ 
++static VOID consys_rail_vote_release(enum consys_rail_vote v);
++static VOID consys_rail_vote_release_all(VOID);
++
++static void mtk_wmt_remove(struct platform_device *pdev)
++{
++	/*
++	 * Mainline port: CONN must be off (normal vendor power-off: domain, then
++	 * rails) before the platform glue detaches the power domain and devres
++	 * releases the regulators (soc-glue-notes.md section 5a, teardown).
++	 */
++	if (mtk_wcn_mainline_conn_may_be_on()) {
++		WMT_PLAT_ERR_FUNC("CONSYS may still be powered at remove, powering off\n");
++		mtk_wcn_consys_hw_pwr_off(gCoClockFlag);
++	}
++	if (mtk_wcn_mainline_conn_may_be_on()) {
++		/*
++		 * CONN not confirmed off (fault latched): release only the rails
++		 * stock switches off while CONSYS is powered; CORE (vcn18,
++		 * vcn33_bt) and, in TCXO mode, VCN28_NOCO stay on. Their regulator
++		 * handles are then deliberately leaked by consys_pmic_put()
++		 * (mt6739.c), loudly, instead of cutting the rails under a domain
++		 * that may be powered (regulator_put() of an enabled consumer would
++		 * also WARN).
++		 */
++		WMT_PLAT_ERR_FUNC("CONN NOT confirmed off at remove: VCN18/VCN33_BT%s stay enabled\n",
++				  gCoClockFlag ? "" : "/VCN28");
++		consys_rail_vote_release(CONSYS_VOTE_EFUSE);
++		consys_rail_vote_release(CONSYS_VOTE_BT);
++		consys_rail_vote_release(CONSYS_VOTE_WIFI_WMT);
++		consys_rail_vote_release(CONSYS_VOTE_WIFI_WLAN);
++		consys_rail_vote_release(CONSYS_VOTE_FM);
++		consys_rail_vote_release(CONSYS_VOTE_GPS);
++	} else {
++		/* no rail may still be enabled when devres puts the regulators */
++		consys_rail_vote_release_all();
++	}
++
++	if (wmt_consys_ic_ops->consys_ic_need_store_pdev) {
++		if (wmt_consys_ic_ops->consys_ic_need_store_pdev() == MTK_WCN_BOOL_TRUE)
++			pm_runtime_disable(&pdev->dev);
++	}
++
++	if (pEmibaseaddr) {
++		iounmap(pEmibaseaddr);
++		pEmibaseaddr = NULL;
++	}
++	mtk_wcn_mainline_consys_remove(pdev);
++
++	if (g_pdev)
++		g_pdev = NULL;
++}
++
+ static const char * const consys_rail_vote_name[CONSYS_VOTE_NR] = {
+ 	"CORE", "VCN28_NOCO", "EFUSE", "BT", "WIFI_WMT", "WIFI_WLAN", "FM", "GPS"
+ };
+@@ -353,6 +374,7 @@ static const char * const consys_rail_vote_name[CONSYS_VOTE_NR] = {
+  * finishes the job.
+  */
+ static unsigned long consys_rail_on_votes;
++static bool consys_hw_gpio_on;	/* BGF IRQ / GPIO set up by mtk_wcn_consys_hw_pwr_on() */
+ static UINT32 consys_rail_state[CONSYS_VOTE_NR];
+ static DEFINE_MUTEX(consys_rail_lock);
+ static bool consys_drv_registered;
+@@ -463,6 +485,7 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
+ {
+ 	INT32 iRet = 0;
+ 	INT32 iRet2;
++	bool keep = false;
+ 
+ 	WMT_PLAT_WARN_FUNC("CONSYS-HW-REG-CTRL(0x%08x),start\n", on);
+ 
+@@ -565,28 +588,51 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
+ 			wmt_consys_ic_ops->consys_ic_hw_power_ctrl(DISABLE);
+ 		/* MCU reset: left asserted; the next power-on asserts it anyway */
+ fail_efuse:
++		/*
++		 * From here the rails go down in reverse order, except those CONSYS
++		 * needs while its domain may still be powered (a failed or
++		 * unconfirmed power transition latched a CONN fault, also when the
++		 * power-on itself ran its off path and that was not confirmed):
++		 * CORE, the clock-buffer request and, in TCXO mode, VCN28 and its HW
++		 * mode stay as they are, as in the stock off order where they go
++		 * down only after the domain. The EFUSE rail is switched off with
++		 * CONSYS powered on stock too (sw_init).
++		 */
++		keep = mtk_wcn_mainline_conn_may_be_on();
+ 		mtk_wcn_consys_hw_efuse_paldo_ctrl(DISABLE, co_clock_type);
+ fail_vcn28:
+-		if (!co_clock_type)
++		if (!keep && !co_clock_type)
+ 			consys_rail_vote(CONSYS_VOTE_VCN28_NOCO, DISABLE);
+ fail_hw_mode:
+-		if (!co_clock_type && wmt_consys_ic_ops->consys_ic_vcn28_hw_mode_ctrl)
++		if (!keep && !co_clock_type && wmt_consys_ic_ops->consys_ic_vcn28_hw_mode_ctrl)
+ 			wmt_consys_ic_ops->consys_ic_vcn28_hw_mode_ctrl(DISABLE);
+ fail_core:
+-		if (co_clock_type && wmt_consys_ic_ops->consys_ic_clock_buffer_ctrl)
+-			wmt_consys_ic_ops->consys_ic_clock_buffer_ctrl(DISABLE);
+-		consys_rail_vote(CONSYS_VOTE_CORE, DISABLE);
++		keep = mtk_wcn_mainline_conn_may_be_on();
++		if (!keep) {
++			if (co_clock_type && wmt_consys_ic_ops->consys_ic_clock_buffer_ctrl)
++				wmt_consys_ic_ops->consys_ic_clock_buffer_ctrl(DISABLE);
++			consys_rail_vote(CONSYS_VOTE_CORE, DISABLE);
++		}
+ fail_pinmux:
+-		if (wmt_consys_ic_ops->consys_ic_set_if_pinmux)
++		if (!keep && wmt_consys_ic_ops->consys_ic_set_if_pinmux)
+ 			wmt_consys_ic_ops->consys_ic_set_if_pinmux(DISABLE);
+-		WMT_PLAT_ERR_FUNC("CONSYS-HW-REG-CTRL(0x%08x) failed(%d), sequence undone\n", on, iRet);
++		if (keep)
++			WMT_PLAT_ERR_FUNC("CONSYS-HW-REG-CTRL(0x%08x) failed(%d); CONN may be powered (fault latched): core rails kept on\n",
++					  on, iRet);
++		else
++			WMT_PLAT_ERR_FUNC("CONSYS-HW-REG-CTRL(0x%08x) failed(%d), sequence undone\n", on, iRet);
+ 		return iRet;
+ 	}
+ 
+ 	/*
+-	 * Off: vendor order. Mainline port: a CONN domain that does not confirm
+-	 * power-off is reported (-EIO) but the rails are still switched off as on
+-	 * stock; votes left over from vendor error exits are released here.
++	 * Off: vendor order. Mainline port: the CONN domain must be confirmed off
++	 * (mtk_wcn_mainline_conn_pwr_off(), both SPM acks clear). If it is not,
++	 * -EIO is returned, a CONN fault is latched, and the rails that stock
++	 * switches off only after the domain is down (CORE: vcn18/vcn33_bt; the
++	 * clock-buffer request; in TCXO mode VCN28 and its HW mode) stay on; the
++	 * next power-off or power-on retries the confirmed off first. Leftover
++	 * votes of rails stock switches off while CONSYS is powered (EFUSE, BT,
++	 * WIFI_WMT) are released in any case.
+ 	 */
+ 	if (wmt_consys_ic_ops->consys_ic_ahb_clock_ctrl)
+ 		wmt_consys_ic_ops->consys_ic_ahb_clock_ctrl(DISABLE);
+@@ -595,12 +641,18 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
+ 		if (iRet)
+ 			WMT_PLAT_ERR_FUNC("CONN power domain did not power off(%d)\n", iRet);
+ 	}
+-	if (co_clock_type) {
++	keep = mtk_wcn_mainline_conn_may_be_on();
++	if (keep) {
++		WMT_PLAT_ERR_FUNC("CONN NOT confirmed off: VCN18/VCN33_BT%s and the clock-buffer request kept\n",
++				  co_clock_type ? "" : "/VCN28");
++		iRet = iRet ? iRet : -EIO;
++	}
++	if (!keep && co_clock_type) {
+ 		if (wmt_consys_ic_ops->consys_ic_clock_buffer_ctrl)
+ 			wmt_consys_ic_ops->consys_ic_clock_buffer_ctrl(DISABLE);
+ 	}
+ 
+-	if (co_clock_type == 0) {
++	if (!keep && co_clock_type == 0) {
+ 		if (wmt_consys_ic_ops->consys_ic_vcn28_hw_mode_ctrl) {
+ 			iRet2 = wmt_consys_ic_ops->consys_ic_vcn28_hw_mode_ctrl(DISABLE);
+ 			iRet = iRet ? iRet : iRet2;
+@@ -612,14 +664,22 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
+ 	consys_rail_vote_release(CONSYS_VOTE_EFUSE);
+ 	consys_rail_vote_release(CONSYS_VOTE_WIFI_WMT);
+ 	consys_rail_vote_release(CONSYS_VOTE_BT);
+-	iRet2 = consys_rail_vote(CONSYS_VOTE_CORE, DISABLE);
+-	iRet = iRet ? iRet : iRet2;
++	if (!keep) {
++		iRet2 = consys_rail_vote(CONSYS_VOTE_CORE, DISABLE);
++		iRet = iRet ? iRet : iRet2;
+ 
+-	if (wmt_consys_ic_ops->consys_ic_set_if_pinmux)
+-		wmt_consys_ic_ops->consys_ic_set_if_pinmux(DISABLE);
++		if (wmt_consys_ic_ops->consys_ic_set_if_pinmux)
++			wmt_consys_ic_ops->consys_ic_set_if_pinmux(DISABLE);
++	}
+ 	WMT_PLAT_WARN_FUNC("CONSYS-HW-REG-CTRL(0x%08x),finish(%d)\n", on, iRet);
+ 	return iRet;
+ }
++
++/* mainline port: CONSYS may still be powered (reference held or CONN fault latched) */
++MTK_WCN_BOOL mtk_wcn_consys_hw_may_be_on(VOID)
++{
++	return mtk_wcn_mainline_conn_may_be_on() ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
+ /*tag4 wujun api big difference end*/
+ 
+ /* mainline port: the PALDO controls below go through the rail votes and return the result */
+@@ -755,6 +815,7 @@ INT32 mtk_wcn_consys_hw_pwr_on(UINT32 co_clock_type)
+ 		return iRet;
+ 	}
+ 	iRet += mtk_wcn_consys_hw_gpio_ctrl(1);
++	consys_hw_gpio_on = true;
+ 	mtk_wcn_consys_jtag_set_for_mcu();
+ 
+ 	WMT_PLAT_INFO_FUNC("CONSYS-HW-PWR-ON, finish(%d)\n", iRet);
+@@ -767,8 +828,17 @@ INT32 mtk_wcn_consys_hw_pwr_off(UINT32 co_clock_type)
+ 
+ 	WMT_PLAT_INFO_FUNC("CONSYS-HW-PWR-OFF, start\n");
+ 
+-	iRet += mtk_wcn_consys_hw_reg_ctrl(0, co_clock_type);
+-	iRet += mtk_wcn_consys_hw_gpio_ctrl(0);
++	iRet = mtk_wcn_consys_hw_reg_ctrl(0, co_clock_type);
++	/*
++	 * mainline port: the BGF IRQ was requested by the power-on; free it once
++	 * (an unconfirmed power-off is retried, and free_irq() twice WARNs).
++	 */
++	if (consys_hw_gpio_on) {
++		INT32 iRet2 = mtk_wcn_consys_hw_gpio_ctrl(0);
++
++		consys_hw_gpio_on = false;
++		iRet = iRet ? iRet : iRet2;
++	}
+ 
+ 	WMT_PLAT_INFO_FUNC("CONSYS-HW-PWR-OFF, finish(%d)\n", iRet);
+ 	return iRet;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+index ea7d9683385a1176742cc65a9439aa4c2b5ce605..7b9944a35320798170d48cec856112073e7f4ef6 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+@@ -1780,6 +1780,20 @@ INT32 wmt_plat_get_tdm_antsel_index(VOID)
+ }
+ #endif
+ 
++MTK_WCN_BOOL wmt_plat_consys_may_be_on(VOID)
++{
++	if (wmt_detect_get_chip_type() != WMT_CHIP_TYPE_SOC)
++		return MTK_WCN_BOOL_FALSE;
++	return mtk_wcn_consys_hw_may_be_on();
++}
++
++MTK_WCN_BOOL wmt_plat_consys_fault(VOID)
++{
++	if (wmt_detect_get_chip_type() != WMT_CHIP_TYPE_SOC)
++		return MTK_WCN_BOOL_FALSE;
++	return mtk_wcn_mainline_conn_fault() ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
++
+ INT32 wmt_plat_set_dbg_mode(UINT32 flag)
+ {
+ 	INT32 ret = -1;

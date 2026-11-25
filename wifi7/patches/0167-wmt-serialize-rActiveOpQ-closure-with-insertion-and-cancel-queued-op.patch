@@ -1,0 +1,215 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 18:47:42 +0100
+Subject: [PATCH] wmt: serialize rActiveOpQ closure with insertion and cancel
+ queued ops on wmtd exit
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 5266a60be79333c1aa0b06241eb15926dad94422..92b22047389c6f9ddae254a1d50314bdad7f225f 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -120,6 +120,7 @@ static INT32 wmtd_thread(PVOID pvData);
+ 
+ static INT32 wmt_lib_pin_ctrl(WMT_IC_PIN_ID id, WMT_IC_PIN_STATE stat, UINT32 flag);
+ static MTK_WCN_BOOL wmt_lib_hw_state_show(VOID);
++VOID wmt_lib_state_init(VOID);
+ 
+ 
+ /*******************************************************************************
+@@ -190,8 +191,9 @@ VOID ENABLE_PSM_MONITOR(VOID)
+ }
+ 
+ 
+-/* mainline port: set at the start of wmt_lib_deinit() before stopping mtk_wmtd */
++/* mainline port: set at the start of wmt_lib_deinit() under rActiveOpQ.sLock */
+ static bool wmt_lib_closing;
++static bool wmt_lib_queues_inited;
+ 
+ INT32 wmt_lib_init(VOID)
+ {
+@@ -207,6 +209,7 @@ INT32 wmt_lib_init(VOID)
+ 	/* create->init->start */
+ 	/* 1. create: static allocation with zero initialization */
+ 	pDevWmt = &gDevWmt;
++	wmt_lib_queues_inited = false;
+ 	osal_memset(&gDevWmt, 0, sizeof(gDevWmt));
+ 	if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC) {
+ 		iRet = wmt_conf_read_file();
+@@ -252,6 +255,7 @@ INT32 wmt_lib_init(VOID)
+ 		osal_signal_init(&(pDevWmt->arQue[i].signal));
+ 		wmt_lib_put_op(&pDevWmt->rFreeOpQ, &(pDevWmt->arQue[i]));
+ 	}
++	wmt_lib_queues_inited = true;
+ 
+ 	/* initialize stp resources */
+ 	osal_event_init(&pDevWmt->rWmtRxWq);
+@@ -351,11 +355,19 @@ INT32 wmt_lib_deinit(VOID)
+ 	/* stop->deinit->destroy */
+ 
+ 	/*
+-	 * mainline port: publish closing state and stop STP retry timer BEFORE
+-	 * stopping mtk_wmtd so BTMd/other callers never submit or dispatch new
+-	 * reset/WMT ops against a stopped mtk_wmtd.
++	 * mainline port: serialize active-queue closure under rActiveOpQ.sLock
++	 * (uninterruptibly) so no submitter can enqueue after closing is
++	 * published, stop STP retry timer, and stop mtk_wmtd (which completes
++	 * any remaining queued sync ops with -1 and recycles async ops before
++	 * exiting while letting any running op finish cleanly).
+ 	 */
+-	WRITE_ONCE(wmt_lib_closing, true);
++	if (wmt_lib_queues_inited) {
++		mutex_lock(&pDevWmt->rActiveOpQ.sLock.lock);
++		WRITE_ONCE(wmt_lib_closing, true);
++		mutex_unlock(&pDevWmt->rActiveOpQ.sLock.lock);
++	} else {
++		WRITE_ONCE(wmt_lib_closing, true);
++	}
+ 	smp_mb();
+ 	mtk_wcn_stp_set_wmt_last_close(1);
+ 
+@@ -365,6 +377,8 @@ INT32 wmt_lib_deinit(VOID)
+ 		WMT_ERR_FUNC("osal_thread_stop(0x%p) fail(%d)\n", pThraed, iRet);
+ 		iResult += 1;
+ 	}
++	if (wmt_lib_queues_inited)
++		wmt_lib_state_init();
+ 
+ 	/* 2. deinit: */
+ 
+@@ -416,6 +430,7 @@ INT32 wmt_lib_deinit(VOID)
+ 		WMT_ERR_FUNC("osal_thread_stop(0x%p) fail(%d)\n", pThraed, iRet);
+ 		iResult += 16;
+ 	}
++	wmt_lib_queues_inited = false;
+ 	osal_memset(&gDevWmt, 0, sizeof(gDevWmt));
+ #if 0
+ #ifdef MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+@@ -1236,6 +1251,12 @@ static INT32 wmtd_thread(void *pvData)
+ 		}
+ 	}
+ 
++	/*
++	 * mainline port: complete every remaining queued synchronous op with
++	 * -1 and recycle queued asynchronous ops before exiting so no waiter
++	 * blocks until timeout after mtk_wmtd stops.
++	 */
++	wmt_lib_state_init();
+ 	WMT_INFO_FUNC("wmtd thread exits succeed\n");
+ 
+ 	return 0;
+@@ -1259,6 +1280,17 @@ static MTK_WCN_BOOL wmt_lib_put_op(P_OSAL_OP_Q pOpQ, P_OSAL_OP pOp)
+ 		return MTK_WCN_BOOL_FALSE;
+ 	}
+ 
++	/*
++	 * mainline port: serialize active-queue closure with insertion under
++	 * rActiveOpQ.sLock so no submitter can enqueue after wmt_lib_deinit()
++	 * closes the active queue.
++	 */
++	if (pOpQ == &gDevWmt.rActiveOpQ && READ_ONCE(wmt_lib_closing)) {
++		osal_unlock_sleepable_lock(&pOpQ->sLock);
++		WMT_WARN_FUNC("rActiveOpQ closed: rejecting opId(%u)\n", pOp->op.opId);
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	/* acquire lock success */
+ 	if (!RB_FULL(pOpQ))
+ 		RB_PUT(pOpQ, pOp);
+@@ -1909,30 +1941,30 @@ VOID wmt_lib_state_init(VOID)
+ 
+ 	while (!RB_EMPTY(&pDevWmt->rActiveOpQ)) {
+ 		pOp = wmt_lib_get_op(&pDevWmt->rActiveOpQ);
+-		if (pOp) {
+-			/*
+-			 * mainline port: a queued synchronous op that never ran
+-			 * completes with -1 for its waiter; one its waiter already
+-			 * abandoned is ours to free (see WMT_OP_OWN_*).
+-			 */
+-			if (osal_op_is_wait_for_signal(pOp)) {
+-				MTK_WCN_BOOL abandoned;
++		if (!pOp)
++			break;
++		/*
++		 * mainline port: a queued synchronous op that never ran
++		 * completes with -1 for its waiter; one its waiter already
++		 * abandoned is ours to free (see WMT_OP_OWN_*).
++		 */
++		if (osal_op_is_wait_for_signal(pOp)) {
++			MTK_WCN_BOOL abandoned;
+ 
+-				spin_lock(&wmt_op_own_lock);
+-				abandoned = (pOp->owner == WMT_OP_OWN_ABANDONED);
+-				if (abandoned) {
+-					pOp->owner = WMT_OP_OWN_FREE;
+-				} else {
+-					pOp->result = -1;
+-					pOp->owner = WMT_OP_OWN_DONE;
+-					osal_raise_signal(&pOp->signal);
+-				}
+-				spin_unlock(&wmt_op_own_lock);
+-				if (abandoned)
+-					wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
++			spin_lock(&wmt_op_own_lock);
++			abandoned = (pOp->owner == WMT_OP_OWN_ABANDONED);
++			if (abandoned) {
++				pOp->owner = WMT_OP_OWN_FREE;
+ 			} else {
+-				wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
++				pOp->result = -1;
++				pOp->owner = WMT_OP_OWN_DONE;
++				osal_raise_signal(&pOp->signal);
+ 			}
++			spin_unlock(&wmt_op_own_lock);
++			if (abandoned)
++				wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
++		} else {
++			wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
+ 		}
+ 	}
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+index d8db178483efce922775fcf9a1a205f0643f596f..148d37bdced2ebaac28ee87f1ed555e837bfd0db 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+@@ -176,6 +176,7 @@ typedef struct _OSAL_THREAD_ {
+ typedef struct _OSAL_FIFO_ {
+ 	/*fifo definition */
+ 	PVOID pFifoBody;
++	bool owns_buf;
+ 	spinlock_t fifoSpinlock;
+ 	/*fifo operations */
+ 	INT32 (*FifoInit)(struct _OSAL_FIFO_ *pFifo, PUINT8 buf, UINT32);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+index 7b1a6aee1b763dce52c76a975302cc568cbb91f2..b2f8c9bc9d023da70a6cb9a787f69aab6da03035 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+@@ -883,10 +883,15 @@ INT32 _osal_fifo_init(OSAL_FIFO *pFifo, PUINT8 buf, UINT32 size)
+ 			kfree(fifo);
+ 			return -1;
+ 		}
++		pFifo->owns_buf = true;
+ 	} else {
+ 		if (is_power_of_2(size)) {
+-			kfifo_init(fifo, buf, size);
+-			ret = 0;
++			ret = kfifo_init(fifo, buf, size);
++			if (ret < 0) {
++				kfree(fifo);
++				return -1;
++			}
++			pFifo->owns_buf = false;
+ 		} else {
+ 			kfree(fifo);
+ 			return -1;
+@@ -908,8 +913,9 @@ INT32 _osal_fifo_deinit(OSAL_FIFO *pFifo)
+ 
+ 	fifo = (struct kfifo *)pFifo->pFifoBody;
+ 
+-	if (fifo)
++	if (fifo && pFifo->owns_buf)
+ 		kfifo_free(fifo);
++	pFifo->owns_buf = false;
+ 
+ 	return 0;
+ }

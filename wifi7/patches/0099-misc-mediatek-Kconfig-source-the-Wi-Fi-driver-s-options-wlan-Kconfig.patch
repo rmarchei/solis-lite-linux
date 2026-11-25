@@ -1,0 +1,20 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:39:28 +0100
+Subject: [PATCH] misc: mediatek: Kconfig: source the Wi-Fi driver's options
+ (wlan/Kconfig)
+
+Adds the options of the gen2 Wi-Fi port (MTK_COMBO_WIFI_ENG_MODE,
+MTK_COMBO_WIFI_ANDROID_VENDOR, both default n, depending on
+MTK_COMBO_WIFI) to the MediaTek connectivity menu.
+
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+index e5400832d4b19ee2691fcf9e7098d01f4f6a7be9..752cbd5ba0ae0899b1eb82a9f312fe71f6224fb1 100644
+--- a/drivers/misc/mediatek/Kconfig
++++ b/drivers/misc/mediatek/Kconfig
+@@ -105,4 +105,5 @@ config MTK_COMBO_WIFI
+ 	  To compile this driver as a module, choose M here.
+ 	  If unsure, say N.
+ 
++source "drivers/misc/mediatek/connectivity/wlan/Kconfig"
+ endmenu

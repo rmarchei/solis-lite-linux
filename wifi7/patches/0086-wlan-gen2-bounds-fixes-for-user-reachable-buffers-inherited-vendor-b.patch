@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:41:41 +0100
+Subject: [PATCH] wlan: gen2: bounds fixes for user-reachable buffers
+ (inherited vendor bugs)
+
+Small, local bounds checks for memory-safety bugs found while auditing
+the user-visible interfaces. All of them are present unchanged in the
+vendor 4.4 code; none changes behaviour for well-formed input. Policy
+changes (capability checks, dropping interfaces) are NOT made here; they
+are listed in wifi7/phase2/wlan-port-notes.md (i) for a decision.
+
+- gl_wext_priv.c _priv_get_string (IOCTL_GET_STRING, no capability
+  needed): the user-chosen u16 length was copied into the 512-byte
+  "extra" buffer the wext core allocates for GET ioctls (heap overflow).
+  Reject length > 512.
+- gl_wext_priv.c priv_set_ndis()/priv_get_ndis(): inNdisOidlength
+  (user-chosen) was never bounded against aucOidBuf[4096]; OID handlers
+  that echo the length (RF test query) let copy_to_user() read past the
+  static buffer, and async query replies wrote past it. Reject lengths
+  beyond the buffer.
+- gl_wext_priv.c PRIV_CMD_GET_CH_LIST: NumOfChannel entries of ch[] are
+  copied to user space but in AP mode only j of them are written;
+  zero-initialise ch[] (stack info leak).
+- gl_proc.c cfgWrite: a 32-character key filled aucCfgQueryKey[32]
+  without a terminator and cfgRead() ran strlen()/memcpy() over it into
+  a stack struct. Keep one byte for the NUL (keys are now limited to 31
+  characters).
+- gl_proc.c procCountryRead: clamp the copy to the user's count, as the
+  other read handlers already do.
+- gl_proc.c procTxDoneCfgWrite/procSetCamCfgWrite: aucModule is printed
+  with %s when sscanf() fails; zero-initialise it.
+- gl_bow.c mt6620_ampc_read: up to the kfifo depth was copied into the
+  64-byte stack buffer aucBuffer; clamp size to MAX_BUFFER_SIZE (short
+  reads, as the write path already limits).
+- gl_p2p_cfg80211.c testmode sigma_pre_cmd (CONFIG_NL80211_TESTMODE
+  only): memcpy() of the user length into an 8-byte stack struct; clamp.
+- wlan_oid.c wlanoidSendNeighborRequest (testmode "NEIGHBOR-REQUEST"):
+  the length was truncated to UINT_8 for the allocation but not for the
+  copy; reject SSIDs longer than ELEM_MAX_LEN_SSID.
+- gl_vendor.c set_significant_change/set_hotlist: num_ap from netlink
+  indexed ap[16] unchecked; clamp to the array size.
+- gl_vendor.c keep_alive_start: copy at most nla_len() bytes of the
+  IP_PKT attribute (over-read of the skb, sent to firmware/air).
+- gl_p2p.c mtk_p2p_wext_set_key: key_len (re-fetched from user space by
+  the handler) was copied into a 100-byte stack buffer unchecked; reject
+  key_len > sizeof(aucKeyMaterial).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index b0de20d6a182bda8ff7327a3e3d8cc0cf0abc9bf..63a6cadcdf5d9e78827b0a9c2cebbdb0ad4d0f4b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -10912,6 +10912,9 @@ wlanoidSendNeighborRequest(P_ADAPTER_T prAdapter, PVOID pvSetBuffer, UINT_32 u4S
+ 		rlmTxNeighborReportRequest(prAdapter, prAisBssInfo->prStaRecOfAP, NULL);
+ 		return WLAN_STATUS_SUCCESS;
+ 	}
++	/* port (bounds fix): ucSSIDIELen is a UINT_8, a longer "SSID" wraps the allocation size */
++	if (u4SetBufferLen > ELEM_MAX_LEN_SSID)
++		return WLAN_STATUS_INVALID_LENGTH;
+ 
+ 	ucSSIDIELen = (UINT_8)(u4SetBufferLen + sizeof(*prSSIDIE));
+ 	prSSIDIE = kalMemAlloc(ucSSIDIELen, PHY_MEM_TYPE);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
+index f074a322f6db3acc4cc9d4fd26fa9ad2ba5d912d..c2032a98912f203d8bf71f523756a5357c644ab1 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
+@@ -238,6 +238,9 @@ static ssize_t mt6620_ampc_read(IN struct file *filp, IN char __user *buf, IN si
+ 
+ 	if ((prGlueInfo->rBowInfo.fgIsRegistered == FALSE) || (prGlueInfo->ulFlag & GLUE_FLAG_HALT))
+ 		return -EFAULT;
++	/* port (bounds fix): aucBuffer holds MAX_BUFFER_SIZE bytes, the kfifo up to GLUE_BOW_KFIFO_DEPTH */
++	if (size > MAX_BUFFER_SIZE)
++		size = MAX_BUFFER_SIZE;
+ 	/* size check */
+ /* if(kfifo_len(prGlueInfo->rBowInfo.prKfifo) >= size) */
+ 	if (kfifo_len(&(prGlueInfo->rBowInfo.rKfifo)) >= size)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 681908f4e72759f4f03de41d2ff3406efc327ee0..35eee1e17b77775d68b45368824a8df28322b2fd 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -2254,6 +2254,11 @@ mtk_p2p_wext_set_key(IN struct net_device *prDev,
+ 					/* BSSID */
+ 					memcpy(prKey->arBSSID, prIWEncExt->addr.sa_data, 6);
+ 					ASSERT(prIWEncExt->key_len < 32);
++					/* port (bounds fix): key_len comes from user space, keyStructBuf is on the stack */
++					if (prIWEncExt->key_len > sizeof(prKey->aucKeyMaterial)) {
++						ret = -EINVAL;
++						break;
++					}
+ 					memcpy(prKey->aucKeyMaterial, prIWEncExt->key, prIWEncExt->key_len);
+ 
+ 					prKey->u4KeyLength = prIWEncExt->key_len;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+index 0d1327d42063faf413e6d0bad7a5c1df2374510b..aa0014343151d8bfda775e712106d1fe38bf2804 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+@@ -1587,8 +1587,8 @@ int mtk_p2p_cfg80211_testmode_p2p_sigma_pre_cmd(IN struct wiphy *wiphy, IN void
+ 
+ 	DBGLOG(P2P, INFO, "mtk_p2p_cfg80211_testmode_p2p_sigma_pre_cmd\n");
+ 
+-	if (data && len)
+-		memcpy(&rParams, data, len);
++	if (data && len)	/* port (bounds fix): rParams is a small stack struct */
++		memcpy(&rParams, data, min_t(int, len, sizeof(rParams)));
+ 
+ 	DBGLOG(P2P, TRACE, "NL80211_ATTR_TESTDATA,idx_mode=%d idx=%d value=%u\n",
+ 			    (INT_16) rParams.idx_mode, (INT_16) rParams.idx, rParams.value);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+index e51dbae5777e1a8b89ff2df98c563cc4b188a336..9bf76b2f1078e5bfe13ef115f2f7f3e4648c19b2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+@@ -566,7 +566,7 @@ static ssize_t procTxDoneCfgWrite(struct file *file, const char *buffer, size_t
+ 	UINT_8 *temp = &aucProcBuf[0];
+ 	UINT_16 u2SetTxDoneCfg = 0;
+ 	UINT_16 u2ClsTxDoneCfg = 0;
+-	UINT_8 aucModule[MODULE_NAME_LENGTH];
++	UINT_8 aucModule[MODULE_NAME_LENGTH] = {0};	/* port: printed with %s if sscanf fails */
+ 	UINT_32 u4Enabled;
+ 	UINT_8 aucModuleArray[][MODULE_NAME_LENGTH] = {"ARP", "DNS", "TCP", "UDP", "EAPOL", "DHCP", "ICMP"};
+ 
+@@ -720,6 +720,8 @@ static ssize_t procCountryRead(struct file *filp, char __user *buf, size_t count
+ 		kalStrnCpy(aucProcBuf, "Current Country Code: NULL\n", strlen("Current Country Code: NULL\n") + 1);
+ 
+ 	u4CopySize = kalStrLen(aucProcBuf);
++	if (u4CopySize > count)		/* port (bounds fix), as in the other read handlers */
++		u4CopySize = count;
+ 	if (copy_to_user(buf, aucProcBuf, u4CopySize)) {
+ 		pr_info("copy to user failed\n");
+ 		return -EFAULT;
+@@ -977,7 +979,7 @@ static ssize_t procSetCamCfgWrite(struct file *file, const char *buffer, size_t
+ 	UINT_32 u4CopySize = sizeof(aucProcBuf);
+ 	UINT_8 *temp = &aucProcBuf[0];
+ 	BOOLEAN fgSetCamCfg = FALSE;
+-	UINT_8 aucModule[MODULE_NAME_LEN_1];
++	UINT_8 aucModule[MODULE_NAME_LEN_1] = {0};	/* port: printed with %s if sscanf fails */
+ 	UINT_32 u4Enabled;
+ 	UINT_8 aucModuleArray[MODULE_NAME_LEN_1] = "CAM";
+ 
+@@ -1281,7 +1283,8 @@ static ssize_t cfgWrite(struct file *filp, const char __user *buf, size_t count,
+ 
+ 	if (token_num == 1) {
+ 		kalMemSet(aucCfgQueryKey, 0, sizeof(aucCfgQueryKey));
+-		u4CopySize = ((u4CopySize > sizeof(aucCfgQueryKey)) ? sizeof(aucCfgQueryKey) : u4CopySize);
++		/* port (bounds fix): keep the key NUL-terminated, cfgRead() uses strlen() on it */
++		u4CopySize = ((u4CopySize > sizeof(aucCfgQueryKey) - 1) ? sizeof(aucCfgQueryKey) - 1 : u4CopySize);
+ 		memcpy(aucCfgQueryKey, aucCfgBuf, u4CopySize);
+ 		/*replace Carriage Return (0x0a) to string end of terminal */
+ 		if ((u4CopySize > 0) && (aucCfgQueryKey[u4CopySize - 1] == 0x0a))
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+index e9f215bf643764b7688cde959e2c5cb235d1245e..7dabee327ef81de3f0c200dc758a01eb56906551 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+@@ -648,7 +648,8 @@ int mtk_cfg80211_vendor_set_significant_change(struct wiphy *wiphy, struct wirel
+ 				len_basic += NLA_ALIGN(attr[k]->nla_len);
+ 				break;
+ 			case GSCAN_ATTRIBUTE_NUM_AP:
+-				prWifiChangeCmd->num_ap = nla_get_u16(attr[k]);
++				/* port (bounds fix): ap[] has MAX_SIGNIFICANT_CHANGE_APS entries */
++				prWifiChangeCmd->num_ap = min_t(u16, nla_get_u16(attr[k]), MAX_SIGNIFICANT_CHANGE_APS);
+ 				len_basic += NLA_ALIGN(attr[k]->nla_len);
+ 				DBGLOG(REQ, TRACE, "attr=0x%x, num_ap=%d nla_len=%d,\r\n",
+ 				       *(UINT_32 *) attr[k], prWifiChangeCmd->num_ap, attr[k]->nla_len);
+@@ -763,7 +764,8 @@ int mtk_cfg80211_vendor_set_hotlist(struct wiphy *wiphy, struct wireless_dev *wd
+ 				len_basic += NLA_ALIGN(attr[k]->nla_len);
+ 				break;
+ 			case GSCAN_ATTRIBUTE_NUM_AP:
+-				prWifiHotlistCmd->num_ap = nla_get_u16(attr[k]);
++				/* port (bounds fix): ap[] has MAX_HOTLIST_BSSIDS entries */
++				prWifiHotlistCmd->num_ap = min_t(u32, nla_get_u16(attr[k]), MAX_HOTLIST_BSSIDS);
+ 				len_basic += NLA_ALIGN(attr[k]->nla_len);
+ 				DBGLOG(REQ, TRACE, "attr=0x%x, num_ap=%d nla_len=%d,\r\n",
+ 				       *(UINT_32 *) attr[k], prWifiHotlistCmd->num_ap, attr[k]->nla_len);
+@@ -1281,6 +1283,8 @@ int mtk_cfg80211_vendor_packet_keep_alive_start(struct wiphy *wiphy, struct wire
+ 				break;
+ 			case MKEEP_ALIVE_ATTRIBUTE_IP_PKT:
+ 				u2IpPktLen = prPkt->u2IpPktLen <= 256 ? prPkt->u2IpPktLen : 256;
++				/* port (bounds fix): never read past the attribute payload */
++				u2IpPktLen = min_t(u16, u2IpPktLen, nla_len(attr[i]));
+ 				kalMemCopy(prPkt->pIpPkt, nla_data(attr[i]), u2IpPktLen);
+ 				break;
+ 			case MKEEP_ALIVE_ATTRIBUTE_SRC_MAC_ADDR:
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
+index 53930a75108d82d516a4bea5f405b24d5801bb4a..415ecdf3191830a6f471c1d2afbda9640bf52468 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
+@@ -2750,7 +2750,7 @@ _priv_get_int(IN struct net_device *prNetDev,
+ 			UINT_16 i, j = 0;
+ 			UINT_8 NumOfChannel = 50;
+ 			UINT_8 ucMaxChannelNum = 50;
+-			INT_32 ch[50];
++			INT_32 ch[50] = {0};	/* port: NumOfChannel entries are copied out, only j are set */
+ 			/* RF_CHANNEL_INFO_T aucChannelList[50]; */
+ 			P_RF_CHANNEL_INFO_T paucChannelList;
+ 			P_RF_CHANNEL_INFO_T ChannelList_t;
+@@ -3563,6 +3563,10 @@ priv_set_ndis(IN struct net_device *prNetDev, IN NDIS_TRANSPORT_STRUCT * prNdisR
+ 	DBGLOG(REQ, INFO, "priv_set_ndis(): %s\n", prWlanReqEntry->pucOidName);
+ #endif
+ 
++	/* port (bounds fix): the OID content must stay inside aucOidBuf */
++	if (prNdisReq->inNdisOidlength > CMD_OID_BUF_LENGTH - OFFSET_OF(NDIS_TRANSPORT_STRUCT, ndisOidContent))
++		return -EINVAL;
++
+ 	if (prWlanReqEntry->fgSetBufLenChecking) {
+ 		if (prNdisReq->inNdisOidlength != prWlanReqEntry->u4InfoBufLen) {
+ 			DBGLOG(REQ, WARN, "Set %s: Invalid length (current=%u, needed=%u)\n",
+@@ -3678,6 +3682,10 @@ priv_get_ndis(IN struct net_device *prNetDev, IN NDIS_TRANSPORT_STRUCT * prNdisR
+ 	DBGLOG(REQ, INFO, "priv_get_ndis(): %s\n", prWlanReqEntry->pucOidName);
+ #endif
+ 
++	/* port (bounds fix): the OID content must stay inside aucOidBuf */
++	if (prNdisReq->inNdisOidlength > CMD_OID_BUF_LENGTH - OFFSET_OF(NDIS_TRANSPORT_STRUCT, ndisOidContent))
++		return -EINVAL;
++
+ 	if (prWlanReqEntry->fgQryBufLenChecking) {
+ 		if (prNdisReq->inNdisOidlength < prWlanReqEntry->u4InfoBufLen) {
+ 			/* Not enough room in InformationBuffer. Punt */
+@@ -4051,6 +4059,9 @@ _priv_get_string(IN struct net_device *prNetDev,
+ 				   prNetDev, *((P_GLUE_INFO_T *) netdev_priv(prNetDev)));
+ 		return -EINVAL;
+ 	}
++	/* port (bounds fix): pcExtra is the 512-byte get_args buffer of rIwPrivTable */
++	if (prIwReqData->data.length > 512)
++		return -E2BIG;
+ 	if (copy_from_user(pcExtra, prIwReqData->data.pointer, prIwReqData->data.length)) {
+ 		DBGLOG(REQ, INFO, "copy from user failed\n");
+ 		return -EFAULT;

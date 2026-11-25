@@ -1,0 +1,234 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:30:23 +0100
+Subject: [PATCH] wmt: reset: bound the HW_RST wait by the real worst case,
+ never queue overlapping resets
+
+Finding (follow-up item 2, reported by the Wi-Fi worker; confirmed):
+wmt_lib_hw_rst() waited MAX_GPIO_CTRL_TIME (2 s) for the HW_RST op. That
+op queues behind the op mtk_wmtd was running when the reset started (the
+"kick" only wakes that op's waiter; mtk_wmtd finishes the handler), and
+opfunc_hw_rst() itself switches Wi-Fi off, whose driver teardown waits for
+real ownership of the driver's halt lock (normally well under 1 s during a
+reset, worst about 35 s with a stuck OID owner). After 2 s the vendor
+returned the op to the free queue (item 1) and wmt_lib_cmb_rst() queued
+another HW_RST, up to 10 times in about 20 s, sent RESET_END_FAIL - and
+mtk_wmtd then executed the queued HW_RST ops one after the other, power
+cycling CONSYS after the reset had been reported finished.
+
+Timeouts on the whole-chip-reset path (BTM thread, wmt_lib_cmb_rst()):
+ - RESET_START/END dispatch: synchronous callbacks; RESET_START can wait
+   for the Wi-Fi adaptor's write lock, whose holder waits for a WMT op
+   bounded by its own timeout (<= MAX_FUNC_ON_TIME, 18.5 s); unchanged.
+ - wmt_lib_hw_state_show(): GPIO_STATE op, 2 s; if it times out behind a
+   slow op it is abandoned while queued and dropped (item 1); unchanged.
+ - HW_RST op: now MAX_HW_RST_TIME = 90 s = queueing behind the interrupted
+   op (Wi-Fi function-off, ~35 s worst) + Wi-Fi function-off inside
+   opfunc_hw_rst() (~35 s) + CONSYS power cycle with the confirmed
+   transitions and fault retries (~16 s), rounded up (derivation in
+   wmt_lib.h).
+ - SW_RST op: MAX_FUNC_ON_TIME (18.5 s), unchanged: STP open + patch
+   download + sw_init, no Wi-Fi teardown, nothing queued in front of it.
+ - retry loop: an attempt whose op completed with an error is retried
+   (vendor; after the first attempt Wi-Fi/BT are recorded off, so a retry
+   is a power cycle only, <= ~16 s). An attempt whose op was abandoned
+   (-ETIMEDOUT from the new wmt_lib_put_act_op_wait(): still queued or
+   running after its bound) ends the loop at once: no second HW_RST is
+   queued behind a running one, and an abandoned queued one is dropped
+   unexecuted by mtk_wmtd.
+Result: a slow but progressing reset completes; a stuck one ends with one
+RESET_END_FAIL after at most 90 s (+ the RESET_START dispatch). CONSYS
+state then follows the latched-fault rules once the stuck handler returns
+(its result is discarded, WMT state is what it recorded: confirmed off ->
+POWER_OFF, not confirmed -> POWER_ON + g_pwr_off_unconfirmed, power cycle
+done -> CONSYS powered with WMT POWER_OFF, the same state the vendor
+leaves after a failed software reset; the next function-on recovers from
+each).
+
+wmt_lib_hw_rst()/wmt_lib_sw_rst() keep their boolean contract (debug
+callers); wmt_lib_cmb_rst() uses the new INT32 variants.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h
+index 3fb9207ce416aab44370c125d18c67bec18d6565..83fd96ae718f4d0025b88a3a688cecb174853927 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h
+@@ -91,6 +91,24 @@ typedef enum _ENUM_WMTRSTRET_TYPE_T {
+ 
+ #define MAX_GPIO_CTRL_TIME (2000)	/* [FixMe][GeorgeKuo] a temp value */
+ 
++/*
++ * Mainline port: wait for the HW_RST op of a whole-chip reset (vendor:
++ * MAX_GPIO_CTRL_TIME, 2 s). The op can legitimately take much longer, and
++ * it queues behind the op that was running when the reset started:
++ *  - queueing: the interrupted op finishes first, e.g. a Wi-Fi function-off
++ *    whose driver teardown waits for its halt lock: worst about 35 s
++ *    (Wi-Fi driver, HIF I/O fails fast during a reset);
++ *  - execution (opfunc_hw_rst): Wi-Fi function-off of a function that was
++ *    on, again up to about 35 s; CONSYS power cycle with the confirmed
++ *    transitions, at most about 16 s including the latched-fault retries
++ *    (power-on of an off WMT first: retry-off 4 s + genpd on 2 s + both acks
++ *    1 s + chip ID 0.2 s; mtk_wcn_consys_hw_rst(): off 2 s + retry-off 4 s,
++ *    on 3.3 s; plus the vendor msleep/udelay steps).
++ * 35 + 35 + 16 = 86 s; 90 s. A reset that is still running after that is
++ * stuck: the op is abandoned (wmt_lib_put_act_op()) and the reset ends.
++ */
++#define MAX_HW_RST_TIME (90000)
++
+ #define MAX_PATCH_NUM 10
+ 
+ /*******************************************************************************
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 7b786f717939188cfeb75514ddfa622083123aa9..d3f5246dd21dddfefb09b94b800354649d36095b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -1879,11 +1879,12 @@ MTK_WCN_BOOL wmt_lib_hw_state_show(VOID)
+ }
+ 
+ 
+-MTK_WCN_BOOL wmt_lib_hw_rst(VOID)
++/* mainline port: 0, -EIO (failed) or -ETIMEDOUT (abandoned, may still run) */
++static INT32 wmt_lib_hw_rst_op(VOID)
+ {
+ 
+ 	P_OSAL_OP pOp;
+-	MTK_WCN_BOOL bRet;
++	INT32 iRet;
+ 	P_OSAL_SIGNAL pSignal;
+ 	P_DEV_WMT pDevWmt = &gDevWmt;
+ 
+@@ -1901,31 +1902,37 @@ MTK_WCN_BOOL wmt_lib_hw_rst(VOID)
+ 	pOp = wmt_lib_get_free_op();
+ 	if (!pOp) {
+ 		WMT_DBG_FUNC("get_free_lxop fail\n");
+-		return MTK_WCN_BOOL_FALSE;
++		return -EIO;
+ 	}
+ 
+ 	WMT_DBG_FUNC("call WMT_OPID_HW_RST\n");
+ 
+ 	pSignal = &pOp->signal;
+ 	pOp->op.opId = WMT_OPID_HW_RST;
+-	pSignal->timeoutValue = MAX_GPIO_CTRL_TIME;
++	/* mainline port: was MAX_GPIO_CTRL_TIME (2 s), see MAX_HW_RST_TIME */
++	pSignal->timeoutValue = MAX_HW_RST_TIME;
+ 
+-
+-	bRet = wmt_lib_put_act_op(pOp);
+-	if (bRet == MTK_WCN_BOOL_FALSE) {
+-		WMT_WARN_FUNC("WMT_OPID_HW_RST failed\n");
+-		return MTK_WCN_BOOL_FALSE;
++	iRet = wmt_lib_put_act_op_wait(pOp);
++	if (iRet) {
++		WMT_WARN_FUNC("WMT_OPID_HW_RST failed(%d)\n", iRet);
++		return iRet;
+ 	}
+ 	WMT_DBG_FUNC("OPID(WMT_OPID_HW_RST)ok\n");
+ 
+-	return MTK_WCN_BOOL_TRUE;
++	return 0;
+ }
+ 
+-MTK_WCN_BOOL wmt_lib_sw_rst(INT32 baudRst)
++MTK_WCN_BOOL wmt_lib_hw_rst(VOID)
++{
++	return (wmt_lib_hw_rst_op() == 0) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
++
++/* mainline port: 0, -EIO (failed) or -ETIMEDOUT (abandoned, may still run) */
++static INT32 wmt_lib_sw_rst_op(INT32 baudRst)
+ {
+ 
+ 	P_OSAL_OP pOp;
+-	MTK_WCN_BOOL bRet;
++	INT32 iRet;
+ 	P_OSAL_SIGNAL pSignal;
+ 
+ 	/* <1> wmt state reset */
+@@ -1944,7 +1951,7 @@ MTK_WCN_BOOL wmt_lib_sw_rst(INT32 baudRst)
+ 	pOp = wmt_lib_get_free_op();
+ 	if (!pOp) {
+ 		WMT_WARN_FUNC("get_free_lxop fail\n");
+-		return MTK_WCN_BOOL_FALSE;
++		return -EIO;
+ 	}
+ 
+ 	WMT_DBG_FUNC("call WMT_OPID_SW_RST\n");
+@@ -1955,16 +1962,19 @@ MTK_WCN_BOOL wmt_lib_sw_rst(INT32 baudRst)
+ 	pOp->op.opId = WMT_OPID_SW_RST;
+ 	pOp->op.au4OpData[0] = baudRst;
+ 
+-
+-
+-	bRet = wmt_lib_put_act_op(pOp);
+-	if (bRet == MTK_WCN_BOOL_FALSE) {
+-		WMT_WARN_FUNC("WMT_OPID_SW_RST failed\n");
+-		return MTK_WCN_BOOL_FALSE;
++	iRet = wmt_lib_put_act_op_wait(pOp);
++	if (iRet) {
++		WMT_WARN_FUNC("WMT_OPID_SW_RST failed(%d)\n", iRet);
++		return iRet;
+ 	}
+ 	WMT_DBG_FUNC("OPID(WMT_OPID_SW_RST)ok\n");
+ 
+-	return MTK_WCN_BOOL_TRUE;
++	return 0;
++}
++
++MTK_WCN_BOOL wmt_lib_sw_rst(INT32 baudRst)
++{
++	return (wmt_lib_sw_rst_op(baudRst) == 0) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
+ }
+ 
+ 
+@@ -1972,6 +1982,7 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ {
+ #define RETRYTIMES 10
+ 	MTK_WCN_BOOL bRet;
++	INT32 iRet;
+ 	ENUM_WMTRSTRET_TYPE_T retval = WMTRSTRET_MAX;
+ 	ENUM_WMTRSTMSG_TYPE_T rstMsg = WMTRSTMSG_RESET_MAX;
+ 	INT32 retries = RETRYTIMES;
+@@ -2016,22 +2027,36 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ 	/* wakeup blocked cmd */
+ 	wmt_dev_rx_event_cb();
+ 
+-	/* <4> retry until reset flow successful */
++	/*
++	 * <4> retry until reset flow successful. Mainline port: an attempt
++	 * whose op completed with an error is retried as before; an attempt
++	 * whose op had to be abandoned (still queued or running in mtk_wmtd
++	 * after its bound, see MAX_HW_RST_TIME) ends the reset: a new HW_RST
++	 * would only queue behind it, and the vendor's retries then ran one
++	 * reset after the other once mtk_wmtd got free, after RESET_END_FAIL.
++	 */
+ 	while (retries > 0) {
+ 		/* <4.1> reset combo hw */
+-		bRet = wmt_lib_hw_rst();
+-		if (bRet == MTK_WCN_BOOL_FALSE) {
+-			WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_hw_rst!\n");
++		iRet = wmt_lib_hw_rst_op();
++		if (iRet) {
++			bRet = MTK_WCN_BOOL_FALSE;
++			WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_hw_rst(%d)!\n", iRet);
++			if (iRet == -ETIMEDOUT)
++				break;
+ 			retries--;
+ 			continue;
+ 		}
+ 		/* <4.2> reset driver/combo sw */
+-		bRet = wmt_lib_sw_rst(1);
+-		if (bRet == MTK_WCN_BOOL_FALSE) {
+-			WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_sw_rst!\n");
++		iRet = wmt_lib_sw_rst_op(1);
++		if (iRet) {
++			bRet = MTK_WCN_BOOL_FALSE;
++			WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_sw_rst(%d)!\n", iRet);
++			if (iRet == -ETIMEDOUT)
++				break;
+ 			retries--;
+ 			continue;
+ 		}
++		bRet = MTK_WCN_BOOL_TRUE;
+ 		break;
+ 	}
+ 	osal_clear_bit(WMT_STAT_RST_ON, &pDevWmt->state);

@@ -1,0 +1,475 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:28:57 +0100
+Subject: [PATCH] wmt: lib: never recycle a WMT op that mtk_wmtd can still
+ touch
+
+Finding (follow-up item 1, reported by the Wi-Fi worker; confirmed):
+wmt_lib_put_act_op() returned a synchronous op to rFreeOpQ whenever its
+waiter stopped waiting - on a timeout (osal_wait_for_signal_timeout()
+== 0), and when wmt_lib_cmb_rst() completed the signal of the running op
+with osal_op_raise_signal(pCurOP, -1). mtk_wmtd could still own it:
+ - still in rActiveOpQ: the op was then in both queues, handed out again
+   by wmt_lib_get_free_op() (memset, new opId/data), queued a second
+   time and executed twice (or with mixed parameters);
+ - running: the next user's memset changed the handler's parameters
+   under it (REG_RW/EFUSE_RW/LPBK/... pointers), mtk_wmtd then wrote its
+   result and completed the signal of an op that belonged to someone
+   else (premature wake-up with a foreign result), or put an op it no
+   longer owned on the free queue (async reuse) - and handlers wrote
+   through au4OpData pointers into the stack frame of a waiter that had
+   already returned.
+A timeout happens e.g. when a Wi-Fi function-off waits for the driver's
+halt lock longer than MAX_FUNC_OFF_TIME (12 s), and on every whole-chip
+reset that interrupts a running function-on/off.
+
+Fix (queue and pool structure unchanged): an owner field per op,
+transitions under wmt_op_own_lock, synchronous ops only:
+FREE -> QUEUED (put) -> RUNNING (mtk_wmtd takes it) -> DONE (mtk_wmtd
+stores the result and completes the signal; the waiter frees it). A
+waiter that stops waiting before DONE sets ABANDONED and never touches
+the op again; mtk_wmtd then owns it: a queued abandoned op is dropped
+without running (no side effects, caller pointers never dereferenced),
+a running one is freed when its handler returns, and its result is
+logged and discarded - reported to nobody. complete() runs under the
+lock, so a waiter that sees DONE frees the op only after complete() has
+returned. Ops whose parameters point into the waiter's memory (REG_RW,
+EFUSE_RW, LPBK, CMD_TEST, BGW_DS, ADIE_LPBK_TEST, ANT_RAM_DOWN,
+FLASH_PATCH_DOWN) are abandoned only while still queued; when running,
+the waiter keeps waiting (their handlers are bounded by the STP/WMT
+command timeouts).
+ - The reset "kick" only completes the signal of the op mtk_wmtd is
+   running (checked under the lock: RUNNING); the waiter abandons it.
+ - wmt_lib_state_init() completes a drained queued op with -1 (DONE,
+   it never ran) or frees it if its waiter had abandoned it.
+ - A FUNC_ON that succeeds after its caller was told "failed" is undone
+   by an asynchronous FUNC_OFF of the same type, so WMT does not keep a
+   function on that its user believes off. Other late results need no
+   undo: WMT state is what the handler recorded about the hardware; an
+   unconfirmed CONSYS power-off stays a latched fault (POWER_ON +
+   g_pwr_off_unconfirmed) exactly as for a waited-for op.
+ - mtk_wcn_wmt_therm_ctrl() no longer writes its error value into an op
+   that may now belong to mtk_wmtd.
+New internal wmt_lib_put_act_op_wait() returns 0 / -EIO / -ETIMEDOUT
+(abandoned); wmt_lib_put_act_op() keeps its boolean contract.
+
+Unchanged (vendor pattern, documented): after a *successful* wait the op
+is back in the FIFO free queue when callers read result fields from it;
+reuse needs 15 other allocations first (16 ops), and the fields are plain
+integers. BTM and PSM ops are all asynchronous (timeoutValue 0) and are
+not affected.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
+index d8c0b216f3baa7a285b9b5b2ce2ef40f51d52011..2837c996e9072f70aee65a8471de95c7e44582f4 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
+@@ -229,13 +229,17 @@ INT8 mtk_wcn_wmt_therm_ctrl(ENUM_WMTTHERM_TYPE_T eType)
+ 	ENABLE_PSM_MONITOR();
+ 
+ 	if (bRet == MTK_WCN_BOOL_FALSE) {
+-		WMT_WARN_FUNC("OPID(%d) type(%zu) fail\n\n", pOpData->opId, pOpData->au4OpData[0]);
++		/*
++		 * mainline port: the op may have been abandoned to mtk_wmtd (see
++		 * wmt_lib_put_act_op()): do not write the error value into it.
++		 */
++		WMT_WARN_FUNC("OPID(%d) type(%d) fail\n\n", WMT_OPID_THERM_CTRL, eType);
+ 		/*0xFF means read error occurs */
+ 		/*will return to function driver */
+-		pOpData->au4OpData[1] = (eType == WMTTHERM_READ) ? 0xFF : MTK_WCN_BOOL_FALSE;
+-	} else
+-		WMT_DBG_FUNC("OPID(%d) type(%zu) return(%zu) ok\n\n",
+-				pOpData->opId, pOpData->au4OpData[0], pOpData->au4OpData[1]);
++		return (INT8) ((eType == WMTTHERM_READ) ? 0xFF : MTK_WCN_BOOL_FALSE);
++	}
++	WMT_DBG_FUNC("OPID(%d) type(%zu) return(%zu) ok\n\n",
++			pOpData->opId, pOpData->au4OpData[0], pOpData->au4OpData[1]);
+ 	/*return value will be put to lxop->op.au4OpData[1] */
+ 	WMT_DBG_FUNC("therm ctrl type(%d), iRet(0x%08zx)\n", eType, pOpData->au4OpData[1]);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 9dabbba674ae50f5edae09db1fad227d836812a6..7b786f717939188cfeb75514ddfa622083123aa9 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -926,12 +926,151 @@ UINT32 wmt_lib_wait_event_checker(P_OSAL_THREAD pThread)
+ 	return 0;
+ }
+ 
++/*
++ * Mainline port: ownership of a synchronous op (signal.timeoutValue != 0).
++ * The vendor returned the op to the free queue as soon as its waiter stopped
++ * waiting - on a timeout, or when wmt_lib_cmb_rst() completed the signal of
++ * the running op - while mtk_wmtd could still hold it in rActiveOpQ (it then
++ * sat in both queues and was handed out twice) or be executing it (the
++ * handler's parameters, result and signal were then overwritten by the next
++ * user, and the handler wrote through pointers into the waiter's stack frame
++ * after it had returned). Now:
++ *  - FREE: owned by whoever took it from rFreeOpQ;
++ *  - QUEUED: in rActiveOpQ, the waiter waits;
++ *  - RUNNING: mtk_wmtd executes it, the waiter waits;
++ *  - DONE: mtk_wmtd finished and completed the signal; result valid; the
++ *    waiter owns it again and frees it;
++ *  - ABANDONED: the waiter stopped waiting before DONE and will not touch the
++ *    op again; mtk_wmtd owns it: it drops it unexecuted if it was still
++ *    queued, or discards the result and frees it when the handler returns.
++ * Transitions under wmt_op_own_lock; complete() is called under it, so a
++ * waiter that sees DONE (and may free and reuse the op) only does so after
++ * complete() has returned. Asynchronous ops (timeoutValue 0) are unchanged:
++ * mtk_wmtd frees them after execution.
++ */
++#define WMT_OP_OWN_FREE		0
++#define WMT_OP_OWN_QUEUED	1
++#define WMT_OP_OWN_RUNNING	2
++#define WMT_OP_OWN_DONE		3
++#define WMT_OP_OWN_ABANDONED	4
++static DEFINE_SPINLOCK(wmt_op_own_lock);
++
++/*
++ * ops whose parameters point into memory of the waiter (often its stack):
++ * a waiter must not leave while mtk_wmtd may still dereference them, so on a
++ * timeout such an op is abandoned only if it has not started; a running one
++ * is waited for (its handler is bounded by the STP/WMT command timeouts).
++ */
++static MTK_WCN_BOOL wmt_lib_op_refs_caller_mem(P_OSAL_OP pOp)
++{
++	switch (pOp->op.opId) {
++	case WMT_OPID_REG_RW:
++	case WMT_OPID_EFUSE_RW:
++	case WMT_OPID_LPBK:
++	case WMT_OPID_CMD_TEST:
++	case WMT_OPID_BGW_DS:
++	case WMT_OPID_ADIE_LPBK_TEST:
++#ifdef CONFIG_MTK_COMBO_ANT
++	case WMT_OPID_ANT_RAM_DOWN:
++#endif
++	case WMT_OPID_FLASH_PATCH_DOWN:
++		return MTK_WCN_BOOL_TRUE;
++	default:
++		return MTK_WCN_BOOL_FALSE;
++	}
++}
++
++/* mtk_wmtd: take a synchronous op; FALSE if its waiter abandoned it (op freed) */
++static MTK_WCN_BOOL wmt_lib_op_start(P_DEV_WMT pWmtDev, P_OSAL_OP pOp)
++{
++	MTK_WCN_BOOL abandoned;
++
++	spin_lock(&wmt_op_own_lock);
++	abandoned = (pOp->owner == WMT_OP_OWN_ABANDONED) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++	pOp->owner = abandoned ? WMT_OP_OWN_FREE : WMT_OP_OWN_RUNNING;
++	spin_unlock(&wmt_op_own_lock);
++	if (abandoned) {
++		WMT_WARN_FUNC("opId(%d) abandoned by its waiter before it ran: dropped\n", pOp->op.opId);
++		wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
++		return MTK_WCN_BOOL_FALSE;
++	}
++	return MTK_WCN_BOOL_TRUE;
++}
++
++/*
++ * mtk_wmtd: a synchronous op finished. If its waiter is still there, hand the
++ * result over; otherwise the result is discarded and reported to nobody, and
++ * a function that came up after its caller was told "failed" is switched off
++ * again (asynchronous FUNC_OFF), so WMT does not keep a function on that its
++ * user believes off. Other late results need no undo: WMT state is what the
++ * handler recorded, which describes the hardware (an unconfirmed CONSYS
++ * power-off stays a latched fault, POWER_ON + g_pwr_off_unconfirmed).
++ */
++static VOID wmt_lib_op_finish(P_DEV_WMT pWmtDev, P_OSAL_OP pOp, INT32 iResult)
++{
++	UINT32 opId;
++	SIZE_T type;
++
++	spin_lock(&wmt_op_own_lock);
++	if (pOp->owner != WMT_OP_OWN_ABANDONED) {
++		pOp->result = iResult;
++		pOp->owner = WMT_OP_OWN_DONE;
++		osal_raise_signal(&pOp->signal);
++		spin_unlock(&wmt_op_own_lock);
++		return;
++	}
++	pOp->owner = WMT_OP_OWN_FREE;
++	spin_unlock(&wmt_op_own_lock);
++
++	opId = pOp->op.opId;
++	type = pOp->op.au4OpData[0];
++	WMT_ERR_FUNC("opId(%u) type(%zu) finished after its waiter gave up, result %d: discarded\n",
++		     opId, type, iResult);
++	wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
++
++	if (opId == WMT_OPID_FUNC_ON && iResult == 0) {
++		P_OSAL_OP pOff = wmt_lib_get_free_op();
++
++		WMT_ERR_FUNC("late FUNC_ON(%zu) succeeded: switching the function off again\n", type);
++		if (pOff) {
++			pOff->op.opId = WMT_OPID_FUNC_OFF;
++			pOff->op.au4OpData[0] = type;
++			pOff->signal.timeoutValue = 0;	/* asynchronous: mtk_wmtd frees it */
++			if (wmt_lib_put_act_op(pOff) == MTK_WCN_BOOL_FALSE)
++				WMT_ERR_FUNC("cannot queue FUNC_OFF(%zu)\n", type);
++		} else {
++			WMT_ERR_FUNC("no free op for FUNC_OFF(%zu)\n", type);
++		}
++	}
++}
++
++/*
++ * wmt_lib_cmb_rst(): wake the waiter of the op mtk_wmtd is running (vendor:
++ * osal_op_raise_signal(pCurOP, -1)). Only the signal is completed; the waiter
++ * then abandons the op (see above), which stays with mtk_wmtd until its
++ * handler returns. pCurOP may be stale; RUNNING under the lock means it is
++ * the op mtk_wmtd executes right now (only mtk_wmtd sets RUNNING, one at a
++ * time).
++ */
++static VOID wmt_lib_kick_current_op(P_DEV_WMT pWmtDev)
++{
++	P_OSAL_OP pOp;
++
++	spin_lock(&wmt_op_own_lock);
++	pOp = READ_ONCE(pWmtDev->pCurOP);
++	if (pOp && pOp->owner == WMT_OP_OWN_RUNNING)
++		osal_raise_signal(&pOp->signal);
++	spin_unlock(&wmt_op_own_lock);
++}
++
+ static INT32 wmtd_thread(void *pvData)
+ {
+ 	P_DEV_WMT pWmtDev = (P_DEV_WMT) pvData;
+ 	P_OSAL_EVENT pEvent = NULL;
+ 	P_OSAL_OP pOp;
+ 	INT32 iResult;
++	MTK_WCN_BOOL sync;
++	UINT32 opId;
+ 	static DEFINE_RATELIMIT_STATE(_rs, HZ, 10);
+ 
+ 	if (pWmtDev == NULL) {
+@@ -960,6 +1099,11 @@ static INT32 wmtd_thread(void *pvData)
+ 			WMT_WARN_FUNC("get_lxop activeQ fail\n");
+ 			continue;
+ 		}
++		/* mainline port: ownership of synchronous ops, see WMT_OP_OWN_* */
++		sync = osal_op_is_wait_for_signal(pOp);
++		if (sync && wmt_lib_op_start(pWmtDev, pOp) == MTK_WCN_BOOL_FALSE)
++			continue;
++		opId = pOp->op.opId;
+ 		if (__ratelimit(&_rs))
+ 			WMT_INFO_FUNC("pOp(%p):%u-%x-%zx,%zx,%zx,%zx\n", pOp, pOp->op.opId, pOp->op.u4InfoBit,
+ 					pOp->op.au4OpData[0],
+@@ -995,16 +1139,17 @@ static INT32 wmtd_thread(void *pvData)
+ 		}
+ 
+ 		if (iResult)
+-			WMT_WARN_FUNC("opid (0x%x) failed, iRet(%d)\n", pOp->op.opId, iResult);
++			WMT_WARN_FUNC("opid (0x%x) failed, iRet(%d)\n", opId, iResult);
+ 
+-		if (osal_op_is_wait_for_signal(pOp)) {
+-			osal_op_raise_signal(pOp, iResult);
++		/* mainline port: pOp may be reused by others from here on */
++		if (sync) {
++			wmt_lib_op_finish(pWmtDev, pOp, iResult);
+ 		} else {
+ 			/* put Op back to freeQ */
+ 			wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
+ 		}
+ 
+-		if (pOp->op.opId == WMT_OPID_EXIT) {
++		if (opId == WMT_OPID_EXIT) {
+ 			WMT_INFO_FUNC("wmtd thread received exit signal\n");
+ 			break;
+ 		}
+@@ -1104,6 +1249,7 @@ P_OSAL_OP wmt_lib_get_free_op(VOID)
+ 	pOp = wmt_lib_get_op(&pDevWmt->rFreeOpQ);
+ 	if (pOp) {
+ 		osal_memset(&pOp->op, 0, osal_sizeof(pOp->op));
++		pOp->owner = WMT_OP_OWN_FREE;
+ 
+ 		/* at the moment the signal's timeoutValue is initialized by caller of wmt_lib_get_free_op(),
+ 		 * and the signal's comp is initialized in wmt_lib_put_act_op(),
+@@ -1114,13 +1260,23 @@ P_OSAL_OP wmt_lib_get_free_op(VOID)
+ 	return pOp;
+ }
+ 
+-MTK_WCN_BOOL wmt_lib_put_act_op(P_OSAL_OP pOp)
++/*
++ * mainline port: queue an op and, for a synchronous one, wait for it.
++ * Returns 0 (done, result 0), -EIO (not queued, or done with an error) or
++ * -ETIMEDOUT (the waiter gave up: the op was abandoned to mtk_wmtd, see
++ * WMT_OP_OWN_*; the caller must not touch it any more and must not assume
++ * that it did not or will not run). Asynchronous ops: 0 when queued.
++ */
++static INT32 wmt_lib_put_act_op_wait(P_OSAL_OP pOp)
+ {
+ 	P_DEV_WMT pWmtDev = &gDevWmt;
+-	MTK_WCN_BOOL bRet = MTK_WCN_BOOL_FALSE;
++	INT32 iRet = -EIO;
++	MTK_WCN_BOOL bRet;
+ 	MTK_WCN_BOOL bCleanup = MTK_WCN_BOOL_FALSE;
+ 	P_OSAL_SIGNAL pSignal = NULL;
+ 	INT32 waitRet = -1;
++	UINT32 own;
++	UINT32 opId;
+ 
+ 	osal_assert(pWmtDev);
+ 	osal_assert(pOp);
+@@ -1130,9 +1286,10 @@ MTK_WCN_BOOL wmt_lib_put_act_op(P_OSAL_OP pOp)
+ 			WMT_ERR_FUNC("pWmtDev(0x%p), pOp(0x%p)\n", pWmtDev, pOp);
+ 			break;
+ 		}
++		opId = pOp->op.opId;
+ 		if ((mtk_wcn_stp_coredump_start_get() != 0) &&
+-		    (pOp->op.opId != WMT_OPID_HW_RST) &&
+-		    (pOp->op.opId != WMT_OPID_SW_RST) && (pOp->op.opId != WMT_OPID_GPIO_STATE)) {
++		    (opId != WMT_OPID_HW_RST) &&
++		    (opId != WMT_OPID_SW_RST) && (opId != WMT_OPID_GPIO_STATE)) {
+ 			bCleanup = MTK_WCN_BOOL_TRUE;
+ 			WMT_WARN_FUNC("block tx flag is set\n");
+ 			break;
+@@ -1142,12 +1299,14 @@ MTK_WCN_BOOL wmt_lib_put_act_op(P_OSAL_OP pOp)
+ 		if (pSignal->timeoutValue) {
+ 			pOp->result = -9;
+ 			osal_signal_init(pSignal);
++			pOp->owner = WMT_OP_OWN_QUEUED;	/* not visible to mtk_wmtd yet */
+ 		}
+ 
+ 		/* put to active Q */
+ 		bRet = wmt_lib_put_op(&pWmtDev->rActiveOpQ, pOp);
+ 		if (bRet == MTK_WCN_BOOL_FALSE) {
+ 			WMT_WARN_FUNC("put to active queue fail\n");
++			pOp->owner = WMT_OP_OWN_FREE;
+ 			bCleanup = MTK_WCN_BOOL_TRUE;
+ 			break;
+ 		}
+@@ -1157,27 +1316,43 @@ MTK_WCN_BOOL wmt_lib_put_act_op(P_OSAL_OP pOp)
+ 		osal_trigger_event(&pWmtDev->rWmtdWq);
+ 
+ 		if (pSignal->timeoutValue == 0) {
+-			bRet = MTK_WCN_BOOL_TRUE;
++			iRet = 0;
+ 			/* clean it in wmtd */
+ 			break;
+ 		}
+-		/* wait result, clean it here */
+-		bCleanup = MTK_WCN_BOOL_TRUE;
+ 
+-		/* check result */
+-		/* wait_ret = wait_for_completion_interruptible_timeout(&pOp->comp, msecs_to_jiffies(u4WaitMs)); */
+-		/* wait_ret = wait_for_completion_timeout(&pOp->comp, msecs_to_jiffies(u4WaitMs)); */
+ 		waitRet = osal_wait_for_signal_timeout(pSignal, &pWmtDev->thread);
+ 		WMT_DBG_FUNC("osal_wait_for_signal_timeout:%d\n", waitRet);
+ 
+-		/* if (unlikely(!wait_ret)) { */
+-		if (waitRet == 0)
+-			WMT_ERR_FUNC("opId(%d) completion timeout\n", pOp->op.opId);
+-		else if (pOp->result)
+-			WMT_WARN_FUNC("opId(%d) result:%d\n", pOp->op.opId, pOp->result);
++		for (;;) {
++			spin_lock(&wmt_op_own_lock);
++			own = pOp->owner;
++			if (own == WMT_OP_OWN_DONE) {
++				pOp->owner = WMT_OP_OWN_FREE;
++				spin_unlock(&wmt_op_own_lock);
++				break;
++			}
++			if (own == WMT_OP_OWN_RUNNING && wmt_lib_op_refs_caller_mem(pOp)) {
++				spin_unlock(&wmt_op_own_lock);
++				WMT_ERR_FUNC("opId(%d) %s, still running on the caller's buffer: waiting for it\n",
++					     opId, waitRet ? "interrupted" : "timed out");
++				wait_for_completion(&pSignal->comp);
++				continue;
++			}
++			pOp->owner = WMT_OP_OWN_ABANDONED;
++			spin_unlock(&wmt_op_own_lock);
++			/* from here on the op belongs to mtk_wmtd: do not touch it */
++			WMT_ERR_FUNC("opId(%d) %s while %s: abandoned to mtk_wmtd, reported as failed\n",
++				     opId, waitRet ? "interrupted by a reset" : "completion timeout",
++				     own == WMT_OP_OWN_QUEUED ? "queued (it will not run)" : "running");
++			return -ETIMEDOUT;
++		}
+ 
+-		/* op completes, check result */
+-		bRet = (pOp->result) ? MTK_WCN_BOOL_FALSE : MTK_WCN_BOOL_TRUE;
++		/* DONE: the op is ours again */
++		bCleanup = MTK_WCN_BOOL_TRUE;
++		if (pOp->result)
++			WMT_WARN_FUNC("opId(%d) result:%d\n", opId, pOp->result);
++		iRet = pOp->result ? -EIO : 0;
+ 	} while (0);
+ 
+ 	if (bCleanup) {
+@@ -1185,7 +1360,18 @@ MTK_WCN_BOOL wmt_lib_put_act_op(P_OSAL_OP pOp)
+ 		wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
+ 	}
+ 
+-	return bRet;
++	return iRet;
++}
++
++/*
++ * The op is back in the free queue when this returns (or, if the wait was
++ * abandoned, owned by mtk_wmtd); callers that read result fields from it
++ * afterwards rely on the FIFO free queue not handing it out again at once
++ * (vendor pattern, unchanged), and must not write to it.
++ */
++MTK_WCN_BOOL wmt_lib_put_act_op(P_OSAL_OP pOp)
++{
++	return (wmt_lib_put_act_op_wait(pOp) == 0) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
+ }
+ 
+ /* TODO:[ChangeFeature][George] is this function obsoleted? */
+@@ -1606,10 +1792,29 @@ VOID wmt_lib_state_init(VOID)
+ 	while (!RB_EMPTY(&pDevWmt->rActiveOpQ)) {
+ 		pOp = wmt_lib_get_op(&pDevWmt->rActiveOpQ);
+ 		if (pOp) {
+-			if (osal_op_is_wait_for_signal(pOp))
+-				osal_op_raise_signal(pOp, -1);
+-			else
++			/*
++			 * mainline port: a queued synchronous op that never ran
++			 * completes with -1 for its waiter; one its waiter already
++			 * abandoned is ours to free (see WMT_OP_OWN_*).
++			 */
++			if (osal_op_is_wait_for_signal(pOp)) {
++				MTK_WCN_BOOL abandoned;
++
++				spin_lock(&wmt_op_own_lock);
++				abandoned = (pOp->owner == WMT_OP_OWN_ABANDONED);
++				if (abandoned) {
++					pOp->owner = WMT_OP_OWN_FREE;
++				} else {
++					pOp->result = -1;
++					pOp->owner = WMT_OP_OWN_DONE;
++					osal_raise_signal(&pOp->signal);
++				}
++				spin_unlock(&wmt_op_own_lock);
++				if (abandoned)
++					wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
++			} else {
+ 				wmt_lib_put_op(&pDevWmt->rFreeOpQ, pOp);
++			}
+ 		}
+ 	}
+ }
+@@ -1806,10 +2011,8 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ 		retval = WMTRSTRET_FAIL;
+ 		goto rstDone;
+ 	}
+-	/* wakeup blocked opid */
+-	pOp = wmt_lib_get_current_op(pDevWmt);
+-	if (osal_op_is_wait_for_signal(pOp))
+-		osal_op_raise_signal(pOp, -1);
++	/* wakeup blocked opid (mainline port: the op itself stays with mtk_wmtd) */
++	wmt_lib_kick_current_op(pDevWmt);
+ 	/* wakeup blocked cmd */
+ 	wmt_dev_rx_event_cb();
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+index d57a2f6f73af77a58bd002734539e69fda50aabf..946594785ee660a33f34b391a7c5121fb59e60e1 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+@@ -202,6 +202,7 @@ typedef struct _OSAL_LXOP_ {
+ 	OSAL_OP_DAT op;
+ 	OSAL_SIGNAL signal;
+ 	INT32 result;
++	UINT32 owner;	/* mainline port: who owns a synchronous WMT op (wmt_lib.c WMT_OP_OWN_*) */
+ } OSAL_OP, *P_OSAL_OP;
+ 
+ typedef struct _OSAL_LXOP_Q {

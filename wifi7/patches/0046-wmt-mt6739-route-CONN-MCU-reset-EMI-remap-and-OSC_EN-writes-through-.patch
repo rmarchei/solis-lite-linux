@@ -1,0 +1,219 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:36:37 +0100
+Subject: [PATCH] wmt: mt6739: route CONN MCU reset, EMI remap and OSC_EN
+ writes through the glue
+
+The consys node's reg[1] (TOPRGU), reg[2] (TOPCKGEN/INFRACFG) and reg[3]
+(SPM) are aliases of blocks owned by mtk_wdt, the clock driver and the SPM
+syscon. Remove every write through those aliases from the code that is
+built (CONFIG_OF, CONSYS_PWR_ON_OFF_API_AVAILABLE = 1):
+
+ - consys_hw_reset_bit_set(): CONN MCU reset assert/deassert through
+   mtk_wcn_mainline_conn_mcu_reset() (reset control "conn", same TOPRGU
+   value), returns the error (hook type VOID -> INT32);
+ - consys_emi_set_remapping_reg(): mtk_wcn_mainline_emi_remap() on the
+   infracfg syscon, same value, old value logged, exact read-back required
+   (hook type UINT32 -> INT32, error returned);
+ - force_trigger_assert_debug_pin(): AP2CONN_OSC_EN wakeup bit at
+   INFRACFG_AO+0xf00 through the syscon, same dumps.
+
+The vendor code is kept under #if 0 next to each replacement. The four
+register regions are mapped with of_address_to_resource() + devm_ioremap()
+(no request_mem_region: they overlap the owners' regions) so a deferred
+probe or remove() releases them and a failed mapping fails the probe;
+reg[1..3] are only read for failure dumps afterwards.
+
+The callers in mtk_wcn_consys_hw.c start checking the new return values
+in the following power-sequencing commit.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+index 46d3b29cdedeab6bc8b568d0a8b0f1609fba5cec..6b6cabfc7663c48a6cdf1634fe1b528375eed79f 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+@@ -109,7 +109,7 @@ typedef enum _CONSYS_GPS_CO_CLOCK_TYPE_ {
+ } CONSYS_GPS_CO_CLOCK_TYPE, *P_CONSYS_GPS_CO_CLOCK_TYPE;
+ 
+ typedef INT32(*CONSYS_IC_CLOCK_BUFFER_CTRL) (MTK_WCN_BOOL enable);
+-typedef VOID(*CONSYS_IC_HW_RESET_BIT_SET) (MTK_WCN_BOOL enable);
++typedef INT32(*CONSYS_IC_HW_RESET_BIT_SET) (MTK_WCN_BOOL enable);	/* mainline port: was VOID */
+ typedef VOID(*CONSYS_IC_HW_SPM_CLK_GATING_ENABLE) (VOID);
+ typedef INT32(*CONSYS_IC_HW_POWER_CTRL) (MTK_WCN_BOOL enable);
+ typedef INT32(*CONSYS_IC_AHB_CLOCK_CTRL) (MTK_WCN_BOOL enable);
+@@ -125,7 +125,7 @@ typedef INT32(*CONSYS_IC_HW_WIFI_VCN33_CTRL) (UINT32 enable);
+ typedef INT32(*CONSYS_IC_HW_BT_VCN33_CTRL) (UINT32 enable);
+ typedef UINT32(*CONSYS_IC_SOC_CHIPID_GET) (VOID);
+ typedef INT32(*CONSYS_IC_EMI_MPU_SET_REGION_PROTECTION) (VOID);
+-typedef UINT32(*CONSYS_IC_EMI_SET_REMAPPING_REG) (VOID);
++typedef INT32(*CONSYS_IC_EMI_SET_REMAPPING_REG) (VOID);	/* mainline port: was UINT32 */
+ typedef INT32(*IC_BT_WIFI_SHARE_V33_SPIN_LOCK_INIT) (VOID);
+ typedef INT32(*CONSYS_IC_CLK_GET_FROM_DTS) (struct platform_device *pdev);
+ typedef INT32(*CONSYS_IC_PMIC_GET_FROM_DTS) (struct platform_device *pdev);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index b8c114b8fd9385c763e53290f378d4f14a5a9320..907b2c30b3c794120dd84ca42ca914ac79059b32 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -42,6 +42,7 @@
+ #include <linux/delay.h>
+ #include <linux/memblock.h>
+ #include <linux/platform_device.h>
++#include <linux/of_address.h>
+ #include "osal_typedef.h"
+ #include "mt6739.h"
+ #include "mtk_wcn_consys_hw.h"
+@@ -78,7 +79,7 @@
+ ********************************************************************************
+ */
+ static INT32 consys_clock_buffer_ctrl(MTK_WCN_BOOL enable);
+-static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable);
++static INT32 consys_hw_reset_bit_set(MTK_WCN_BOOL enable);
+ static VOID consys_hw_spm_clk_gating_enable(VOID);
+ static INT32 consys_hw_power_ctrl(MTK_WCN_BOOL enable);
+ static INT32 consys_ahb_clock_ctrl(MTK_WCN_BOOL enable);
+@@ -92,7 +93,7 @@ static INT32 consys_hw_wifi_vcn33_ctrl(UINT32 enable);
+ static INT32 consys_hw_bt_vcn33_ctrl(UINT32 enable);
+ static UINT32 consys_soc_chipid_get(VOID);
+ static INT32 consys_emi_mpu_set_region_protection(VOID);
+-static UINT32 consys_emi_set_remapping_reg(VOID);
++static INT32 consys_emi_set_remapping_reg(VOID);
+ static INT32 bt_wifi_share_v33_spin_lock_init(VOID);
+ static INT32 consys_clk_get_from_dts(struct platform_device *pdev);
+ static INT32 consys_pmic_get_from_dts(struct platform_device *pdev);
+@@ -418,9 +419,18 @@ static INT32 consys_clock_buffer_ctrl(MTK_WCN_BOOL enable)
+ 	return 0;
+ }
+ 
+-static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
++static INT32 consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
+ {
+ #ifdef CONFIG_OF		/*use DT */
++	/*
++	 * Mainline port: TOPRGU belongs to mtk_wdt; the CONN MCU reset goes
++	 * through the consys "conn" reset control, which mtk_wdt implements as
++	 * readl(0x10007018) +/- BIT(12) | 0x88000000 -> writel, the same value
++	 * the vendor wrote here (soc-glue-notes.md section 2). Errors are
++	 * returned so a failed assert aborts the power-on.
++	 */
++	return mtk_wcn_mainline_conn_mcu_reset(enable ? true : false);
++#if 0
+ 	if (enable) {
+ 		/*3.assert CONNSYS CPU SW reset  0x10007018 "[12]=1'b1  [31:24]=8'h88 (key)" */
+ 		CONSYS_REG_WRITE((conn_reg.ap_rgu_base + CONSYS_CPU_SW_RST_OFFSET),
+@@ -432,6 +442,7 @@ static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
+ 				(CONSYS_REG_READ(conn_reg.ap_rgu_base + CONSYS_CPU_SW_RST_OFFSET) &
+ 				 ~CONSYS_CPU_SW_RST_BIT) | CONSYS_CPU_SW_RST_CTRL_KEY);
+ 	}
++#endif
+ #else
+ 	if (enable) {
+ 		/*3.assert CONNSYS CPU SW reset  0x10007018  "[12]=1'b1  [31:24]=8'h88 (key)" */
+@@ -444,6 +455,7 @@ static VOID consys_hw_reset_bit_set(MTK_WCN_BOOL enable)
+ 				(CONSYS_REG_READ(CONSYS_CPU_SW_RST_REG) & ~CONSYS_CPU_SW_RST_BIT) |
+ 				CONSYS_CPU_SW_RST_CTRL_KEY);
+ 	}
++	return 0;
+ #endif
+ }
+ 
+@@ -1013,9 +1025,18 @@ static INT32 consys_emi_mpu_set_region_protection(VOID)
+ 	return 0;
+ }
+ 
+-static UINT32 consys_emi_set_remapping_reg(VOID)
++static INT32 consys_emi_set_remapping_reg(VOID)
+ {
+ #ifdef CONFIG_OF		/*use DT */
++	/*
++	 * Mainline port: INFRACFG_AO+0x380 (= TOPCKGEN alias +0x1380) is written
++	 * through the mediatek,infracfg syscon regmap instead of an alias of the
++	 * shared block. Same value ((base >> 21) & 0x1FFF | BIT(13)); the old
++	 * value is logged, a value the vendor OR would have altered is refused,
++	 * and the result must read back exactly (mtk_wcn_mainline_emi_remap()).
++	 */
++	return mtk_wcn_mainline_emi_remap(gConEmiPhyBase);
++#if 0
+ 	UINT32 addrPhy = 0;
+ 
+ 	/*consys to ap emi remapping register:10001380, cal remapping address */
+@@ -1029,6 +1050,7 @@ static UINT32 consys_emi_set_remapping_reg(VOID)
+ 
+ 	WMT_PLAT_INFO_FUNC("CONSYS_EMI_MAPPING dump in restore cb(0x%08x)\n",
+ 			CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_EMI_MAPPING_OFFSET));
++#endif
+ #endif
+ 	return 0;
+ }
+@@ -1077,14 +1099,37 @@ static INT32 consys_read_reg_from_dts(struct platform_device *pdev)
+ 
+ 	node = pdev->dev.of_node;
+ 	if (node) {
++		/*
++		 * Mainline port: device-managed mappings without request_mem_region
++		 * (reg[1..3] overlap TOPRGU/INFRACFG/SPM owned by mtk_wdt, the clock
++		 * driver and the SPM syscon), so a deferred probe or remove() does
++		 * not leak them; a failed mapping fails the probe. reg[1..3] are
++		 * only read (failure dumps); all writes to those blocks go through
++		 * the reset controller and the infracfg syscon.
++		 */
++		void __iomem *base[4];
++		struct resource res;
++		INT32 i;
++
++		for (i = 0; i < 4; i++) {
++			if (of_address_to_resource(node, i, &res)) {
++				WMT_PLAT_ERR_FUNC("consys reg[%d] missing\n", i);
++				return -EINVAL;
++			}
++			base[i] = devm_ioremap(&pdev->dev, res.start, resource_size(&res));
++			if (!base[i]) {
++				WMT_PLAT_ERR_FUNC("map consys reg[%d] fail\n", i);
++				return -ENOMEM;
++			}
++		}
+ 		/* registers base address */
+-		conn_reg.mcu_base = (SIZE_T) of_iomap(node, 0);
++		conn_reg.mcu_base = (SIZE_T) base[0];
+ 		WMT_PLAT_DBG_FUNC("Get mcu register base(0x%zx)\n", conn_reg.mcu_base);
+-		conn_reg.ap_rgu_base = (SIZE_T) of_iomap(node, 1);
++		conn_reg.ap_rgu_base = (SIZE_T) base[1];
+ 		WMT_PLAT_DBG_FUNC("Get ap_rgu register base(0x%zx)\n", conn_reg.ap_rgu_base);
+-		conn_reg.topckgen_base = (SIZE_T) of_iomap(node, 2);
++		conn_reg.topckgen_base = (SIZE_T) base[2];
+ 		WMT_PLAT_DBG_FUNC("Get topckgen register base(0x%zx)\n", conn_reg.topckgen_base);
+-		conn_reg.spm_base = (SIZE_T) of_iomap(node, 3);
++		conn_reg.spm_base = (SIZE_T) base[3];
+ 		WMT_PLAT_DBG_FUNC("Get spm register base(0x%zx)\n", conn_reg.spm_base);
+ 	} else {
+ 		WMT_PLAT_ERR_FUNC("[%s] can't find CONSYS compatible node\n", __func__);
+@@ -1097,6 +1142,23 @@ static INT32 consys_read_reg_from_dts(struct platform_device *pdev)
+ static VOID force_trigger_assert_debug_pin(VOID)
+ {
+ #ifdef CONFIG_OF		/*use DT */
++	/*
++	 * Mainline port: AP2CONN_OSC_EN (TOPCKGEN alias +0x1f00 = INFRACFG_AO
++	 * +0xf00) through the infracfg syscon: clear the wakeup bit, wait, set
++	 * it again, with the same read-back dumps.
++	 */
++	UINT32 val = 0;
++
++	mtk_wcn_mainline_infracfg_update_bits(CONSYS_AP2CONN_OSC_EN_OFFSET - 0x1000,
++					      CONSYS_AP2CONN_WAKEUP_BIT, 0);
++	mtk_wcn_mainline_infracfg_read(CONSYS_AP2CONN_OSC_EN_OFFSET - 0x1000, &val);
++	WMT_PLAT_INFO_FUNC("enable:dump CONSYS_AP2CONN_OSC_EN_REG(0x%x)\n", val);
++	usleep_range(64, 96);
++	mtk_wcn_mainline_infracfg_update_bits(CONSYS_AP2CONN_OSC_EN_OFFSET - 0x1000,
++					      CONSYS_AP2CONN_WAKEUP_BIT, CONSYS_AP2CONN_WAKEUP_BIT);
++	mtk_wcn_mainline_infracfg_read(CONSYS_AP2CONN_OSC_EN_OFFSET - 0x1000, &val);
++	WMT_PLAT_INFO_FUNC("disable:dump CONSYS_AP2CONN_OSC_EN_REG(0x%x)\n", val);
++#if 0
+ 	CONSYS_REG_WRITE(conn_reg.topckgen_base + CONSYS_AP2CONN_OSC_EN_OFFSET,
+ 			CONSYS_REG_READ(conn_reg.topckgen_base +
+ 				CONSYS_AP2CONN_OSC_EN_OFFSET) & ~CONSYS_AP2CONN_WAKEUP_BIT);
+@@ -1109,6 +1171,7 @@ static VOID force_trigger_assert_debug_pin(VOID)
+ 	WMT_PLAT_INFO_FUNC("disable:dump CONSYS_AP2CONN_OSC_EN_REG(0x%x)\n",
+ 			CONSYS_REG_READ(conn_reg.topckgen_base + CONSYS_AP2CONN_OSC_EN_OFFSET));
+ #endif
++#endif
+ }
+ 
+ static UINT32 consys_read_cpupcr(VOID)

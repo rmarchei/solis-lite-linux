@@ -1,0 +1,387 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:08:36 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: confirm CONN power
+ transitions with both SPM acks, latch faults
+
+Finding (Codex audit BLOCKER 2a/2b): the CONN power-on accepted a single
+asserted SPM ack bit and only warned when both were clear, before WMT reads
+the CONN chip-ID register; the power-off check read the bits once right
+after pm_runtime_put_sync(), but mtk-pm-domains returns from its off poll
+as soon as EITHER bit is clear (mtk-pm-domains.c:594 `!(status && status2)`)
+while stock spins until BOTH are clear (stock_spm_mtcmos_ctrl_conn.dis.txt:47).
+Failing scenario: the domain's second power switch is still on (or never
+came on) and WMT goes ahead: CONN registers are read from a domain that is
+not fully powered (bus hang), or a whole-chip reset proceeds without a
+real power cycle.
+
+Fix:
+ - power-on: after genpd returns 0, both SPM+0x180 bit 1 and SPM+0x184
+   bit 1 must read set, polled every 10 us for at most 1 s; otherwise the
+   power-on has failed: the off path runs at once and -EIO is returned,
+   before any CONN register is touched. A genpd error with an ack left set
+   (half-on, soc-glue-notes D3) latches a fault.
+ - power-off: genpd's GENPD_NOTIFY_OFF *and* both acks clear within the
+   same bound; otherwise -EIO and a latched fault.
+ - latched fault (conn_fault): kept outside the per-binding state and not
+   cleared by the probe teardown; only a confirmed power-off clears it.
+   conn_pwr_off() with a fault and no reference retries one confirmed off
+   (runtime-PM get/put cycle, which covers both "genpd rejected the off"
+   and "genpd off, hardware not"); conn_pwr_on() requires one first and
+   refuses (-EBUSY) otherwise. The probe latches a fault if the domain
+   already reports power (fault from an earlier binding whose module was
+   unloaded).
+ - new queries for the consumer: mtk_wcn_mainline_conn_fault(),
+   _conn_may_be_on() (reference held or fault: keep the rails),
+   _conn_confirmed_on() (CONN registers may be accessed).
+
+Poll bound: stock has none (infinite spin on both acks); the 10 us / 1 s
+values are those mtk-pm-domains applies to the very same bits
+(MTK_POLL_DELAY_US, MTK_POLL_TIMEOUT), so a timeout here is a state the
+provider itself would report as failed. drivers/pmdomain is unchanged.
+
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 1fefdce79863d87200c9d66ad97f1830f93eaece..19487c3b18031a3b62ae17eda4c6b495c2f26c3f 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -264,6 +264,17 @@ int mtk_wcn_mainline_conn_pwr_get(struct device *dev);
+ int mtk_wcn_mainline_conn_pwr_on(void);
+ int mtk_wcn_mainline_conn_pwr_off(void);
+ bool mtk_wcn_mainline_conn_pwr_is_on(void);
++/*
++ * CONN fault state. A power-on or power-off that is not confirmed by both SPM
++ * acknowledge bits latches a fault; only a confirmed power-off clears it
++ * (mtk_wcn_mainline_conn_pwr_off() retries one, mtk_wcn_mainline_conn_pwr_on()
++ * requires one first). may_be_on: a runtime-PM reference is held or a fault is
++ * latched, i.e. the rails CONSYS needs while powered must stay on.
++ * confirmed_on: held, both acks set, no fault: CONN registers may be accessed.
++ */
++bool mtk_wcn_mainline_conn_fault(void);
++bool mtk_wcn_mainline_conn_may_be_on(void);
++bool mtk_wcn_mainline_conn_confirmed_on(void);
+ 
+ /*
+  * [HW] CONN MCU software reset (stock: TOPRGU 0x10007018 bit 12, key 0x88,
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index e4e1cb29dda65d8a1017dad779b2a5b6b1f54336..0fbebe4c24a7a926aff959d5aa90267400363586 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -17,6 +17,7 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/errno.h>
++#include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mfd/syscon.h>
+@@ -55,7 +56,7 @@ static struct mtk_wcn_consys_glue {
+ 	struct notifier_block conn_nb;
+ 	int conn_genpd_event;		/* last GENPD_NOTIFY_* seen, -1: none */
+ 	bool conn_held;			/* we hold a runtime-PM reference on conn_pd */
+-	bool conn_stuck_on;		/* last power-off was not confirmed */
++	bool conn_confirmed_on;		/* held, and both SPM acks confirmed set */
+ } glue = {
+ 	.lock = __MUTEX_INITIALIZER(glue.lock),
+ 	.conn_genpd_event = -1,
+@@ -66,6 +67,27 @@ static struct mtk_wcn_consys_glue {
+ #define MTK_WCN_SPM_PWR_CONN_ACK_S	0x184
+ #define MTK_WCN_SPM_PWR_CONN_ACK_BIT	BIT(1)
+ 
++/*
++ * Latched CONN fault: a power transition that was not confirmed by both SPM
++ * status bits. Deliberately outside "glue" and never cleared by the probe
++ * teardown: only a confirmed power-off clears it, so a rebind of the consys
++ * driver still has to obtain one before the next power-on.
++ */
++static bool conn_fault;
++
++/*
++ * Bound of the SPM acknowledge polls after genpd returned. Stock
++ * (spm_mtcmos_ctrl_conn, phase1/analysis-soc/stock_spm_mtcmos_ctrl_conn.dis.txt)
++ * spins without any deadline until both bits are set (power-on) or both are
++ * clear (power-off); mtk-pm-domains polls the same bits every 10 us for at
++ * most 1 s (MTK_POLL_DELAY_US / MTK_POLL_TIMEOUT). The same period and bound
++ * are used here: after genpd's own wait the bits are expected to be final
++ * already, and a hardware that needs longer than the provider's own deadline
++ * is treated as failed, as the provider would.
++ */
++#define MTK_WCN_CONN_ACK_POLL_US	10
++#define MTK_WCN_CONN_ACK_TIMEOUT_US	1000000U	/* 1 s */
++
+ /* -------------------------------------------------------------------------
+  * B. PMIC
+  * ---------------------------------------------------------------------- */
+@@ -218,12 +240,25 @@ static int mtk_wcn_conn_genpd_notify(struct notifier_block *nb, unsigned long ac
+ 	return NOTIFY_OK;
+ }
+ 
+-/* true if either SPM status register still reports CONN powered */
+-static bool mtk_wcn_conn_spm_on(u32 *ack, u32 *ack_s)
++/* bit 0: SPM+0x180 bit 1 set, bit 1: SPM+0x184 bit 1 set */
++static u32 mtk_wcn_conn_acks(void)
+ {
+-	*ack = readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK);
+-	*ack_s = readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK_S);
+-	return (*ack & MTK_WCN_SPM_PWR_CONN_ACK_BIT) || (*ack_s & MTK_WCN_SPM_PWR_CONN_ACK_BIT);
++	u32 acks = 0;
++
++	if (readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK) & MTK_WCN_SPM_PWR_CONN_ACK_BIT)
++		acks |= 1;
++	if (readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK_S) & MTK_WCN_SPM_PWR_CONN_ACK_BIT)
++		acks |= 2;
++	return acks;
++}
++
++/* wait until both acks are set (on) or both clear (!on); 0 or -ETIMEDOUT */
++static int mtk_wcn_conn_wait_acks(bool on, u32 *acks)
++{
++	u32 want = on ? 3 : 0;
++
++	return read_poll_timeout(mtk_wcn_conn_acks, *acks, *acks == want,
++				 MTK_WCN_CONN_ACK_POLL_US, MTK_WCN_CONN_ACK_TIMEOUT_US, false);
+ }
+ 
+ static void mtk_wcn_glue_clear(void *data)
+@@ -260,7 +295,8 @@ static void mtk_wcn_conn_pd_detach(void *data)
+ 	glue.conn_pd = NULL;
+ 	glue.conn_genpd_event = -1;
+ 	glue.conn_held = false;
+-	glue.conn_stuck_on = false;
++	glue.conn_confirmed_on = false;
++	/* conn_fault is kept on purpose (see its definition) */
+ }
+ 
+ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+@@ -342,7 +378,7 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 	glue.conn_pd = pd;
+ 	glue.conn_genpd_event = -1;
+ 	glue.conn_held = false;
+-	glue.conn_stuck_on = false;
++	glue.conn_confirmed_on = false;
+ 	glue.conn_nb.notifier_call = mtk_wcn_conn_genpd_notify;
+ 	ret = dev_pm_genpd_add_notifier(pd, &glue.conn_nb);
+ 	if (ret) {
+@@ -354,6 +390,22 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * CONN must be off before the first power-on (stock: off since boot,
++	 * mtk-pm-domains KEEP_DEFAULT_OFF). A domain that already reports power
++	 * was left on by an earlier, faulted driver instance (whose latch was
++	 * lost if this module was reloaded): latch the fault, so the first
++	 * power-on has to obtain a confirmed power-off first.
++	 */
++	if (mtk_wcn_conn_acks()) {
++		conn_fault = true;
++		dev_err(dev, "CONN domain reports power before the first power-on (SPM 0x180=0x%08x 0x184=0x%08x): fault latched\n",
++			readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK),
++			readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK_S));
++	} else if (conn_fault) {
++		dev_warn(dev, "CONN fault latched by the previous binding: a confirmed power-off is required first\n");
++	}
++
+ 	gConEmiPhyBase = rmem->base;
+ 	gConEmiSize = rmem->size;
+ 	glue.pdev = pdev;
+@@ -368,10 +420,12 @@ void mtk_wcn_mainline_consys_remove(struct platform_device *pdev)
+ 	if (glue.pdev != pdev)
+ 		return;
+ 	/* teardown step 1: CONN must be off before detach (5a "Teardown") */
+-	if (glue.conn_held) {
+-		dev_err(&pdev->dev, "CONN still powered at remove, switching it off\n");
++	if (glue.conn_held || conn_fault) {
++		dev_err(&pdev->dev, "CONN may still be powered at remove, switching it off\n");
+ 		mtk_wcn_mainline_conn_pwr_off();
+ 	}
++	if (conn_fault)
++		dev_err(&pdev->dev, "CONN NOT confirmed off at remove: fault stays latched for the next binding\n");
+ 	/* the devm actions detach the domain, destroy conn-power, clear state */
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_consys_remove);
+@@ -388,32 +442,80 @@ int mtk_wcn_mainline_conn_pwr_get(struct device *dev)
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_get);
+ 
+-/* caller holds glue.lock; one put_sync and the confirmation (5a power-off) */
++/*
++ * caller holds glue.lock and a runtime-PM reference: drop it and confirm the
++ * power-off (5a power-off step 2). Confirmed = genpd reported GENPD_NOTIFY_OFF
++ * and both SPM acks read clear within the bound (mtk-pm-domains returns as
++ * soon as either is clear; stock waits for both). Otherwise the fault latches.
++ */
+ static int mtk_wcn_conn_off_locked(void)
+ {
+ 	struct device *dev = &glue.pdev->dev;
+-	u32 ack, ack_s;
+-	bool spm_on;
++	int event;
++	u32 acks = 0;
++	int ret;
+ 
++	glue.conn_confirmed_on = false;
+ 	glue.conn_genpd_event = -1;
+ 	pm_runtime_put_sync(glue.conn_pd);
+ 	glue.conn_held = false;
+ 
+-	spm_on = mtk_wcn_conn_spm_on(&ack, &ack_s);
+-	if (READ_ONCE(glue.conn_genpd_event) != GENPD_NOTIFY_OFF || spm_on) {
+-		glue.conn_stuck_on = true;
+-		dev_err(dev, "CONN power-off NOT confirmed (genpd event %d, SPM 0x180=0x%08x 0x184=0x%08x): no power cycle\n",
+-			glue.conn_genpd_event, ack, ack_s);
++	ret = mtk_wcn_conn_wait_acks(false, &acks);
++	event = READ_ONCE(glue.conn_genpd_event);
++	if (ret || event != GENPD_NOTIFY_OFF) {
++		conn_fault = true;
++		dev_err(dev, "CONN power-off NOT confirmed (genpd event %d, SPM acks 0x%x after %u us): fault latched, rails kept\n",
++			event, acks, MTK_WCN_CONN_ACK_TIMEOUT_US);
+ 		return -EIO;
+ 	}
+-	glue.conn_stuck_on = false;
++	if (conn_fault)
++		dev_info(dev, "CONN confirmed off, fault cleared\n");
++	conn_fault = false;
+ 	return 0;
+ }
+ 
++/*
++ * caller holds glue.lock, nothing held, fault latched: obtain a confirmed
++ * power-off with one runtime-PM get/put cycle. The cycle covers both ways a
++ * fault arises: genpd rejected a power-off (it still has the domain on; the
++ * get then runs no sequence and the put retries the off sequence), or genpd
++ * has it off while the hardware is not (half-on after a failed power-on, or a
++ * single ack left set; the get runs the on sequence, the put the off sequence).
++ */
++static int mtk_wcn_conn_retry_off_locked(void)
++{
++	struct device *dev = &glue.pdev->dev;
++	u32 acks;
++	int ret;
++
++	dev_warn(dev, "CONN fault latched: retrying the power-off\n");
++	ret = pm_runtime_resume_and_get(glue.conn_pd);
++	if (ret) {
++		/* genpd has it off and could not power it on: off only if no ack is left */
++		acks = mtk_wcn_conn_acks();
++		if (!acks) {
++			dev_info(dev, "CONN reports no power (genpd power-on failed: %d): fault cleared\n", ret);
++			conn_fault = false;
++			return 0;
++		}
++		dev_err(dev, "CONN fault: power-off retry impossible (get %d, SPM acks 0x%x)\n", ret, acks);
++		return -EIO;
++	}
++	glue.conn_held = true;
++	return mtk_wcn_conn_off_locked();
++}
++
++/*
++ * Power-on: the genpd sequence, then both SPM acks must read set within the
++ * bound; otherwise the power-on failed: the off path runs and the error is
++ * returned, so the caller never touches a CONN register (chip ID, ACR, HIF)
++ * of a domain that is not confirmed on. A latched fault must first be cleared
++ * by a confirmed power-off; if that fails the power-on is refused.
++ */
+ int mtk_wcn_mainline_conn_pwr_on(void)
+ {
+ 	struct device *dev;
+-	u32 ack, ack_s;
++	u32 acks = 0;
+ 	int ret;
+ 
+ 	if (!glue.conn_pd)
+@@ -426,34 +528,48 @@ int mtk_wcn_mainline_conn_pwr_on(void)
+ 		ret = -EBUSY;
+ 		goto out;
+ 	}
+-	if (glue.conn_stuck_on) {
+-		/* the last power-off was rejected: genpd still has CONN on, so a
+-		 * get would return 0 without a power-on sequence. Retry the off once. */
+-		dev_warn(dev, "CONN did not go off last time, retrying the power-off\n");
+-		ret = pm_runtime_resume_and_get(glue.conn_pd);
+-		if (!ret) {
+-			glue.conn_held = true;
+-			ret = mtk_wcn_conn_off_locked();
+-		}
++	if (conn_fault) {
++		ret = mtk_wcn_conn_retry_off_locked();
+ 		if (ret) {
++			dev_err(dev, "CONN power-on refused: not confirmed off\n");
+ 			ret = -EBUSY;
+ 			goto out;
+ 		}
+ 	}
+ 	ret = pm_runtime_resume_and_get(glue.conn_pd);
+ 	if (ret) {
+-		dev_err(dev, "CONN power-on failed: %d\n", ret);
++		/* genpd keeps it "off"; the hardware may be half on (D3) */
++		acks = mtk_wcn_conn_acks();
++		if (acks) {
++			conn_fault = true;
++			dev_err(dev, "CONN power-on failed (%d) with SPM acks 0x%x left set: fault latched\n",
++				ret, acks);
++		} else {
++			dev_err(dev, "CONN power-on failed: %d\n", ret);
++		}
+ 		goto out;
+ 	}
+ 	glue.conn_held = true;
+-	if (!mtk_wcn_conn_spm_on(&ack, &ack_s))
+-		dev_warn(dev, "CONN power-on returned 0 but SPM 0x180=0x%08x 0x184=0x%08x\n", ack, ack_s);
++	ret = mtk_wcn_conn_wait_acks(true, &acks);
++	if (ret) {
++		dev_err(dev, "CONN power-on NOT confirmed (SPM acks 0x%x after %u us): switching it off\n",
++			acks, MTK_WCN_CONN_ACK_TIMEOUT_US);
++		mtk_wcn_conn_off_locked();	/* latches the fault if this fails too */
++		ret = -EIO;
++		goto out;
++	}
++	glue.conn_confirmed_on = true;
+ out:
+ 	mutex_unlock(&glue.lock);
+ 	return ret;
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_on);
+ 
++/*
++ * Power-off: drop our reference and confirm; with a latched fault and no
++ * reference held, retry the confirmed power-off. 0 only when CONN is
++ * confirmed off (or was never powered).
++ */
+ int mtk_wcn_mainline_conn_pwr_off(void)
+ {
+ 	int ret = 0;
+@@ -463,6 +579,8 @@ int mtk_wcn_mainline_conn_pwr_off(void)
+ 	mutex_lock(&glue.lock);
+ 	if (glue.conn_held)
+ 		ret = mtk_wcn_conn_off_locked();
++	else if (conn_fault)
++		ret = mtk_wcn_conn_retry_off_locked();
+ 	else
+ 		pr_debug("CONN power-off while not held: nothing to do\n");
+ 	mutex_unlock(&glue.lock);
+@@ -476,6 +594,24 @@ bool mtk_wcn_mainline_conn_pwr_is_on(void)
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_is_on);
+ 
++bool mtk_wcn_mainline_conn_fault(void)
++{
++	return READ_ONCE(conn_fault);
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_fault);
++
++bool mtk_wcn_mainline_conn_may_be_on(void)
++{
++	return READ_ONCE(glue.conn_held) || READ_ONCE(conn_fault);
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_may_be_on);
++
++bool mtk_wcn_mainline_conn_confirmed_on(void)
++{
++	return READ_ONCE(glue.conn_confirmed_on) && !READ_ONCE(conn_fault);
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_confirmed_on);
++
+ int mtk_wcn_mainline_conn_mcu_reset(bool assert)
+ {
+ 	int ret;

@@ -1,0 +1,307 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:26:22 +0100
+Subject: [PATCH] wlan: gen2: bounds fixes for frames from the air (inherited
+ vendor bugs)
+
+Contained fixes from an audit of the over-the-air paths that stay
+reachable in every configuration. All are inherited from the vendor
+code; well-formed frames are handled as before.
+
+Memory safety:
+- rlm.c TSM request: the Triggered Reporting sub-element was copied with
+  its own length (up to 255) into the 6-byte rTriggerCond of a 128-byte
+  cnmMemAlloc() block, and the sub-element walk started 12 bytes too
+  far. Walk only the sub-elements, bound the copy.
+- wmm.c TSM start: the 4-bit TID indexed 8-entry tables.
+- assoc.c (AP/GO): a reassociation request of 4..9 body bytes wrapped
+  the IE length to ~64 KiB (heap over-read, copied to user space via
+  cfg80211_new_sta assoc_req_ies). Require the 10 fixed bytes.
+- que_mgt.c DHCP snooping: the UDP length was trusted (over-read past
+  the frame; udpLength - 248 wrapped). Bound it by the frame.
+- rlm.c/ais_fsm.c neighbor report response: length wrap for short frames
+  and no per-element bound.
+- wmm.c ADDTS response / WMM DELTS: length wrap for short frames.
+- scan.c: beacon report collection wrapped the IE length for frames
+  without the fixed fields (stale bytes went into an over-the-air
+  report); 802.11k country-IE TX power walk wrapped for ucLength < 3.
+- assoc.c: the (re)association response IEs handed to cfg80211 included
+  24 bytes past the frame (frame length instead of body length).
+- que_mgt.c BA reordering: the TID of the peer's ADDBA/DELBA indexed an
+  8-entry table unchecked.
+- rlm.c beacon request: an SSID sub-element longer than 32 bytes passed
+  its length to the firmware scan command.
+
+Logic:
+- rsn.c PMF: the action category was read from the HIF RX header (low
+  byte of the packet length) instead of the frame, so unprotected robust
+  actions were accepted and public/HT actions dropped on PMF links.
+- nic_rx.c PMF: every dropped unprotected management frame triggered a
+  whole-chip reset (GL_RESET_TRIGGER with core dump): one spoofed frame
+  reset the chip. The frame is now only dropped.
+- rlm.c channel switch: incomplete elements and channels outside the
+  current domain are ignored instead of being applied to the AIS BSS.
+- wnm.c BTM request: each request leaked the previous candidate buffer.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+index bf6453f8dffe79b92275ab0cfbed2a6fc5b877fe..b32873d45932d0b39fe8ebc611ee216346acb531 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+@@ -5879,6 +5879,10 @@ VOID aisCollectNeighborAPChannel(P_ADAPTER_T prAdapter,
+ 
+ 	kalMemZero(pucChnlList, CFG_NEIGHBOR_AP_CHANNEL_NUM);
+ 	while (u2Length > ELEM_HDR_LEN && i < CFG_NEIGHBOR_AP_CHANNEL_NUM) {
++		/* port (air input): the element, up to its channel number, must lie inside the frame */
++		if (IE_SIZE(prNeiRep) > u2Length ||
++		    IE_SIZE(prNeiRep) <= OFFSET_OF(struct IE_NEIGHBOR_REPORT_T, ucChnlNumber))
++			break;
+ 		fgValidChannel = rlmDomainIsLegalChannel(prAdapter,
+ 			prNeiRep->ucChnlNumber <= 14 ? BAND_2G4:BAND_5G, prNeiRep->ucChnlNumber);
+ 		if (fgValidChannel) {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/assoc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/assoc.c
+index 8d4c33983cc7931d8542164749cf4d2d09f4f3b9..3e3e0fcb0b152c311f23b4949de4b3693a10b489 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/assoc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/assoc.c
+@@ -825,8 +825,10 @@ assocCheckRxReAssocRspFrameStatus(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRf
+ 		 * Update the information in the structure used to query and set
+ 		 * OID_802_11_ASSOCIATION_INFORMATION.
+ 		 */
++		/* port (air input): the body length, not the frame length (24 bytes past the end) */
+ 		kalUpdateReAssocRspInfo(prAdapter->prGlueInfo,
+-					(PUINT_8) &prAssocRspFrame->u2CapInfo, (UINT_32) (prSwRfb->u2PacketLen));
++					(PUINT_8) &prAssocRspFrame->u2CapInfo,
++					(UINT_32) (prSwRfb->u2PacketLen - prSwRfb->u2HeaderLen));
+ #endif
+ 	}
+ 	/* 4 <5> Update CAP_INFO and ASSOC_ID */
+@@ -1125,6 +1127,11 @@ WLAN_STATUS assocProcessRxAssocReqFrame(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T
+ 	/* WLAN_GET_FIELD_16(&prAssocReqFrame->u2FrameCtrl, &u2RxFrameCtrl); */
+ 	u2RxFrameCtrl = prAssocReqFrame->u2FrameCtrl;	/* NOTE(Kevin): Optimized for ARM */
+ 	u2RxFrameCtrl &= MASK_FRAME_TYPE;
++	/* port (air input): a reassociation request also carries the current AP address */
++	if (u2RxFrameCtrl == MAC_FRAME_REASSOC_REQ &&
++	    (prSwRfb->u2PacketLen - prSwRfb->u2HeaderLen) <
++	    (CAP_INFO_FIELD_LEN + LISTEN_INTERVAL_FIELD_LEN + MAC_ADDR_LEN))
++		return WLAN_STATUS_FAILURE;
+ 	if (u2RxFrameCtrl == MAC_FRAME_REASSOC_REQ) {
+ 		prStaRec->fgIsReAssoc = TRUE;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm.c
+index 95687b082eac5f26e3834432881b65ced40ccaf6..dc2ef7846e8c078afdfdc264d1ea2c88b28858c3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm.c
+@@ -1814,8 +1814,10 @@ VOID rlmProcessChannelSwitchIE(P_ADAPTER_T prAdapter, P_IE_CHANNEL_SWITCH_T prCh
+ 	DBGLOG(RLM, INFO, "[5G DFS] ucChannelSwitchMode[%d], ucChannelSwitchCount[%d], ucNewChannelNum[%d] \r\n",
+ 	       prChannelSwitchIE->ucChannelSwitchMode,
+ 	       prChannelSwitchIE->ucChannelSwitchCount, prChannelSwitchIE->ucNewChannelNum);
+-	if (prChannelSwitchIE->ucChannelSwitchMode == 1) {
+-		prAisBssInfo = &(prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX]);
++	prAisBssInfo = &(prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX]);
++	/* port (air input): complete element and a channel of the current domain only */
++	if (prChannelSwitchIE->ucLength >= 3 && prChannelSwitchIE->ucChannelSwitchMode == 1 &&
++	    rlmDomainIsLegalChannel(prAdapter, prAisBssInfo->eBand, prChannelSwitchIE->ucNewChannelNum)) {
+ 		DBGLOG(RLM, INFO, "[5G DFS] switch channel [%d]->[%d] \r\n", prAisBssInfo->ucPrimaryChannel,
+ 		       prChannelSwitchIE->ucNewChannelNum);
+ 		prAisBssInfo->ucPrimaryChannel = prChannelSwitchIE->ucNewChannelNum;
+@@ -2165,10 +2167,18 @@ VOID rlmStartNextMeasurement(P_ADAPTER_T prAdapter, BOOLEAN fgNewStarted)
+ 		prTsmReq->ucB0Range = prTsmReqIE->ucBin0Range;
+ 		prReportFrame = (P_ACTION_RM_REPORT_FRAME)prRmRep->pucReportFrameBuff;
+ 		COPY_MAC_ADDR(prTsmReq->aucPeerAddr, prReportFrame->aucDestAddr);
+-		IE_FOR_EACH(pucIE, prCurrReq->ucLength - 3, u2OffSet) {
++		/*
++		 * port (air input): the sub-elements start after the 12 fixed
++		 * bytes (stock walked 12 bytes too far), and the Triggered
++		 * Reporting copy is bounded by rTriggerCond (stock copied up to
++		 * 255 bytes into a 6-byte field of a cnmMemAlloc() block).
++		 * rlmRmFrameIsValid() guarantees ucLength >= 3 + 12.
++		 */
++		IE_FOR_EACH(pucIE, prCurrReq->ucLength - 3 - OFFSET_OF(RM_TS_MEASURE_REQ_T, aucSubElements), u2OffSet) {
+ 			switch (IE_ID(pucIE)) {
+ 			case 1: /* Triggered Reporting */
+-				kalMemCopy(&prTsmReq->rTriggerCond, pucIE+2, IE_LEN(pucIE));
++				kalMemCopy(&prTsmReq->rTriggerCond, pucIE+2,
++					   min_t(UINT_8, IE_LEN(pucIE), sizeof(prTsmReq->rTriggerCond)));
+ 				break;
+ 			case 221: /* Vendor Specified */
+ 				break; /* No vendor IE now */
+@@ -2308,6 +2318,9 @@ BOOLEAN rlmFillScanMsg(P_ADAPTER_T prAdapter, P_MSG_SCN_SCAN_REQ prMsg)
+ 			/* length of sub-element ssid is 0 or first byte is 0, means wildcard ssid matching */
+ 			if (!IE_LEN(pucSubIE) || !pucSubIE[2])
+ 				break;
++			/* port (air input): the length goes to the firmware with a 32-byte SSID */
++			if (IE_LEN(pucSubIE) > ELEM_MAX_LEN_SSID)
++				break;
+ 			COPY_SSID(prMsg->aucSSID, prMsg->ucSSIDLength, &pucSubIE[2], pucSubIE[1]);
+ 			prMsg->ucSSIDType = SCAN_REQ_SSID_SPECIFIED_ONLY;
+ 			break;
+@@ -2534,6 +2547,9 @@ VOID rlmProcessNeighborReportResonse(
+ 
+ 	ASSERT(prAdapter);
+ 	ASSERT(prNeighborResponse);
++	/* port (air input): u2PacketLen - OFFSET_OF() below must not wrap */
++	if (u2PacketLen <= OFFSET_OF(struct ACTION_NEIGHBOR_REPORT_FRAME, aucInfoElem))
++		return;
+ 	DBGLOG(RLM, INFO, "Neighbor Resp From %pM, DialogToken %d\n",
+ 			prNeighborResponse->aucSrcAddr, prNeighborResponse->ucDialogToken);
+ 	aisCollectNeighborAPChannel(prAdapter,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c
+index 52139e4ea07326e0c820a2299e798ce7800be2fd..0c4a03e556312207f12021151c52c8090ed027d1 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c
+@@ -2329,7 +2329,13 @@ BOOLEAN rsnCheckRxMgmt(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, IN UINT_
+ 			/* "Dropped unprotected Robust Action frame from an MFP STA" */
+ 			/* exclude Public Action */
+ 			if ((prMgmtFrame->u2FrameCtrl & MASK_FC_SUBTYPE) == MAC_FRAME_ACTION) {
+-				UINT_8 ucAction = *prSwRfb->pucRecvBuff;
++				/*
++				 * port (air input): the category is in the frame body;
++				 * stock read the first byte of the HIF RX header (the low
++				 * byte of the packet length), so robust actions slipped
++				 * through and public/HT actions were dropped.
++				 */
++				UINT_8 ucAction = ((P_WLAN_ACTION_FRAME) prSwRfb->pvHeader)->ucCategory;
+ 
+ 				if (ucAction != CATEGORY_PUBLIC_ACTION && ucAction != CATEGORY_HT_ACTION) {
+ 					DBGLOG(RSN, INFO, "RX MGT: UnProtected Robust Action frame = %d\n", ucAction);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan.c
+index 70b5faa44e0ee42361b1163560e286b31b7fdb3d..01739fb7322afb6cfcb7fb3bdd162f80ed7f2e02 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan.c
+@@ -1695,7 +1695,7 @@ P_BSS_DESC_T scanAddToBssDesc(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
+ 	}
+ 
+ #if CFG_SUPPORT_802_11K
+-	if (prCountryIE) {
++	if (prCountryIE && prCountryIE->ucLength >= 3) {	/* port (air input): no UINT_8 wrap */
+ 		UINT_8 ucRemainLen = prCountryIE->ucLength - 3;
+ 		P_COUNTRY_INFO_SUBBAND_TRIPLET_T prSubBand = &prCountryIE->arCountryStr[0];
+ 		const UINT_8 ucSubBandSize = (UINT_8)sizeof(COUNTRY_INFO_SUBBAND_TRIPLET_T);
+@@ -2273,7 +2273,9 @@ WLAN_STATUS scanProcessBeaconAndProbeResp(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_
+ 	struct RADIO_MEASUREMENT_REQ_PARAMS *prRmReq = &prAdapter->rWifiVar.rRmReqParams;
+ 
+ 	/* if beacon request measurement is on-going,  collect Beacon Report */
+-	if (prRmReq->rBcnRmParam.eState == RM_ON_GOING) {
++	/* port (air input): u2IELen below wrapped for frames without the fixed fields */
++	if (prRmReq->rBcnRmParam.eState == RM_ON_GOING &&
++	    prSwRfb->u2PacketLen >= OFFSET_OF(WLAN_BEACON_FRAME_T, aucInfoElem)) {
+ 		struct RM_BEACON_REPORT_PARAMS rRepParams;
+ 		P_WLAN_BEACON_FRAME_T prWlanBeacon = (P_WLAN_BEACON_FRAME_T)prSwRfb->pvHeader;
+ 		P_WLAN_BEACON_FRAME_BODY_T prRepBeaconBody = (P_WLAN_BEACON_FRAME_BODY_T)&rRepParams.aucBcnFixedField;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c
+index 8330d1d552c936b311870222d385e91620929b1d..20d87cc7ee5e53da6ae7352b864789413465a98c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c
+@@ -749,6 +749,12 @@ wmmStartTsmMeasurement(P_ADAPTER_T prAdapter, ULONG ulParam)
+ 		rlmScheduleNextRm(prAdapter);
+ 		return;
+ 	}
++	/* port (air input): the TID is a 4-bit field of the TSM request, the tables have 8 entries */
++	if (ucTid >= WMM_TSPEC_ID_NUM) {
++		cnmMemFree(prAdapter, prTsmReq);
++		rlmScheduleNextRm(prAdapter);
++		return;
++	}
+ 	/* if there's a active tspec, then TID means TS ID */
+ 	prCurTs = &prWMMInfo->arTsInfo[ucTid];
+ 	if (prCurTs->eState == QOS_TS_ACTIVE)
+@@ -894,6 +900,10 @@ wmmParseQosAction(
+ 			pucIE = (PUINT8)prAddTsRsp->aucInfoElem;
+ 		}
+ 		/*for each IE*/
++		/* port (air input): a short frame wrapped the length to ~64 KiB */
++		if (prSwRfb->u2PacketLen < prSwRfb->u2HeaderLen +
++		    (OFFSET_OF(ACTION_ADDTS_RSP_FRAME, aucInfoElem) - WLAN_MAC_HEADER_LEN))
++			break;
+ 		u2IEsBufLen = prSwRfb->u2PacketLen - prSwRfb->u2HeaderLen -
+ 			(UINT_16)(OFFSET_OF(ACTION_ADDTS_RSP_FRAME, aucInfoElem) - WLAN_MAC_HEADER_LEN);
+ 
+@@ -931,6 +941,9 @@ wmmParseQosAction(
+ 			/* wmm Tspec */
+ 			struct WMM_ACTION_TSPEC_FRAME *prDelTs = (struct WMM_ACTION_TSPEC_FRAME *)prWlanActionFrame;
+ 
++			/* port (air input): a short frame wrapped the length to ~64 KiB */
++			if (prSwRfb->u2PacketLen < OFFSET_OF(struct WMM_ACTION_TSPEC_FRAME, aucInfoElem))
++				break;
+ 			u2IEsBufLen = prSwRfb->u2PacketLen -
+ 				(UINT_16)OFFSET_OF(struct WMM_ACTION_TSPEC_FRAME, aucInfoElem);
+ 			u2Offset = 0;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wnm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wnm.c
+index 177e17f20f9535e2555ce131032a07a69352d38c..f733ddabdfcc3d1833b28d81b21841b46078ef3f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wnm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wnm.c
+@@ -529,6 +529,10 @@ VOID wnmRecvBTMRequest(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
+ 
+ 	if (ucRequestMode & BTM_REQ_MODE_CAND_INCLUDED_BIT) {
+ 		if (prSwRfb->u2PacketLen > u2TmpLen) {
++			/* port (air input): every BTM request allocated a new buffer and leaked the old one */
++			if (prBtmParam->u2PeerNeighborBssLen > 0)
++				kalMemFree(prBtmParam->pucPeerNeighborBss, VIR_MEM_TYPE,
++					   prBtmParam->u2PeerNeighborBssLen);
+ 			prBtmParam->u2PeerNeighborBssLen = prSwRfb->u2PacketLen - u2TmpLen;
+ 			prBtmParam->pucPeerNeighborBss =
+ 				kalMemAlloc(prBtmParam->u2PeerNeighborBssLen, VIR_MEM_TYPE);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_rx.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_rx.c
+index ce4ed9a5a3ce055f66243ce4abc6b9f1ba77a539..3cf143b6de46ce4a89df89168e2efd55985dfd65 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_rx.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_rx.c
+@@ -1818,7 +1818,12 @@ VOID nicRxProcessMgmtPacket(IN P_ADAPTER_T prAdapter, IN OUT P_SW_RFB_T prSwRfb)
+ #endif
+ 			nicRxReturnRFB(prAdapter, prSwRfb);
+ 			RX_INC_CNT(prRxCtrl, RX_DROP_TOTAL_COUNT);
+-			GL_RESET_TRIGGER(prAdapter, RST_FLAG_DO_CORE_DUMP);
++			/*
++			 * port (air input): stock reset the whole chip (WMT assert
++			 * and core dump) for every unprotected management frame
++			 * dropped on a PMF link, so any spoofed deauth/action
++			 * frame reset the chip. The frame is just dropped.
++			 */
+ 			return;
+ 		}
+ #endif
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+index 1af2129e609065ef5f52eb394378b4b0d999d043..5562340b7fee6e92890d83e783bb6d8e4ef25303 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+@@ -3204,6 +3204,9 @@ qmAddRxBaEntry(IN P_ADAPTER_T prAdapter,
+ 
+ 	/* 4 <1> Delete before adding */
+ 	/* Remove the BA entry for the same (STA, TID) tuple if it exists */
++	/* port (air input): the TID comes from the peer's ADDBA request (4 bits) */
++	if (ucTid >= CFG_RX_MAX_BA_TID_NUM)
++		return FALSE;
+ 	if (qmLookupRxBaEntry(prAdapter, ucStaRecIdx, ucTid))
+ 		qmDelRxBaEntry(prAdapter, ucStaRecIdx, ucTid, TRUE);	/* prQM->ucRxBaCount-- */
+ 	/* 4 <2> Add a new BA entry */
+@@ -3257,6 +3260,9 @@ VOID qmDelRxBaEntry(IN P_ADAPTER_T prAdapter, IN UINT_8 ucStaRecIdx, IN UINT_8 u
+ 	P_QUE_MGT_T prQM = &prAdapter->rQM;
+ 
+ 	ASSERT(ucStaRecIdx < CFG_NUM_OF_STA_RECORD);
++	/* port (air input): TID from the peer's ADDBA/DELBA, index into an 8-entry table */
++	if (ucTid >= CFG_RX_MAX_BA_TID_NUM || ucStaRecIdx >= CFG_NUM_OF_STA_RECORD)
++		return;
+ 
+ 	prStaRec = &prAdapter->arStaRec[ucStaRecIdx];
+ 	ASSERT(prStaRec);
+@@ -5112,6 +5118,13 @@ VOID qmHandleRxDhcpPackets(P_ADAPTER_T prAdapter, P_SW_RFB_T prSwRfb)
+ 		return;
+ 
+ 	udpLength = pucUdpBody[4] << 8 | pucUdpBody[5];
++	/*
++	 * port (LAN/air input): the UDP length must cover the BOOTP fixed part
++	 * and stay inside the received frame (stock trusted it, and
++	 * udpLength - 248 wrapped for short datagrams).
++	 */
++	if (udpLength <= 248 || (UINT_32) (&pucUdpBody[udpLength] - pucData) > prSwRfb->u2PacketLen)
++		return;
+ 
+ 	prBootp = (P_BOOTP_PROTOCOL_T) &pucUdpBody[8];
+ 
+@@ -5124,7 +5137,7 @@ VOID qmHandleRxDhcpPackets(P_ADAPTER_T prAdapter, P_SW_RFB_T prSwRfb)
+ 	/* 1. 248 is from udp header to the beginning of dhcp option
+ 	 * 2. not sure the dhcp option always usd 255 as a end mark? if so, while condition should be removed?
+ 	 */
+-	while (i < udpLength - 248) {
++	while (i + 10 <= udpLength - 244) {	/* port: options are read up to aucOptions[i + 9] */
+ 		/* bcz of the strange P_BOOTP_PROTOCOL_T, the dhcp magic code was count in dhcp options
+ 		 * so need to [i + 4] to skip it
+ 		 */

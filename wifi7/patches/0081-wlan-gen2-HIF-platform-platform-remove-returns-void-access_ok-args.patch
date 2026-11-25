@@ -1,0 +1,66 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:59:56 +0100
+Subject: [PATCH] wlan: gen2: HIF/platform: platform remove returns void,
+ access_ok() args
+
+ - platform_driver::remove returns void now; HifAhbPltmRemove() only
+   unregisters from WMT and keeps doing so.
+ - BoW char device (ampc0) ioctl: access_ok() lost its VERIFY_* type
+   argument.
+
+The rest of the AHB HIF builds unchanged against 7.3: it keeps the
+vendor's hard-coded ioremap() windows (HIF 0x180f0000, CONN MCU
+0x18070000, AP MCU 0x18090000, AP-DMA Wi-Fi channel 0x11000080),
+streaming DMA through dma_map_single() on the platform device, the
+36-bit dma_set_mask(), the "wifi-dma" clock via devm_clk_get(), the IRQ
+from the "mediatek,wifi" DT node with the raw "interrupts" flags cell
+passed to request_irq() (IRQ_TYPE_* and IRQF_TRIGGER_* share values),
+and the legacy platform .suspend/.resume no-ops.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
+index 9a08102f4e3449912c1dad04c4541b6c21d76088..f074a322f6db3acc4cc9d4fd26fa9ad2ba5d912d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
+@@ -345,10 +345,11 @@ static long mt6620_ampc_ioctl(IN struct file *filp, IN unsigned int cmd, IN OUT
+ 	if ((prGlueInfo->rBowInfo.fgIsRegistered == FALSE) || (prGlueInfo->ulFlag & GLUE_FLAG_HALT))
+ 		return -EFAULT;
+ 	/* permission check */
++	/* mainline: access_ok() lost its VERIFY_READ/VERIFY_WRITE argument */
+ 	if (_IOC_DIR(cmd) & _IOC_READ)
+-		err = !access_ok(VERIFY_WRITE, (void __user *)arg, _IOC_SIZE(cmd));
++		err = !access_ok((void __user *)arg, _IOC_SIZE(cmd));
+ 	else if (_IOC_DIR(cmd) & _IOC_WRITE)
+-		err = !access_ok(VERIFY_READ, (void __user *)arg, _IOC_SIZE(cmd));
++		err = !access_ok((void __user *)arg, _IOC_SIZE(cmd));
+ 	if (err)
+ 		return -EFAULT;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index 1da48327c3686f8dabd68574d3b3b6ee1ce64f28..b897bd104382b4cda7483108348d4afae6c8ae51 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -123,7 +123,7 @@ static int HifAhbMiscClose(IN struct inode *Inodep, IN struct file *Filp);
+ 
+ static int HifAhbPltmProbe(IN struct platform_device *PDev);
+ 
+-static int __exit HifAhbPltmRemove(IN struct platform_device *PDev);
++static void __exit HifAhbPltmRemove(IN struct platform_device *PDev);
+ 
+ #ifdef CONFIG_PM
+ static int HifAhbPltmSuspend(IN struct platform_device *PDev, pm_message_t Message);
+@@ -1552,12 +1552,12 @@ static int HifAhbPltmProbe(IN struct platform_device *PDev)
+ * \return 0
+ */
+ /*----------------------------------------------------------------------------*/
+-static int __exit HifAhbPltmRemove(IN struct platform_device *PDev)
++/* mainline: platform_driver::remove returns void */
++static void __exit HifAhbPltmRemove(IN struct platform_device *PDev)
+ {
+ #if (MTK_WCN_SINGLE_MODULE == 0)
+ 	mtk_wcn_wmt_wlan_unreg();
+ #endif /* MTK_WCN_SINGLE_MODULE */
+-	return 0;
+ }
+ 
+ #ifdef CONFIG_PM

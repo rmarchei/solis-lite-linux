@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:29:45 +0100
+Subject: [PATCH] wlan: gen2: wext SIOCSIWPRIV "COUNTRY xx" becomes a
+ regulatory hint
+
+The last remaining direct caller of wlanoidSetCountryCode() from user
+space (wext_set_country(), SIOCSIWPRIV on wlan0, CAP_NET_ADMIN) now asks
+cfg80211 with regulatory_hint() like the proc and vendor paths, so the
+firmware's channel plan is only ever set from cfg80211's domain
+(mtk_reg_notifier()).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+index 173a3a22c6d5c489f9fc7c2ce70adc6dc5cad882..53699bd5bd7a44ee152f15e540527a368df1c3f2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+@@ -3197,9 +3197,21 @@ static int wext_set_country(IN struct net_device *prNetDev, IN struct iw_point *
+ 	if (copy_from_user(aucCountry, prData->pointer, COUNTRY_CODE_LEN))
+ 		return -EFAULT;
+ 
+-	rStatus = kalIoctl(prGlueInfo,
+-			   wlanoidSetCountryCode,
+-			   &aucCountry[COUNTRY_CODE_LEN - 2], 2, FALSE, FALSE, TRUE, FALSE, &u4BufLen);
++	/*
++	 * port: a regulatory hint instead of setting the driver's country
++	 * directly (wlanoidSetCountryCode); cfg80211 decides and
++	 * mtk_reg_notifier() applies the result to the firmware.
++	 */
++	{
++		char acAlpha2[3] = { toupper(aucCountry[COUNTRY_CODE_LEN - 2]),
++				     toupper(aucCountry[COUNTRY_CODE_LEN - 1]), '\0' };
++
++		if (!isalpha(acAlpha2[0]) || !isalpha(acAlpha2[1]))
++			return -EINVAL;
++		rStatus = regulatory_hint(priv_to_wiphy(prGlueInfo), acAlpha2) ?
++			  WLAN_STATUS_FAILURE : WLAN_STATUS_SUCCESS;
++	}
++	u4BufLen = 0;
+ 
+ 	if (rStatus != WLAN_STATUS_SUCCESS) {
+ 		DBGLOG(REQ, ERROR, "Set country code error: %x\n", rStatus);

@@ -1,0 +1,873 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:31:16 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: implement the MT6739 CONSYS
+ platform glue
+
+Replace the inert stubs for the services CONSYS power-on needs with real
+implementations against the device-tree contract of the SoC branch
+(phase2/soc-glue-notes.md section 5). New mtk_wcn_mainline_consys_probe()
+does every lookup, all device-managed so that -EPROBE_DEFER or a later
+failure leaves nothing behind:
+
+ - memory-region phandle -> of_reserved_mem_lookup() -> gConEmiPhyBase /
+   gConEmiSize (replaces the module-init lookup by compatible; probe fails
+   if the property is missing);
+ - devm_reset_control_get_exclusive("conn"): CONN MCU reset, implemented by
+   mtk_wdt with the TOPRGU write the vendor did by hand;
+ - mediatek,infracfg syscon: EMI remap and AP2CONN_OSC_EN;
+ - mediatek,pmic: the PMIC wrapper regmap (parent of the PMIC device),
+   -EPROBE_DEFER if the device or regmap does not exist yet;
+ - a read-only mapping of consys reg[3] for the SPM CONN status registers;
+ - the CONN power domain exactly as in soc-glue-notes.md 5a: unbound
+   platform device for the conn-power child, dev_pm_domain_attach_by_id()
+   (NULL treated as -ENODEV), genpd notifier; teardown detaches and
+   of_platform_device_destroy()s the child.
+
+Power control: mtk_wcn_mainline_conn_pwr_on() is pm_runtime_resume_and_get()
+on the genpd virtual device and returns its error; _off() is
+pm_runtime_put_sync() followed by a confirmation that CONN is really off
+(GENPD_NOTIFY_OFF seen and SPM 0x180/0x184 bit 1 clear), -EIO otherwise,
+because genpd swallows a failed power-off and WMT's whole-chip reset needs
+a real power cycle. After a rejected power-off the next power-on retries
+the power-off once and refuses (-EBUSY) if CONN is still on.
+
+EMI remap: mtk_wcn_mainline_emi_remap() reads and logs INFRACFG_AO+0x380,
+refuses to write if the old value has bits outside the vendor value
+((base >> 21) & 0x1fff | BIT(13); no field mask macro exists in the later
+vendor snapshots either), writes it and requires an exact read-back.
+
+PMIC: connectivity_export_pmic_set_register_value() writes exactly the six
+MT6357 op-mode fields of audit section 4.2 through the regmap; any other
+field id WARNs once and returns -EINVAL without a write. It now returns int
+(was void). The raw-register variants (only used by the DCXO co-clock
+probing that the port no longer performs) refuse with -EOPNOTSUPP.
+
+Clock buffer, RTC 32k and EMI MPU stay without hardware access but state
+their boot-chain assumption once with pr_info() instead of warning.
+
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 053c7d7e76182368be6be27064a1405ca02b6c32..1fefdce79863d87200c9d66ad97f1830f93eaece 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -13,14 +13,19 @@
+  * headers), so the real implementations can later be filled in by editing
+  * mtk_wcn_mainline.c alone.
+  *
+- * Stub policy in this version ("inert-but-loud"):
+- *  - a stub never touches hardware;
+- *  - the first call of each stub emits one pr_warn_once() naming the missing
+- *    service, so nothing silently pretends to have powered hardware;
+- *  - it returns the value its vendor callers treat as success or as "not
+- *    supported", as documented per stub below.
+- * Stubs marked [HW] stand for services that change hardware state on the
+- * stock system. Stubs marked [DBG] are debug/diagnostic only.
++ * Implemented for real (MT6739 CONSYS platform glue, section F, device-tree
++ * contract in phase2/soc-glue-notes.md section 5): the CONSYS reserved
++ * memory (memory-region), the CONN power domain (conn-power child, genpd),
++ * the CONN MCU reset (reset controller "conn"), the EMI remap register
++ * (mediatek,infracfg syscon) and the six MT6357 PMIC op-mode fields
++ * (mediatek,pmic regmap).
++ *
++ * Services the stock kernel provided but that need no action here (clock
++ * buffer, RTC 32k, EMI MPU, SPM register write enable) stay inert: no SMC,
++ * no PMIC write; each states its assumption once with pr_info().
++ * The remaining stubs never touch hardware and warn once.
++ * Entries marked [HW] change hardware state on the stock system; [DBG] are
++ * debug/diagnostic only.
+  *
+  * Header-only helpers in section A are not services: they are mainline
+  * equivalents of BSP register-access macros with identical semantics.
+@@ -100,24 +105,29 @@ typedef enum {
+ } PMU_FLAGS_LIST_ENUM;
+ 
+ /*
+- * [HW] pmic_config_interface(): read-modify-write of PMIC register RegNum,
+- * field (MASK << SHIFT) := val. Stub: no write.
++ * [HW] pmic_set_register_value(): field flagname := val, as a read-modify-
++ * write of the MT6357 register through the PMIC wrapper regmap of the
++ * consys node's "mediatek,pmic" phandle (obtained in consys probe). Only
++ * the six fields above are accepted. Returns 0, -ENODEV before the consys
++ * probe, -EINVAL (WARN once, no write) for any other field id, or the
++ * regmap error. (Mainline port: the BSP function returned void; the int
++ * return lets mt6739.c abort a power-on whose PMIC write failed.)
+  */
+-void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
+-					       unsigned int MASK, unsigned int SHIFT);
++int connectivity_export_pmic_set_register_value(int flagname, unsigned int val);
+ /*
+- * [HW] pmic_read_interface(): *val := (reg >> SHIFT) & MASK. Stub: *val := 0
+- * (the only caller, mt6739.c consys_co_clock_type(), then reports "no
+- * co-clock bits set", i.e. type 0; co_clock_flag from WMT_SOC.cfg overrides).
++ * [HW] pmic_config_interface()/pmic_read_interface()/upmu_set_reg_value():
++ * raw register access. The only vendor caller was the DCXO co-clock probing
++ * in mt6739.c (registers 0x701E/0x7000, outside the MT6357 register map),
++ * which the port no longer performs. Refused: WARN once, no access,
++ * -EOPNOTSUPP (*val := 0).
+  */
+-void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
+-					     unsigned int MASK, unsigned int SHIFT);
+-/* [HW] pmic_set_register_value(): write field flagname := val. Stub: no write. */
+-void connectivity_export_pmic_set_register_value(int flagname, unsigned int val);
+-/* [HW] pmic_get_register_value(): read field flagname. Stub: returns 0. */
++int connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
++					      unsigned int MASK, unsigned int SHIFT);
++int connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
++					    unsigned int MASK, unsigned int SHIFT);
++/* [HW] pmic_get_register_value(): not used by the vendor code; returns 0. */
+ unsigned short connectivity_export_pmic_get_register_value(int flagname);
+-/* [HW] upmu_set_reg_value(): write whole PMIC register. Stub: no write. */
+-void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val);
++int connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val);
+ 
+ /* ---------------------------------------------------------------------------
+  * C. Clock buffer (BSP <mtk_clkbuf_ctl.h>, clkbuf_v1/mt6739/mtk_clkbuf_hw.h)
+@@ -136,9 +146,9 @@ enum clk_buf_id {
+ /*
+  * [HW] clk_buf_ctrl(): request/release the 26 MHz PMIC clock buffer of a
+  * consumer (CLK_BUF_CONN = XO_WCN for CONSYS). Callers ignore the result
+- * (the vendor wrapper returns void). Stub: no-op. On the stock system this
+- * call only recorded the request (XO_WCN is SW-controlled and left on by the
+- * preloader, see 02-soc-dependencies.md section 4.3).
++ * (the vendor wrapper returns void). No-op, pr_info once: on the stock
++ * system this call only recorded the request; XO_WCN is SW-controlled and
++ * left on by the preloader (02-soc-dependencies.md section 4.3).
+  */
+ void connectivity_export_clk_buf_ctrl(int id, bool onoff);
+ /* [HW] is_clk_buf_from_pmic(): true if the 26 MHz comes from the PMIC. Stub: true. */
+@@ -158,7 +168,8 @@ enum rtc_gpio_user_t {
+ /*
+  * [HW] rtc_gpio_enable_32k()/rtc_gpio_disable_32k(): ask the MT6357 RTC to
+  * output 32 kHz on RTC_GPIO for a user (external combo chips only; the SOC
+- * CONSYS path never calls it). void in the BSP. Stub: no-op.
++ * CONSYS path never calls it; CONSYS gets 32 kHz internally). void in the
++ * BSP. No-op, pr_info once.
+  */
+ void rtc_gpio_enable_32k(enum rtc_gpio_user_t user);
+ void rtc_gpio_disable_32k(enum rtc_gpio_user_t user);
+@@ -171,12 +182,11 @@ bool rtc_gpio_32k_status(void);
+  * ------------------------------------------------------------------------- */
+ 
+ /*
+- * Base and size of the "mediatek,consys-reserve-memory" reserved-memory
+- * region. The BSP filled these from RESERVEDMEM_OF_DECLARE at early boot,
+- * which is not available to modules; mtk_wcn_mainline.ko fills them at
+- * module init from the reserved-memory node with that compatible
+- * (of_reserved_mem_lookup()). They stay 0 if the node is absent; wmt_drv
+- * then refuses to power CONSYS ("EMI base address is invalid").
++ * Base and size of the CONSYS reserved-memory region. The BSP filled these
++ * from RESERVEDMEM_OF_DECLARE at early boot (not available to modules).
++ * mtk_wcn_mainline_consys_probe() fills them from the consys node's
++ * "memory-region" phandle (of_reserved_mem_lookup()); probe fails if it is
++ * missing. Reset to 0 when the consys device goes away.
+  */
+ extern phys_addr_t gConEmiPhyBase;
+ extern unsigned long long gConEmiSize;
+@@ -201,38 +211,81 @@ extern unsigned long long gConEmiSize;
+  * [HW] emi_mpu_set_region_protection(): program EMI MPU region "region"
+  * over [start_addr, end_addr] with the given per-domain permissions, via
+  * the ATF SMCs 0x82000208/0x82000209. Callers (wmt probe, wlan HifPdmaInit)
+- * ignore the result. Stub: no SMC, returns 0. Not needed for function
+- * (02-soc-dependencies.md section 3).
++ * ignore the result. No SMC, returns 0, pr_info once: no region covers the
++ * CONSYS memory before the kernel and access outside regions is open
++ * (02-soc-dependencies.md section 3, soc-glue-notes.md section 8).
+  */
+ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 				  unsigned long long end_addr, int region,
+ 				  unsigned int access_permission);
+ 
+ /* ---------------------------------------------------------------------------
+- * F. CONN power domain (stock: CCF clock "conn" = scpsys pg_conn ->
+- *    spm_mtcmos_ctrl_conn() in the BSP kernel)
++ * F. MT6739 CONSYS platform glue (consys node, soc-glue-notes.md section 5)
+  *
+- * Used by platform/mt6739.c when CONSYS_PWR_ON_OFF_API_AVAILABLE is 1 (the
+- * stock configuration). Mainline has no MT6739 scpsys clock or CONN power
+- * domain yet.
++ * Replaces, for the consys platform device, what the BSP kernel provided:
++ * the CCF clock "conn" (scpsys pg_conn), the TOPRGU/INFRACFG register pokes
++ * through aliases of shared blocks, the PMIC wrapper API and the reserved
++ * memory hook. All lookups happen in mtk_wcn_mainline_consys_probe(); every
++ * resource is device-managed, so a failed or deferred probe leaves nothing
++ * behind.
+  * ------------------------------------------------------------------------- */
+ 
+ /*
+- * Look up the CONN power control for the consys device (stock:
+- * devm_clk_get(dev, "conn")). Stub: does nothing and returns 0 so that the
+- * vendor probe continues as on stock (the vendor caller fails probe on
+- * error).
++ * Look up and attach everything the consys device needs, in this order:
++ * memory-region (sets gConEmiPhyBase/gConEmiSize), reset "conn",
++ * mediatek,infracfg syscon, mediatek,pmic regmap, a read-only mapping of
++ * reg[3] (SPM status), and the CONN power domain through the conn-power
++ * child (soc-glue-notes.md section 5a, steps 2-5). Returns 0, -EPROBE_DEFER
++ * when a provider is not ready, or another error. CONN is not powered.
++ */
++int mtk_wcn_mainline_consys_probe(struct platform_device *pdev);
++/*
++ * Undo mtk_wcn_mainline_consys_probe(). If CONN is still powered (driver
++ * bug) it is switched off first; the caller must have run the vendor
++ * power-off before (rails), as remove() does.
++ */
++void mtk_wcn_mainline_consys_remove(struct platform_device *pdev);
++/* The bound consys device (for request_firmware()), or NULL. */
++struct device *mtk_wcn_mainline_consys_dev(void);
++
++/*
++ * CONN power domain (stock: CCF clock "conn" -> spm_mtcmos_ctrl_conn()).
++ * Used by platform/mt6739.c when CONSYS_PWR_ON_OFF_API_AVAILABLE is 1.
++ *  _get: 0 if probe attached the domain, else -ENODEV (stock devm_clk_get).
++ *  _on:  pm_runtime_resume_and_get() on the genpd virtual device; returns
++ *        its error (e.g. -ETIMEDOUT from the power ack). If an earlier
++ *        power-off was rejected, one more power-off is tried first; if CONN
++ *        is still on, -EBUSY (a power cycle cannot be guaranteed).
++ *  _off: pm_runtime_put_sync(), then confirms the domain is really off
++ *        (genpd notifier and SPM 0x180/0x184 bit 1); -EIO, logged loudly,
++ *        if it is still on.
+  */
+ int mtk_wcn_mainline_conn_pwr_get(struct device *dev);
+-/*
+- * [HW] Power the CONN subsystem on (stock: clk_prepare_enable(clk "conn"),
+- * i.e. SPM 0x1000632c sequence + bus-protect release). Stub: returns
+- * -EOPNOTSUPP; the vendor caller logs "...conn power on fail" and returns the
+- * error up. The CONN domain stays OFF.
+- */
+ int mtk_wcn_mainline_conn_pwr_on(void);
+-/* [HW] Power the CONN subsystem off (stock: clk_disable_unprepare). Stub: no-op. */
+-void mtk_wcn_mainline_conn_pwr_off(void);
++int mtk_wcn_mainline_conn_pwr_off(void);
++bool mtk_wcn_mainline_conn_pwr_is_on(void);
++
++/*
++ * [HW] CONN MCU software reset (stock: TOPRGU 0x10007018 bit 12, key 0x88,
++ * written through an alias of the watchdog block); now
++ * reset_control_assert()/deassert() on the consys "conn" reset, which
++ * mtk_wdt implements with the same register write.
++ */
++int mtk_wcn_mainline_conn_mcu_reset(bool assert);
++
++/*
++ * [HW] EMI remap (stock: INFRACFG_AO+0x380 |= ((base >> 21) & 0x1fff) |
++ * BIT(13), through an alias of TOPCKGEN/INFRACFG). Now a write through the
++ * mediatek,infracfg syscon regmap: the old value is read and logged; if it
++ * has bits outside the vendor value (so the vendor OR would have produced
++ * something else) nothing is written and -EINVAL is returned; after the
++ * write the register must read back exactly the vendor value (-EIO
++ * otherwise).
++ */
++int mtk_wcn_mainline_emi_remap(phys_addr_t base);
++/* infracfg syscon access (offsets relative to INFRACFG_AO 0x10001000) */
++int mtk_wcn_mainline_infracfg_update_bits(unsigned int reg, unsigned int mask, unsigned int val);
++int mtk_wcn_mainline_infracfg_read(unsigned int reg, unsigned int *val);
+ 
+ /* ---------------------------------------------------------------------------
+  * G. SPM / sleep / CPU boost (BSP spm_v4/mtk_spm_resource_req.h,
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index bd83409a31a01e43ff6a933c076d9e1a38506f5b..e4e1cb29dda65d8a1017dad779b2a5b6b1f54336 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -3,12 +3,11 @@
+  * mtk_wcn_mainline.c - mainline replacements for the MediaTek-only kernel
+  * services used by the connectivity vendor drivers (BTIF, wmt_drv, gen2).
+  *
+- * See include/mtk_wcn_mainline.h for the per-service contract. In this
+- * version every hardware-affecting service is an inert-but-loud stub: it
+- * never touches hardware, warns once, and returns the value documented in
+- * the header. Real implementations (regulators/PMIC regmap, CONN power
+- * domain, clock buffer, 32k, EMI MPU) replace the bodies below without any
+- * change to the vendor files.
++ * See include/mtk_wcn_mainline.h for the per-service contract. Section F is
++ * the real MT6739 CONSYS platform glue (memory-region, CONN power domain,
++ * CONN MCU reset, EMI remap, PMIC op-mode fields); clock buffer, RTC 32k
++ * and EMI MPU stay inert by design (configured by the boot chain, as on
++ * stock); the other services are stubs that warn once.
+  *
+  * Partly derived from the MT6739 BSP connectivity/common/
+  * {connectivity_build_in_adapter,wmt_build_in_adapter}.c
+@@ -20,8 +19,17 @@
+ #include <linux/errno.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
++#include <linux/mfd/syscon.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/of_platform.h>
+ #include <linux/of_reserved_mem.h>
++#include <linux/platform_device.h>
++#include <linux/pm_domain.h>
++#include <linux/pm_runtime.h>
++#include <linux/regmap.h>
++#include <linux/reset.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/signal.h>
+@@ -34,34 +42,101 @@
+ #define MTK_WCN_MISSING(svc) \
+ 	pr_warn_once("%s: not implemented on mainline (stub, no hardware access)\n", svc)
+ 
++/* State of the consys platform glue (one CONSYS per SoC). */
++static struct mtk_wcn_consys_glue {
++	struct mutex lock;		/* serialises CONN power on/off */
++	struct platform_device *pdev;	/* bound consys device */
++	struct reset_control *conn_rst;	/* "conn": TOPRGU bit 12 via mtk_wdt */
++	struct regmap *infracfg;	/* mediatek,infracfg syscon */
++	struct regmap *pmic;		/* PMIC wrapper regmap (mediatek,pmic) */
++	void __iomem *spm;		/* read-only alias of consys reg[3] (SPM) */
++	struct platform_device *conn_cpdev;	/* conn-power child, never bound */
++	struct device *conn_pd;		/* genpd virtual device */
++	struct notifier_block conn_nb;
++	int conn_genpd_event;		/* last GENPD_NOTIFY_* seen, -1: none */
++	bool conn_held;			/* we hold a runtime-PM reference on conn_pd */
++	bool conn_stuck_on;		/* last power-off was not confirmed */
++} glue = {
++	.lock = __MUTEX_INITIALIZER(glue.lock),
++	.conn_genpd_event = -1,
++};
++
++/* stock SPM CONN status registers (consys reg[3]), mt6739.h */
++#define MTK_WCN_SPM_PWR_CONN_ACK	0x180
++#define MTK_WCN_SPM_PWR_CONN_ACK_S	0x184
++#define MTK_WCN_SPM_PWR_CONN_ACK_BIT	BIT(1)
++
+ /* -------------------------------------------------------------------------
+  * B. PMIC
+  * ---------------------------------------------------------------------- */
+-void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
+-					       unsigned int MASK, unsigned int SHIFT)
++/*
++ * The six MT6357 fields the vendor code writes. reg/shift from the stock
++ * kernel's pmu_flags_table (02-soc-dependencies.md section 4.2); all are
++ * 1-bit fields. Names as in mainline include/linux/mfd/mt6357/registers.h.
++ */
++static const struct mtk_wcn_pmic_field {
++	int id;
++	unsigned int reg;
++	unsigned int shift;
++	const char *name;
++} mtk_wcn_pmic_fields[] = {
++	{ PMIC_RG_LDO_VCN18_EN,        0x1a58, 0, "LDO_VCN18_CON0.EN" },
++	{ PMIC_RG_LDO_VCN18_SW_OP_EN,  0x1a5a, 0, "LDO_VCN18_OP_EN.SW_OP_EN" },
++	{ PMIC_RG_LDO_VCN33_HW0_OP_EN, 0x1b1e, 1, "LDO_VCN33_OP_EN.HW0_OP_EN" },
++	{ PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0x1b24, 1, "LDO_VCN33_OP_CFG.HW0_OP_CFG" },
++	{ PMIC_RG_LDO_VCN28_HW0_OP_EN, 0x1b8a, 1, "LDO_VCN28_OP_EN.HW0_OP_EN" },
++	{ PMIC_RG_LDO_VCN28_HW0_OP_CFG, 0x1b90, 1, "LDO_VCN28_OP_CFG.HW0_OP_CFG" },
++};
++
++int connectivity_export_pmic_set_register_value(int flagname, unsigned int val)
+ {
+-	MTK_WCN_MISSING("pmic_config_interface");
+-	pr_debug("pmic_config_interface(0x%x, 0x%x, 0x%x, %u) dropped\n",
+-		 RegNum, val, MASK, SHIFT);
++	const struct mtk_wcn_pmic_field *f = NULL;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(mtk_wcn_pmic_fields); i++) {
++		if (mtk_wcn_pmic_fields[i].id == flagname) {
++			f = &mtk_wcn_pmic_fields[i];
++			break;
++		}
++	}
++	if (!f) {
++		WARN_ONCE(1, "mtk_wcn_mainline: PMIC field id 0x%x is not one of the six CONSYS fields, not written\n",
++			  flagname);
++		return -EINVAL;
++	}
++	if (!glue.pmic) {
++		pr_err("PMIC field %s := %u before the consys probe, not written\n", f->name, val);
++		return -ENODEV;
++	}
++	ret = regmap_update_bits(glue.pmic, f->reg, BIT(f->shift), (val & 1) << f->shift);
++	if (ret)
++		pr_err("PMIC field %s (0x%04x bit %u) := %u failed: %d\n",
++		       f->name, f->reg, f->shift, val, ret);
++	else
++		pr_debug("PMIC field %s (0x%04x bit %u) := %u\n", f->name, f->reg, f->shift, val);
++	return ret;
++}
++EXPORT_SYMBOL(connectivity_export_pmic_set_register_value);
++
++int connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
++					      unsigned int MASK, unsigned int SHIFT)
++{
++	WARN_ONCE(1, "mtk_wcn_mainline: raw PMIC write 0x%x refused (not a CONSYS field)\n", RegNum);
++	return -EOPNOTSUPP;
+ }
+ EXPORT_SYMBOL(connectivity_export_pmic_config_interface);
+ 
+-void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
+-					     unsigned int MASK, unsigned int SHIFT)
++int connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
++					    unsigned int MASK, unsigned int SHIFT)
+ {
+-	MTK_WCN_MISSING("pmic_read_interface");
++	WARN_ONCE(1, "mtk_wcn_mainline: raw PMIC read 0x%x refused (not a CONSYS field)\n", RegNum);
+ 	if (val)
+ 		*val = 0;
++	return -EOPNOTSUPP;
+ }
+ EXPORT_SYMBOL(connectivity_export_pmic_read_interface);
+ 
+-void connectivity_export_pmic_set_register_value(int flagname, unsigned int val)
+-{
+-	MTK_WCN_MISSING("pmic_set_register_value");
+-	pr_debug("pmic_set_register_value(field 0x%x, %u) dropped\n", flagname, val);
+-}
+-EXPORT_SYMBOL(connectivity_export_pmic_set_register_value);
+-
+ unsigned short connectivity_export_pmic_get_register_value(int flagname)
+ {
+ 	MTK_WCN_MISSING("pmic_get_register_value");
+@@ -69,9 +144,10 @@ unsigned short connectivity_export_pmic_get_register_value(int flagname)
+ }
+ EXPORT_SYMBOL(connectivity_export_pmic_get_register_value);
+ 
+-void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val)
++int connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val)
+ {
+-	MTK_WCN_MISSING("upmu_set_reg_value");
++	WARN_ONCE(1, "mtk_wcn_mainline: raw PMIC write 0x%x refused (upmu_set_reg_value)\n", reg);
++	return -EOPNOTSUPP;
+ }
+ EXPORT_SYMBOL(connectivity_export_upmu_set_reg_value);
+ 
+@@ -80,14 +156,14 @@ EXPORT_SYMBOL(connectivity_export_upmu_set_reg_value);
+  * ---------------------------------------------------------------------- */
+ void connectivity_export_clk_buf_ctrl(int id, bool onoff)
+ {
+-	MTK_WCN_MISSING("clk_buf_ctrl");
+-	pr_debug("clk_buf_ctrl(%d, %d) dropped\n", id, onoff);
++	pr_info_once("clk_buf_ctrl: no clock-buffer driver; XO_WCN is assumed enabled by the boot chain, as on stock\n");
++	pr_debug("clk_buf_ctrl(%d, %d): nothing written\n", id, onoff);
+ }
+ EXPORT_SYMBOL(connectivity_export_clk_buf_ctrl);
+ 
+ bool connectivity_export_is_clk_buf_from_pmic(void)
+ {
+-	MTK_WCN_MISSING("is_clk_buf_from_pmic");
++	pr_info_once("is_clk_buf_from_pmic: assumed true (MT6357 DCXO)\n");
+ 	return true;
+ }
+ EXPORT_SYMBOL(connectivity_export_is_clk_buf_from_pmic);
+@@ -97,19 +173,18 @@ EXPORT_SYMBOL(connectivity_export_is_clk_buf_from_pmic);
+  * ---------------------------------------------------------------------- */
+ void rtc_gpio_enable_32k(enum rtc_gpio_user_t user)
+ {
+-	MTK_WCN_MISSING("rtc_gpio_enable_32k");
++	pr_info_once("rtc_gpio_enable_32k: not needed for the SOC CONSYS (internal 32 kHz), nothing written\n");
+ }
+ EXPORT_SYMBOL(rtc_gpio_enable_32k);
+ 
+ void rtc_gpio_disable_32k(enum rtc_gpio_user_t user)
+ {
+-	MTK_WCN_MISSING("rtc_gpio_disable_32k");
++	pr_info_once("rtc_gpio_disable_32k: not needed for the SOC CONSYS, nothing written\n");
+ }
+ EXPORT_SYMBOL(rtc_gpio_disable_32k);
+ 
+ bool rtc_gpio_32k_status(void)
+ {
+-	MTK_WCN_MISSING("rtc_gpio_32k_status");
+ 	return false;
+ }
+ EXPORT_SYMBOL(rtc_gpio_32k_status);
+@@ -123,40 +198,11 @@ EXPORT_SYMBOL(gConEmiPhyBase);
+ unsigned long long gConEmiSize;
+ EXPORT_SYMBOL(gConEmiSize);
+ 
+-/*
+- * BSP: RESERVEDMEM_OF_DECLARE(..., "mediatek,consys-reserve-memory",
+- * reserve_memory_consys_fn). Same lookup by compatible, done at module init
+- * because RESERVEDMEM_OF_DECLARE only works for built-in early code. Reads
+- * the device tree only; no hardware access.
+- */
+-static void mtk_wcn_mainline_emi_rmem_init(void)
+-{
+-	struct device_node *np;
+-	struct reserved_mem *rmem;
+-
+-	np = of_find_compatible_node(NULL, NULL, "mediatek,consys-reserve-memory");
+-	if (!np) {
+-		pr_warn("no \"mediatek,consys-reserve-memory\" node: gConEmiPhyBase stays 0, CONSYS cannot be powered\n");
+-		return;
+-	}
+-	rmem = of_reserved_mem_lookup(np);
+-	of_node_put(np);
+-	if (!rmem) {
+-		pr_warn("\"mediatek,consys-reserve-memory\" is not a reserved-memory region: gConEmiPhyBase stays 0\n");
+-		return;
+-	}
+-	gConEmiPhyBase = rmem->base;
+-	gConEmiSize = rmem->size;
+-	pr_info("[CONNADP]%s: name: %s, base: 0x%llx, size: 0x%llx\n", __func__,
+-		rmem->name, (unsigned long long)rmem->base,
+-		(unsigned long long)rmem->size);
+-}
+-
+ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 				  unsigned long long end_addr, int region,
+ 				  unsigned int access_permission)
+ {
+-	MTK_WCN_MISSING("emi_mpu_set_region_protection");
++	pr_info_once("EMI MPU not programmed (no SMC): no region covers the CONSYS memory before the kernel, as on stock\n");
+ 	pr_debug("emi_mpu region %d [0x%llx-0x%llx] apc 0x%08x not programmed\n",
+ 		 region, start_addr, end_addr, access_permission);
+ 	return 0;
+@@ -164,28 +210,339 @@ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ EXPORT_SYMBOL(emi_mpu_set_region_protection);
+ 
+ /* -------------------------------------------------------------------------
+- * F. CONN power domain
++ * F. MT6739 CONSYS platform glue
+  * ---------------------------------------------------------------------- */
++static int mtk_wcn_conn_genpd_notify(struct notifier_block *nb, unsigned long action, void *data)
++{
++	WRITE_ONCE(glue.conn_genpd_event, (int)action);
++	return NOTIFY_OK;
++}
++
++/* true if either SPM status register still reports CONN powered */
++static bool mtk_wcn_conn_spm_on(u32 *ack, u32 *ack_s)
++{
++	*ack = readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK);
++	*ack_s = readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK_S);
++	return (*ack & MTK_WCN_SPM_PWR_CONN_ACK_BIT) || (*ack_s & MTK_WCN_SPM_PWR_CONN_ACK_BIT);
++}
++
++static void mtk_wcn_glue_clear(void *data)
++{
++	gConEmiPhyBase = 0;
++	gConEmiSize = 0;
++	glue.pdev = NULL;
++	glue.conn_rst = NULL;
++	glue.infracfg = NULL;
++	glue.pmic = NULL;
++	glue.spm = NULL;
++}
++
++static void mtk_wcn_put_device(void *data)
++{
++	put_device(data);
++}
++
++static void mtk_wcn_conn_cpdev_destroy(void *data)
++{
++	struct platform_device *cpdev = data;
++
++	/* clears OF_POPULATED so a later probe can create it again (5a step 3) */
++	of_platform_device_destroy(&cpdev->dev, NULL);
++	glue.conn_cpdev = NULL;
++}
++
++static void mtk_wcn_conn_pd_detach(void *data)
++{
++	struct device *pd = data;
++
++	dev_pm_genpd_remove_notifier(pd);
++	dev_pm_domain_detach(pd, true);
++	glue.conn_pd = NULL;
++	glue.conn_genpd_event = -1;
++	glue.conn_held = false;
++	glue.conn_stuck_on = false;
++}
++
++int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node, *child;
++	struct platform_device *pmic_pdev, *cpdev;
++	struct reserved_mem *rmem;
++	struct resource res;
++	struct device *pd;
++	int ret;
++
++	if (glue.pdev)
++		return dev_err_probe(dev, -EBUSY, "a consys device is already bound\n");
++
++	ret = devm_add_action_or_reset(dev, mtk_wcn_glue_clear, NULL);
++	if (ret)
++		return ret;
++
++	/* reserved memory, through the phandle (BSP: RESERVEDMEM_OF_DECLARE) */
++	child = of_parse_phandle(np, "memory-region", 0);
++	if (!child)
++		return dev_err_probe(dev, -ENODEV, "no memory-region: CONSYS EMI memory is mandatory\n");
++	rmem = of_reserved_mem_lookup(child);
++	of_node_put(child);
++	if (!rmem || !rmem->size)
++		return dev_err_probe(dev, -ENODEV, "memory-region is not a registered reserved-memory region\n");
++
++	/* CONN MCU reset (TOPRGU bit 12) */
++	glue.conn_rst = devm_reset_control_get_exclusive(dev, "conn");
++	if (IS_ERR(glue.conn_rst))
++		return dev_err_probe(dev, PTR_ERR(glue.conn_rst), "no \"conn\" reset\n");
++
++	/* INFRACFG_AO syscon (EMI remap, AP2CONN_OSC_EN) */
++	glue.infracfg = syscon_regmap_lookup_by_phandle(np, "mediatek,infracfg");
++	if (IS_ERR(glue.infracfg))
++		return dev_err_probe(dev, PTR_ERR(glue.infracfg), "no mediatek,infracfg syscon\n");
++
++	/* PMIC wrapper regmap: the regmap of the parent of the PMIC device */
++	child = of_parse_phandle(np, "mediatek,pmic", 0);
++	if (!child)
++		return dev_err_probe(dev, -ENODEV, "no mediatek,pmic phandle\n");
++	pmic_pdev = of_find_device_by_node(child);
++	of_node_put(child);
++	if (!pmic_pdev)
++		return dev_err_probe(dev, -EPROBE_DEFER, "PMIC device not created yet\n");
++	ret = devm_add_action_or_reset(dev, mtk_wcn_put_device, &pmic_pdev->dev);
++	if (ret)
++		return ret;
++	glue.pmic = pmic_pdev->dev.parent ? dev_get_regmap(pmic_pdev->dev.parent, NULL) : NULL;
++	if (!glue.pmic)
++		return dev_err_probe(dev, -EPROBE_DEFER, "PMIC wrapper regmap not ready\n");
++
++	/* SPM status, read only (reg[3] overlaps the SPM syscon: no request_mem_region) */
++	if (of_address_to_resource(np, 3, &res))
++		return dev_err_probe(dev, -EINVAL, "consys reg[3] (SPM) missing\n");
++	glue.spm = devm_ioremap(dev, res.start, resource_size(&res));
++	if (!glue.spm)
++		return dev_err_probe(dev, -ENOMEM, "cannot map consys reg[3]\n");
++
++	/* CONN power domain through the conn-power child (5a steps 2-5) */
++	child = of_get_child_by_name(np, "conn-power");
++	if (!child)
++		return dev_err_probe(dev, -ENODEV, "no conn-power child node\n");
++	cpdev = of_platform_device_create(child, NULL, dev);
++	of_node_put(child);
++	if (!cpdev)
++		return dev_err_probe(dev, -ENODEV, "cannot create the conn-power device (left over from an earlier probe?)\n");
++	glue.conn_cpdev = cpdev;
++	ret = devm_add_action_or_reset(dev, mtk_wcn_conn_cpdev_destroy, cpdev);
++	if (ret)
++		return ret;
++
++	pd = dev_pm_domain_attach_by_id(&cpdev->dev, 0);
++	if (IS_ERR(pd))
++		return dev_err_probe(dev, PTR_ERR(pd), "cannot attach the CONN power domain\n");
++	if (!pd)	/* NULL = "no PM domain": never treat as success */
++		return dev_err_probe(dev, -ENODEV, "conn-power has no power domain\n");
++	glue.conn_pd = pd;
++	glue.conn_genpd_event = -1;
++	glue.conn_held = false;
++	glue.conn_stuck_on = false;
++	glue.conn_nb.notifier_call = mtk_wcn_conn_genpd_notify;
++	ret = dev_pm_genpd_add_notifier(pd, &glue.conn_nb);
++	if (ret) {
++		dev_pm_domain_detach(pd, true);
++		glue.conn_pd = NULL;
++		return dev_err_probe(dev, ret, "cannot add the CONN genpd notifier\n");
++	}
++	ret = devm_add_action_or_reset(dev, mtk_wcn_conn_pd_detach, pd);
++	if (ret)
++		return ret;
++
++	gConEmiPhyBase = rmem->base;
++	gConEmiSize = rmem->size;
++	glue.pdev = pdev;
++	dev_info(dev, "[CONNADP] memory-region %s base 0x%llx size 0x%llx; CONN domain attached (off)\n",
++		 rmem->name, (unsigned long long)rmem->base, (unsigned long long)rmem->size);
++	return 0;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_consys_probe);
++
++void mtk_wcn_mainline_consys_remove(struct platform_device *pdev)
++{
++	if (glue.pdev != pdev)
++		return;
++	/* teardown step 1: CONN must be off before detach (5a "Teardown") */
++	if (glue.conn_held) {
++		dev_err(&pdev->dev, "CONN still powered at remove, switching it off\n");
++		mtk_wcn_mainline_conn_pwr_off();
++	}
++	/* the devm actions detach the domain, destroy conn-power, clear state */
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_consys_remove);
++
++struct device *mtk_wcn_mainline_consys_dev(void)
++{
++	return glue.pdev ? &glue.pdev->dev : NULL;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_consys_dev);
++
+ int mtk_wcn_mainline_conn_pwr_get(struct device *dev)
+ {
+-	MTK_WCN_MISSING("CONN power domain (clk \"conn\" lookup)");
+-	return 0;
++	return glue.conn_pd ? 0 : -ENODEV;
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_get);
+ 
++/* caller holds glue.lock; one put_sync and the confirmation (5a power-off) */
++static int mtk_wcn_conn_off_locked(void)
++{
++	struct device *dev = &glue.pdev->dev;
++	u32 ack, ack_s;
++	bool spm_on;
++
++	glue.conn_genpd_event = -1;
++	pm_runtime_put_sync(glue.conn_pd);
++	glue.conn_held = false;
++
++	spm_on = mtk_wcn_conn_spm_on(&ack, &ack_s);
++	if (READ_ONCE(glue.conn_genpd_event) != GENPD_NOTIFY_OFF || spm_on) {
++		glue.conn_stuck_on = true;
++		dev_err(dev, "CONN power-off NOT confirmed (genpd event %d, SPM 0x180=0x%08x 0x184=0x%08x): no power cycle\n",
++			glue.conn_genpd_event, ack, ack_s);
++		return -EIO;
++	}
++	glue.conn_stuck_on = false;
++	return 0;
++}
++
+ int mtk_wcn_mainline_conn_pwr_on(void)
+ {
+-	pr_warn_once("CONN power domain on: not implemented on mainline, CONSYS stays unpowered\n");
+-	return -EOPNOTSUPP;
++	struct device *dev;
++	u32 ack, ack_s;
++	int ret;
++
++	if (!glue.conn_pd)
++		return -ENODEV;
++	dev = &glue.pdev->dev;
++
++	mutex_lock(&glue.lock);
++	if (glue.conn_held) {
++		dev_err(dev, "CONN power-on while already on (unbalanced)\n");
++		ret = -EBUSY;
++		goto out;
++	}
++	if (glue.conn_stuck_on) {
++		/* the last power-off was rejected: genpd still has CONN on, so a
++		 * get would return 0 without a power-on sequence. Retry the off once. */
++		dev_warn(dev, "CONN did not go off last time, retrying the power-off\n");
++		ret = pm_runtime_resume_and_get(glue.conn_pd);
++		if (!ret) {
++			glue.conn_held = true;
++			ret = mtk_wcn_conn_off_locked();
++		}
++		if (ret) {
++			ret = -EBUSY;
++			goto out;
++		}
++	}
++	ret = pm_runtime_resume_and_get(glue.conn_pd);
++	if (ret) {
++		dev_err(dev, "CONN power-on failed: %d\n", ret);
++		goto out;
++	}
++	glue.conn_held = true;
++	if (!mtk_wcn_conn_spm_on(&ack, &ack_s))
++		dev_warn(dev, "CONN power-on returned 0 but SPM 0x180=0x%08x 0x184=0x%08x\n", ack, ack_s);
++out:
++	mutex_unlock(&glue.lock);
++	return ret;
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_on);
+ 
+-void mtk_wcn_mainline_conn_pwr_off(void)
++int mtk_wcn_mainline_conn_pwr_off(void)
+ {
+-	MTK_WCN_MISSING("CONN power domain off");
++	int ret = 0;
++
++	if (!glue.conn_pd)
++		return -ENODEV;
++	mutex_lock(&glue.lock);
++	if (glue.conn_held)
++		ret = mtk_wcn_conn_off_locked();
++	else
++		pr_debug("CONN power-off while not held: nothing to do\n");
++	mutex_unlock(&glue.lock);
++	return ret;
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_off);
+ 
++bool mtk_wcn_mainline_conn_pwr_is_on(void)
++{
++	return glue.conn_held;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_is_on);
++
++int mtk_wcn_mainline_conn_mcu_reset(bool assert)
++{
++	int ret;
++
++	if (!glue.conn_rst)
++		return -ENODEV;
++	ret = assert ? reset_control_assert(glue.conn_rst) : reset_control_deassert(glue.conn_rst);
++	if (ret)
++		pr_err("CONN MCU reset %s failed: %d\n", assert ? "assert" : "deassert", ret);
++	return ret;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_mcu_reset);
++
++#define MTK_WCN_INFRA_EMI_REMAP		0x380	/* INFRACFG_AO+0x380 = 0x10001380 */
++
++int mtk_wcn_mainline_emi_remap(phys_addr_t base)
++{
++	/*
++	 * Vendor value (mt6739.c consys_emi_set_remapping_reg; same in the
++	 * later vendor snapshot cc76ec08 mt6739.c:1042-1045, no mask macro):
++	 * bits [12:0] = base >> 21, bit 13 = enable CONSYS->AP EMI remapping.
++	 */
++	u32 expected = ((u32)(base >> 21) & 0x1fff) | BIT(13);
++	u32 old, now;
++	int ret;
++
++	if (!glue.infracfg)
++		return -ENODEV;
++	ret = regmap_read(glue.infracfg, MTK_WCN_INFRA_EMI_REMAP, &old);
++	if (ret)
++		return ret;
++	pr_info("EMI remap INFRACFG_AO+0x380: old 0x%08x, vendor value 0x%08x\n", old, expected);
++	if (old & ~expected) {
++		pr_err("EMI remap: old value 0x%08x has bits outside 0x%08x; the vendor OR would give 0x%08x. Not written.\n",
++		       old, expected, old | expected);
++		return -EINVAL;
++	}
++	ret = regmap_write(glue.infracfg, MTK_WCN_INFRA_EMI_REMAP, expected);
++	if (ret)
++		return ret;
++	ret = regmap_read(glue.infracfg, MTK_WCN_INFRA_EMI_REMAP, &now);
++	if (ret)
++		return ret;
++	if (now != expected) {
++		pr_err("EMI remap read back 0x%08x, expected 0x%08x\n", now, expected);
++		return -EIO;
++	}
++	return 0;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_emi_remap);
++
++int mtk_wcn_mainline_infracfg_update_bits(unsigned int reg, unsigned int mask, unsigned int val)
++{
++	if (!glue.infracfg)
++		return -ENODEV;
++	return regmap_update_bits(glue.infracfg, reg, mask, val);
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_infracfg_update_bits);
++
++int mtk_wcn_mainline_infracfg_read(unsigned int reg, unsigned int *val)
++{
++	if (!glue.infracfg)
++		return -ENODEV;
++	return regmap_read(glue.infracfg, reg, val);
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_infracfg_read);
++
+ /* -------------------------------------------------------------------------
+  * G. SPM / sleep / CPU boost
+  * ---------------------------------------------------------------------- */
+@@ -472,7 +829,6 @@ EXPORT_SYMBOL(wmt_export_mtk_wcn_cmb_sdio_disable_eirq);
+ /* ---------------------------------------------------------------------- */
+ static int __init mtk_wcn_mainline_init(void)
+ {
+-	mtk_wcn_mainline_emi_rmem_init();
+ 	return 0;
+ }
+ 

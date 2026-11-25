@@ -1,0 +1,304 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 09:43:07 +0100
+Subject: [PATCH] wmt: psm: guard coredump before/during deep-idle, reject
+ seq=0 completions, clear traffic block on cancel
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index 5d13fc70c5c35d5d70658f429542eb2a165068b8..8fb029b972d8d77a326ae6298bc7244fc226f327 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -987,6 +987,21 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 
+ 		osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 		_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
++		/*
++		 * mainline port: never gate BTIF/RX DMA clocks if a firmware
++		 * coredump began after the SLEEP ack arrived. Keep host
++		 * transport awake for the dump, keep traffic blocked and
++		 * wake_lock held, and disable PSM monitor.
++		 */
++		smp_mb();
++		if (mtk_wcn_stp_coredump_start_get() != 0) {
++			STP_PSM_WARN_FUNC("coredump active before host deep-idle entry: skipping enter_deep_idle, keeping BTIF awake and traffic blocked\n");
++			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
++			_stp_psm_stop_monitor(stp_psm);
++			_stp_psm_set_state(stp_psm, INACT);
++			return STP_PSM_OPERATION_FAIL;
++		}
+ 		STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle++\n");
+ 		if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+ 			dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_BTIF);
+@@ -1020,6 +1035,37 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 			_stp_psm_set_state(stp_psm, INACT);
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
++		/*
++		 * mainline port: if coredump raced with enter_deep_idle(),
++		 * immediately re-enable BTIF clocks so the dump can arrive.
++		 */
++		smp_mb();
++		if (mtk_wcn_stp_coredump_start_get() != 0) {
++			INT32 exit_ret = 0;
++
++			STP_PSM_WARN_FUNC("coredump raced with host deep-idle entry: exiting deep idle immediately to keep BTIF awake\n");
++			if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
++				exit_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
++			else {
++				switch (wmt_plat_get_comm_if_type()) {
++				case STP_UART_IF_TX:
++					exit_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
++					break;
++				case STP_SDIO_IF_TX:
++					exit_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
++					break;
++				default:
++					break;
++				}
++			}
++			if (exit_ret)
++				wmt_plat_latch_transport_fault("BTIF deep-idle exit failed after coredump race");
++			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
++			_stp_psm_stop_monitor(stp_psm);
++			_stp_psm_set_state(stp_psm, INACT);
++			return STP_PSM_OPERATION_FAIL;
++		}
+ 		_stp_psm_set_state(stp_psm, INACT);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+ 		osal_wake_unlock(&stp_psm->wake_lock);
+@@ -1099,8 +1145,8 @@ static inline INT32 _stp_psm_notify_stp_seq(MTKSTP_PSM_T *stp_psm, const MTKSTP_
+ 		return STP_PSM_OPERATION_FAIL;
+ 	}
+ 	osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
+-	if (stp_psm->pending_seq == 0 || (seq != 0 && seq != stp_psm->pending_seq)) {
+-		STP_PSM_WARN_FUNC("drop stale/unsolicited PSM completion action=%d seq=%u pending_seq=%u state=%d\n",
++	if (seq == 0 || stp_psm->pending_seq == 0 || seq != stp_psm->pending_seq) {
++		STP_PSM_WARN_FUNC("drop stale/unsequenced PSM completion action=%d seq=%u pending_seq=%u state=%d\n",
+ 				  action, seq, stp_psm->pending_seq, _stp_psm_get_state(stp_psm));
+ 		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 		return STP_PSM_OPERATION_FAIL;
+@@ -1281,7 +1327,9 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 					osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+ 					osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 					_stp_psm_set_state(stp_psm, ACT);
++					osal_clear_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++					_stp_psm_release_data(stp_psm);
+ 					ret = STP_PSM_OPERATION_FAIL;
+ 				} else {
+ 					STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 268b9583b075b26f080cfbbb4dcd556b52eeae92..aac73fa55722600832fce9bede5ee54837f987b4 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -2481,6 +2481,7 @@ INT32 mtk_wcn_stp_coredump_start_ctrl(UINT32 value)
+ 	if (value != STP_FW_COREDUMP_FLAG(stp_core_ctx)) {
+ 		STP_INFO_FUNC("set f/w assert (%d)\n", value);
+ 		STP_SET_FW_COREDUMP_FLAG(stp_core_ctx, value);
++		smp_mb();
+ 	}
+ 	return 0;
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index 23119ee2b5ab1034eb743c2f7540c21a717fd2d8..04831430d7cd0f1b5354249ea7d56fd930828e07 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -1724,11 +1724,21 @@ static INT32 opfunc_pwr_sv(P_WMT_OP pWmtOp)
+ 			MTKSTP_PSM_ACTION_T cb_action = (ok == MTK_WCN_BOOL_TRUE) ?
+ 				(MTKSTP_PSM_ACTION_T)pWmtOp->au4OpData[0] : ROLL_BACK;
+ 
+-			if (pWmtOp->au4OpData[2] != 0 &&
+-			    psm_cb == (STP_PSM_CB)mtk_wcn_stp_psm_notify_stp)
+-				mtk_wcn_stp_psm_notify_stp_seq(cb_action, (UINT32)pWmtOp->au4OpData[2]);
+-			else
++			if (psm_cb == (STP_PSM_CB)mtk_wcn_stp_psm_notify_stp) {
++				/*
++				 * mainline port: queued PWR_SV ops must always
++				 * deliver a non-zero sequence token; drop any
++				 * zero-tagged completion so it can never match
++				 * a newer waiter.
++				 */
++				if (pWmtOp->au4OpData[2] != 0)
++					mtk_wcn_stp_psm_notify_stp_seq(cb_action, (UINT32)pWmtOp->au4OpData[2]);
++				else
++					WMT_WARN_FUNC("drop unsequenced (seq=0) PWR_SV completion action=%d\n",
++						      cb_action);
++			} else {
+ 				psm_cb(cb_action);
++			}
+ 		} else {
+ 			WMT_ERR_FUNC
+ 			    ("fatal error !!!, psm_cb = %p, god, someone must have corrupted our memory.\n",
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 352b3dd27a9169e28463ac830e029ae2284a7532..d5739ffc65010d766b6613554a0c9f6782b90574 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -105,10 +105,10 @@ DEV_WMT gDevWmt;
+ */
+ 
+ #if CFG_WMT_PS_SUPPORT
+-static MTK_WCN_BOOL wmt_lib_ps_action(MTKSTP_PSM_ACTION_T action);
+-static MTK_WCN_BOOL wmt_lib_ps_do_sleep(VOID);
+-static MTK_WCN_BOOL wmt_lib_ps_do_wakeup(VOID);
+-static MTK_WCN_BOOL wmt_lib_ps_do_host_awake(VOID);
++static MTK_WCN_BOOL wmt_lib_ps_action(MTKSTP_PSM_ACTION_T action, UINT32 seq);
++static MTK_WCN_BOOL wmt_lib_ps_do_sleep(UINT32 seq);
++static MTK_WCN_BOOL wmt_lib_ps_do_wakeup(UINT32 seq);
++static MTK_WCN_BOOL wmt_lib_ps_do_host_awake(UINT32 seq);
+ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action);
+ #endif
+ 
+@@ -564,13 +564,18 @@ INT32 wmt_lib_ps_deinit(VOID)
+ 	return 0;
+ }
+ 
+-static MTK_WCN_BOOL wmt_lib_ps_action(MTKSTP_PSM_ACTION_T action)
++static MTK_WCN_BOOL wmt_lib_ps_action(MTKSTP_PSM_ACTION_T action, UINT32 seq)
+ {
+ 	P_OSAL_OP lxop;
+ 	MTK_WCN_BOOL bRet;
+ 	UINT32 u4Wait;
+ 	P_OSAL_SIGNAL pSignal;
+ 
++	if (seq == 0) {
++		WMT_WARN_FUNC("PSM seq=0 (reset/cancelled) for action(%d): refusing to queue PWR_SV\n", action);
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	lxop = wmt_lib_get_free_op();
+ 	if (!lxop) {
+ 		WMT_DBG_FUNC("get_free_lxop fail\n");
+@@ -582,7 +587,7 @@ static MTK_WCN_BOOL wmt_lib_ps_action(MTKSTP_PSM_ACTION_T action)
+ 	lxop->op.opId = WMT_OPID_PWR_SV;
+ 	lxop->op.au4OpData[0] = action;
+ 	lxop->op.au4OpData[1] = (SIZE_T) mtk_wcn_stp_psm_notify_stp;
+-	lxop->op.au4OpData[2] = mtk_wcn_stp_psm_get_pending_seq();
++	lxop->op.au4OpData[2] = seq;
+ 	u4Wait = 0;
+ 	bRet = wmt_lib_put_act_op(lxop);
+ 	return bRet;
+@@ -703,25 +708,26 @@ MTK_WCN_BOOL wmt_lib_handle_idc_msg(conn_md_ipc_ilm_t *idc_infor)
+ }
+ #endif
+ 
+-static MTK_WCN_BOOL wmt_lib_ps_do_sleep(VOID)
++static MTK_WCN_BOOL wmt_lib_ps_do_sleep(UINT32 seq)
+ {
+-	return wmt_lib_ps_action(SLEEP);
++	return wmt_lib_ps_action(SLEEP, seq);
+ }
+ 
+-static MTK_WCN_BOOL wmt_lib_ps_do_wakeup(VOID)
++static MTK_WCN_BOOL wmt_lib_ps_do_wakeup(UINT32 seq)
+ {
+-	return wmt_lib_ps_action(WAKEUP);
++	return wmt_lib_ps_action(WAKEUP, seq);
+ }
+ 
+-static MTK_WCN_BOOL wmt_lib_ps_do_host_awake(VOID)
++static MTK_WCN_BOOL wmt_lib_ps_do_host_awake(UINT32 seq)
+ {
+-	return wmt_lib_ps_action(HOST_AWAKE);
++	return wmt_lib_ps_action(HOST_AWAKE, seq);
+ }
+ 
+ /* extern int g_block_tx; */
+ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ {
+ 	INT32 ret;
++	UINT32 seq = 0;
+ 	MTK_WCN_BOOL bRet = MTK_WCN_BOOL_FALSE;
+ 
+ 	ret = 0;		/* TODO:[FixMe][George] initial value or compile warning? */
+@@ -735,11 +741,19 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 		return -ECANCELED;
+ 	}
+ 
++	if (action != EIRQ) {
++		seq = mtk_wcn_stp_psm_get_pending_seq();
++		if (seq == 0) {
++			WMT_WARN_FUNC("PSM pending_seq is 0 (reset/cancelled) for action(%d): refusing submit\n", action);
++			return -1;
++		}
++	}
++
+ 	/*MT662x Not Ready */
+ 	if (!mtk_wcn_stp_is_ready()) {
+ 		if (!mtk_wcn_stp_is_sdio_mode()) {
+ 			WMT_DBG_FUNC("MT662x Not Ready, Dont Send Sleep/Wakeup Command\n");
+-			ret = mtk_wcn_stp_psm_notify_stp(ROLL_BACK);
++			ret = mtk_wcn_stp_psm_notify_stp_seq(ROLL_BACK, seq);
+ 		} else {
+ 			WMT_DBG_FUNC("MT662x Not Ready, SDIO mode, skip EIRQ");
+ 		}
+@@ -750,7 +764,7 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 		WMT_DBG_FUNC("send op--------------------------------> sleep job\n");
+ 
+ 		if (!mtk_wcn_stp_is_sdio_mode()) {
+-			bRet = wmt_lib_ps_do_sleep();
++			bRet = wmt_lib_ps_do_sleep(seq);
+ 			ret = bRet ? 0 : -1;
+ 			WMT_DBG_FUNC("enable host eirq\n");
+ 			wmt_plat_eirq_ctrl(PIN_BGF_EINT, PIN_STA_EINT_EN);
+@@ -769,13 +783,13 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 			}
+ 
+ 			if (!ret) {
+-				mtk_wcn_stp_psm_notify_stp(SLEEP);
++				mtk_wcn_stp_psm_notify_stp_seq(SLEEP, seq);
+ 			} else if (ret == -2) {
+-				mtk_wcn_stp_psm_notify_stp(ROLL_BACK);
++				mtk_wcn_stp_psm_notify_stp_seq(ROLL_BACK, seq);
+ 				WMT_WARN_FUNC
+ 				    ("========[SDIO-PS] rollback due to tx busy ========%%\n");
+ 			} else {
+-				mtk_wcn_stp_psm_notify_stp(SLEEP);
++				mtk_wcn_stp_psm_notify_stp_seq(SLEEP, seq);
+ 				WMT_ERR_FUNC
+ 				    ("========[SDIO-PS] set own fails! ========%%\n");
+ 			}
+@@ -792,7 +806,7 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 				wmt_plat_BGF_irq_dump_status();
+ #endif
+ 			wmt_plat_eirq_ctrl(PIN_BGF_EINT, PIN_STA_EINT_DIS);
+-			bRet = wmt_lib_ps_do_wakeup();
++			bRet = wmt_lib_ps_do_wakeup(seq);
+ 			ret = bRet ? 0 : -1;
+ 		} else {
+ 			/* ret = mtk_wcn_stp_sdio_do_own_clr(); */
+@@ -805,9 +819,9 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 			}
+ 
+ 			if (!ret) {
+-				mtk_wcn_stp_psm_notify_stp(WAKEUP);
++				mtk_wcn_stp_psm_notify_stp_seq(WAKEUP, seq);
+ 			} else {
+-				mtk_wcn_stp_psm_notify_stp(WAKEUP);
++				mtk_wcn_stp_psm_notify_stp_seq(WAKEUP, seq);
+ 				WMT_ERR_FUNC
+ 				    ("========[SDIO-PS] set own back fails! ========%%\n");
+ 			}
+@@ -825,7 +839,7 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 			if (wmt_plat_dump_BGF_irq_status() == MTK_WCN_BOOL_TRUE)
+ 				wmt_plat_BGF_irq_dump_status();
+ #endif
+-			bRet = wmt_lib_ps_do_host_awake();
++			bRet = wmt_lib_ps_do_host_awake(seq);
+ 			ret = bRet ? 0 : -1;
+ 		} else {
+ 			WMT_DBG_FUNC("[SDIO-PS] SDIO host awake! ####\n");
+@@ -842,9 +856,9 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 			/* Here we set ret to 0 directly */
+ 			ret = 0;
+ 			if (!ret) {
+-				mtk_wcn_stp_psm_notify_stp(HOST_AWAKE);
++				mtk_wcn_stp_psm_notify_stp_seq(HOST_AWAKE, seq);
+ 			} else {
+-				mtk_wcn_stp_psm_notify_stp(HOST_AWAKE);
++				mtk_wcn_stp_psm_notify_stp_seq(HOST_AWAKE, seq);
+ 				WMT_ERR_FUNC
+ 				    ("========[SDIO-PS]set own back fails! =======%%\n");
+ 			}

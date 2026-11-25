@@ -1,0 +1,549 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:33:34 +0100
+Subject: [PATCH] misc: mediatek: wmt: osal: wakeup sources, timers, 64-bit
+ time, strings
+
+ - Wake locks: the BSP embedded a struct wakeup_source in OSAL_WAKE_LOCK
+   and used wakeup_source_init()/trash() (CONFIG_PM_WAKELOCKS=y on stock);
+   wakeup_source_add/prepare/drop are no longer exported, so the source is
+   now allocated with wakeup_source_register(NULL, name) and released with
+   wakeup_source_unregister(). OSAL_WAKE_LOCK.wake_lock becomes a pointer
+   (same change as in MediaTek's own 6.1 port). osal_wake_lock_count()
+   copes with the NULL source returned without CONFIG_PM_SLEEP.
+ - Timers: init_timer()/timer_list.data are gone. osal_timer_create() uses
+   timer_setup() with a trampoline that calls the unchanged vendor handler
+   (P_TIMEOUT_HANDLER, ULONG data); OSAL_TIMER and all handlers keep their
+   types. del_timer{,_sync}() -> timer_delete{,_sync}().
+ - Time: struct timeval/do_gettimeofday() were removed in 5.6. New
+   struct osal_timeval (64-bit tv_sec, vendor field names) and
+   osal_do_gettimeofday() (CLOCK_REALTIME, like the removed call; same idea
+   as MediaTek's 5.4 port) used in osal.c, psm_core.c, stp_dbg.c,
+   stp_uart.c (#if 0 blocks only), wmt_dev.c and stp_sdio.c. Values printed
+   with %ld/%d are cast to keep the vendor output; values stored in 32-bit
+   record fields are truncated exactly as before. osal_gettimeofday() keeps
+   its INT32 sec/usec interface (vendor API).
+ - local_clock() now needs <linux/sched/clock.h>.
+ - Schedstats (only with CONFIG_SCHEDSTATS): wait_sum/iowait_sum moved
+   from sched_entity.statistics to task_struct.stats.
+ - strncpy() is gone in 7.x: osal_strcpy()/osal_strncpy() use
+   mtk_wcn_strncpy() (exact strncpy semantics).
+
+Format-string bug fixed in osal_dbg_assert_aee(): the vendor passed the
+caller's format string (whose arguments were already consumed) as the AEE
+format and "%s", tempString as its arguments - the very problem the
+adjacent vendor comment warns about. The pre-formatted text is now passed
+through "%s".
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index 552c327e7fd86e89f7354c82aa78cd44819e4bcb..b903d8e9074ceb948fb56e1784bb7109fe137632 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -1581,7 +1581,7 @@ INT32 stp_psm_disable_by_tx_rx_density(MTKSTP_PSM_T *stp_psm, INT32 dir)
+ 	return 0;
+ }
+ #else
+-static struct timeval tv_now, tv_end;
++static struct osal_timeval tv_now, tv_end;
+ static INT32 sample_start;
+ static INT32 tx_sum_len;
+ static INT32 rx_sum_len;
+@@ -1595,7 +1595,7 @@ INT32 stp_psm_disable_by_tx_rx_density(MTKSTP_PSM_T *stp_psm, INT32 dir, INT32 l
+ 		else
+ 			tx_sum_len += length;
+ 
+-		do_gettimeofday(&tv_now);
++		osal_do_gettimeofday(&tv_now);
+ 		/* STP_PSM_INFO_FUNC("tv_now:%d.%d tv_end:%d.%d\n", tv_now.tv_sec, tv_now.tv_usec,
+ 		 * tv_end.tv_sec,tv_end.tv_usec);
+ 		 */
+@@ -1619,7 +1619,7 @@ INT32 stp_psm_disable_by_tx_rx_density(MTKSTP_PSM_T *stp_psm, INT32 dir, INT32 l
+ 		}
+ 	} else {
+ 		sample_start = 1;
+-		do_gettimeofday(&tv_now);
++		osal_do_gettimeofday(&tv_now);
+ 		tv_end = tv_now;
+ 		tv_end.tv_sec += SAMPLE_DURATION;
+ 	}
+@@ -1781,11 +1781,11 @@ INT32 stp_psm_check_sleep_enable(MTKSTP_PSM_T *stp_psm)
+ static INT32 _stp_psm_dbg_dmp_in(STP_PSM_RECORD_T *stp_psm_dbg, UINT32 flag, UINT32 line_num)
+ {
+ 	INT32 index = 0;
+-	struct timeval now;
++	struct osal_timeval now;
+ 
+ 	if (stp_psm_dbg) {
+ 		osal_lock_unsleepable_lock(&stp_psm_dbg->lock);
+-		do_gettimeofday(&now);
++		osal_do_gettimeofday(&now);
+ 		index = stp_psm_dbg->in - 1;
+ 		index = (index + STP_PSM_DBG_SIZE) % STP_PSM_DBG_SIZE;
+ 		STP_PSM_DBG_FUNC("index(%d)\n", index);
+@@ -1850,14 +1850,14 @@ static INT32 _stp_psm_dbg_out_printk(STP_PSM_RECORD_T *stp_psm_dbg)
+ static INT32 _stp_psm_opid_dbg_dmp_in(P_STP_PSM_OPID_RECORD p_opid_dbg, UINT32 opid, UINT32 line_num)
+ {
+ 	INT32 index = 0;
+-	struct timeval now;
++	struct osal_timeval now;
+ 	UINT64 ts;
+ 	ULONG nsec;
+ 
+ 	osal_get_local_time(&ts, &nsec);
+ 	if (p_opid_dbg) {
+ 		osal_lock_unsleepable_lock(&p_opid_dbg->lock);
+-		do_gettimeofday(&now);
++		osal_do_gettimeofday(&now);
+ 		index = p_opid_dbg->in - 1;
+ 		index = (index + STP_PSM_DBG_SIZE) % STP_PSM_DBG_SIZE;
+ 		STP_PSM_DBG_FUNC("index(%d)\n", index);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+index 940e1cf3fc7345583230a80652cd36edc2368d56..d57a2f6f73af77a58bd002734539e69fda50aabf 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+@@ -213,11 +213,14 @@ typedef struct _OSAL_LXOP_Q {
+ } OSAL_OP_Q, *P_OSAL_OP_Q;
+ 
+ typedef struct _OSAL_WAKE_LOCK_ {
+-	#ifdef CONFIG_PM_WAKELOCKS
+-	struct wakeup_source wake_lock;
+-	#else
+-	struct wake_lock wake_lock;
+-	#endif
++	/*
++	 * Mainline port: the BSP embedded a struct wakeup_source (stock:
++	 * CONFIG_PM_WAKELOCKS=y, wakeup_source_init/trash). Mainline no longer
++	 * exports wakeup_source_add/prepare/drop, so the source is allocated
++	 * with wakeup_source_register() and referenced by pointer (same as
++	 * MediaTek's own 6.1 port of this driver).
++	 */
++	struct wakeup_source *wake_lock;
+ 	UINT8 name[MAX_WAKE_LOCK_NAME_LEN];
+ 	INT32 init_flag;
+ } OSAL_WAKE_LOCK, *P_OSAL_WAKE_LOCK;
+@@ -358,6 +361,17 @@ INT32 osal_test_bit(UINT32 bitOffset, P_OSAL_BIT_OP_VAR pData);
+ INT32 osal_test_and_clear_bit(UINT32 bitOffset, P_OSAL_BIT_OP_VAR pData);
+ INT32 osal_test_and_set_bit(UINT32 bitOffset, P_OSAL_BIT_OP_VAR pData);
+ 
++/*
++ * Mainline port: struct timeval and do_gettimeofday() were removed in 5.6.
++ * struct osal_timeval keeps the vendor field names with a 64-bit tv_sec;
++ * osal_do_gettimeofday() reads CLOCK_REALTIME like do_gettimeofday() did
++ * (MediaTek's 5.4 port introduced the same helper for struct timeval).
++ */
++struct osal_timeval {
++	time64_t tv_sec;
++	long tv_usec;
++};
++VOID osal_do_gettimeofday(struct osal_timeval *tv);
+ INT32 osal_gettimeofday(PINT32 sec, PINT32 usec);
+ INT32 osal_printtimeofday(const PUINT8 prefix);
+ VOID osal_get_local_time(PUINT64 sec, PULONG nsec);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+index a2c281145b5979bbecc9e5cf9b0e46514f61f4d1..38b9d22cb5673e744ed947bbd95a0158ec4ffc2f 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+@@ -33,6 +33,8 @@
+ 
+ #include "osal.h"
+ #include "connectivity_build_in_adapter.h"
++#include <linux/sched/clock.h>	/* local_clock() */
++#include <mtk_wcn_mainline.h>	/* BSP <aee.h>, mtk_wcn_strncpy() */
+ 
+ /*******************************************************************************
+ *                              C O N S T A N T S
+@@ -120,12 +122,12 @@ INT32 osal_strncmp(const PINT8 dst, const PINT8 src, UINT32 len)
+ 
+ PINT8 osal_strcpy(PINT8 dst, const PINT8 src)
+ {
+-	return strncpy(dst, src, strlen(src)+1);
++	return mtk_wcn_strncpy(dst, src, strlen(src)+1);
+ }
+ 
+ PINT8 osal_strncpy(PINT8 dst, const PINT8 src, UINT32 len)
+ {
+-	return strncpy(dst, src, len);
++	return mtk_wcn_strncpy(dst, src, len);
+ }
+ 
+ PINT8 osal_strcat(PINT8 dst, const PINT8 src)
+@@ -255,7 +257,13 @@ INT32 osal_dbg_assert_aee(const PINT8 module, const PINT8 detail_description, ..
+ 	osal_err_print("[WMT-ASSERT][E][Module]:%s, [INFO]%s\n", module, tempString);
+ #ifdef WMT_PLAT_ALPS
+ 	/* There exists Format-String vulnerability. For safety, we must use the %s format parameter to read data */
+-	aee_kernel_warning_api(__FILE__, __LINE__, DB_OPT_WCN_ISSUE_INFO, module, detail_description, "%s", tempString);
++	/*
++	 * Mainline port: the vendor call passed detail_description (a format
++	 * string with its own, already consumed arguments) as the format and
++	 * "%s", tempString as its arguments, i.e. exactly the bug the comment
++	 * above warns about. Pass the pre-formatted text through "%s".
++	 */
++	aee_kernel_warning_api(__FILE__, __LINE__, DB_OPT_WCN_ISSUE_INFO, module, "%s", tempString);
+ #endif
+ 	va_end(args);
+ 	return 0;
+@@ -424,8 +432,9 @@ static INT32 osal_thread_sched_retrieve(P_OSAL_THREAD pThread, P_OSAL_THREAD_SCH
+ 
+ 	sched->time = sec*1000 + usec/1000;
+ 	sched->exec = se.sum_exec_runtime;
+-	sched->runnable = se.statistics.wait_sum;
+-	sched->iowait = se.statistics.iowait_sum;
++	/* mainline: schedstats moved from sched_entity.statistics to task_struct.stats */
++	sched->runnable = pThread->pThread->stats.wait_sum;
++	sched->iowait = pThread->pThread->stats.iowait_sum;
+ 
+ 	return 0;
+ #else
+@@ -767,13 +776,27 @@ INT32 osal_test_and_set_bit(UINT32 bitOffset, P_OSAL_BIT_OP_VAR pData)
+   *
+ */
+ 
++/*
++ * Mainline port: timer callbacks take the struct timer_list * since 4.15 and
++ * timer_list.data is gone. The vendor handler (P_TIMEOUT_HANDLER, ULONG
++ * argument) is called from this trampoline with timeroutHandlerData, so
++ * OSAL_TIMER and all handlers stay unchanged. (The vendor code copied both
++ * fields into the timer at create time; every caller sets them before
++ * osal_timer_create() and never changes them afterwards, so reading them at
++ * expiry is equivalent.)
++ */
++static void osal_timer_trampoline(struct timer_list *t)
++{
++	P_OSAL_TIMER pTimer = timer_container_of(pTimer, t, timer);
++
++	pTimer->timeoutHandler(pTimer->timeroutHandlerData);
++}
++
+ INT32 osal_timer_create(P_OSAL_TIMER pTimer)
+ {
+ 	struct timer_list *timer = &pTimer->timer;
+ 
+-	init_timer(timer);
+-	timer->function = pTimer->timeoutHandler;
+-	timer->data = (ULONG)pTimer->timeroutHandlerData;
++	timer_setup(timer, osal_timer_trampoline, 0);
+ 	return 0;
+ }
+ 
+@@ -791,7 +814,7 @@ INT32 osal_timer_stop(P_OSAL_TIMER pTimer)
+ {
+ 	struct timer_list *timer = &pTimer->timer;
+ 
+-	del_timer(timer);
++	timer_delete(timer);
+ 	return 0;
+ }
+ 
+@@ -799,7 +822,7 @@ INT32 osal_timer_stop_sync(P_OSAL_TIMER pTimer)
+ {
+ 	struct timer_list *timer = &pTimer->timer;
+ 
+-	del_timer_sync(timer);
++	timer_delete_sync(timer);
+ 	return 0;
+ }
+ 
+@@ -1173,11 +1196,8 @@ INT32 osal_wake_lock_init(P_OSAL_WAKE_LOCK pLock)
+ 		return -1;
+ 
+ 	if (pLock->init_flag == 0) {
+-#ifdef CONFIG_PM_WAKELOCKS
+-		wakeup_source_init(&pLock->wake_lock, pLock->name);
+-#else
+-		wake_lock_init(&pLock->wake_lock, WAKE_LOCK_SUSPEND, pLock->name);
+-#endif
++		/* mainline: wakeup_source_init() -> wakeup_source_register() */
++		pLock->wake_lock = wakeup_source_register(NULL, pLock->name);
+ 		pLock->init_flag = 1;
+ 	}
+ 
+@@ -1190,11 +1210,9 @@ INT32 osal_wake_lock_deinit(P_OSAL_WAKE_LOCK pLock)
+ 		return -1;
+ 
+ 	if (pLock->init_flag == 1) {
+-#ifdef CONFIG_PM_WAKELOCKS
+-		wakeup_source_trash(&pLock->wake_lock);
+-#else
+-		wake_lock_destroy(&pLock->wake_lock);
+-#endif
++		/* mainline: wakeup_source_trash() -> wakeup_source_unregister() */
++		wakeup_source_unregister(pLock->wake_lock);
++		pLock->wake_lock = NULL;
+ 		pLock->init_flag = 0;
+ 	} else
+ 		pr_info("%s: wake_lock is not initialized!\n", __func__);
+@@ -1208,11 +1226,7 @@ INT32 osal_wake_lock(P_OSAL_WAKE_LOCK pLock)
+ 		return -1;
+ 
+ 	if (pLock->init_flag == 1) {
+-#ifdef CONFIG_PM_WAKELOCKS
+-		__pm_stay_awake(&pLock->wake_lock);
+-#else
+-		wake_lock(&pLock->wake_lock);
+-#endif
++		__pm_stay_awake(pLock->wake_lock);
+ 	} else
+ 		pr_info("%s: wake_lock is not initialized!\n", __func__);
+ 
+@@ -1225,11 +1239,7 @@ INT32 osal_wake_unlock(P_OSAL_WAKE_LOCK pLock)
+ 		return -1;
+ 
+ 	if (pLock->init_flag == 1) {
+-#ifdef CONFIG_PM_WAKELOCKS
+-		__pm_relax(&pLock->wake_lock);
+-#else
+-		wake_unlock(&pLock->wake_lock);
+-#endif
++		__pm_relax(pLock->wake_lock);
+ 	} else
+ 		pr_info("%s: wake_lock is not initialized!\n", __func__);
+ 
+@@ -1245,11 +1255,8 @@ INT32 osal_wake_lock_count(P_OSAL_WAKE_LOCK pLock)
+ 		return -1;
+ 
+ 	if (pLock->init_flag == 1) {
+-#ifdef CONFIG_PM_WAKELOCKS
+-		count = pLock->wake_lock.active;
+-#else
+-		count = wake_lock_active(&pLock->wake_lock);
+-#endif
++		/* without CONFIG_PM_SLEEP wakeup_source_register() returns NULL */
++		count = pLock->wake_lock ? pLock->wake_lock->active : 0;
+ 	} else
+ 		pr_info("%s: wake_lock is not initialized!\n", __func__);
+ 
+@@ -1343,12 +1350,25 @@ INT32 osal_usleep_range(ULONG min, ULONG max)
+ 	return 0;
+ }
+ 
++VOID osal_do_gettimeofday(struct osal_timeval *tv)
++{
++	struct timespec64 now;
++
++	ktime_get_real_ts64(&now);
++	tv->tv_sec = now.tv_sec;
++	tv->tv_usec = now.tv_nsec / NSEC_PER_USEC;
++}
++
++/*
++ * The INT32 sec/usec interface is part of the vendor API (osal.h); seconds
++ * are truncated to 32 bit here exactly as before.
++ */
+ INT32 osal_gettimeofday(PINT32 sec, PINT32 usec)
+ {
+ 	INT32 ret = 0;
+-	struct timeval now;
++	struct osal_timeval now;
+ 
+-	do_gettimeofday(&now);
++	osal_do_gettimeofday(&now);
+ 
+ 	if (sec != NULL)
+ 		*sec = now.tv_sec;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index 702ce8dcad61258eb3917196c46de62c36ebf93c..335d9df9b34a9af433076ae4ba8489383b3a25cd 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -1345,7 +1345,7 @@ static _osal_inline_ INT32 stp_dbg_fill_hdr(STP_DBG_HDR_T *hdr, INT32 type, INT3
+ 			      INT32 crc, INT32 dir, INT32 len, INT32 dbg_type)
+ {
+ 
+-	struct timeval now;
++	struct osal_timeval now;
+ 	UINT64 ts;
+ 	ULONG nsec;
+ 
+@@ -1354,7 +1354,7 @@ static _osal_inline_ INT32 stp_dbg_fill_hdr(STP_DBG_HDR_T *hdr, INT32 type, INT3
+ 		return -EINVAL;
+ 	}
+ 
+-	do_gettimeofday(&now);
++	osal_do_gettimeofday(&now);
+ 	osal_get_local_time(&ts, &nsec);
+ 	hdr->last_dbg_type = gStpDbgDumpType;
+ 	gStpDbgDumpType = dbg_type;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+index 348965c0b2cb7cc524d5257801afd943f98ea2d3..9dd75241452eb4603d9ff168a92c6342b260ab84 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+@@ -178,7 +178,7 @@ UINT32 g_stp_sdio_host_count;
+ static struct proc_dir_entry *gStpSdioRxDbgEntry;
+ static INT32 stp_sdio_rxdbg_cnt;
+ static struct stp_sdio_rxdbg stp_sdio_rxdbg_buffer[STP_SDIO_RXDBG_COUNT];
+-static struct timeval old = {0};
++static struct osal_timeval old = {0};
+ #define TX_NO_ACK_TIMEOUT_ASSERT 5 /* tx no ack timeout assert, unit:second*/
+ 
+ static ssize_t stp_sdio_rxdbg_read(struct file *filp, char __user *buf, size_t count, loff_t *f_pos);
+@@ -1753,7 +1753,7 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 	INT32 ret;
+ 	UINT32 idx;
+ 	MTK_WCN_STP_SDIO_PKT_BUF *pb;
+-	struct timeval now;
++	struct osal_timeval now;
+ 	UINT64 ts;
+ 	ULONG nsec;
+ 
+@@ -1916,7 +1916,7 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 				wake_up_interruptible(&pb->fullwait_q);
+ 			}
+ 			spin_unlock_irqrestore(&pb->rd_cnt_lock, pb->rd_irq_flag);
+-			do_gettimeofday(&old);
++			osal_do_gettimeofday(&old);
+ 		} else {
+ 			/* tx FIFO free space < packet size, wait next time */
+ #if STP_SDIO_DBG_SUPPORT && STP_SDIO_TXPERFDBG
+@@ -1925,7 +1925,7 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 			++stp_sdio_txperf_fifo_lmt_cnt;
+ #endif
+ 
+-			do_gettimeofday(&now);
++			osal_do_gettimeofday(&now);
+ 			if ((now.tv_sec - old.tv_sec) > TX_NO_ACK_TIMEOUT_ASSERT) {
+ 				STPSDIO_INFO_FUNC("tx_fifo_size(%d), four_byte_align_len(%d), tx_packet_num(%d)\n",
+ 						p_info->firmware_info.tx_fifo_size, four_byte_align_len,
+@@ -1962,7 +1962,7 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 	INT32 ret;
+ 	UINT32 idx;
+ 	MTK_WCN_STP_SDIO_PKT_BUF *pb;
+-	struct timeval now;
++	struct osal_timeval now;
+ 	UINT64 ts;
+ 	ULONG nsec;
+ 
+@@ -2108,7 +2108,7 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 			}
+ 			spin_unlock_irqrestore(&p_info->pkt_buf.rd_idx_lock,
+ 					       p_info->pkt_buf.rd_irq_flag);
+-			do_gettimeofday(&old);
++			osal_do_gettimeofday(&old);
+ 		} else {
+ #if STP_SDIO_DBG_SUPPORT && STP_SDIO_TXPERFDBG
+ 			stp_sdio_txperf_fifo_left += p_info->firmware_info.tx_fifo_size;
+@@ -2116,7 +2116,7 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 			++stp_sdio_txperf_fifo_lmt_cnt;
+ #endif
+ 			/* (tx FIFO free space < packet size) or (the number of tx packets >= 7) */
+-			do_gettimeofday(&now);
++			osal_do_gettimeofday(&now);
+ 			if ((now.tv_sec - old.tv_sec) > TX_NO_ACK_TIMEOUT_ASSERT) {
+ 				STPSDIO_INFO_FUNC("tx_fifo_size(%d), four_byte_align_len(%d), tx_packet_num(%d)\n",
+ 						p_info->firmware_info.tx_fifo_size, four_byte_align_len,
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c
+index 6b00fcd8eade7c7fb53789c60c913fa413fcf7d3..3dad5e6b694476fefd7bf2658166caa81a582fb6 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c
+@@ -351,9 +351,9 @@ static VOID stp_uart_tty_receive(struct tty_struct *tty, const unsigned char *da
+ 	UINT32 how_much_put = 0;
+ #if 0
+ 	{
+-		struct timeval now;
++		struct osal_timeval now;
+ 
+-		do_gettimeofday(&now);
++		osal_do_gettimeofday(&now);
+ 		pr_warn("[+STP][  ][R] %4d --> sec = %lu, --> usec --> %lu\n",
+ 			count, now.tv_sec, now.tv_usec);
+ 	}
+@@ -376,9 +376,9 @@ static VOID stp_uart_tty_receive(struct tty_struct *tty, const unsigned char *da
+ 
+ #if 0
+ 	{
+-		struct timeval now;
++		struct osal_timeval now;
+ 
+-		do_gettimeofday(&now);
++		osal_do_gettimeofday(&now);
+ 		pr_warn("[-STP][  ][R] %4d --> sec = %lu, --> usec --> %lu\n",
+ 			count, now.tv_sec, now.tv_usec);
+ 	}
+@@ -537,9 +537,9 @@ static VOID stp_uart_tty_receive(struct tty_struct *tty, const PUINT8 data, PINT
+ 	}
+ #if 0
+ 	{
+-		struct timeval now;
++		struct osal_timeval now;
+ 
+-		do_gettimeofday(&now);
++		osal_do_gettimeofday(&now);
+ 
+ 		pr_warn("[+STP][  ][R] %4d --> sec = %d, --> usec --> %d\n",
+ 			count, now.tv_sec, now.tv_usec);
+@@ -559,9 +559,9 @@ static VOID stp_uart_tty_receive(struct tty_struct *tty, const PUINT8 data, PINT
+ 
+ #if 0
+ 	{
+-		struct timeval now;
++		struct osal_timeval now;
+ 
+-		do_gettimeofday(&now);
++		osal_do_gettimeofday(&now);
+ 
+ 		pr_warn("[-STP][  ][R] %4d --> sec = %d, --> usec --> %d\n",
+ 			count, now.tv_sec, now.tv_usec);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 4e2b4ac1f31668100574a77ab238d7f910f19440..64feb1f9cdc9df1e23bfdf23a0c9217de621a1af 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -575,13 +575,13 @@ LONG wmt_dev_tm_temp_query(VOID)
+ 
+ 	static INT32 s_temp_table[HISTORY_NUM] = { 99 };	/* not query yet. */
+ 	static INT32 s_idx_temp_table;
+-	static struct timeval s_query_time;
++	static struct osal_timeval s_query_time;
+ 
+ 	INT32 temp_table[HISTORY_NUM];
+ 	INT32 idx_temp_table;
+-	struct timeval query_time;
++	struct osal_timeval query_time;
+ 
+-	struct timeval now_time;
++	struct osal_timeval now_time;
+ 	INT32 current_temp = 0;
+ 	INT32 index = 0;
+ 	LONG return_temp = 0;
+@@ -590,7 +590,7 @@ LONG wmt_dev_tm_temp_query(VOID)
+ 	/* Let us work on the copied version of function static variables */
+ 	osal_lock_unsleepable_lock(&g_temp_query_spinlock);
+ 	osal_memcpy(temp_table, s_temp_table, sizeof(s_temp_table));
+-	osal_memcpy(&query_time, &s_query_time, sizeof(struct timeval));
++	osal_memcpy(&query_time, &s_query_time, sizeof(struct osal_timeval));
+ 	idx_temp_table = s_idx_temp_table;
+ 	osal_unlock_unsleepable_lock(&g_temp_query_spinlock);
+ 
+@@ -605,7 +605,7 @@ LONG wmt_dev_tm_temp_query(VOID)
+ 		}
+ 	}
+ 
+-	do_gettimeofday(&now_time);
++	osal_do_gettimeofday(&now_time);
+ #if 1
+ 	/* Query condition 2: */
+ 	/* Moniter the bus activity to decide if we have the need to query temperature. */
+@@ -645,7 +645,7 @@ LONG wmt_dev_tm_temp_query(VOID)
+ 
+ 			WMT_INFO_FUNC
+ 				("It is long time (prev(%ld), now(%ld), > %d sec) not to query, query temp again..\n",
+-				 query_time.tv_sec, now_time.tv_sec, REFRESH_TIME);
++				 (long)query_time.tv_sec, (long)now_time.tv_sec, REFRESH_TIME);
+ 			for (index = 0; index < HISTORY_NUM; index++)
+ 				temp_table[index] = 99;
+ 
+@@ -664,7 +664,7 @@ LONG wmt_dev_tm_temp_query(VOID)
+ 			osal_memcpy(s_temp_table, temp_table, sizeof(s_temp_table));
+ 			s_idx_temp_table = (s_idx_temp_table + 1) % HISTORY_NUM;
+ 			s_temp_table[s_idx_temp_table] = current_temp;
+-			do_gettimeofday(&s_query_time);
++			osal_do_gettimeofday(&s_query_time);
+ 			index = -1;
+ 		} else {
+ 			index = s_idx_temp_table;
+@@ -705,7 +705,7 @@ LONG wmt_dev_tm_temp_query(VOID)
+ 		WMT_DBG_FUNC("[Thermal] s_idx_temp_table = %d, idx_temp_table = %d\n",
+ 			s_idx_temp_table, idx_temp_table);
+ 		WMT_DBG_FUNC("[Thermal] now.time = %d, s_query.time = %d, query.time = %d, REFRESH_TIME = %d\n",
+-			now_time.tv_sec, s_query_time.tv_sec, query_time.tv_sec, REFRESH_TIME);
++			(int)now_time.tv_sec, (int)s_query_time.tv_sec, (int)query_time.tv_sec, REFRESH_TIME);
+ 
+ 		WMT_DBG_FUNC("[0] = %d, [1] = %d, [2] = %d\n----\n",
+ 			s_temp_table[0], s_temp_table[1], s_temp_table[2]);

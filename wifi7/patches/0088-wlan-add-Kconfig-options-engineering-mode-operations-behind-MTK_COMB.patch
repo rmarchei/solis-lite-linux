@@ -1,0 +1,399 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:58:39 +0100
+Subject: [PATCH] wlan: add Kconfig options; engineering-mode operations behind
+ MTK_COMBO_WIFI_ENG_MODE
+
+New drivers/misc/mediatek/connectivity/wlan/Kconfig with two bools,
+both default n, mapped to driver macros in gen2/Makefile
+(CFG_WLAN_ENG_MODE, CFG_WLAN_ANDROID_VENDOR; defaults in
+gl_mainline_compat.h). The second one is used by a later commit.
+
+MTK_COMBO_WIFI_ENG_MODE covers the vendor's factory/RF operations:
+MCR (chip register) read/write, EEPROM/efuse read/write, NVRAM record
+read/write, sw-ctrl, RF test mode (set/abort/auto test) and firmware
+memory dump. They are listed once (apfnEngModeOid in wlan_lib.c), and
+wlanEngModeRefused() is checked at the OID dispatch level:
+- kalIoctl(), before the request is queued (every glue path: private
+  ioctls, nl80211 testmode sw_cmd, procfs),
+- wlanSetInformation()/wlanQueryInformation(), where queued and direct
+  OIDs are executed,
+- priv_set_ndis()/priv_get_ndis(), the OID tunnels, returning
+  -EOPNOTSUPP.
+With the option off they return WLAN_STATUS_NOT_SUPPORTED/-EOPNOTSUPP
+and log a rate-limited notice. /dev/ampc0 (Bluetooth 3.0+HS AMP PAL for
+Android's Bluetooth stack) is only registered with the option on.
+
+With the option on the operations still need CAP_NET_ADMIN (previous
+commit) and are bounded:
+- MCR host path: offset + 4 must stay inside the HIF register window
+  that glSetHifInfo() maps (ioremap(HIF_DRV_BASE, HIF_DRV_LENGTH =
+  0x5c)); stock accepted any offset below 64 KiB. Offsets >= 64 KiB
+  are still forwarded to the firmware as before.
+- sw-ctrl: 0x10010003 bounds u4Data[31:16] by NETWORK_TYPE_INDEX_NUM;
+  swcr category 0/1 and test-PS commands bound ucOpt0/ucOpt1 by the
+  arrays they index (TC_NUM, NUM_OF_PER_STA_TX_QUEUES,
+  NUM_OF_PER_TYPE_TX_QUEUES, NETWORK_TYPE_INDEX_NUM) and no longer
+  dereference a missing STA record 0.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/Kconfig b/drivers/misc/mediatek/connectivity/wlan/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..2fe2ec0515434507c618fe750dbf357aa0e56531
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/wlan/Kconfig
+@@ -0,0 +1,43 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# Options of the MediaTek gen2 Wi-Fi driver (wlan_drv_gen2) port.
++# Sourced from drivers/misc/mediatek/Kconfig after MTK_COMBO_WIFI.
++#
++
++config MTK_COMBO_WIFI_ENG_MODE
++	bool "Engineering-mode interfaces of the gen2 Wi-Fi driver"
++	depends on MTK_COMBO_WIFI
++	default n
++	help
++	  Enables the vendor's factory and debug operations: direct chip
++	  register (MCR) read/write, EEPROM/efuse and NVRAM read/write
++	  OIDs, the "sw-ctrl" debug interface (which writes into driver
++	  data structures), RF test mode, firmware memory dump, and the
++	  /dev/ampc0 Bluetooth-over-Wi-Fi (BoW) PAL character device.
++
++	  These operations can change the chip's state irreversibly
++	  (efuse), bypass the regulatory and calibration settings, or
++	  poke arbitrary chip and kernel state. They are only meant for
++	  RF calibration and bring-up with MediaTek's tools. Even when
++	  enabled they require CAP_NET_ADMIN and their offsets/indexes
++	  are bounds-checked.
++
++	  With this option off they fail with -EOPNOTSUPP, whichever
++	  interface (private ioctl, nl80211 testmode, procfs) is used.
++
++	  If unsure, say N.
++
++config MTK_COMBO_WIFI_ANDROID_VENDOR
++	bool "Android nl80211 vendor commands and events of the gen2 Wi-Fi driver"
++	depends on MTK_COMBO_WIFI
++	default n
++	help
++	  Registers the Google/Android Wi-Fi HAL (and two QCA-numbered)
++	  nl80211 vendor commands and vendor events on the station wiphy:
++	  channel list, country code, roaming configuration, RTT and
++	  link-layer statistics, RSSI monitoring, packet keep-alive and
++	  band selection. Only the Android Wi-Fi HAL uses them; standard
++	  Linux user space (wpa_supplicant, hostapd, iw, NetworkManager)
++	  does not.
++
++	  If unsure, say N.
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+index 90eabd0c37be255bb61ad83ae81121ee2cc8a8f5..2c48bedfa0ceba8f891ee95fd7e9a0c8b7988ec2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+@@ -73,6 +73,9 @@ ccflags-y += -Wno-missing-prototypes -Wno-missing-declarations
+ # Kernel-side file writes and Android-only debug hooks. Default off; see
+ # os/linux/include/gl_mainline_compat.h for the list of gated paths.
+ ccflags-y += -DCFG_WLAN_ANDROID_DEBUG_IO=0
++# Kconfig options of the port (wlan/Kconfig); default off.
++ccflags-$(CONFIG_MTK_COMBO_WIFI_ENG_MODE) += -DCFG_WLAN_ENG_MODE=1
++ccflags-$(CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR) += -DCFG_WLAN_ANDROID_VENDOR=1
+ 
+ obj-$(CONFIG_MTK_COMBO_WIFI) += wlan_drv_gen2.o
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index 48cab77884156935e9a544d65c91c4c167413205..996fe56b4d7700fcd305a7f428ff7030f50ae61c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -115,6 +115,32 @@ PFN_OID_HANDLER_FUNC apfnOidQueryHandlerAllowedInRFTest[] = {
+ 
+ ;
+ 
++/*
++ * port (hardening): OIDs that exist only for factory/RF engineering. They
++ * read or write chip registers (MCR) and EEPROM/efuse (irreversible), the
++ * NVRAM record, driver data structures (sw-ctrl), put the chip into RF test
++ * mode or dump firmware memory. Without CFG_WLAN_ENG_MODE
++ * (CONFIG_MTK_COMBO_WIFI_ENG_MODE) wlanEngModeRefused() makes
++ * wlanQueryInformation(), wlanSetInformation() and kalIoctl() refuse them
++ * with WLAN_STATUS_NOT_SUPPORTED and the OID tunnels (priv_set_ndis(),
++ * priv_get_ndis()) with -EOPNOTSUPP, whichever interface they come from.
++ */
++static const PFN_OID_HANDLER_FUNC apfnEngModeOid[] = {
++	wlanoidQueryMcrRead,
++	wlanoidSetMcrWrite,
++	wlanoidQueryEepromRead,
++	wlanoidSetEepromWrite,
++	wlanoidQueryNvramRead,
++	wlanoidSetNvramWrite,
++	wlanoidQuerySwCtrlRead,
++	wlanoidSetSwCtrlWrite,
++	wlanoidQueryMemDump,
++	wlanoidRftestSetTestMode,
++	wlanoidRftestSetAbortTestMode,
++	wlanoidRftestQueryAutoTest,
++	wlanoidRftestSetAutoTest,
++};
++
+ PFN_OID_HANDLER_FUNC apfnOidWOTimeoutCheck[] = {
+ 	wlanoidRftestSetTestMode,
+ 	wlanoidRftestSetAbortTestMode,
+@@ -1628,6 +1654,8 @@ wlanQueryInformation(IN P_ADAPTER_T prAdapter,
+ 	if (prAdapter->u4PsCurrentMeasureEn &&
+ 	    (prAdapter->prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED))
+ 		return WLAN_STATUS_SUCCESS;
++	if (wlanEngModeRefused(pfnOidQryHandler))	/* port (hardening) */
++		return WLAN_STATUS_NOT_SUPPORTED;
+ #if 1
+ 	/* most OID handler will just queue a command packet */
+ 	status = pfnOidQryHandler(prAdapter, pvInfoBuf, u4InfoBufLen, pu4QryInfoLen);
+@@ -1684,6 +1712,8 @@ wlanSetInformation(IN P_ADAPTER_T prAdapter,
+ 	if (prAdapter->u4PsCurrentMeasureEn &&
+ 	    (prAdapter->prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED))
+ 		return WLAN_STATUS_SUCCESS;
++	if (wlanEngModeRefused(pfnOidSetHandler))	/* port (hardening) */
++		return WLAN_STATUS_NOT_SUPPORTED;
+ #if 1
+ 	/* most OID handler will just queue a command packet
+ 	 * for power state transition OIDs, handler will acquire power control by itself
+@@ -1866,6 +1896,30 @@ WLAN_STATUS wlanSendNicPowerCtrlCmd(IN P_ADAPTER_T prAdapter, IN UINT_8 ucPowerM
+ * \return (none)
+ */
+ /*----------------------------------------------------------------------------*/
++BOOLEAN wlanIsEngModeOid(IN PFN_OID_HANDLER_FUNC pfnOidHandler)
++{
++	UINT_32 i;
++
++	for (i = 0; i < ARRAY_SIZE(apfnEngModeOid); i++) {
++		if (apfnEngModeOid[i] == pfnOidHandler)
++			return TRUE;
++	}
++	return FALSE;
++}
++
++/* port (hardening): TRUE if pfnOidHandler must be refused, see apfnEngModeOid */
++BOOLEAN wlanEngModeRefused(IN PFN_OID_HANDLER_FUNC pfnOidHandler)
++{
++#if CFG_WLAN_ENG_MODE
++	return FALSE;
++#else
++	if (!wlanIsEngModeOid(pfnOidHandler))
++		return FALSE;
++	pr_notice_ratelimited("wlan: engineering-mode operation refused (CONFIG_MTK_COMBO_WIFI_ENG_MODE is off)\n");
++	return TRUE;
++#endif
++}
++
+ BOOLEAN wlanIsHandlerAllowedInRFTest(IN PFN_OID_HANDLER_FUNC pfnOidHandler, IN BOOLEAN fgSetInfo)
+ {
+ 	PFN_OID_HANDLER_FUNC *apfnOidHandlerAllowedInRFTest;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index 63a6cadcdf5d9e78827b0a9c2cebbdb0ad4d0f4b..4e689ff3623683ea5bbd8ccfee61e1a8401a7339 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -4303,6 +4303,13 @@ wlanoidQueryMcrRead(IN P_ADAPTER_T prAdapter,
+ 					   sizeof(CMD_ACCESS_REG),
+ 					   (PUINT_8) &rCmdAccessReg, pvQueryBuffer, u4QueryBufferLen);
+ 	} else {
++		/*
++		 * port (hardening): the host path accesses HifRegBaseAddr, which
++		 * glSetHifInfo() maps with ioremap(HIF_DRV_BASE, HIF_DRV_LENGTH);
++		 * stay inside that window (stock allowed any offset < 64 KiB).
++		 */
++		if ((prMcrRdInfo->u4McrOffset & BITS(2, 31)) + 4 > HIF_DRV_LENGTH)
++			return WLAN_STATUS_INVALID_DATA;
+ 		HAL_MCR_RD(prAdapter, prMcrRdInfo->u4McrOffset & BITS(2, 31),	/* address is in DWORD unit */
+ 			   &prMcrRdInfo->u4McrData);
+ 
+@@ -4589,6 +4596,9 @@ wlanoidSetMcrWrite(IN P_ADAPTER_T prAdapter,
+ 					   sizeof(CMD_ACCESS_REG),
+ 					   (PUINT_8) &rCmdAccessReg, pvSetBuffer, u4SetBufferLen);
+ 	} else {
++		/* port (hardening): see wlanoidQueryMcrRead(), mapped HIF window only */
++		if ((prMcrWrInfo->u4McrOffset & BITS(2, 31)) + 4 > HIF_DRV_LENGTH)
++			return WLAN_STATUS_INVALID_DATA;
+ 		HAL_MCR_WR(prAdapter, (prMcrWrInfo->u4McrOffset & BITS(2, 31)),	/* address is in DWORD unit */
+ 			   prMcrWrInfo->u4McrData);
+ 
+@@ -4785,6 +4795,9 @@ wlanoidSetSwCtrlWrite(IN P_ADAPTER_T prAdapter,
+ 		else if (u2SubId == 0x2)
+ 			prAdapter->rWifiVar.fgSupportUAPSD = (BOOLEAN) u4Data;
+ 		else if (u2SubId == 0x3) {
++			/* port (hardening): u4Data[31:16] indexes arBssInfo[] */
++			if ((u4Data >> 16) >= NETWORK_TYPE_INDEX_NUM)
++				return WLAN_STATUS_INVALID_DATA;
+ 			prAdapter->u4UapsdAcBmp = u4Data & BITS(0, 15);
+ 			prAdapter->rWifiVar.arBssInfo[u4Data >> 16].rPmProfSetupInfo.ucBmpDeliveryAC =
+ 			    (UINT_8) prAdapter->u4UapsdAcBmp;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+index 908cd61867dda87aeac7f17927c2d1505baf1c9f..eafe0c3540531929208f66e78c00ce4423c2b6d9 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+@@ -503,6 +503,10 @@ WLAN_STATUS wlanSendNicPowerCtrlCmd(IN P_ADAPTER_T prAdapter, IN UINT_8 ucPowerM
+ 
+ BOOLEAN wlanIsHandlerAllowedInRFTest(IN PFN_OID_HANDLER_FUNC pfnOidHandler, IN BOOLEAN fgSetInfo);
+ 
++BOOLEAN wlanIsEngModeOid(IN PFN_OID_HANDLER_FUNC pfnOidHandler);
++
++BOOLEAN wlanEngModeRefused(IN PFN_OID_HANDLER_FUNC pfnOidHandler);
++
+ WLAN_STATUS wlanProcessQueuedSwRfb(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfbListHead);
+ 
+ WLAN_STATUS wlanProcessQueuedMsduInfo(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfoListHead);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/swcr.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/swcr.c
+index a594e351425b535ccde9b15ade6fb30d9966a4ae..0bbccfc45d9167ad6ab746378f373dc90e35fce3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/swcr.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/swcr.c
+@@ -424,8 +424,11 @@ VOID swCtrlCmdCategory0(P_ADAPTER_T prAdapter, UINT_8 ucCate, UINT_8 ucAction, U
+ 			{
+ 				P_QUE_MGT_T prQM = &prAdapter->rQM;
+ 
++				/* port (hardening): ucOpt1 indexes the arrays below */
+ 				switch (ucOpt0) {
+ 				case 0:
++					if (ucOpt1 >= TC_NUM)
++						break;
+ 					g_au4SwCr[1] = (QM_GET_TX_QUEUE_LEN(prAdapter, ucOpt1));
+ 					g_au4SwCr[2] = prQM->au4MinReservedTcResource[ucOpt1];
+ 					g_au4SwCr[3] = prQM->au4CurrentTcResource[ucOpt1];
+@@ -433,11 +436,15 @@ VOID swCtrlCmdCategory0(P_ADAPTER_T prAdapter, UINT_8 ucCate, UINT_8 ucAction, U
+ 					break;
+ 
+ 				case 1:
++					if (ucOpt1 >= NUM_OF_PER_STA_TX_QUEUES)
++						break;
+ 					g_au4SwCr[1] = prQM->au4ForwardCount[ucOpt1];
+ 					g_au4SwCr[2] = prQM->au4HeadStaRecIndex[ucOpt1];
+ 					break;
+ 
+ 				case 2:
++					if (ucOpt1 >= NUM_OF_PER_TYPE_TX_QUEUES)
++						break;
+ 					g_au4SwCr[1] = prQM->arTxQueue[ucOpt1].u4NumElem;	/* only one */
+ 
+ 					break;
+@@ -452,6 +459,8 @@ VOID swCtrlCmdCategory0(P_ADAPTER_T prAdapter, UINT_8 ucCate, UINT_8 ucAction, U
+ 				prTxCtrl = &prAdapter->rTxCtrl;
+ 				switch (ucOpt0) {
+ 				case 0:
++					if (ucOpt1 >= TC_NUM)	/* port (hardening) */
++						break;
+ 					g_au4SwCr[1] = prAdapter->rTxCtrl.rTc.aucFreeBufferCount[ucOpt1];
+ 					g_au4SwCr[2] = prAdapter->rTxCtrl.rTc.aucMaxNumOfBuffer[ucOpt1];
+ 					break;
+@@ -475,6 +484,8 @@ VOID swCtrlCmdCategory0(P_ADAPTER_T prAdapter, UINT_8 ucCate, UINT_8 ucAction, U
+ #endif
+ 		case SWCTRL_DUMP_BSS:
+ 			{
++				if (ucOpt0 >= NETWORK_TYPE_INDEX_NUM)	/* port (hardening) */
++					break;
+ 				dumpBss(prAdapter, &(prAdapter->rWifiVar.arBssInfo[ucOpt0]));
+ 			}
+ 			break;
+@@ -509,6 +520,8 @@ VOID swCtrlCmdCategory1(P_ADAPTER_T prAdapter, UINT_8 ucCate, UINT_8 ucAction, U
+ 		switch (ucIndex) {
+ 		case SWCTRL_STA_QUE_INFO:
+ 			{
++				if (ucOpt1 >= NUM_OF_PER_STA_TX_QUEUES)	/* port (hardening) */
++					break;
+ 				g_au4SwCr[1] = prStaRec->arTxQueue[ucOpt1].u4NumElem;
+ 			}
+ 			break;
+@@ -708,6 +721,15 @@ VOID testPsCmdCategory0(P_ADAPTER_T prAdapter, UINT_8 ucCate, UINT_8 ucAction, U
+ 
+ 	if (ucIndex >= TEST_PS_CATA0_INDEX_NUM)
+ 		return;
++	/*
++	 * port (hardening): ucOpt0 is a network type index for the write
++	 * commands (arBssInfo[]), and TEST_PS_SEND_NULL dereferences the STA
++	 * record of index 0, which may not be in use.
++	 */
++	if (ucRead == SWCR_WRITE && ucOpt0 >= NETWORK_TYPE_INDEX_NUM)
++		return;
++	if (ucRead == SWCR_WRITE && ucIndex == TEST_PS_SEND_NULL && !prStaRec)
++		return;
+ 
+ 	if (ucRead == SWCR_WRITE) {
+ 		switch (ucIndex) {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 6babebd1ca50a2b91011c2db677037d1d4aec927..9cccb392537aa8231137862d96c766a2461bf243 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -3019,7 +3019,13 @@ static INT_32 wlanProbe(PVOID pvData)
+ #if CFG_ENABLE_BT_OVER_WIFI
+ 		prGlueInfo->rBowInfo.fgIsNetRegistered = FALSE;
+ 		prGlueInfo->rBowInfo.fgIsRegistered = FALSE;
+-		glRegisterAmpc(prGlueInfo);
++		/*
++		 * port (hardening): /dev/ampc0 is the Bluetooth 3.0+HS (AMP) PAL
++		 * interface of Android's Bluetooth stack, not needed for
++		 * nl80211 STA/AP operation; only registered in engineering mode.
++		 */
++		if (CFG_WLAN_ENG_MODE)
++			glRegisterAmpc(prGlueInfo);
+ #endif
+ 
+ #if CFG_ENABLE_WIFI_DIRECT
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 4af3114ea93874e3e9416be942de64f38efebc35..b97eef6affbea06224b57ecb93a24185a6368fae 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1909,6 +1909,10 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 
+ 	ASSERT(prAdapter);
+ 
++	/* port (hardening): refuse engineering-mode OIDs before queuing them */
++	if (wlanEngModeRefused(pfnOidHandler))
++		return WLAN_STATUS_NOT_SUPPORTED;
++
+ 	/* <1> Check if driver is halt */
+ 	/* if (prGlueInfo->u4Flag & GLUE_FLAG_HALT) { */
+ 	/* return WLAN_STATUS_ADAPTER_NOT_READY; */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
+index 415ecdf3191830a6f471c1d2afbda9640bf52468..37259f4d8add3fbf43b3d8250656902050571aa5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext_priv.c
+@@ -3559,6 +3559,9 @@ priv_set_ndis(IN struct net_device *prNetDev, IN NDIS_TRANSPORT_STRUCT * prNdisR
+ 		/* WARNLOG(("Set %s: Null set handler\n", prWlanReqEntry->pucOidName)); */
+ 		return -EOPNOTSUPP;
+ 	}
++	/* port (hardening): engineering-mode OIDs need CONFIG_MTK_COMBO_WIFI_ENG_MODE */
++	if (wlanEngModeRefused((PFN_OID_HANDLER_FUNC) prWlanReqEntry->pfOidSetHandler))
++		return -EOPNOTSUPP;
+ #if 0
+ 	DBGLOG(REQ, INFO, "priv_set_ndis(): %s\n", prWlanReqEntry->pucOidName);
+ #endif
+@@ -3678,6 +3681,9 @@ priv_get_ndis(IN struct net_device *prNetDev, IN NDIS_TRANSPORT_STRUCT * prNdisR
+ 		/* WARNLOG(("Query %s: Null query handler\n", prWlanReqEntry->pucOidName)); */
+ 		return -EOPNOTSUPP;
+ 	}
++	/* port (hardening): engineering-mode OIDs need CONFIG_MTK_COMBO_WIFI_ENG_MODE */
++	if (wlanEngModeRefused((PFN_OID_HANDLER_FUNC) prWlanReqEntry->pfOidQueryHandler))
++		return -EOPNOTSUPP;
+ #if 0
+ 	DBGLOG(REQ, INFO, "priv_get_ndis(): %s\n", prWlanReqEntry->pucOidName);
+ #endif
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index 6c0d490a55b3677074efbc1b574528b1f879699f..6702f679097c7185c2927ff023f4e651869c6283 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -50,6 +50,21 @@
+ #define CFG_WLAN_ANDROID_DEBUG_IO 0
+ #endif
+ 
++/*
++ * Port switches set from Kconfig (wlan/Kconfig, mapped in gen2/Makefile):
++ *  CFG_WLAN_ENG_MODE        CONFIG_MTK_COMBO_WIFI_ENG_MODE: engineering-mode
++ *                           OIDs (MCR, EEPROM/efuse, NVRAM, sw-ctrl, RF test,
++ *                           memory dump) and /dev/ampc0; see wlanIsEngModeOid().
++ *  CFG_WLAN_ANDROID_VENDOR  CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR: Android
++ *                           nl80211 vendor commands and vendor events.
++ */
++#ifndef CFG_WLAN_ENG_MODE
++#define CFG_WLAN_ENG_MODE 0
++#endif
++#ifndef CFG_WLAN_ANDROID_VENDOR
++#define CFG_WLAN_ANDROID_VENDOR 0
++#endif
++
+ /* ------------------------------------------------------------------------ */
+ /* AEE (Android Exception Engine, mt-plat/aee.h)                              */
+ /* ------------------------------------------------------------------------ */

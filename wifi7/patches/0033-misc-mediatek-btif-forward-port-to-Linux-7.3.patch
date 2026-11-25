@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:28:03 +0100
+Subject: [PATCH] misc: mediatek: btif: forward-port to Linux 7.3
+
+API changes forced by the newer kernel, behaviour unchanged:
+ - BSP headers: <sync_write.h>, <mtk_lpae.h> and
+   <linux/irqchip/mtk-gic-extend.h> now come from <mtk_wcn_mainline.h>
+   (mt_reg_sync_writel, enable_4G() == 0 as without CONFIG_MTK_LM_MODE,
+   mt_irq_dump_status() debug stub); <mtk_io.h> only defined IOMEM() for
+   arm64 and is dropped.
+ - struct timeval/do_gettimeofday() (removed in 5.6): new struct
+   btif_timeval with a 64-bit tv_sec and btif_do_gettimeofday() reading
+   CLOCK_REALTIME; struct timespec/ktime_to_timespec() -> timespec64. Log
+   output keeps the vendor formats (values cast to int where the vendor
+   printed %d).
+ - platform_driver.remove returns void.
+ - class_create() lost its owner argument.
+ - dma_zalloc_coherent() -> dma_alloc_coherent() (always zeroed).
+ - DRIVER_ATTR() -> explicit struct driver_attribute with the same name
+   ("flag") and mode (0644).
+ - strncpy() no longer exists in 7.x: mtk_wcn_strncpy() (added to the shim
+   header, exact strncpy semantics via memcpy_and_pad()).
+
+One vendor format bug fixed where touched: the "max retry timer expired"
+warning in _btif_enter_dpidle_from_on() had its format split into two
+string arguments, so the second literal was consumed by the first %d.
+
+Remaining warnings (vendor code, unchanged): 8x -Wmissing-prototypes,
+2x -Wenum-conversion (bool false passed as ENUM_BTIF_MODE, == BTIF_MODE_PIO).
+
+diff --git a/drivers/misc/mediatek/btif/common/btif_dma_plat.c b/drivers/misc/mediatek/btif/common/btif_dma_plat.c
+index cc9e222b4f73c4be06b6f99578c74761cfc318e6..6c3d9d075da8ea392f405dba9e11e0587ec93110 100644
+--- a/drivers/misc/mediatek/btif/common/btif_dma_plat.c
++++ b/drivers/misc/mediatek/btif/common/btif_dma_plat.c
+@@ -12,7 +12,7 @@
+  */
+ 
+ #include <linux/kernel.h>
+-#include <mtk_lpae.h>
++#include <mtk_wcn_mainline.h>	/* BSP <mtk_lpae.h>, for enable_4G() */
+ 
+ #ifdef DFT_TAG
+ #undef DFT_TAG
+@@ -701,8 +701,8 @@ int hal_tx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info)
+ 	unsigned int left_len = 0;
+ 	unsigned long base = p_dma_info->base;
+ 	static int flush_irq_counter;
+-	static struct timeval start_timer;
+-	static struct timeval end_timer;
++	static struct btif_timeval start_timer;
++	static struct btif_timeval end_timer;
+ 	unsigned long flag = 0;
+ 
+ 	spin_lock_irqsave(&(g_clk_cg_spinlock), flag);
+@@ -721,12 +721,12 @@ int hal_tx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info)
+ 	valid_size = BTIF_READ32(TX_DMA_VFF_VALID_SIZE(base));
+ 	left_len = BTIF_READ32(TX_DMA_VFF_LEFT_SIZE(base));
+ 	if (flush_irq_counter == 0)
+-		do_gettimeofday(&start_timer);
++		btif_do_gettimeofday(&start_timer);
+ 	if ((valid_size > 0) && (valid_size < 8)) {
+ 		i_ret = _tx_dma_flush(p_dma_info);
+ 		flush_irq_counter++;
+ 		if (flush_irq_counter >= MAX_CONTINIOUS_TIMES) {
+-			do_gettimeofday(&end_timer);
++			btif_do_gettimeofday(&end_timer);
+ /*
+  * when btif tx fifo cannot accept any data and counts of bytes left in tx vfifo < 8 for a while
+  * we assume that btif cannot send data for a long time
+@@ -742,9 +742,9 @@ int hal_tx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info)
+ 			    ("**********************ERROR, ERROR, ERROR**************************\n");
+ 			BTIF_ERR_FUNC
+ 			    ("BTIF Tx IRQ happened %d times (continiously), between %d.%d and %d.%d\n",
+-			     MAX_CONTINIOUS_TIMES, start_timer.tv_sec,
+-			     start_timer.tv_usec, end_timer.tv_usec,
+-			     end_timer.tv_usec);
++			     MAX_CONTINIOUS_TIMES, (int)start_timer.tv_sec,
++			     (int)start_timer.tv_usec, (int)end_timer.tv_usec,
++			     (int)end_timer.tv_usec);
+ 		}
+ 	} else if (vff_len == left_len) {
+ 		flush_irq_counter = 0;
+diff --git a/drivers/misc/mediatek/btif/common/inc/mtk_btif.h b/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
+index dd0e9ee3312dcba0ade4ec2fa2ddb524d1567b57..02fc22d581d1f6c9079ab3b752249734fa01a2a5 100644
+--- a/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
++++ b/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
+@@ -33,7 +33,7 @@
+ #include <linux/string.h>
+ #include <linux/time.h>		/* gettimeofday */
+ #include <asm-generic/bug.h>
+-#include <linux/irqchip/mtk-gic-extend.h> /* for mt_irq_dump_status() */
++#include <mtk_wcn_mainline.h>	/* BSP <linux/irqchip/mtk-gic-extend.h>, for mt_irq_dump_status() */
+ 
+ #include "btif_pub.h"
+ #include "btif_dma_pub.h"
+@@ -190,8 +190,8 @@ typedef void (*MTK_BTIF_RX_NOTIFY) (void);
+ 
+ typedef struct _btif_log_buf_t_ {
+ 	unsigned int len;
+-	struct timeval timer;
+-	struct timespec ts;
++	struct btif_timeval timer;
++	struct timespec64 ts;
+ 	unsigned char buffer[BTIF_LOG_SZ];
+ } BTIF_LOG_BUF_T, *P_BTIF_LOG_BUF_T;
+ 
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 1f5bc40236d9bbc60200c457e947cdcb58296e7d..78bed26c6f8a60d580979e4c62a0bf7032a58ec7 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -41,7 +41,7 @@
+ 
+ /*-----------static function declearation----------------*/
+ static int mtk_btif_probe(struct platform_device *pdev);
+-static int mtk_btif_remove(struct platform_device *pdev);
++static void mtk_btif_remove(struct platform_device *pdev);
+ static int mtk_btif_suspend(struct platform_device *pdev, pm_message_t state);
+ static int mtk_btif_resume(struct platform_device *pdev);
+ static int mtk_btif_drv_resume(struct device *dev);
+@@ -196,7 +196,7 @@ int g_enable_btif_rxd_test;
+ #endif
+ static int mtk_btif_dbg_lvl = BTIF_LOG_INFO;
+ #if BTIF_RXD_BE_BLOCKED_DETECT
+-static struct timeval btif_rxd_time_stamp[MAX_BTIF_RXD_TIME_REC];
++static struct btif_timeval btif_rxd_time_stamp[MAX_BTIF_RXD_TIME_REC];
+ #endif
+ /*-----------Platform bus related structures----------------*/
+ #define DRV_NAME "mtk_btif"
+@@ -254,13 +254,12 @@ static int mtk_btif_probe(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
+-static int mtk_btif_remove(struct platform_device *pdev)
++static void mtk_btif_remove(struct platform_device *pdev)
+ {
+ /*Chaozhong: ToDo: to be implement*/
+ 	BTIF_INFO_FUNC("DO BTIF REMOVE\n");
+ 	platform_set_drvdata(pdev, NULL);
+ 	g_btif[0].private_data = NULL;
+-	return 0;
+ }
+ 
+ int _btif_suspend(p_mtk_btif p_btif)
+@@ -498,7 +497,7 @@ static int btif_chrdev_init(void)
+ 	}
+ 	BTIF_INFO_FUNC("add btif dev to kernel succeed\n");
+ 
+-	p_btif_class = class_create(THIS_MODULE, p_btif_dev_name);
++	p_btif_class = class_create(p_btif_dev_name);
+ 	if (IS_ERR(p_btif_class)) {
+ 		BTIF_ERR_FUNC("error happened when doing class_create\n");
+ 		unregister_chrdev_region(btif_dev, 1);
+@@ -743,7 +742,7 @@ static ssize_t driver_flag_set(struct device_driver *drv,
+ 		return -1;
+ 	}
+ 
+-	strncpy(buf, buffer, count);
++	mtk_wcn_strncpy(buf, buffer, count);
+ 	buf[count] = '\0';
+ 	BTIF_INFO_FUNC("buffer = %s, count = %zd\n", buf, count);
+ 	p_buf = buf;
+@@ -864,7 +863,9 @@ static ssize_t driver_flag_set(struct device_driver *drv,
+ 	return count;
+ }
+ 
+-static DRIVER_ATTR(flag, S_IRUGO | S_IWUSR, driver_flag_read, driver_flag_set);
++/* mainline: DRIVER_ATTR() is gone; same name ("flag") and mode (0644) */
++static struct driver_attribute driver_attr_flag =
++	__ATTR(flag, 0644, driver_flag_read, driver_flag_set);
+ 
+ /*-----------End of platform bus related operation APIs------------*/
+ 
+@@ -1720,16 +1721,16 @@ int _btif_enter_dpidle_from_on(p_mtk_btif p_btif)
+ 	unsigned int retry = 0;
+ 	unsigned int wait_period = 1;
+ 	unsigned int max_retry = MAX_WAIT_TIME_MS / wait_period;
+-	struct timeval timer_start;
+-	struct timeval timer_now;
++	struct btif_timeval timer_start;
++	struct btif_timeval timer_now;
+ 
+-	do_gettimeofday(&timer_start);
++	btif_do_gettimeofday(&timer_start);
+ 
+ 	while ((!_btif_is_tx_complete(p_btif)) && (retry < max_retry)) {
+-		do_gettimeofday(&timer_now);
++		btif_do_gettimeofday(&timer_now);
+ 		if ((MAX_WAIT_TIME_MS/1000) <= (timer_now.tv_sec - timer_start.tv_sec)) {
+-			BTIF_WARN_FUNC("max retry timer expired, timer_start.tv_sec:%d, timer_now.tv_sec:%d,",
+-				"retry:%d\n", timer_start.tv_sec, timer_now.tv_sec, retry);
++			BTIF_WARN_FUNC("max retry timer expired, timer_start.tv_sec:%d, timer_now.tv_sec:%d, retry:%d\n",
++				(int)timer_start.tv_sec, (int)timer_now.tv_sec, retry);
+ 			break;
+ 		}
+ 		msleep(wait_period);
+@@ -1860,7 +1861,8 @@ static int _btif_vfifo_init(p_mtk_btif_dma p_dma)
+ 	}
+ 
+ /*vFIFO memory allocation*/
+-	p_vfifo->p_vir_addr = dma_zalloc_coherent(dev,
++	/* mainline: dma_alloc_coherent() always returns zeroed memory */
++	p_vfifo->p_vir_addr = dma_alloc_coherent(dev,
+ 						  p_vfifo->vfifo_size,
+ 						  &p_vfifo->phy_addr, GFP_DMA | GFP_DMA32);
+ 	if (p_vfifo->p_vir_addr == NULL) {
+@@ -2158,14 +2160,14 @@ static int mtk_btif_rxd_be_blocked_by_timer(void)
+ 	int ret = 0;
+ 	int counter = 0;
+ 	unsigned int i;
+-	struct timeval now;
++	struct btif_timeval now;
+ 	int time_gap[MAX_BTIF_RXD_TIME_REC];
+ 
+-	do_gettimeofday(&now);
++	btif_do_gettimeofday(&now);
+ 
+ 	for (i = 0; i < MAX_BTIF_RXD_TIME_REC; i++) {
+ 		BTIF_INFO_FUNC("btif_rxd_time_stamp[%d]=%d.%d\n", i,
+-			btif_rxd_time_stamp[i].tv_sec, btif_rxd_time_stamp[i].tv_usec);
++			(int)btif_rxd_time_stamp[i].tv_sec, (int)btif_rxd_time_stamp[i].tv_usec);
+ 		if (now.tv_sec >= btif_rxd_time_stamp[i].tv_sec) {
+ 			time_gap[i] = now.tv_sec - btif_rxd_time_stamp[i].tv_sec;
+ 			time_gap[i] *= 1000000; /*second*/
+@@ -2179,8 +2181,8 @@ static int mtk_btif_rxd_be_blocked_by_timer(void)
+ 			BTIF_INFO_FUNC("time_gap[%d]=%d,counter:%d\n", i, time_gap[i], counter);
+ 		} else {
+ 			time_gap[i] = 0;
+-			BTIF_ERR_FUNC("abnormal case now:%d < time_stamp[%d]:%d\n", now.tv_sec,
+-							i, btif_rxd_time_stamp[i].tv_usec);
++			BTIF_ERR_FUNC("abnormal case now:%d < time_stamp[%d]:%d\n", (int)now.tv_sec,
++							i, (int)btif_rxd_time_stamp[i].tv_usec);
+ 		}
+ 	}
+ 	if (counter > (MAX_BTIF_RXD_TIME_REC - 2))
+@@ -2266,7 +2268,7 @@ static int btif_rx_thread(void *p_data)
+ 			break;
+ 		}
+ #if BTIF_RXD_BE_BLOCKED_DETECT
+-		do_gettimeofday(&btif_rxd_time_stamp[i]);
++		btif_do_gettimeofday(&btif_rxd_time_stamp[i]);
+ 		i++;
+ 		if (i >= MAX_BTIF_RXD_TIME_REC)
+ 			i = 0;
+@@ -2907,10 +2909,10 @@ int btif_log_buf_dmp_in(P_BTIF_LOG_QUEUE_T p_log_que, const char *p_buf,
+ {
+ 	P_BTIF_LOG_BUF_T p_log_buf = NULL;
+ 	char *dir = NULL;
+-	struct timeval *p_timer = NULL;
++	struct btif_timeval *p_timer = NULL;
+ 	unsigned long flags;
+ 	bool output_flag = false;
+-	struct timespec *p_ts = NULL;
++	struct timespec64 *p_ts = NULL;
+ 
+ 	BTIF_DBG_FUNC("++\n");
+ 
+@@ -2933,8 +2935,8 @@ int btif_log_buf_dmp_in(P_BTIF_LOG_QUEUE_T p_log_que, const char *p_buf,
+ 	p_ts = &p_log_buf->ts;
+ 
+ /*log time stamp*/
+-	do_gettimeofday(p_timer);
+-	*p_ts = ktime_to_timespec(ktime_get());
++	btif_do_gettimeofday(p_timer);
++	*p_ts = ktime_to_timespec64(ktime_get());
+ 
+ /*record data information including length and content*/
+ 	p_log_buf->len = len;
+@@ -2973,8 +2975,8 @@ static void btif_log_buf_dmp_out_work(struct work_struct *work)
+ 	unsigned int len = 0;
+ 	unsigned int pkt_count = 0;
+ 	unsigned char *p_dir = NULL;
+-	struct timeval *p_timer = NULL;
+-	struct timespec *p_ts = NULL;
++	struct btif_timeval *p_timer = NULL;
++	struct timespec64 *p_ts = NULL;
+ 	int i;
+ 
+ 	if (p_log_que == NULL || p_log_que->p_dump_queue == NULL)
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+index 802186e3a3bc43862746856fe5d778d077031b56..4ec8326ca009e2377b76b565454a558aa85571df 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+@@ -117,7 +117,7 @@ int mtk_wcn_btif_open(char *p_owner, unsigned long *p_id)
+ 		p_new_user->enable = false;
+ 		p_new_user->p_btif = p_btif;
+ 		p_new_user->u_id = (unsigned long)p_new_user;
+-		strncpy(p_new_user->u_name, p_owner, sizeof(p_new_user->u_name) - 1);
++		mtk_wcn_strncpy(p_new_user->u_name, p_owner, sizeof(p_new_user->u_name) - 1);
+ 		p_new_user->u_name[sizeof(p_new_user->u_name) - 1] = '\0';
+ 		BTIF_DBG_FUNC("owner name:%s, recorded name:%s\n",
+ 			       p_owner, p_new_user->u_name);
+diff --git a/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h b/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
+index 398dcfb0153b0038007f65ab966f0dfbaee2042a..3d7091a2dc5e3a85b686d909639fe1d854220174 100644
+--- a/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
++++ b/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
+@@ -25,7 +25,9 @@
+ #include <linux/slab.h>
+ #include <linux/sched.h>
+ #include <linux/sched/rt.h>
+-#include <mtk_io.h>
++#include <linux/ktime.h>
++#include <linux/timekeeping.h>
++/* BSP <mtk_io.h> only defined IOMEM() for arm64: dropped */
+ 
+ #ifdef CONFIG_OF
+ #include <linux/of_irq.h>
+@@ -41,7 +43,7 @@
+ #include <linux/clk.h>
+ #include <linux/platform_device.h>
+ #endif /* defined(CONFIG_MTK_CLKMGR) */
+-#include <sync_write.h>
++#include <mtk_wcn_mainline.h>	/* BSP <sync_write.h> */
+ 
+ extern int mtk_btif_hal_get_log_lvl(void);
+ 
+@@ -49,6 +51,26 @@ extern int mtk_btif_hal_get_log_lvl(void);
+ 
+ typedef irq_handler_t mtk_btif_irq_handler;
+ 
++/*
++ * Mainline port: struct timeval and do_gettimeofday() were removed in 5.6.
++ * struct btif_timeval keeps the vendor field names with a 64-bit tv_sec
++ * (y2038-safe on ARM32); btif_do_gettimeofday() reads CLOCK_REALTIME as
++ * do_gettimeofday() did.
++ */
++struct btif_timeval {
++	time64_t tv_sec;
++	long tv_usec;
++};
++
++static inline void btif_do_gettimeofday(struct btif_timeval *tv)
++{
++	struct timespec64 now;
++
++	ktime_get_real_ts64(&now);
++	tv->tv_sec = now.tv_sec;
++	tv->tv_usec = now.tv_nsec / NSEC_PER_USEC;
++}
++
+ #define MTK_BTIF_ENABLE_CLK_CTL 1
+ #define MTK_BTIF_ENABLE_CLK_REF_COUNTER 1
+ 
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 498b21424170bea6c150e39dc83fd4e4435a39ac..413e91efdcc4d2aa6f0aac67f752bdaf71003140 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -30,6 +30,7 @@
+ 
+ #include <linux/types.h>
+ #include <linux/io.h>
++#include <linux/string.h>
+ #include <linux/pm.h>
+ #include <linux/sched.h>
+ #include <mtk_wcn_cmb_stub.h>
+@@ -68,6 +69,18 @@ static inline unsigned int enable_4G(void)
+ 	return 0;
+ }
+ 
++/*
++ * strncpy() was removed from the kernel in 7.x. mtk_wcn_strncpy() has the
++ * exact C strncpy() semantics the vendor code relies on: copy at most n
++ * bytes of src, stop at its NUL, zero-fill the rest of the n bytes, and do
++ * NOT guarantee a terminating NUL if strlen(src) >= n.
++ */
++static inline char *mtk_wcn_strncpy(char *dst, const char *src, size_t n)
++{
++	memcpy_and_pad(dst, n, src, strnlen(src, n), 0);
++	return dst;
++}
++
+ /* ---------------------------------------------------------------------------
+  * B. PMIC register API (BSP <upmu_common.h>, connectivity_build_in_adapter)
+  *

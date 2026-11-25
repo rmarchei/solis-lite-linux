@@ -1,0 +1,240 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:03:45 +0100
+Subject: [PATCH] misc: mediatek: gate the Android user-space interfaces behind
+ MTK_COMBO_LEGACY_UAPI
+
+New bool options under MTK_COMBO, both default n:
+ - MTK_COMBO_LEGACY_UAPI: the interfaces of the Android wmt_loader,
+   wmt_launcher and MediaTek test tools;
+ - MTK_COMBO_DEBUG_PROC: the vendor debug command files (used by the next
+   commit).
+
+With MTK_COMBO_LEGACY_UAPI=n none of these is registered:
+ - /dev/wmtdetect (wmt_detect_cdev_init());
+ - /dev/stpwmt with its ioctl/read/write/poll protocol, including the
+   loopback/test ioctls (wmt_dev_cdev_init());
+ - the launcher command queue: wmt_ctrl_ul_cmd() fails at once with
+   -EOPNOTSUPP instead of waiting 2 s for a reader (nothing sends a command
+   on BTIF any more: the patch search is in the kernel, open/close/baud
+   commands are UART only);
+ - the BGW desense netlink socket (protocol 17);
+ - the STP_DBG generic netlink family (only ever registered for coredump
+   mode 2);
+ - /proc/driver/wmt_aee;
+ - the BTIF test character device /dev/btif.
+The code stays compiled in both settings; internal state set-up does not
+depend on the option (the gated calls only create the interfaces).
+
+The MTK_WCN_MAINLINE help text now describes the real glue.
+
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+index 002a9a56ea95f04dc585e9462256dc9949fa7477..e5400832d4b19ee2691fcf9e7098d01f4f6a7be9 100644
+--- a/drivers/misc/mediatek/Kconfig
++++ b/drivers/misc/mediatek/Kconfig
+@@ -12,10 +12,11 @@ menu "MediaTek connectivity (BTIF, WMT, CONSYS Wi-Fi)"
+ config MTK_WCN_MAINLINE
+ 	tristate
+ 	help
+-	  Mainline replacements (currently inert stubs) for the MediaTek-only
+-	  kernel services used by the BTIF, WMT and CONSYS Wi-Fi vendor
+-	  drivers: PMIC register API, clock buffer, RTC 32k, EMI MPU and the
+-	  CONSYS reserved memory, CONN power domain, SPM/PPM, AEE, conn_md.
++	  Mainline replacements for the MediaTek-only kernel services used by
++	  the BTIF, WMT and CONSYS Wi-Fi vendor drivers: the MT6739 CONSYS
++	  platform glue (reserved memory, CONN power domain, CONN MCU reset,
++	  EMI remap, PMIC op-mode bits) and inert stand-ins for the rest
++	  (clock buffer, RTC 32k, EMI MPU, SPM/PPM, AEE, conn_md).
+ 	  Selected by the drivers that need it.
+ 
+ config MTK_BTIF
+@@ -60,6 +61,36 @@ config MTK_COMBO_CHIP_CONSYS_6739
+ 
+ 	  If unsure, say N.
+ 
++config MTK_COMBO_LEGACY_UAPI
++	bool "Legacy Android user-space interfaces of WMT and BTIF"
++	depends on MTK_COMBO
++	default n
++	help
++	  Register the vendor user-space interfaces that the Android
++	  wmt_loader, wmt_launcher and MediaTek test tools used:
++	  /dev/wmtdetect, /dev/stpwmt (ioctl/read/write/poll protocol, the
++	  launcher command queue, loopback and test ioctls), the BGW desense
++	  netlink socket (protocol 17), the STP_DBG generic netlink family,
++	  /proc/driver/wmt_aee and the BTIF test character device /dev/btif.
++
++	  The kernel does the loader and launcher work itself; nothing in a
++	  normal system needs these interfaces. They are large, were written
++	  for Android's permission model and are only partly hardened.
++
++	  If unsure, say N.
++
++config MTK_COMBO_DEBUG_PROC
++	bool "WMT and BTIF debug command files"
++	depends on MTK_COMBO
++	default n
++	help
++	  Create the vendor debug command files /proc/driver/wmt_dbg,
++	  /proc/driver/stp_sdio_{rxdbg,txdbg,own} and the BTIF driver
++	  attribute "flag" (sysfs, BTIF test commands). They are created
++	  root-only (mode 0600).
++
++	  If unsure, say N.
++
+ config MTK_COMBO_WIFI
+ 	tristate "MediaTek CONSYS Wi-Fi (gen2) and wmtWifi adaptor"
+ 	depends on MTK_COMBO && CFG80211
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 1b085fcda2d54e86ddfd2f6c07ab09c6be87c6bd..1973364e8b6de9b672149e3d80ff2ac7026d2c38 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -3463,8 +3463,13 @@ static int btif_sw_init(void)
+ /*Debug purpose initialization*/
+ 
+ #if BTIF_CDEV_SUPPORT
+-	/* vendor ignored the result; a debug device is not worth failing the probe */
+-	btif_chrdev_init();
++	/*
++	 * vendor ignored the result; a debug device is not worth failing the
++	 * probe. /dev/btif (raw BTIF access for MediaTek test tools) only with
++	 * CONFIG_MTK_COMBO_LEGACY_UAPI.
++	 */
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI))
++		btif_chrdev_init();
+ #endif
+ 
+ 	return 0;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
+index 4dbdd3748d3699dc266009511a897ccc8b40e291..c10d98a287f75d5365c7eaf3a5be8bf6d2bb5a40 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
+@@ -472,9 +472,12 @@ static int wmt_detect_driver_init(void)
+ 		WMT_DETECT_ERR_FUNC("platform driver register fail ret:%d\n", ret);
+ #endif
+ 
+-	ret = wmt_detect_cdev_init();
+-	if (ret)
+-		goto err_pdev;
++	/* /dev/wmtdetect only serves the Android wmt_loader */
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI)) {
++		ret = wmt_detect_cdev_init();
++		if (ret)
++			goto err_pdev;
++	}
+ 
+ 	ret = wmt_detect_in_kernel_loader();
+ 	if (ret)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+index 2c334615786efeeef77f29bf50436bd8a45c237a..28bc51b39948e60e92f249c87b7434af7ead8891 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+@@ -382,6 +382,17 @@ INT32 wmt_ctrl_ul_cmd(P_DEV_WMT pWmtDev, const PUINT8 pCmdStr)
+ 	P_OSAL_SIGNAL pCmdSignal;
+ 	P_OSAL_EVENT pCmdReq;
+ 
++	/*
++	 * Mainline port: the commands are read by wmt_launcher from /dev/stpwmt,
++	 * which only exists with CONFIG_MTK_COMBO_LEGACY_UAPI. On BTIF nothing
++	 * sends one any more (patch search is in the kernel; open/close/baud
++	 * commands are UART only); fail at once instead of waiting 2 s.
++	 */
++	if (!IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI)) {
++		WMT_ERR_FUNC("no user-space launcher for command (%s)\n", pCmdStr);
++		return -EOPNOTSUPP;
++	}
++
+ 	if (osal_test_and_set_bit(WMT_STAT_CMD, &pWmtDev->state)) {
+ 		WMT_WARN_FUNC("cmd buf is occupied by (%s)\n", pWmtDev->cCmd);
+ 		return -1;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index e740536a0461a0b9c79447ab5b166a51193a44b9..606dfb614edb7e6a1cb0b830769570d7c5b0afc7 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -1488,6 +1488,15 @@ VOID stp_dbg_nl_init(VOID)
+ 
+ 	}
+ #endif
++	/*
++	 * Mainline port: the STP_DBG family (coredump forwarding to an Android
++	 * tool) is only registered with CONFIG_MTK_COMBO_LEGACY_UAPI; coredump
++	 * mode 2 then has no listener (stp_dbg_nl_send() returns early).
++	 */
++	if (!IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI)) {
++		STP_DBG_INFO_FUNC("%s(): STP_DBG netlink family not built in\n", __func__);
++		return;
++	}
+ 	if (genl_register_family(&stp_dbg_gnl_family) != 0)
+ 		STP_DBG_ERR_FUNC("%s(): GE_NELINK family registration fail\n", __func__);
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index b1d548870ce51cccd18a7048c2fd98310ece731b..3ac1c698d35e1cc2c964da664cb4c66cbab4f954 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -1674,9 +1674,12 @@ static INT32 WMT_init(VOID)
+ 	mtk_wcn_hif_sdio_drv_init();
+ 	stp_drv_init();
+ 
+-	ret = wmt_dev_cdev_init();
+-	if (ret)
+-		goto err_drv;
++	/* mainline port: /dev/stpwmt only serves the Android launcher and tools */
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI)) {
++		ret = wmt_dev_cdev_init();
++		if (ret)
++			goto err_drv;
++	}
+ 
+ #if 0
+ 	pWmtDevCtx = wmt_drv_create();
+@@ -1712,7 +1715,9 @@ static INT32 WMT_init(VOID)
+ #endif
+ 
+ #if CFG_WMT_PROC_FOR_AEE
+-	wmt_dev_proc_for_aee_setup();
++	/* mainline port: Android AEE helper interface, legacy only */
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI))
++		wmt_dev_proc_for_aee_setup();
+ #endif
+ 
+ 	chip_type = wmt_detect_get_chip_type();
+@@ -1723,7 +1728,8 @@ static INT32 WMT_init(VOID)
+ 	osal_unsleepable_lock_init(&g_temp_query_spinlock);
+ 	wmt_lib_register_thermal_ctrl_cb(wmt_dev_tm_temp_query);
+ 
+-	if (chip_type == WMT_CHIP_TYPE_SOC)
++	/* mainline port: BGW desense netlink (protocol 17) for an Android daemon */
++	if (chip_type == WMT_CHIP_TYPE_SOC && IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI))
+ 		wmt_dev_bgw_desense_init();
+ 
+ 	gWmtInitDone = 1;
+@@ -1747,7 +1753,8 @@ static INT32 WMT_init(VOID)
+ 	return 0;
+ 
+ err_cdev:
+-	wmt_dev_cdev_exit();
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI))
++		wmt_dev_cdev_exit();
+ err_drv:
+ 	/* mainline port: the vendor error path left these two registered */
+ 	stp_drv_exit();
+@@ -1770,7 +1777,8 @@ static VOID WMT_exit(VOID)
+ 	wmt_dev_patch_info_free();
+ 	mtk_wcn_stp_uart_drv_exit();
+ 	mtk_wcn_stp_sdio_drv_exit();
+-	wmt_dev_bgw_desense_deinit();
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI))
++		wmt_dev_bgw_desense_deinit();
+ 
+ 	wmt_lib_register_thermal_ctrl_cb(NULL);
+ 
+@@ -1783,7 +1791,8 @@ static VOID WMT_exit(VOID)
+ #if CFG_WMT_PROC_FOR_AEE
+ 	wmt_dev_proc_for_aee_remove();
+ #endif
+-	wmt_dev_cdev_exit();
++	if (IS_ENABLED(CONFIG_MTK_COMBO_LEGACY_UAPI))
++		wmt_dev_cdev_exit();
+ 	gWmtMajor = -1;
+ 
+ 	stp_drv_exit();

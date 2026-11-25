@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 00:37:33 +0100
+Subject: [PATCH] wlan: ahb: serialize HIF port programming and interrupt
+ masking with PDMA
+
+Lift gPdmaXferLock (now gHifPortLock) into kalDevPortRead/Write so
+HifAhbDmaEnhanceModeConf(), WHLPCR interrupt mask/restore, PIO, and PDMA
+bounce-buffer/engine transfers are serialized together. Release the mutex
+before GL_RESET_TRIGGER().
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index 609b99ed3ba337b2a112eb566c4d5d6800fe69fc..a52ba937c667a0df7100d0f743880955efa67a9a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -809,6 +809,14 @@ BOOLEAN kalDevRegWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_32 RegOffset, IN UINT_3
+ }
+ 
+ 
++/*
++ * port: serialize HIF port programming (HifAhbDmaEnhanceModeConf, WHLPCR
++ * interrupt mask/restore), PIO port transfers, and PDMA bounce-buffer/engine
++ * transfers through completion and quarantine. Vendor AP_DMA_HIF_LOCK was
++ * commented out in hif.h and HifAhbDmaXfer() sleeps.
++ */
++static DEFINE_MUTEX(gHifPortLock);
++
+ #if (CONF_MTK_AHB_DMA == 1)
+ /*----------------------------------------------------------------------------*/
+ /*!
+@@ -834,18 +842,13 @@ BOOLEAN kalDevRegWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_32 RegOffset, IN UINT_3
+ *      and copy out (RX). Otherwise quarantine: the clock stays on, the
+ *      buffer stays mapped and allocated, the HIF fault is latched.
+ *
++* Caller must hold gHifPortLock.
++*
+ * \retval TRUE  data transferred
+ * \retval FALSE transfer failed; WlanDmaFatalErr is set when the engine was
+ *               started (timeout, reset, quarantine)
+ */
+ /*----------------------------------------------------------------------------*/
+-/*
+- * port: serialize all PDMA bounce-buffer and engine use through completion and
+- * quarantine. Vendor AP_DMA_HIF_LOCK was commented out in hif.h and
+- * HifAhbDmaXfer() sleeps (clk_prepare_enable, kalUsleepRange, wait_event).
+- */
+-static DEFINE_MUTEX(gPdmaXferLock);
+-
+ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR Dir, IN UINT_16 Port,
+ 			     IN OUT PUINT_8 Buf, IN UINT_32 Size, IN UINT_32 u4HSTCRValue,
+ 			     IN OUT PUINT_32 pu4CntStart, IN OUT PUINT_32 pu4CntEnd)
+@@ -860,15 +863,15 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 	unsigned long PollTimeout;
+ #endif
+ 
++	lockdep_assert_held(&gHifPortLock);
++
+ 	if (Size == 0)
+ 		return TRUE;
+ 
+-	mutex_lock(&gPdmaXferLock);
+ 	if (WlanDmaFatalErr || HifInfo->DmaBufVa == NULL || Size > HifInfo->DmaBufSize) {
+ 		DBGLOG(HAL, ERROR, "PDMA: %s of %u bytes refused (fatal=%u buf=%p max=%u)\n",
+ 		       (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX", Size, WlanDmaFatalErr,
+ 		       HifInfo->DmaBufVa, HifInfo->DmaBufSize);
+-		mutex_unlock(&gPdmaXferLock);
+ 		return FALSE;
+ 	}
+ 
+@@ -886,10 +889,8 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 		DmaConf.Dst = lower_32_bits(HifInfo->DmaBufPa);
+ 	}
+ 
+-	if (prDmaOps->DmaClockCtrl(TRUE) != 0) {
+-		mutex_unlock(&gPdmaXferLock);
++	if (prDmaOps->DmaClockCtrl(TRUE) != 0)
+ 		return FALSE;
+-	}
+ 
+ 	prDmaOps->DmaConfig(HifInfo, &DmaConf);
+ 	prDmaOps->DmaStart(HifInfo);
+@@ -948,7 +949,6 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 			/* not proven idle: clock stays on, coherent buffer stays allocated */
+ 			HifPdmaQuarantine(HifInfo);
+ 			WlanDmaFatalErr = 1;
+-			mutex_unlock(&gPdmaXferLock);
+ 			return FALSE;
+ 		}
+ 		/* the reset ended the transfer: its data cannot be trusted */
+@@ -960,7 +960,6 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 
+ 	if (!fgDone) {
+ 		WlanDmaFatalErr = 1;
+-		mutex_unlock(&gPdmaXferLock);
+ 		return FALSE;
+ 	}
+ 
+@@ -969,7 +968,6 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 		dma_rmb();
+ 		kalMemCopy(Buf, HifInfo->DmaBufVa, Size);
+ 	}
+-	mutex_unlock(&gPdmaXferLock);
+ 	return TRUE;
+ }
+ #endif /* CONF_MTK_AHB_DMA */
+@@ -996,20 +994,25 @@ kalDevPortRead(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT
+ 	UINT_32 RegWHLPCR = 0;
+ 	UINT_32 u4PortReadCntStart = 0;
+ 	UINT_32 u4PortReadCntEnd = 0;
++	BOOLEAN fgTriggerReset = FALSE;
++	BOOLEAN fgRet = TRUE;
++
++	/* Init */
++	ASSERT(GlueInfo);
++	ASSERT(Buf);
++	ASSERT(Size <= MaxBufSize);
++
++	mutex_lock(&gHifPortLock);
+ 
+ 	/* sanity check */
+ 	if ((WlanDmaFatalErr == 1) || (fgIsResetting == TRUE) || (HifIsFwOwn(GlueInfo->prAdapter) == TRUE)) {
+ 		DBGLOG(RX, ERROR, "WlanDmaFatalErr: %d, fgIsResetting: %d, HifIsFwOwn: %d\n",
+ 				WlanDmaFatalErr, fgIsResetting, HifIsFwOwn(GlueInfo->prAdapter));
++		mutex_unlock(&gHifPortLock);
+ 		return FALSE;
+ 	}
+-	/* Init */
+-	ASSERT(GlueInfo);
+ 	HifInfo = &GlueInfo->rHifInfo;
+ 
+-	ASSERT(Buf);
+-	ASSERT(Size <= MaxBufSize);
+-
+ 	/* Note: burst length should be equal to the one used in DMA */
+ 	if (Port == MCR_WRDR0)
+ 		u4HSTCRValue = HifAhbDmaEnhanceModeConf(GlueInfo, HIF_BURST_4DW, HIF_TARGET_RXD0, Size);
+@@ -1037,12 +1040,13 @@ kalDevPortRead(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT
+ 
+ 		if (!fgOk) {
+ 			if (WlanDmaFatalErr && !fgIsResetting)
+-				GL_RESET_TRIGGER(GlueInfo->prAdapter, RST_FLAG_CHIP_RESET);
+-			return FALSE;
++				fgTriggerReset = TRUE;
++			fgRet = FALSE;
++		} else {
++			HIF_DBG(("[WiFi/HIF] DMA RX OK!\n"));
++			DBGLOG(TX, LOUD, "u4PortReadCntStart,%d,u4PortReadCntEnd,%d\n",
++					u4PortReadCntStart, u4PortReadCntEnd);
+ 		}
+-		HIF_DBG(("[WiFi/HIF] DMA RX OK!\n"));
+-		DBGLOG(TX, LOUD, "u4PortReadCntStart,%d,u4PortReadCntEnd,%d\n",
+-				u4PortReadCntStart, u4PortReadCntEnd);
+ 	} else
+ #endif /* CONF_MTK_AHB_DMA */
+ 	{
+@@ -1065,7 +1069,11 @@ kalDevPortRead(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT
+ 			HIF_REG_WRITEL(HifInfo, MCR_WHLPCR, WHLPCR_INT_EN_SET);
+ 	}
+ 
+-	return TRUE;
++	mutex_unlock(&gHifPortLock);
++	if (fgTriggerReset)
++		GL_RESET_TRIGGER(GlueInfo->prAdapter, RST_FLAG_CHIP_RESET);
++
++	return fgRet;
+ 
+ }				/* end of kalDevPortRead() */
+ 
+@@ -1091,21 +1099,25 @@ kalDevPortWrite(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN
+ 	UINT_32 RegWHLPCR = 0;
+ 	UINT_32 u4PortWriteCntStart = 0;
+ 	UINT_32 u4PortWriteCntEnd = 0;
++	BOOLEAN fgTriggerReset = FALSE;
++	BOOLEAN fgRet = TRUE;
++
++	/* Init */
++	ASSERT(GlueInfo);
++	ASSERT(Buf);
++	ASSERT(Size <= MaxBufSize);
++
++	mutex_lock(&gHifPortLock);
+ 
+ 	/* sanity check */
+ 	if ((WlanDmaFatalErr == 1) || (fgIsResetting == TRUE) || (HifIsFwOwn(GlueInfo->prAdapter) == TRUE)) {
+ 		DBGLOG(RX, ERROR, "WlanDmaFatalErr: %d, fgIsResetting: %d, HifIsFwOwn: %d\n",
+ 				WlanDmaFatalErr, fgIsResetting, HifIsFwOwn(GlueInfo->prAdapter));
++		mutex_unlock(&gHifPortLock);
+ 		return FALSE;
+ 	}
+ 
+-	/* Init */
+-	ASSERT(GlueInfo);
+ 	HifInfo = &GlueInfo->rHifInfo;
+-
+-	ASSERT(Buf);
+-	ASSERT(Size <= MaxBufSize);
+-
+ 	HifTxCnt++;
+ 
+ 	/* Note: burst length should be equal to the one used in DMA */
+@@ -1135,12 +1147,13 @@ kalDevPortWrite(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN
+ 
+ 		if (!fgOk) {
+ 			if (WlanDmaFatalErr && !fgIsResetting)
+-				GL_RESET_TRIGGER(GlueInfo->prAdapter, RST_FLAG_CHIP_RESET);
+-			return FALSE;
++				fgTriggerReset = TRUE;
++			fgRet = FALSE;
++		} else {
++			HIF_DBG_TX(("[WiFi/HIF] DMA TX OK!\n"));
++			DBGLOG(TX, LOUD, "u4PortWriteCntStart,%d,u4PortWriteCntEnd,%d\n",
++					u4PortWriteCntStart, u4PortWriteCntEnd);
+ 		}
+-		HIF_DBG_TX(("[WiFi/HIF] DMA TX OK!\n"));
+-		DBGLOG(TX, LOUD, "u4PortWriteCntStart,%d,u4PortWriteCntEnd,%d\n",
+-				u4PortWriteCntStart, u4PortWriteCntEnd);
+ 	} else
+ #endif /* CONF_MTK_AHB_DMA */
+ 	{
+@@ -1168,7 +1181,11 @@ kalDevPortWrite(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN
+ 		HIF_DBG_TX(("\n\n"));
+ 	}
+ 
+-	return TRUE;
++	mutex_unlock(&gHifPortLock);
++	if (fgTriggerReset)
++		GL_RESET_TRIGGER(GlueInfo->prAdapter, RST_FLAG_CHIP_RESET);
++
++	return fgRet;
+ 
+ } /* end of kalDevPortWrite() */
+ 

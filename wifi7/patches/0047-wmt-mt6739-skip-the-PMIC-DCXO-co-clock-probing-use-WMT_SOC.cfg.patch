@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:37:07 +0100
+Subject: [PATCH] wmt: mt6739: skip the PMIC DCXO co-clock probing, use
+ WMT_SOC.cfg
+
+consys_co_clock_type() wrote and read PMIC registers 0x701E/0x7000
+(PMIC_DCXO_CW15/16 of the MT6351 era; not part of the MT6357 register map
+and not among the six op-mode fields the glue allows). It runs from
+wmt_plat_init() (platform/wmt_plat_alps.c:341) during wmt_lib_init(), i.e.
+at module init before the consys platform driver is registered, so the PMIC
+regmap does not even exist at that point.
+
+Its result is only used when the cfg value is 0
+(wmt_plat_alps.c:342-343): core/wmt_lib.c:205 reads WMT_SOC.cfg, :280
+passes co_clock_flag & 0x0f to wmt_plat_init() (:283 passes 0 without a
+cfg file), :287 copies the final gCoClockFlag back. The stock WMT_SOC.cfg
+has co_clock_flag=1, so on stock the probed value never won either.
+
+The port returns -1 ("not detected") with an info log, keeping the vendor
+code under #if 0; the co-clock mode now comes from WMT_SOC.cfg only.
+Without a cfg file the port runs in TCXO mode (0) where stock would have
+used the DCXO probe result.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index 907b2c30b3c794120dd84ca42ca914ac79059b32..8b0e502005d9646ea23920e9b0c6f46d4cb99d9b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -388,6 +388,16 @@ static INT32 consys_pmic_get_from_dts(struct platform_device *pdev)
+ 
+ static INT32 consys_co_clock_type(VOID)
+ {
++#if 0
++	/*
++	 * Mainline port: the vendor DCXO co-clock auto detection below writes
++	 * and reads PMIC registers 0x701E/0x7000 (PMIC_DCXO_CW15/16), which are
++	 * outside the MT6357 register map, and runs from wmt_plat_init() before
++	 * the consys device (and so the PMIC regmap) exists. Not performed.
++	 * Returning -1 ("not detected") makes wmt_plat_init() keep the
++	 * co_clock_flag of WMT_SOC.cfg (1 on this board), which also wins on
++	 * stock whenever it is non-zero.
++	 */
+ 	UINT32 retval = 0;
+ 	UINT32 back_up = 0;
+ 	UINT32 co_clock_type = 0;
+@@ -406,6 +416,10 @@ static INT32 consys_co_clock_type(VOID)
+ 		WMT_PLAT_INFO_FUNC("pmic_register_val = 0x%x, co_clock_type = %d,co-TSX mode\n", retval, co_clock_type);
+ 	}
+ 	return co_clock_type;
++#else
++	WMT_PLAT_INFO_FUNC("co-clock: PMIC DCXO probing skipped, using WMT_SOC.cfg co_clock_flag\n");
++	return -1;
++#endif
+ }
+ 
+ static INT32 consys_clock_buffer_ctrl(MTK_WCN_BOOL enable)

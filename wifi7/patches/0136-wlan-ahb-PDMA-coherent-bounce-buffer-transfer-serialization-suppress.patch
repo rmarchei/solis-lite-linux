@@ -1,0 +1,174 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 23:26:43 +0100
+Subject: [PATCH] wlan: ahb: PDMA - coherent bounce buffer, transfer
+ serialization, suppress direct unbind
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index b797f26bc24f1743cbad0509b02b473530a90f70..609b99ed3ba337b2a112eb566c4d5d6800fe69fc 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -205,6 +205,8 @@ struct platform_driver __refdata MtkPltmAhbDriver = {
+ 	.driver = {
+ 	.name = "mt-wifi",
+ 	.owner = THIS_MODULE,
++	/* port: disallow direct sysfs unbind that would bypass glUnregisterBus/wlanRemove */
++	.suppress_bind_attrs = true,
+ #ifdef CONFIG_OF
+ 	.of_match_table = apwifi_of_ids,
+ #endif
+@@ -837,13 +839,19 @@ BOOLEAN kalDevRegWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_32 RegOffset, IN UINT_3
+ *               started (timeout, reset, quarantine)
+ */
+ /*----------------------------------------------------------------------------*/
++/*
++ * port: serialize all PDMA bounce-buffer and engine use through completion and
++ * quarantine. Vendor AP_DMA_HIF_LOCK was commented out in hif.h and
++ * HifAhbDmaXfer() sleeps (clk_prepare_enable, kalUsleepRange, wait_event).
++ */
++static DEFINE_MUTEX(gPdmaXferLock);
++
+ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR Dir, IN UINT_16 Port,
+ 			     IN OUT PUINT_8 Buf, IN UINT_32 Size, IN UINT_32 u4HSTCRValue,
+ 			     IN OUT PUINT_32 pu4CntStart, IN OUT PUINT_32 pu4CntEnd)
+ {
+ 	GL_HIF_INFO_T *HifInfo = &GlueInfo->rHifInfo;
+ 	GL_HIF_DMA_OPS_T *prDmaOps = HifInfo->DmaOps;
+-	struct device *Dev = HifInfo->Dev;
+ 	MTK_WCN_HIF_DMA_CONF DmaConf;
+ 	BOOLEAN fgUsleep = (HifInfo->fgDmaUsleepEnable && GlueInfo->fgIsFwDlDone) ? TRUE : FALSE;
+ 	BOOLEAN fgDone = FALSE;
+@@ -854,9 +862,13 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 
+ 	if (Size == 0)
+ 		return TRUE;
+-	if (HifInfo->DmaBufVa == NULL || Size > HifInfo->DmaBufSize) {
+-		DBGLOG(HAL, ERROR, "PDMA: %s of %u bytes does not fit the %u-byte DMA buffer, refused\n",
+-		       (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX", Size, HifInfo->DmaBufSize);
++
++	mutex_lock(&gPdmaXferLock);
++	if (WlanDmaFatalErr || HifInfo->DmaBufVa == NULL || Size > HifInfo->DmaBufSize) {
++		DBGLOG(HAL, ERROR, "PDMA: %s of %u bytes refused (fatal=%u buf=%p max=%u)\n",
++		       (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX", Size, WlanDmaFatalErr,
++		       HifInfo->DmaBufVa, HifInfo->DmaBufSize);
++		mutex_unlock(&gPdmaXferLock);
+ 		return FALSE;
+ 	}
+ 
+@@ -865,20 +877,20 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 	DmaConf.Dir = Dir;
+ 	if (Dir == HIF_DMA_DIR_TX) {
+ 		kalMemCopy(HifInfo->DmaBufVa, Buf, Size);
++		/* Order coherent bounce-buffer writes before starting PDMA */
++		dma_wmb();
+ 		DmaConf.Src = lower_32_bits(HifInfo->DmaBufPa);
+ 		DmaConf.Dst = HIF_DRV_BASE + Port;	/* must be physical addr */
+ 	} else {
+ 		DmaConf.Src = HIF_DRV_BASE + Port;	/* must be physical addr */
+ 		DmaConf.Dst = lower_32_bits(HifInfo->DmaBufPa);
+ 	}
+-	dma_sync_single_for_device(Dev, HifInfo->DmaBufPa, Size, DMA_BIDIRECTIONAL);
+ 
+ 	if (prDmaOps->DmaClockCtrl(TRUE) != 0) {
+-		dma_sync_single_for_cpu(Dev, HifInfo->DmaBufPa, Size, DMA_BIDIRECTIONAL);
++		mutex_unlock(&gPdmaXferLock);
+ 		return FALSE;
+ 	}
+ 
+-	AP_DMA_HIF_LOCK(HifInfo);	/* lock to avoid other codes config GDMA */
+ 	prDmaOps->DmaConfig(HifInfo, &DmaConf);
+ 	prDmaOps->DmaStart(HifInfo);
+ 
+@@ -933,10 +945,10 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 	if (prDmaOps->DmaPollStart(HifInfo)) {
+ 		DBGLOG(HAL, ERROR, "PDMA %s: channel still active, resetting\n", (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX");
+ 		if (!prDmaOps->DmaReset(HifInfo)) {
+-			/* not proven idle: clock stays on, buffer stays mapped and allocated */
+-			AP_DMA_HIF_UNLOCK(HifInfo);
++			/* not proven idle: clock stays on, coherent buffer stays allocated */
+ 			HifPdmaQuarantine(HifInfo);
+ 			WlanDmaFatalErr = 1;
++			mutex_unlock(&gPdmaXferLock);
+ 			return FALSE;
+ 		}
+ 		/* the reset ended the transfer: its data cannot be trusted */
+@@ -945,16 +957,19 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 
+ 	/* engine proven idle from here on */
+ 	prDmaOps->DmaClockCtrl(FALSE);
+-	AP_DMA_HIF_UNLOCK(HifInfo);
+-	dma_sync_single_for_cpu(Dev, HifInfo->DmaBufPa, Size, DMA_BIDIRECTIONAL);
+ 
+ 	if (!fgDone) {
+ 		WlanDmaFatalErr = 1;
++		mutex_unlock(&gPdmaXferLock);
+ 		return FALSE;
+ 	}
+ 
+-	if (Dir == HIF_DMA_DIR_RX)
++	if (Dir == HIF_DMA_DIR_RX) {
++		/* Order coherent bounce-buffer reads after PDMA idle observation */
++		dma_rmb();
+ 		kalMemCopy(Buf, HifInfo->DmaBufVa, Size);
++	}
++	mutex_unlock(&gPdmaXferLock);
+ 	return TRUE;
+ }
+ #endif /* CONF_MTK_AHB_DMA */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+index 86e73d7cd0bb1d8b94c06f89c180d01f34a5c15d..c47d2de77393e0da2bf6ce808902365c5ecb32d0 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+@@ -217,34 +217,26 @@ INT_32 HifPdmaBufGet(struct device *Dev)
+ 		return 0;
+ 	}
+ 
+-	/*initialize DMA mask*/
+-	ret = dma_set_mask(Dev, DMA_BIT_MASK(DMA_MASK_BITS));
++	/* initialize 32-bit streaming and coherent DMA mask */
++	ret = dma_set_mask_and_coherent(Dev, DMA_BIT_MASK(DMA_MASK_BITS));
+ 	if (ret) {
+-		DBGLOG(INIT, ERROR, "PDMA: %d-bit DMA mask refused (%d), Wi-Fi start refused\n",
++		DBGLOG(INIT, ERROR, "PDMA: %d-bit DMA/coherent mask refused (%d), Wi-Fi start refused\n",
+ 		       DMA_MASK_BITS, ret);
+ 		return ret;
+ 	}
+ 
+-	Va = kmalloc(HIF_PDMA_BUF_SIZE, GFP_KERNEL);
++	Va = dma_alloc_coherent(Dev, HIF_PDMA_BUF_SIZE, &Pa, GFP_KERNEL);
+ 	if (!Va) {
+-		DBGLOG(INIT, ERROR, "PDMA: cannot allocate the %u-byte DMA buffer, Wi-Fi start refused\n",
++		DBGLOG(INIT, ERROR, "PDMA: cannot allocate %u-byte coherent DMA buffer, Wi-Fi start refused\n",
+ 		       (UINT_32)HIF_PDMA_BUF_SIZE);
+ 		return -ENOMEM;
+ 	}
+ 
+-	Pa = dma_map_single(Dev, Va, HIF_PDMA_BUF_SIZE, DMA_BIDIRECTIONAL);
+-	if (dma_mapping_error(Dev, Pa)) {
+-		DBGLOG(INIT, ERROR, "PDMA: cannot map the DMA buffer, Wi-Fi start refused\n");
+-		kfree(Va);
+-		return -ENOMEM;
+-	}
+-
+ 	/* refuse, never truncate: SRC/DST are 32 bits and SRC2/DST2 stay 0 */
+ 	if ((u64)Pa + HIF_PDMA_BUF_SIZE - 1 > DMA_BIT_MASK(DMA_MASK_BITS)) {
+-		DBGLOG(INIT, ERROR, "PDMA: DMA buffer at %pad does not fit the 32-bit PDMA address registers, Wi-Fi start refused\n",
++		DBGLOG(INIT, ERROR, "PDMA: coherent DMA buffer at %pad does not fit the 32-bit PDMA address registers, Wi-Fi start refused\n",
+ 		       &Pa);
+-		dma_unmap_single(Dev, Pa, HIF_PDMA_BUF_SIZE, DMA_BIDIRECTIONAL);
+-		kfree(Va);
++		dma_free_coherent(Dev, HIF_PDMA_BUF_SIZE, Va, Pa);
+ 		return -ERANGE;
+ 	}
+ 
+@@ -405,8 +397,7 @@ VOID HifPdmaRelease(VOID)
+ 		       &gPdmaBufPa);
+ 		return;
+ 	}
+-	dma_unmap_single(gPdmaBufDev, gPdmaBufPa, HIF_PDMA_BUF_SIZE, DMA_BIDIRECTIONAL);
+-	kfree(gPdmaBufVa);
++	dma_free_coherent(gPdmaBufDev, HIF_PDMA_BUF_SIZE, gPdmaBufVa, gPdmaBufPa);
+ 	gPdmaBufVa = NULL;
+ 	gPdmaBufDev = NULL;
+ }

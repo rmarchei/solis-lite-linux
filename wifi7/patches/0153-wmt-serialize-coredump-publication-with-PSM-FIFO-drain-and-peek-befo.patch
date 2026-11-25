@@ -1,0 +1,365 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 15:00:20 +0100
+Subject: [PATCH] wmt: serialize coredump publication with PSM FIFO drain and
+ peek-before-consume
+
+Close the remaining FIFO packet-loss and post-flag submission race during
+coredump start:
+1. Add osal_fifo_out_peek() (wrapping kfifo_out_peek()) and update
+   _stp_psm_release_data() to peek the full framed packet into stp_psm->out_buf
+   without advancing hold_fifo, consuming the entry only after
+   stp_send_data_no_ps() accepts it (ret != 0). Neither transient winspace
+   exhaustion nor coredump rejection can drop a queued FIFO packet.
+2. Add stp_psm_coredump_notify_publish() and stp_publish_coredump_flag() so
+   mtk_wcn_stp_coredump_start_ctrl() publishes STP_FW_COREDUMP_FLAG under
+   dpidle_lock -> stp_ctx_lock (uninterruptible), sharing a single
+   synchronization point with _stp_psm_release_data(), stp_send_data_no_ps(),
+   and mtk_wcn_stp_send_data() (which also checks STP_FW_COREDUMP_FLAG under
+   stp_ctx_lock).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+index 4a785ad852a724a1dd651cb1f3754e2ad3640dc2..00833ab1fe1898f7bf5b93583455a1d93375bd78 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+@@ -246,6 +246,8 @@ INT32 stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action
+ INT32 stp_psm_notify_stp_seq(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action, UINT32 seq);
+ UINT32 stp_psm_get_pending_seq(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value);
++INT32 stp_psm_coredump_notify_publish(MTKSTP_PSM_T *stp_psm, UINT32 value,
++				      VOID (*publish_cb)(UINT32));
+ INT32 stp_psm_notify_wmt_wakeup(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_notify_wmt_sleep(MTKSTP_PSM_T *stp_psm);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index 5d5ece0641c5d7addd8e1f43c9079b24fa769965..09899f6623bd443011d99dfd4a436b79654b5df1 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -714,16 +714,21 @@ INT32 _stp_psm_release_data(MTKSTP_PSM_T *stp_psm)
+ 	INT32 ret = 0;
+ 	UINT8 type = 0;
+ 	UINT32 len = 0;
++	UINT8 hdr[sizeof(UINT8) + sizeof(UINT32)];
++	UINT32 hdr_len = sizeof(UINT8) + sizeof(UINT32);
++	UINT32 frame_len = 0;
+ 	UINT8 delimiter[2] = {0};
+ 	INT32 winspace_flag = 0;
+ 
+ 	/* STP_PSM_ERR_FUNC("++++++++++release data++len=%d\n", osal_fifo_len(&stp_psm->hold_fifo)); */
+-	while ((osal_fifo_len(&stp_psm->hold_fifo) && i > 0) || winspace_flag > 0) {
++	while (osal_fifo_len(&stp_psm->hold_fifo) && i > 0) {
+ 		/*
+-		 * mainline port: serialize FIFO dequeue and packet submission
+-		 * against stp_psm_coredump_notify() via dpidle_lock so a dump
+-		 * announced before dequeue retains the queued packet and never
+-		 * submits traffic to the transport after coredump start.
++		 * mainline port: serialize FIFO peek, packet submission, and
++		 * FIFO consumption against mtk_wcn_stp_coredump_start_ctrl()
++		 * via dpidle_lock. Peek without advancing hold_fifo and consume
++		 * the entry only after stp_send_data_no_ps() accepts it so
++		 * neither coredump start nor transient winspace exhaustion can
++		 * drop a queued packet or submit one after dump publication.
+ 		 */
+ 		mutex_lock(&stp_psm->dpidle_lock);
+ 		if (osal_lock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global)) {
+@@ -740,42 +745,64 @@ INT32 _stp_psm_release_data(MTKSTP_PSM_T *stp_psm)
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+ 
+-		if (winspace_flag == 0) {
+-			if (osal_fifo_len(&stp_psm->hold_fifo) == 0) {
+-				osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
+-				mutex_unlock(&stp_psm->dpidle_lock);
+-				break;
+-			}
+-			ret = osal_fifo_out(&stp_psm->hold_fifo, (PUINT8)&type, sizeof(UINT8));
+-			ret = osal_fifo_out(&stp_psm->hold_fifo, (PUINT8)&len, sizeof(UINT32));
++		if (osal_fifo_len(&stp_psm->hold_fifo) == 0) {
++			osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			break;
++		}
++		if (osal_fifo_len(&stp_psm->hold_fifo) < hdr_len + 2 ||
++		    osal_fifo_out_peek(&stp_psm->hold_fifo, hdr, hdr_len) != hdr_len) {
++			STP_PSM_ERR_FUNC("***psm packet fifo truncated header****\n");
++			osal_fifo_reset(&stp_psm->hold_fifo);
++			osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			break;
++		}
++		osal_memcpy(&type, hdr, sizeof(UINT8));
++		osal_memcpy(&len, hdr + sizeof(UINT8), sizeof(UINT32));
++		frame_len = hdr_len + len + 2;
+ 
+-			if (len > STP_PSM_PACKET_SIZE_MAX) {
+-				STP_PSM_ERR_FUNC("***psm packet's length too Long!****\n");
+-				STP_PSM_INFO_FUNC("***reset psm's fifo***\n");
+-			} else {
+-				osal_memset(stp_psm->out_buf, 0, STP_PSM_TX_SIZE);
+-				ret = osal_fifo_out(&stp_psm->hold_fifo, (PUINT8) stp_psm->out_buf, len);
+-			}
+-
+-			ret = osal_fifo_out(&stp_psm->hold_fifo, (PUINT8)delimiter, 2);
++		if (len > STP_PSM_PACKET_SIZE_MAX ||
++		    frame_len > STP_PSM_TX_SIZE ||
++		    osal_fifo_len(&stp_psm->hold_fifo) < frame_len) {
++			STP_PSM_ERR_FUNC("***psm packet's length too Long!****\n");
++			STP_PSM_INFO_FUNC("***reset psm's fifo***\n");
++			osal_fifo_reset(&stp_psm->hold_fifo);
++			osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			break;
+ 		}
+ 
++		osal_memset(stp_psm->out_buf, 0, STP_PSM_TX_SIZE);
++		if (osal_fifo_out_peek(&stp_psm->hold_fifo, stp_psm->out_buf, frame_len) != frame_len) {
++			STP_PSM_ERR_FUNC("***psm packet fifo peek fail****\n");
++			osal_fifo_reset(&stp_psm->hold_fifo);
++			osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			break;
++		}
++		delimiter[0] = stp_psm->out_buf[hdr_len + len];
++		delimiter[1] = stp_psm->out_buf[hdr_len + len + 1];
++
+ 		if (delimiter[0] == 0xbb && delimiter[1] == 0xbb) {
+-			/* osal_buffer_dump(stp_psm->out_buf, "psm->out_buf", len, 32); */
+-			ret = stp_send_data_no_ps(stp_psm->out_buf, len, type);
+-			if (ret == 0)
++			/* osal_buffer_dump(stp_psm->out_buf + hdr_len, "psm->out_buf", len, 32); */
++			ret = stp_send_data_no_ps(stp_psm->out_buf + hdr_len, len, type);
++			if (ret == 0) {
+ 				winspace_flag++;
+-			else
++			} else {
++				osal_fifo_out(&stp_psm->hold_fifo, stp_psm->out_buf, frame_len);
+ 				winspace_flag = 0;
++				i--;
++			}
+ 		} else {
+ 			STP_PSM_ERR_FUNC("***psm packet fifo parsing fail****\n");
+ 			STP_PSM_INFO_FUNC("***reset psm's fifo***\n");
+ 
+ 			osal_fifo_reset(&stp_psm->hold_fifo);
++			winspace_flag = 0;
++			i--;
+ 		}
+ 
+-		if (winspace_flag == 0)
+-			i--;
+ 		/* psm_fifo_unlock(stp_psm); */
+ 		osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
+ 		mutex_unlock(&stp_psm->dpidle_lock);
+@@ -925,15 +952,20 @@ static VOID _stp_psm_wake_unlock_safe(MTKSTP_PSM_T *stp_psm)
+ 	mutex_unlock(&stp_psm->dpidle_lock);
+ }
+ 
+-INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
++INT32 stp_psm_coredump_notify_publish(MTKSTP_PSM_T *stp_psm, UINT32 value,
++				      VOID (*publish_cb)(UINT32))
+ {
+ 	INT32 exit_ret = 0;
+ 
+-	(void)value;
+-	if (!stp_psm)
++	if (!stp_psm) {
++		if (publish_cb)
++			publish_cb(value);
+ 		return 0;
++	}
+ 
+ 	mutex_lock(&stp_psm->dpidle_lock);
++	if (publish_cb)
++		publish_cb(value);
+ 	if (mtk_wcn_stp_coredump_start_get() != 0) {
+ 		osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+@@ -983,6 +1015,11 @@ INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
+ 	return 0;
+ }
+ 
++INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
++{
++	return stp_psm_coredump_notify_publish(stp_psm, value, NULL);
++}
++
+ static inline INT32 _stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ {
+ 	P_OSAL_OP_Q pOpQ;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 66fd53bc6bd945ce2f3e24baa7872f8f2ea4c541..ec916cc5977273fcb71c31f007d38bf59059bd9e 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -234,6 +234,24 @@ static INT32 stp_ctx_unlock(mtkstp_context_struct *pctx)
+ #endif
+ }
+ 
++static VOID stp_ctx_lock_uninterruptible(mtkstp_context_struct *pctx)
++{
++#if CFG_STP_CORE_CTX_SPIN_LOCK
++	osal_lock_unsleepable_lock(&((pctx)->stp_mutex));
++#else
++	mutex_lock(&((pctx)->stp_mutex.lock));
++#endif
++}
++
++static VOID stp_ctx_unlock_uninterruptible(mtkstp_context_struct *pctx)
++{
++#if CFG_STP_CORE_CTX_SPIN_LOCK
++	osal_unlock_unsleepable_lock(&((pctx)->stp_mutex));
++#else
++	mutex_unlock(&((pctx)->stp_mutex.lock));
++#endif
++}
++
+ 
+ MTK_WCN_BOOL mtk_wcn_stp_dbg_level(UINT32 dbglevel)
+ {
+@@ -1140,7 +1158,8 @@ INT32 stp_send_data_no_ps(PUINT8 buffer, UINT32 length, UINT8 type)
+ 	UINT16 crc;
+ 	INT32 ret = 0;
+ 
+-	stp_ctx_lock(&stp_core_ctx);
++	if (stp_ctx_lock(&stp_core_ctx))
++		return 0;
+ 
+ 	/*
+ 	 * mainline port: never submit queued non-PS packets after firmware
+@@ -2499,22 +2518,33 @@ INT32 mtk_wcn_stp_ready(INT32 value)
+ * RETURNS
+ *  INT32    0=success, others=error
+ *****************************************************************************/
+-INT32 mtk_wcn_stp_coredump_start_ctrl(UINT32 value)
++static VOID stp_publish_coredump_flag(UINT32 value)
+ {
+-	UINT32 prev = STP_FW_COREDUMP_FLAG(stp_core_ctx);
++	UINT32 prev;
+ 
++	stp_ctx_lock_uninterruptible(&stp_core_ctx);
++	prev = STP_FW_COREDUMP_FLAG(stp_core_ctx);
+ 	if (value != prev) {
+ 		STP_INFO_FUNC("set f/w assert (%d)\n", value);
+ 		STP_SET_FW_COREDUMP_FLAG(stp_core_ctx, value);
+ 		smp_mb();
+ 	}
++	stp_ctx_unlock_uninterruptible(&stp_core_ctx);
++}
++
++INT32 mtk_wcn_stp_coredump_start_ctrl(UINT32 value)
++{
++	MTKSTP_PSM_T *psm = STP_PSM_CORE(stp_core_ctx);
++
+ 	/*
+-	 * mainline port: coordinate coredump start/end with PSM host deep-idle
+-	 * so an active dump prevents clock gating and a dump announced after
+-	 * gating immediately wakes BTIF and holds the wake_lock.
++	 * mainline port: publish STP_FW_COREDUMP_FLAG inside dpidle_lock ->
++	 * stp_ctx_lock so FIFO drain, packet acceptance, and host deep-idle
++	 * transitions share a single synchronization point with dump start/end.
+ 	 */
+-	if (value != 0 || prev != 0)
+-		stp_psm_coredump_notify(STP_PSM_CORE(stp_core_ctx), value);
++	if (psm)
++		stp_psm_coredump_notify_publish(psm, value, stp_publish_coredump_flag);
++	else
++		stp_publish_coredump_flag(value);
+ 	return 0;
+ }
+ 
+@@ -2634,6 +2664,12 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 		ret = 0;
+ 		goto STP_LOCK_FAIL;
+ 	}
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0) {
++		STP_WARN_FUNC("mtk_wcn_stp_send_data blocked while coredump active\n");
++		stp_ctx_unlock(&stp_core_ctx);
++		ret = length;
++		goto STP_LOCK_FAIL;
++	}
+ 	/*Only WMT can set raw data */
+ 	if (STP_NOT_ENABLE(stp_core_ctx) && WMT_TASK_INDX != type) {
+ 		/* no-op */
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+index 946594785ee660a33f34b391a7c5121fb59e60e1..c3cf212d6815c792fbb5a4bcbba34bb2e9c8b2aa 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/osal.h
+@@ -188,6 +188,7 @@ typedef struct _OSAL_FIFO_ {
+ 	INT32 (*FifoIsFull)(struct _OSAL_FIFO_ *pFifo);
+ 	INT32 (*FifoDataIn)(struct _OSAL_FIFO_ *pFifo, const PVOID buf, UINT32 len);
+ 	INT32 (*FifoDataOut)(struct _OSAL_FIFO_ *pFifo, PVOID buf, UINT32 len);
++	INT32 (*FifoDataOutPeek)(struct _OSAL_FIFO_ *pFifo, PVOID buf, UINT32 len);
+ } OSAL_FIFO, *P_OSAL_FIFO;
+ 
+ typedef struct firmware osal_firmware;
+@@ -299,6 +300,7 @@ VOID osal_fifo_deinit(P_OSAL_FIFO pFifo);
+ INT32 osal_fifo_reset(P_OSAL_FIFO pFifo);
+ UINT32 osal_fifo_in(P_OSAL_FIFO pFifo, PUINT8 buffer, UINT32 size);
+ UINT32 osal_fifo_out(P_OSAL_FIFO pFifo, PUINT8 buffer, UINT32 size);
++UINT32 osal_fifo_out_peek(P_OSAL_FIFO pFifo, PUINT8 buffer, UINT32 size);
+ UINT32 osal_fifo_len(P_OSAL_FIFO pFifo);
+ UINT32 osal_fifo_sz(P_OSAL_FIFO pFifo);
+ UINT32 osal_fifo_avail(P_OSAL_FIFO pFifo);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+index 246f98ae164f18e53b2a27fd840b6b1cc346df35..153a76066ef9c01072b8fbf0d638d2623c3d0d98 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+@@ -1033,6 +1033,30 @@ INT32 _osal_fifo_data_out(OSAL_FIFO *pFifo, PVOID buf, UINT32 len)
+ 	return ret;
+ }
+ 
++static INT32 _osal_fifo_data_out_peek(OSAL_FIFO *pFifo, PVOID buf, UINT32 len)
++{
++	struct kfifo *fifo = NULL;
++	INT32 ret = 0;
++
++	if (!pFifo || !pFifo->pFifoBody) {
++		pr_err("%s:pFifo = NULL or pFifo->pFifoBody = NULL, error\n", __func__);
++		return -1;
++	}
++
++	fifo = (struct kfifo *)pFifo->pFifoBody;
++
++	if (fifo && buf && (len <= _osal_fifo_len(pFifo))) {
++		ret = kfifo_out_peek(fifo, buf, len);
++	} else {
++		pr_err("%s: kfifo_out_peek, error, len = %d, osal_fifo_len = %d, buf=%p\n",
++		       __func__, len, _osal_fifo_len(pFifo), buf);
++
++		ret = 0;
++	}
++
++	return ret;
++}
++
+ INT32 _osal_fifo_reset(OSAL_FIFO *pFifo)
+ {
+ 	struct kfifo *fifo = NULL;
+@@ -1066,6 +1090,7 @@ INT32 osal_fifo_init(P_OSAL_FIFO pFifo, UINT8 *buffer, UINT32 size)
+ 	pFifo->FifoIsFull = _osal_fifo_is_full;
+ 	pFifo->FifoDataIn = _osal_fifo_data_in;
+ 	pFifo->FifoDataOut = _osal_fifo_data_out;
++	pFifo->FifoDataOutPeek = _osal_fifo_data_out_peek;
+ 	pFifo->FifoReset = _osal_fifo_reset;
+ 
+ 	if (pFifo->pFifoBody != NULL) {
+@@ -1131,6 +1156,20 @@ UINT32 osal_fifo_out(P_OSAL_FIFO pFifo, PUINT8 buffer, UINT32 size)
+ 	return ret;
+ }
+ 
++UINT32 osal_fifo_out_peek(P_OSAL_FIFO pFifo, PUINT8 buffer, UINT32 size)
++{
++	UINT32 ret = 0;
++
++	if (pFifo && pFifo->FifoDataOutPeek) {
++		ret = pFifo->FifoDataOutPeek(pFifo, buffer, size);
++	} else {
++		pr_err("%s:pFifo = NULL, error\n", __func__);
++		ret = 0;
++	}
++
++	return ret;
++}
++
+ UINT32 osal_fifo_len(P_OSAL_FIFO pFifo)
+ {
+ 	UINT32 ret = 0;

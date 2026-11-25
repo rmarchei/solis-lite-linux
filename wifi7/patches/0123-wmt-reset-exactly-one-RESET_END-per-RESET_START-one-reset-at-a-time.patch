@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:31:42 +0100
+Subject: [PATCH] wmt: reset: exactly one RESET_END per RESET_START, one reset
+ at a time
+
+Finding (follow-up item 4; paths walked in wmt_lib_cmb_rst() and
+wmt_cdev_rstmsg_snd()):
+ - The "reset already ongoing" exit jumped to rstDone, which cleared
+   WMT_STAT_RST_ON - the flag of the reset that *was* in progress. A third
+   trigger (BTM thread, debug test command) then started an overlapping
+   reset: a second RESET_START before the first END, two HW_RST sequences.
+ - WMT_STAT_RST_ON is cleared before RESET_END is sent (so that callbacks
+   can queue function-on ops from their END handler); a new reset in that
+   window sent its RESET_START before the previous RESET_END.
+ - END/END_FAIL was sent to whatever callback was registered at that
+   moment: a callback registered during the reset got an END without a
+   START; the START "send failed" path left without END (dead code, the
+   send cannot fail, but the structure allowed it).
+Other paths checked, already one END_FAIL each: failed hardware reset /
+unconfirmed CONSYS power-off (3ae02cd08: retried, then END_FAIL), failed
+BTIF reopen (SW_RST fails, retried, END_FAIL), op timeouts (previous
+commit: abandoned attempt ends the loop, END_FAIL). Module unload: wmt_drv
+cannot be unloaded while the Wi-Fi driver (the only msgcb user here) is
+loaded; the Wi-Fi driver's unload unregisters its callback, which waits for
+an in-flight dispatch (eb55962a5) and ends its participation.
+
+Fix:
+ - wmt_rst_lock (mutex_trylock) spans RESET_START ... RESET_END; a
+   concurrent trigger returns WMTRSTRET_ONGOING without touching any state.
+   WMT_STAT_RST_ON keeps its vendor meaning for mtk_wmtd and is still
+   cleared before END.
+ - wmt_rst_started: a bit per driver type, set when RESET_START is
+   delivered, cleared when END/END_FAIL is delivered and when the type is
+   unregistered or registered anew (under wmt_msgcb_rwsem for writing).
+   END/END_FAIL goes only to types with the bit set.
+ - No early exit between RESET_START and RESET_END.
+ - The contract in wmt_exp.h gains point 5 (pairing, latest END_FAIL).
+Callback pointers are read once per dispatch, while wmt_msgcb_rwsem is
+read-held (item 3: the vendor's double read was already inside the
+protection since eb55962a5; now a single read into a local).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index d3f5246dd21dddfefb09b94b800354649d36095b..5727065d6fe8c1eaa96927c99a50f65afd665b70 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -1747,6 +1747,20 @@ MTK_WCN_BOOL wmt_lib_btm_cb(MTKSTP_BTM_WMT_OP_T op)
+  */
+ static DECLARE_RWSEM(wmt_msgcb_rwsem);
+ 
++/*
++ * Mainline port: RESET_START / RESET_END pairing. A bit per driver type is
++ * set when RESET_START was delivered to its registered callback and cleared
++ * when RESET_END or RESET_END_FAIL is delivered, or when the type is
++ * unregistered or registered anew (both under wmt_msgcb_rwsem for writing).
++ * END/END_FAIL goes only to callbacks whose bit is set: every START is
++ * followed by exactly one END to the same registration, unless that
++ * registration was removed in between (the module left the protocol), and
++ * a callback registered during a reset gets no END without a START.
++ * wmt_rst_lock keeps one whole-chip reset (START ... END) at a time.
++ */
++static unsigned long wmt_rst_started;
++static DEFINE_MUTEX(wmt_rst_lock);
++
+ MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg)
+ {
+ 
+@@ -1762,13 +1776,22 @@ MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg)
+ 	};
+ 
+ 	for (i = 0; i <= WMTDRV_TYPE_ANT; i++) {
++		PF_WMT_CB cb;
++
+ 		down_read(&wmt_msgcb_rwsem);
+-		/* <1> check if reset callback is registered */
+-		if (pDevWmt->rFdrvCb.fDrvRst[i]) {
++		/* <1> check if reset callback is registered (stable while read-held) */
++		cb = pDevWmt->rFdrvCb.fDrvRst[i];
++		if (cb && msg != WMTRSTMSG_RESET_START && !test_and_clear_bit(i, &wmt_rst_started)) {
++			/* mainline port: no END without a START (see wmt_rst_started) */
++			WMT_INFO_FUNC("type = %s registered during the reset: no END\n", drv_name[i]);
++			cb = NULL;
++		} else if (cb && msg == WMTRSTMSG_RESET_START) {
++			set_bit(i, &wmt_rst_started);
++		}
++		if (cb) {
+ 			/* <2> send the msg to this subfucntion */
+ 			/*src, dst, msg_type, msg_data, msg_size */
+-			pDevWmt->rFdrvCb.fDrvRst[i] (WMTDRV_TYPE_WMT, i, WMTMSG_TYPE_RESET, &msg,
+-						     sizeof(ENUM_WMTRSTMSG_TYPE_T));
++			cb(WMTDRV_TYPE_WMT, i, WMTMSG_TYPE_RESET, &msg, sizeof(ENUM_WMTRSTMSG_TYPE_T));
+ 			WMT_INFO_FUNC("type = %s, msg sent\n", drv_name[i]);
+ 		} else {
+ 			WMT_DBG_FUNC("type = %s, unregistered\n", drv_name[i]);
+@@ -2007,21 +2030,31 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ 			return -1;
+ 		}
+ 	}
+-	/* <1> Consider the multi-context combo_rst case. */
++	/*
++	 * <1> Consider the multi-context combo_rst case. Mainline port: the
++	 * vendor's "ongoing" exit cleared WMT_STAT_RST_ON of the reset in
++	 * progress (so a third caller could start an overlapping one), and the
++	 * bit is cleared before RESET_END is sent (callbacks may queue
++	 * function-on ops from it), so a new reset could send RESET_START
++	 * before the previous RESET_END. wmt_rst_lock spans START ... END.
++	 */
++	if (!mutex_trylock(&wmt_rst_lock)) {
++		WMT_INFO_FUNC("whole chip reset already in progress\n");
++		return WMTRSTRET_ONGOING;
++	}
+ 	if (osal_test_and_set_bit(WMT_STAT_RST_ON, &pDevWmt->state)) {
+-		retval = WMTRSTRET_ONGOING;
+-		goto rstDone;
++		mutex_unlock(&wmt_rst_lock);
++		return WMTRSTRET_ONGOING;
+ 	}
+ 	/* <2> Block all STP request */
+ 	mtk_wcn_stp_enable(0);
+ 
+-	/* <3> RESET_START notification */
+-	bRet = wmt_cdev_rstmsg_snd(WMTRSTMSG_RESET_START);
+-	if (bRet == MTK_WCN_BOOL_FALSE) {
+-		WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_rstmsg_snd!\n");
+-		retval = WMTRSTRET_FAIL;
+-		goto rstDone;
+-	}
++	/*
++	 * <3> RESET_START notification. Mainline port: from here on exactly
++	 * one RESET_END or RESET_END_FAIL follows on every path (the vendor
++	 * left without END if the send "failed"; it cannot).
++	 */
++	wmt_cdev_rstmsg_snd(WMTRSTMSG_RESET_START);
+ 	/* wakeup blocked opid (mainline port: the op itself stays with mtk_wmtd) */
+ 	wmt_lib_kick_current_op(pDevWmt);
+ 	/* wakeup blocked cmd */
+@@ -2070,17 +2103,11 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ 
+ 
+ 	/* <5> RESET_END notification */
+-	bRet = wmt_cdev_rstmsg_snd(rstMsg);
+-	if (bRet == MTK_WCN_BOOL_FALSE) {
+-		WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_rstmsg_snd!\n");
+-		retval = WMTRSTRET_FAIL;
+-	} else {
+-		retval = rstMsg == WMTRSTMSG_RESET_END ? WMTRSTRET_SUCCESS : WMTRSTRET_FAIL;
+-	}
++	wmt_cdev_rstmsg_snd(rstMsg);
++	retval = rstMsg == WMTRSTMSG_RESET_END ? WMTRSTRET_SUCCESS : WMTRSTRET_FAIL;
+ 	mtk_wcn_stp_coredump_start_ctrl(0);
+ 	mtk_wcn_stp_set_wmt_trg_assert(0);
+-rstDone:
+-	osal_clear_bit(WMT_STAT_RST_ON, &pDevWmt->state);
++	mutex_unlock(&wmt_rst_lock);
+ 	return retval;
+ }
+ 
+@@ -2095,6 +2122,7 @@ MTK_WCN_BOOL wmt_lib_msgcb_reg(ENUM_WMTDRV_TYPE_T eType, PF_WMT_CB pCb)
+ 		WMT_DBG_FUNC("reg ok!\n");
+ 		down_write(&wmt_msgcb_rwsem);	/* mainline port: see wmt_cdev_rstmsg_snd() */
+ 		pWmtDev->rFdrvCb.fDrvRst[eType] = pCb;
++		clear_bit(eType, &wmt_rst_started);	/* a new registration got no RESET_START */
+ 		up_write(&wmt_msgcb_rwsem);
+ 		bRet = MTK_WCN_BOOL_TRUE;
+ 	} else {
+@@ -2115,6 +2143,7 @@ MTK_WCN_BOOL wmt_lib_msgcb_unreg(ENUM_WMTDRV_TYPE_T eType)
+ 		/* waits for an in-flight invocation (see wmt_cdev_rstmsg_snd()) */
+ 		down_write(&wmt_msgcb_rwsem);
+ 		pWmtDev->rFdrvCb.fDrvRst[eType] = NULL;
++		clear_bit(eType, &wmt_rst_started);	/* no RESET_END after _unreg() returned */
+ 		up_write(&wmt_msgcb_rwsem);
+ 		bRet = MTK_WCN_BOOL_TRUE;
+ 	} else {
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
+index f1f4242082ce963478f0921e531085f5e4ea25f8..eeecf7fcefea0cc290cc43b8451fb650ab696da6 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
+@@ -346,6 +346,15 @@ typedef enum _ENUM_WMT_ANT_RAM_STATUS_T {
+  * 3. Registering while a dispatch of the previous callback is in flight is
+  *    safe: _reg() waits for it.
+  * 4. A callback must not call the _reg()/_unreg() function of its own kind.
++ * 5. Reset messages (msgcb): one whole-chip reset at a time; every
++ *    WMTRSTMSG_RESET_START delivered to a registered callback is followed by
++ *    exactly one WMTRSTMSG_RESET_END or WMTRSTMSG_RESET_END_FAIL to the same
++ *    registration, on every path (failed or abandoned hardware/software
++ *    reset, unconfirmed CONSYS power-off: END_FAIL), unless that
++ *    registration is removed in between: after _unreg() has returned no END
++ *    is delivered. A callback registered during a reset gets no END for it.
++ *    RESET_END_FAIL comes at the latest about 90 s (HW_RST bound) plus the
++ *    RESET_START dispatch time after RESET_START.
+  * Mechanism: one rw_semaphore per kind, read-held across each invocation,
+  * write-held by _reg()/_unreg(). _unreg() therefore waits as long as an
+  * invocation runs (e.g. a RESET_START callback blocked on the adaptor's

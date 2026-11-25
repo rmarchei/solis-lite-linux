@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:32:34 +0100
+Subject: [PATCH] ARM: dts: mediatek: add Skyroam Solis Lite Wi-Fi bring-up
+ board
+
+Add a third Solis Lite tree, stage 2 plus what the vendor connectivity
+stack needs from the SoC side; the stage 1 and stage 2 trees stay as
+they are.  It enables the CONN power controller, consys, wifi and btif
+nodes and adds:
+
+- a static, no-map 2 MiB reservation at 0x77800000 for the CONSYS EMI
+  window.  The vendor tree asks for 2 MiB/2 MiB-aligned/no-map anywhere
+  in 0x40000000-0x77ffffff; with LK's fixed MCUPM/SPM/framebuffer blocks
+  starting at 0x77ab0000 the vendor kernel always ends up at 0x77800000
+  (its boot log, /proc/iomem).  The range is RAM as LK describes it
+  (/memory 0x40000000-0x7fffffff) and overlaps no other reservation of
+  this tree or of LK (modem blocks end at 0x76bfffff in a normal boot);
+- #reset-cells on the watchdog and the CONSYS MCU reset (TOPRGU bit 12)
+  as "conn" reset of the consys node;
+- the MT6357 vcn18, vcn28, vcn33_bt and vcn33_wifi LDOs with the vendor
+  enable ramp (264 us) and the voltages the vendor driver sets (1.8,
+  2.8, 3.3, 3.3 V; the vendor tree allowed 3.3-3.5 V for the VCN33
+  pair), no always-on or boot-on.  No other MT6357 rail gets a node, so
+  none other becomes switchable;
+- the supplies under the names the vendor driver requests (vcn18,
+  vcn28, vcn33_bt, vcn33_wifi), the PMIC phandle (op-mode bits that
+  have no regulator API) and the memory region.
+
+#reset-cells belongs in mt6739.dtsi; it is here only to leave the stage
+1 and 2 trees unchanged.
+
+Not tested on hardware.
+
+diff --git a/arch/arm/boot/dts/mediatek/Makefile b/arch/arm/boot/dts/mediatek/Makefile
+index 29a32f551dab659452e57f465528d77039f10ea1..354dab497f43505ab4efbc7ade1abbee4b21fa60 100644
+--- a/arch/arm/boot/dts/mediatek/Makefile
++++ b/arch/arm/boot/dts/mediatek/Makefile
+@@ -2,6 +2,7 @@
+ dtb-$(CONFIG_ARCH_MEDIATEK) += \
+ 	mt6739-skyroam-solis-lite.dtb \
+ 	mt6739-skyroam-solis-lite-stage2.dtb \
++	mt6739-skyroam-solis-lite-wifi.dtb \
+ 	mt2701-evb.dtb \
+ 	mt6572-jty-d101.dtb \
+ 	mt6572-lenovo-a369i.dtb \
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+new file mode 100644
+index 0000000000000000000000000000000000000000..e24a2a51d91214d7eecd5428807886d7bfc5d0b7
+--- /dev/null
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+@@ -0,0 +1,112 @@
++// SPDX-License-Identifier: (GPL-2.0-only OR MIT)
++/*
++ * Skyroam Solis Lite, Wi-Fi bring-up: stage 2 plus the connectivity
++ * subsystem (CONSYS with the MT6625LN RF chip): the CONN power domain, the
++ * CONSYS MCU reset, the four MT6357 connectivity LDOs, the CONSYS EMI window
++ * and the BTIF.  The Wi-Fi/BT stack itself is out of tree (vendor drivers).
++ *
++ * What this adds on top of stage 2, all without consumers until the vendor
++ * modules are loaded:
++ *  - the power controller probes and leaves CONN as it finds it;
++ *  - the MT6357 regulator driver registers all rails, but only the four
++ *    below have constraints and can be switched; it may set the shared
++ *    VCN33 selector to 3.3 V if the bootloader left another value;
++ *  - 2 MiB at 0x77800000 are no longer RAM.
++ *
++ * Not for a first boot of stage 2.
++ */
++
++#include "mt6739-skyroam-solis-lite-stage2.dts"
++#include <dt-bindings/reset/mediatek,mt6739-resets.h>
++
++/ {
++	reserved-memory {
++		/*
++		 * CONSYS EMI window.  The vendor tree asks for 2 MiB, 2 MiB
++		 * aligned, no-map, anywhere below 0x78000000, which the vendor
++		 * kernel always places here: the highest free slot below LK's
++		 * MCUPM/SPM/framebuffer blocks at 0x77ab0000.  Static here, so
++		 * the address does not depend on how this kernel allocates.
++		 * CONSYS sees it at 0xf0000000 once INFRACFG_AO+0x380 is set.
++		 */
++		consys_mem: consys@77800000 {
++			compatible = "mediatek,consys-reserve-memory";
++			reg = <0 0x77800000 0 0x200000>;
++			no-map;
++		};
++	};
++};
++
++/*
++ * TOPRGU as reset controller (belongs in mt6739.dtsi; kept here so that the
++ * stage 1 and 2 trees stay unchanged).
++ */
++&watchdog {
++	#reset-cells = <1>;
++};
++
++&scpsys {
++	status = "okay";
++};
++
++&pwrap {
++	pmic: pmic {
++		/*
++		 * Only the connectivity LDOs, values of the vendor tree (enable
++		 * ramp 264 us) narrowed to the voltages the vendor driver
++		 * requests.  No always-on/boot-on: the CONSYS driver owns them.
++		 * Rails without a node here have no constraints and stay as
++		 * the bootloader left them.
++		 */
++		regulators {
++			mt6357_vcn18: ldo-vcn18 {
++				regulator-name = "vcn18";
++				regulator-min-microvolt = <1800000>;
++				regulator-max-microvolt = <1800000>;
++				regulator-enable-ramp-delay = <264>;
++			};
++
++			mt6357_vcn28: ldo-vcn28 {
++				regulator-name = "vcn28";
++				regulator-min-microvolt = <2800000>;
++				regulator-max-microvolt = <2800000>;
++				regulator-enable-ramp-delay = <264>;
++			};
++
++			mt6357_vcn33_bt: ldo-vcn33-bt {
++				regulator-name = "vcn33_bt";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <264>;
++			};
++
++			mt6357_vcn33_wifi: ldo-vcn33-wifi {
++				regulator-name = "vcn33_wifi";
++				regulator-min-microvolt = <3300000>;
++				regulator-max-microvolt = <3300000>;
++				regulator-enable-ramp-delay = <264>;
++			};
++		};
++	};
++};
++
++&soc_consys {
++	resets = <&watchdog MT6739_TOPRGU_CONN_MCU_SW_RST>;
++	reset-names = "conn";
++	memory-region = <&consys_mem>;
++	mediatek,pmic = <&pmic>;
++	/* supply names are the ones the vendor driver passes to regulator_get */
++	vcn18-supply = <&mt6357_vcn18>;
++	vcn28-supply = <&mt6357_vcn28>;
++	vcn33_bt-supply = <&mt6357_vcn33_bt>;
++	vcn33_wifi-supply = <&mt6357_vcn33_wifi>;
++	status = "okay";
++};
++
++&wifi {
++	status = "okay";
++};
++
++&btif {
++	status = "okay";
++};

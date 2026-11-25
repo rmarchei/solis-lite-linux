@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:06:03 +0100
+Subject: [PATCH] misc: mediatek: add Kconfig/Makefile skeleton for BTIF and
+ connectivity
+
+Wire the imported BSP directories into the kernel build:
+ - drivers/misc/Kconfig: source drivers/misc/mediatek/Kconfig
+ - drivers/misc/Makefile: obj-y += mediatek/
+ - new drivers/misc/mediatek/Kconfig (not the BSP one) with a menu guarded by
+   ARCH_MEDIATEK || COMPILE_TEST defining MTK_BTIF, MTK_COMBO,
+   MTK_COMBO_CHIP_CONSYS_6739 and MTK_COMBO_WIFI
+ - new drivers/misc/mediatek/Makefile descending into btif/ and connectivity/
+
+The imported connectivity/Kconfig from the BSP already defines MTK_COMBO,
+MTK_COMBO_CHIP_CONSYS_6739 and MTK_COMBO_WIFI (and many more), so it is
+deliberately NOT sourced from the new Kconfig; it stays untouched as reference.
+The imported Makefiles in btif/ and connectivity/** are not modified.
+Not expected to build yet.
+
+diff --git a/drivers/misc/Kconfig b/drivers/misc/Kconfig
+index 7364931dad3a1f2bb2ba5aa86dc9917239f45aa7..3dfc6d16d822bce1286babd9ecf24708a41d379e 100644
+--- a/drivers/misc/Kconfig
++++ b/drivers/misc/Kconfig
+@@ -586,4 +586,5 @@ source "drivers/misc/keba/Kconfig"
+ source "drivers/misc/amd-sbi/Kconfig"
+ source "drivers/misc/rp1/Kconfig"
+ source "drivers/misc/issei/Kconfig"
++source "drivers/misc/mediatek/Kconfig"
+ endmenu
+diff --git a/drivers/misc/Makefile b/drivers/misc/Makefile
+index e8d8d5d88c0df1201652bf31dd82667080d9be69..24ad1825538cde79cd356660170cfc6cbf7afcbb 100644
+--- a/drivers/misc/Makefile
++++ b/drivers/misc/Makefile
+@@ -71,3 +71,4 @@ obj-y				+= keba/
+ obj-y				+= amd-sbi/
+ obj-$(CONFIG_MISC_RP1)		+= rp1/
+ obj-$(CONFIG_INTEL_SSEI)	+= issei/
++obj-y				+= mediatek/
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..fbbdfcd45da33eef775e935d9a91856d69fbf156
+--- /dev/null
++++ b/drivers/misc/mediatek/Kconfig
+@@ -0,0 +1,60 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# MediaTek connectivity (BTIF / WMT / CONSYS Wi-Fi) drivers imported from the
++# vendor BSP. Only the top-level switches live here; the sub-directories keep
++# their imported (vendor) Kconfig/Makefile files for the porting work.
++#
++
++menu "MediaTek connectivity (BTIF, WMT, CONSYS Wi-Fi)"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++
++config MTK_BTIF
++	tristate "MediaTek BTIF serial transport"
++	help
++	  Driver for the BTIF (Bluetooth interface) UART block and its DMA
++	  engine found in MediaTek SoCs such as the MT6739. BTIF is the
++	  serial link between the application processor and the integrated
++	  CONSYS connectivity subsystem; the WMT/STP stack uses it to talk
++	  to the chip.
++
++	  To compile this driver as a module, choose M here.
++	  If unsure, say N.
++
++config MTK_COMBO
++	tristate "MediaTek WMT/STP common driver (wmt_drv)"
++	depends on MTK_BTIF
++	help
++	  The MediaTek connectivity "common" driver (wmt_drv): the Wireless
++	  Management Task (WMT) and Serial Transport Protocol (STP) layers
++	  that power, reset and multiplex the combo chip functions (Wi-Fi,
++	  Bluetooth, GPS, FM) over BTIF.
++
++	  To compile this driver as a module, choose M here.
++	  If unsure, say N.
++
++config MTK_COMBO_CHIP_CONSYS_6739
++	bool "MT6739 integrated CONSYS"
++	depends on MTK_COMBO
++	help
++	  Select the integrated CONSYS connectivity subsystem of the MT6739
++	  SoC (MT6625LN-class Wi-Fi/BT/GPS/FM combo) as the target of the
++	  WMT common driver. This selects the MT6739 platform support code
++	  (register layout, power sequencing, EMI region).
++
++	  If unsure, say N.
++
++config MTK_COMBO_WIFI
++	tristate "MediaTek CONSYS Wi-Fi (gen2) and wmtWifi adaptor"
++	depends on MTK_COMBO && CFG80211
++	select WIRELESS_EXT
++	select WEXT_PRIV
++	help
++	  Wi-Fi support for the MediaTek CONSYS combo chip: the gen2 WLAN
++	  driver and the wmt_chrdev_wifi adaptor that lets WMT power the
++	  Wi-Fi function on and off. The vendor driver relies on the
++	  legacy wireless extensions interface.
++
++	  To compile this driver as a module, choose M here.
++	  If unsure, say N.
++
++endmenu
+diff --git a/drivers/misc/mediatek/Makefile b/drivers/misc/mediatek/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..f227543965718c52887c6b5a5e9da90ce7d8657f
+--- /dev/null
++++ b/drivers/misc/mediatek/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# MediaTek connectivity drivers (imported from the MT6739 BSP).
++#
++obj-$(CONFIG_MTK_BTIF)	+= btif/
++obj-$(CONFIG_MTK_COMBO)	+= connectivity/

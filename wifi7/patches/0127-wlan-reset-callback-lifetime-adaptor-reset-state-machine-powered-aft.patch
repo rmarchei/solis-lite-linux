@@ -1,0 +1,591 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:42:18 +0100
+Subject: [PATCH] wlan: reset - callback lifetime, adaptor reset state machine,
+ powered after failure
+
+Codex audit IMPORTANT (reset callback lifetime, /dev/wmtWifi hang).
+
+Findings:
+ - glResetInit() registered the WMT reset callback before INIT_WORK() of
+   the works it schedules; a reset message in between scheduled an
+   uninitialised work.
+ - glResetCallback() returned void * and was cast to PF_WMT_CB (returns
+   void): -Wcast-function-type at gl_rst.c:82, and a call through an
+   incompatible function type.
+ - The adaptor took wr_mtx in wifi_reset_start() (RESET_START) and
+   released it only in wifi_reset_end() (RESET_END, from wlan's reset
+   work). Failing scenario: a chip reset's HW_RST turns Wi-Fi off, which
+   drops wlan's module reference; wlan is unloaded before RESET_END is
+   handled (msgcb unregistered, work flushed/cancelled) -> wr_mtx is never
+   released and every later write to /dev/wmtWifi blocks forever in an
+   uninterruptible down().
+ - After RESET_END_FAIL, or RESET_END whose Wi-Fi restart failed,
+   "powered" stayed 1 although WMT had Wi-Fi off (HW_RST runs wifi
+   func_off): "1" was then ignored and "0" failed in WMT, forever.
+ - Extra: fgResetTriggered was never cleared, so wlan could trigger only
+   one chip reset per module load; HifAhbProbe() took its module
+   reference after the probe, so a function-on racing rmmod could start
+   Wi-Fi inside a module being torn down.
+
+Fix:
+ - gl_rst.c: INIT_WORK before mtk_wcn_wmt_msgcb_reg(); the callback has
+   the PF_WMT_CB prototype (no cast). glResetUninit(): unregister first
+   (relies on the WMT contract: mtk_wcn_wmt_msgcb_unreg() returns only
+   when no callback is running and none can start), then set
+   fgResetUninit under rst_lock so nothing re-arms the works
+   (glResetQueueWork), cancel both works, then wifi_reset_abort().
+   fgResetTriggered is cleared on RESET_END/END_FAIL and when the assert
+   request fails.
+ - Adaptor: wr_mtx replaced by wifi_mtx (serialises writers and reset
+   transitions, never held across a reset) and wifi_rst_state
+   IDLE/RESETTING. RESET_START sets RESETTING (and turns P2P/AP off as
+   before); RESET_END/END_FAIL (wifi_reset_end) restores Wi-Fi as before
+   and returns to IDLE, waking writers. Writers arriving during a reset
+   wait interruptibly for IDLE, at most 30 s, then fail with -EBUSY and a
+   log line ("chip reset still in progress"). wifi_reset_abort() ends a
+   pending reset as failed and wakes writers; called from glResetUninit()
+   (wlan unload) and WIFI_exit(); a WMT RESET_END_FAIL takes the same
+   failure path through wifi_reset_end(RESET_FAIL).
+ - powered = 0 (and mode HALT) after a failed reset, an abandoned reset,
+   or a failed Wi-Fi restart after a reset; a mode that could not be
+   restored is recorded as HALT. The netdev wait loops test the result,
+   not the counter.
+ - HifAhbProbe() takes the module reference with try_module_get() before
+   starting and refuses while the module is going; dropped on failure.
+
+Relative to stock: writes no longer block indefinitely during or after a
+reset; the reset itself still serialises with an in-flight writer.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index b8bc38fa2193a32d291e8d2a41b9375d96489eb8..1ab8884cbfc7f2d858cc06ef2bb4a0dba6b17ce4 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -29,6 +29,8 @@
+ #include <linux/inetdevice.h>
+ #include <linux/string.h>
+ #include <linux/of.h>
++#include <linux/mutex.h>
++#include <linux/wait.h>
+ 
+ #include "wmt_exp.h"
+ #include "stp_exp.h"
+@@ -68,7 +70,28 @@ static struct class *wmtwifi_class;
+ static struct device *wmtwifi_dev;
+ #endif
+ 
+-static struct semaphore wr_mtx;
++/*
++ * port: write/reset serialisation (replaces stock wr_mtx).
++ * Stock took wr_mtx in wifi_reset_start() (WMT RESET_START, from wlan's
++ * reset callback) and released it only in wifi_reset_end() (RESET_END, from
++ * wlan's reset work). When RESET_END was never handled - wlan unloaded
++ * during the reset (the reset's HW_RST turns Wi-Fi off, which drops wlan's
++ * module reference), or the work was cancelled - every later write blocked
++ * forever in an uninterruptible down().
++ * Now wifi_mtx serialises writers and the reset transitions and is never
++ * held across a reset; wifi_rst_state records a pending reset. Writers wait
++ * for IDLE interruptibly for at most WIFI_RST_WAIT_MS and then fail with
++ * -EBUSY. wifi_reset_abort() ends a pending reset as failed when RESET_END
++ * can no longer arrive.
++ */
++static DEFINE_MUTEX(wifi_mtx);
++static DECLARE_WAIT_QUEUE_HEAD(wifi_rst_wq);
++typedef enum _ENUM_WIFI_RST_STATE_T {
++	WIFI_RST_IDLE,
++	WIFI_RST_RESETTING
++} ENUM_WIFI_RST_STATE_T;
++static ENUM_WIFI_RST_STATE_T wifi_rst_state = WIFI_RST_IDLE;	/* written under wifi_mtx */
++#define WIFI_RST_WAIT_MS 30000
+ 
+ #define WLAN_IFACE_NAME "wlan0"
+ 
+@@ -108,6 +131,7 @@ typedef INT32(*set_p2p_mode) (struct net_device *netdev, PARAM_CUSTOM_P2P_SET_ST
+ VOID register_set_p2p_mode_handler(set_p2p_mode handler);
+ INT32 wifi_reset_start(VOID);
+ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status);
++INT32 wifi_reset_abort(VOID);
+ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
+ 
+ static set_p2p_mode pf_set_p2p_mode;
+@@ -132,12 +156,65 @@ EXPORT_SYMBOL(register_set_p2p_mode_handler);
+  *  Receiving RESET_START message
+  */
+ /*-----------------------------------------------------------------*/
++/*
++ * port: Wi-Fi is off without a write asking for it (the reset's HW_RST ran
++ * wifi func_off and nothing turned it back on). Stock kept powered = 1, so
++ * a later "1" was ignored ("already power on") and "0" failed in WMT.
++ * Called with wifi_mtx held.
++ */
++static VOID wifi_power_lost(const char *why)
++{
++	if (powered)
++		WIFI_ERR_FUNC("Wi-Fi is off after %s; write 1 to turn it on again\n", why);
++	powered = 0;
++	wlan_mode = WLAN_MODE_HALT;
++}
++
++/*
++ * port: take wifi_mtx for a writer, but only while no chip reset is pending.
++ * Returns 0 with wifi_mtx held, -EBUSY after WIFI_RST_WAIT_MS of pending
++ * reset, or -ERESTARTSYS on a signal.
++ */
++static INT32 wifi_lock_idle(VOID)
++{
++	unsigned long deadline = jiffies + msecs_to_jiffies(WIFI_RST_WAIT_MS);
++	long left;
++
++	for (;;) {
++		if (mutex_lock_interruptible(&wifi_mtx))
++			return -ERESTARTSYS;
++		if (wifi_rst_state == WIFI_RST_IDLE)
++			return 0;
++		mutex_unlock(&wifi_mtx);
++
++		left = (long)(deadline - jiffies);
++		if (left <= 0) {
++			WIFI_ERR_FUNC("chip reset still in progress after %d ms, write refused (-EBUSY)\n",
++				      WIFI_RST_WAIT_MS);
++			return -EBUSY;
++		}
++		left = wait_event_interruptible_timeout(wifi_rst_wq,
++							READ_ONCE(wifi_rst_state) == WIFI_RST_IDLE, left);
++		if (left < 0)
++			return -ERESTARTSYS;
++	}
++}
++
+ INT32 wifi_reset_start(VOID)
+ {
+ 	struct net_device *netdev = NULL;
+ 	PARAM_CUSTOM_P2P_SET_STRUCT_T p2pmode;
+ 
+-	down(&wr_mtx);
++	/*
++	 * port: WMT contract - called from wlan's reset callback in process
++	 * context, no WMT spinlock held. Waits only for a writer in progress
++	 * (bounded by its WMT op timeout); wifi_mtx is not kept across the
++	 * reset.
++	 */
++	mutex_lock(&wifi_mtx);
++	if (wifi_rst_state == WIFI_RST_RESETTING)
++		WIFI_WARN_FUNC("RESET_START while a reset is already pending\n");
++	WRITE_ONCE(wifi_rst_state, WIFI_RST_RESETTING);
+ 
+ 	if (powered == 1) {
+ 		netdev = dev_get_by_name(&init_net, ifname);
+@@ -160,6 +237,7 @@ INT32 wifi_reset_start(VOID)
+ 		/* WIFI is off before whole chip reset, do nothing */
+ 	}
+ 
++	mutex_unlock(&wifi_mtx);
+ 	return 0;
+ }
+ EXPORT_SYMBOL(wifi_reset_start);
+@@ -176,10 +254,17 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 	INT32 wait_cnt = 0;
+ 	INT32 ret = -1;
+ 
++	mutex_lock(&wifi_mtx);
++	if (wifi_rst_state != WIFI_RST_RESETTING) {
++		WIFI_WARN_FUNC("RESET_END without a pending reset, ignored\n");
++		mutex_unlock(&wifi_mtx);
++		return -EINVAL;
++	}
++
+ 	if (status == RESET_FAIL) {
+ 		/* whole chip reset fail, donot recover WIFI */
++		wifi_power_lost("a failed chip reset");
+ 		ret = 0;
+-		up(&wr_mtx);
+ 	} else if (status == RESET_SUCCESS) {
+ 		WIFI_WARN_FUNC("WIFI state recovering...\n");
+ 
+@@ -187,13 +272,20 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 			/* WIFI is on before whole chip reset, reopen it now */
+ 			if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_WIFI) == MTK_WCN_BOOL_FALSE) {
+ 				WIFI_ERR_FUNC("WMT turn on WIFI fail!\n");
++				wifi_power_lost("a chip reset whose Wi-Fi restart failed");
+ 				goto done;
+ 			} else {
+ 				WIFI_INFO_FUNC("WMT turn on WIFI success!\n");
+ 			}
+ 
+-			if (pf_set_p2p_mode == NULL) {
++			/* port: the restored mode is set below; until then it is off */
++			if (wlan_mode != WLAN_MODE_HALT && pf_set_p2p_mode == NULL) {
+ 				WIFI_ERR_FUNC("Set p2p mode handler is NULL\n");
++				wlan_mode = WLAN_MODE_HALT;
++				goto done;
++			}
++			if (wlan_mode == WLAN_MODE_HALT) {
++				ret = 0;
+ 				goto done;
+ 			}
+ 
+@@ -204,8 +296,9 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 				wait_cnt++;
+ 				netdev = dev_get_by_name(&init_net, ifname);
+ 			}
+-			if (wait_cnt >= 10) {
++			if (netdev == NULL) {
+ 				WIFI_ERR_FUNC("Get %s net device timeout\n", ifname);
++				wlan_mode = WLAN_MODE_HALT;
+ 				goto done;
+ 			}
+ 
+@@ -214,6 +307,7 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 				p2pmode.u4Mode = 0;
+ 				if (pf_set_p2p_mode(netdev, p2pmode) != 0) {
+ 					WIFI_ERR_FUNC("Set wlan mode fail\n");
++					wlan_mode = WLAN_MODE_HALT;	/* port: it is not set */
+ 				} else {
+ 					WIFI_WARN_FUNC("Set wlan mode %d\n", WLAN_MODE_STA_P2P);
+ 					ret = 0;
+@@ -223,6 +317,7 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 				p2pmode.u4Mode = 1;
+ 				if (pf_set_p2p_mode(netdev, p2pmode) != 0) {
+ 					WIFI_ERR_FUNC("Set wlan mode fail\n");
++					wlan_mode = WLAN_MODE_HALT;	/* port: it is not set */
+ 				} else {
+ 					WIFI_WARN_FUNC("Set wlan mode %d\n", WLAN_MODE_AP);
+ 					ret = 0;
+@@ -235,13 +330,36 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 			/* WIFI is off before whole chip reset, do nothing */
+ 			ret = 0;
+ 		}
+-		up(&wr_mtx);
+ 	}
+ 
++	WRITE_ONCE(wifi_rst_state, WIFI_RST_IDLE);
++	mutex_unlock(&wifi_mtx);
++	wake_up_all(&wifi_rst_wq);
+ 	return ret;
+ }
+ EXPORT_SYMBOL(wifi_reset_end);
+ 
++/*
++ * port: end a pending reset as failed and wake the waiting writers. For the
++ * cases where RESET_END can no longer be handled: wlan unloads
++ * (glResetUninit(), after its WMT callback is unregistered and its reset
++ * work cancelled) and adaptor exit. A RESET_END_FAIL from WMT takes the same
++ * failure path through wifi_reset_end(RESET_FAIL). No-op when idle.
++ */
++INT32 wifi_reset_abort(VOID)
++{
++	mutex_lock(&wifi_mtx);
++	if (wifi_rst_state == WIFI_RST_RESETTING) {
++		WIFI_ERR_FUNC("pending chip reset ended as failed (its end can no longer be handled)\n");
++		wifi_power_lost("an abandoned chip reset");
++		WRITE_ONCE(wifi_rst_state, WIFI_RST_IDLE);
++	}
++	mutex_unlock(&wifi_mtx);
++	wake_up_all(&wifi_rst_wq);
++	return 0;
++}
++EXPORT_SYMBOL(wifi_reset_abort);
++
+ static int WIFI_open(struct inode *inode, struct file *file)
+ {
+ 	WIFI_INFO_FUNC("major %d minor %d (pid %d)\n", imajor(inode), iminor(inode), current->pid);
+@@ -265,7 +383,10 @@ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff
+ 	INT32 wait_cnt = 0;
+ 	int copy_size = 0;
+ 
+-	down(&wr_mtx);
++	retval = wifi_lock_idle();	/* port: was an uninterruptible down(&wr_mtx) */
++	if (retval)
++		return retval;
++	retval = -EIO;
+ 	if (count <= 0) {
+ 		WIFI_ERR_FUNC("WIFI_write invalid param\n");
+ 		goto done;
+@@ -350,7 +471,7 @@ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff
+ 				wait_cnt++;
+ 				netdev = dev_get_by_name(&init_net, ifname);
+ 			}
+-			if (wait_cnt >= 10) {
++			if (netdev == NULL) {
+ 				WIFI_ERR_FUNC("Get %s net device timeout\n", ifname);
+ 				goto done;
+ 			}
+@@ -401,7 +522,7 @@ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff
+ 	if (netdev != NULL)
+ 		dev_put(netdev);
+ 
+-	up(&wr_mtx);
++	mutex_unlock(&wifi_mtx);
+ 	return retval;
+ }
+ 
+@@ -432,9 +553,6 @@ static int WIFI_init(void)
+ 	}
+ 	of_node_put(np);
+ 
+-	/* mainline port: before the device becomes visible (was after device_create) */
+-	sema_init(&wr_mtx, 1);
+-
+ 	/* Allocate char device */
+ 	alloc_ret = register_chrdev_region(dev, WIFI_devs, WIFI_DRIVER_NAME);
+ 	if (alloc_ret) {
+@@ -487,6 +605,9 @@ static void WIFI_exit(void)
+ {
+ 	dev_t dev = MKDEV(WIFI_major, 0);
+ 
++	/* port: nothing can deliver RESET_END any more (wlan depends on us) */
++	wifi_reset_abort();
++
+ #if CREATE_NODE_DYNAMIC
+ 	if (wmtwifi_dev && !IS_ERR(wmtwifi_dev)) {
+ 		device_destroy(wmtwifi_class, dev);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
+index f439d17203b15449c2a9e05df432542459c77455..228c0ddf33174e3c2e8b3a29253690c4db834b86 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
+@@ -33,6 +33,13 @@
+ static BOOLEAN fgResetTriggered = FALSE;
+ BOOLEAN fgIsResetting = FALSE;
+ 
++/*
++ * port: set by glResetUninit() under rst_lock; once set, nothing schedules
++ * rst_work or rst_trigger_work again (both live in this module).
++ */
++static BOOLEAN fgResetUninit;
++static DEFINE_SPINLOCK(rst_lock);
++
+ /*******************************************************************************
+ *                           P R I V A T E   D A T A
+ ********************************************************************************
+@@ -46,9 +53,21 @@ static void mtk_wifi_trigger_reset(struct work_struct *work);
+ *                   F U N C T I O N   D E C L A R A T I O N S
+ ********************************************************************************
+ */
+-static void *glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
+-			     ENUM_WMTDRV_TYPE_T eDstType,
+-			     ENUM_WMTMSG_TYPE_T eMsgType, void *prMsgBody, unsigned int u4MsgLength);
++/* port: PF_WMT_CB returns void; stock returned void * and cast the pointer */
++static VOID glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
++			    ENUM_WMTDRV_TYPE_T eDstType,
++			    ENUM_WMTMSG_TYPE_T eMsgType, PVOID prMsgBody, UINT32 u4MsgLength);
++
++/* port: schedule a reset work unless glResetUninit() ran */
++static VOID glResetQueueWork(struct work_struct *prWork)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&rst_lock, flags);
++	if (!fgResetUninit)
++		schedule_work(prWork);
++	spin_unlock_irqrestore(&rst_lock, flags);
++}
+ 
+ /*******************************************************************************
+ *                              F U N C T I O N S
+@@ -77,14 +96,17 @@ BOOLEAN glIsWmtCodeDump(VOID)
+ /*----------------------------------------------------------------------------*/
+ VOID glResetInit(VOID)
+ {
+-#if (MTK_WCN_SINGLE_MODULE == 0)
+-	/* 1. Register reset callback */
+-	mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_WIFI, (PF_WMT_CB) glResetCallback);
+-#endif /* MTK_WCN_SINGLE_MODULE */
+-
+-	/* 2. Initialize reset work */
++	/*
++	 * port: the works first - stock registered the callback first, so a
++	 * reset message arriving in between scheduled an uninitialised work.
++	 */
++	fgResetUninit = FALSE;
+ 	INIT_WORK(&(wifi_rst.rst_work), mtk_wifi_reset);
+ 	INIT_WORK(&(wifi_rst.rst_trigger_work), mtk_wifi_trigger_reset);
++
++#if (MTK_WCN_SINGLE_MODULE == 0)
++	mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_WIFI, glResetCallback);
++#endif /* MTK_WCN_SINGLE_MODULE */
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -99,19 +121,32 @@ VOID glResetInit(VOID)
+ /*----------------------------------------------------------------------------*/
+ VOID glResetUninit(VOID)
+ {
++	unsigned long flags;
++
+ #if (MTK_WCN_SINGLE_MODULE == 0)
+-	/* 1. Deregister reset callback */
++	/*
++	 * 1. Deregister reset callback.
++	 * port: relies on the WMT contract - mtk_wcn_wmt_msgcb_unreg() returns
++	 * only when no invocation of glResetCallback() is in progress and none
++	 * can start. Everything below depends on that.
++	 */
+ 	mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_WIFI);
+ #endif /* MTK_WCN_SINGLE_MODULE */
+-	/*
+-	 * port: called from exitWlan(); the works below live in this module.
+-	 * A RESET_END/END_FAIL that arrived just before the unload has queued
+-	 * rst_work, whose wifi_reset_end() also releases the adaptor's write
+-	 * lock taken at RESET_START: run it now instead of after the module
+-	 * text is gone. A pending reset trigger is dropped.
+-	 */
+-	flush_work(&wifi_rst.rst_work);
++
++	/* 2. port: nothing re-arms the works from here on, then drop them */
++	spin_lock_irqsave(&rst_lock, flags);
++	fgResetUninit = TRUE;
++	spin_unlock_irqrestore(&rst_lock, flags);
+ 	cancel_work_sync(&wifi_rst.rst_trigger_work);
++	cancel_work_sync(&wifi_rst.rst_work);
++
++	/*
++	 * 3. port: a RESET_START seen without its RESET_END being handled (wlan
++	 * can be unloaded during a reset: the reset's HW_RST turns Wi-Fi off,
++	 * which drops wlan's module reference) would leave the adaptor waiting
++	 * for an end that cannot come. End it as failed and wake the writers.
++	 */
++	wifi_reset_abort();
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -127,10 +162,14 @@ VOID glResetUninit(VOID)
+  * @retval
+  */
+ /*----------------------------------------------------------------------------*/
+-static void *glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
+-			     ENUM_WMTDRV_TYPE_T eDstType,
+-			     ENUM_WMTMSG_TYPE_T eMsgType, void *prMsgBody, unsigned int u4MsgLength)
++static VOID glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
++			    ENUM_WMTDRV_TYPE_T eDstType,
++			    ENUM_WMTMSG_TYPE_T eMsgType, PVOID prMsgBody, UINT32 u4MsgLength)
+ {
++	/*
++	 * port: WMT contract - process context, no WMT spinlock held (the
++	 * adaptor's wifi_reset_start() takes a mutex).
++	 */
+ 	switch (eMsgType) {
+ 	case WMTMSG_TYPE_RESET:
+ 		if (u4MsgLength == sizeof(ENUM_WMTRSTMSG_TYPE_T)) {
+@@ -146,15 +185,19 @@ static void *glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
+ 			case WMTRSTMSG_RESET_END:
+ 				DBGLOG(INIT, WARN, "Whole chip reset end!\n");
+ 				fgIsResetting = FALSE;
++				/* port: stock never cleared it - one wlan-triggered reset per load */
++				fgResetTriggered = FALSE;
+ 				wifi_rst.rst_data = RESET_SUCCESS;
+-				schedule_work(&(wifi_rst.rst_work));
++				glResetQueueWork(&(wifi_rst.rst_work));
+ 				break;
+ 
+ 			case WMTRSTMSG_RESET_END_FAIL:
+ 				DBGLOG(INIT, WARN, "Whole chip reset fail!\n");
+ 				fgIsResetting = FALSE;
++				fgResetTriggered = FALSE;
+ 				wifi_rst.rst_data = RESET_FAIL;
+-				schedule_work(&(wifi_rst.rst_work));
++				/* the adaptor ends the reset as failed (powered = 0) */
++				glResetQueueWork(&(wifi_rst.rst_work));
+ 				break;
+ 
+ 			default:
+@@ -166,8 +209,6 @@ static void *glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
+ 	default:
+ 		break;
+ 	}
+-
+-	return NULL;
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -231,6 +272,8 @@ static void mtk_wifi_trigger_reset(struct work_struct *work)
+ 
+ 	fgResult = mtk_wcn_wmt_assert_timeout(WMTDRV_TYPE_WIFI, 0x40, 0);
+ 	DBGLOG(INIT, INFO, "reset result %d, trigger flag 0x%x\n", fgResult, rst->rst_trigger_flag);
++	if (!fgResult)
++		fgResetTriggered = FALSE;	/* port: no reset follows, allow a new trigger */
+ }
+ 
+ BOOLEAN glResetTrigger(P_ADAPTER_T prAdapter, UINT_32 u4RstFlag, const PUINT_8 pucFile, UINT_32 u4Line)
+@@ -278,7 +321,7 @@ BOOLEAN glResetTrigger(P_ADAPTER_T prAdapter, UINT_32 u4RstFlag, const PUINT_8 p
+ 		}
+ 
+ 		wifi_rst.rst_trigger_flag = u4RstFlag;
+-		schedule_work(&(wifi_rst.rst_trigger_work));
++		glResetQueueWork(&(wifi_rst.rst_trigger_work));
+ 	}
+ 
+ 	return fgResult;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index 5e2107df4d3f17d455303dccf3293af5b80cd7f8..b797f26bc24f1743cbad0509b02b473530a90f70 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -1281,6 +1281,7 @@ static BOOLEAN fgHifModuleRef;
+ static int HifAhbProbe(VOID)
+ {
+ 	int Ret = 0;
++	BOOLEAN fgTookRef = FALSE;
+ 
+ 	DBGLOG(INIT, INFO, "HifAhbProbe()\n");
+ 
+@@ -1296,6 +1297,23 @@ static int HifAhbProbe(VOID)
+ 		return -ENODEV;
+ 	}
+ 
++	/*
++	 * port: take the module reference before starting, and refuse while
++	 * the module is being unloaded. It used to be taken with __module_get()
++	 * after a successful probe, so a function-on racing rmmod (e.g. the
++	 * adaptor re-enabling Wi-Fi at the end of a chip reset whose HW_RST had
++	 * dropped the reference) could start Wi-Fi inside a module that
++	 * exitWlan() was tearing down.
++	 */
++	if (!fgHifModuleRef) {
++		if (!try_module_get(THIS_MODULE)) {
++			DBGLOG(INIT, ERROR, "HifAhbProbe: wlan module is unloading, Wi-Fi not started\n");
++			return -ENODEV;
++		}
++		fgHifModuleRef = TRUE;
++		fgTookRef = TRUE;
++	}
++
+ 	/* power on WiFi TX PA 3.3V and HIF GDMA clock */
+ 	{
+ #ifdef CONFIG_MTK_PMIC_MT6397
+@@ -1325,6 +1343,10 @@ static int HifAhbProbe(VOID)
+ 		Ret = mtk_wcn_consys_hw_wifi_paldo_ctrl(1);	/* switch to HW mode */
+ 		if (Ret) {
+ 			DBGLOG(INIT, ERROR, "WIFI PALDO (vcn33_wifi) enable failed: %d\n", Ret);
++			if (fgTookRef) {
++				fgHifModuleRef = FALSE;
++				module_put(THIS_MODULE);
++			}
+ 			return Ret;
+ 		}
+ #else				/*for MT6572/82/92 */
+@@ -1349,10 +1371,11 @@ static int HifAhbProbe(VOID)
+ 		 */
+ 		mtk_wcn_consys_hw_wifi_paldo_ctrl(0);
+ #endif
++		if (fgTookRef) {
++			fgHifModuleRef = FALSE;
++			module_put(THIS_MODULE);
++		}
+ 		Ret = -1;
+-	} else if (!fgHifModuleRef) {
+-		__module_get(THIS_MODULE);	/* port: see fgHifModuleRef */
+-		fgHifModuleRef = TRUE;
+ 	}
+ 
+ 	return Ret;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h
+index 4f27e3781d697b4a296e4068105de104c4732fe1..316e0312066f5a07341088d3ca2ac453769dfc5e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h
+@@ -64,6 +64,7 @@ typedef void (*PF_WMT_CB) (ENUM_WMTDRV_TYPE_T,	/* Source driver type */
+ #if CFG_CHIP_RESET_SUPPORT
+ extern int wifi_reset_start(void);
+ extern int wifi_reset_end(ENUM_RESET_STATUS_T);
++extern int wifi_reset_abort(void);	/* port: adaptor, ends a pending reset as failed */
+ #endif
+ 
+ /*----------------------------------------------------------------------------*/

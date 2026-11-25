@@ -1,0 +1,523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 23:26:42 +0100
+Subject: [PATCH] misc: mediatek: require safe-OFF proof for CONN fault/probe
+ and guard CONN debug MMIO
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
+index a52e08d140673c230e58221be3c75273addbd786..48e1c572b7a2de79e62d384fe04d89ac38b5ffd1 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
+@@ -501,16 +501,13 @@ UINT32 stp_dbg_soc_read_debug_crs(ENUM_CONNSYS_DEBUG_CR cr)
+ 	emi_phy_addr = mtk_wcn_consys_soc_get_emi_phy_add();
+ 
+ 	/*
+-	 * Mainline port: the MCU debug CRs are in the CONN domain: read only when
+-	 * CONN is confirmed on and no fault is latched, and only inside the
+-	 * mapped reg[0] window (0x200 bytes in the DT: DEBUG_CR1/CR2 at 0x408/
+-	 * 0x40c lie outside it and are not read; the resource is deliberately
+-	 * not enlarged for unverified debug registers).
++	 * Mainline port: the MCU debug CRs are in the CONN domain: read only
++	 * inside the mapped reg[0] window (0x200 bytes in the DT: DEBUG_CR1/CR2
++	 * at 0x408/0x40c lie outside it and are not read) and only under
++	 * mtk_wcn_mainline_conn_mmio_read32(), which holds glue.mmio_lock
++	 * across the confirmed-on check and the MMIO read so a concurrent
++	 * power-down cannot gate CONN between the check and the read.
+ 	 */
+-	if (cr != CONNSYS_EMI_REMAP && !mtk_wcn_mainline_conn_confirmed_on()) {
+-		pr_info_once("[STP-DBG] CONNSYS debug CRs not read: CONN not confirmed on\n");
+-		return 0;
+-	}
+ 	if (conn_reg.mcu_base) {
+ 		UINT32 off;
+ 
+@@ -532,12 +529,19 @@ UINT32 stp_dbg_soc_read_debug_crs(ENUM_CONNSYS_DEBUG_CR cr)
+ 			break;
+ 		}
+ 		if (off != ~0U) {
++			u32 val = 0;
++
+ 			if (off + sizeof(UINT32) > conn_reg.mcu_size) {
+ 				pr_info_once("[STP-DBG] CONNSYS debug CR 0x%x outside the mapped 0x%zx bytes: not read\n",
+ 					     off, (size_t)conn_reg.mcu_size);
+ 				return 0;
+ 			}
+-			return CONSYS_REG_READ(conn_reg.mcu_base + off);
++			if (!mtk_wcn_mainline_conn_mmio_read32(
++				    (const void __iomem *)(conn_reg.mcu_base + off), &val)) {
++				pr_info_once("[STP-DBG] CONNSYS debug CRs not read: CONN not confirmed on\n");
++				return 0;
++			}
++			return val;
+ 		}
+ 		switch (cr) {
+ 		case CONNSYS_EMI_REMAP:
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index 993be1d8fae99e207eaf98e770f5c7eecac87b75..a9699e16fc894ffd7e4e498a447c67adbb983421 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -1322,7 +1322,17 @@ static VOID force_trigger_assert_debug_pin(VOID)
+ static UINT32 consys_read_cpupcr(VOID)
+ {
+ #ifdef CONFIG_OF		/*use DT */
+-	return CONSYS_REG_READ(conn_reg.mcu_base + CONSYS_CPUPCR_OFFSET);
++	u32 val = 0;
++
++	if (!conn_reg.mcu_base ||
++	    CONSYS_CPUPCR_OFFSET + sizeof(u32) > conn_reg.mcu_size)
++		return 0;
++	if (!mtk_wcn_mainline_conn_mmio_read32(
++		    (const void __iomem *)(conn_reg.mcu_base + CONSYS_CPUPCR_OFFSET), &val)) {
++		pr_info_once("[WMT-CONSYS-HW] CPUPCR not read: CONN not confirmed on\n");
++		return 0;
++	}
++	return val;
+ #endif
+ }
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index d21e84b93daf6878e64278ea5f6e68811e96e24d..1166f276ebfd3ae29daed6408d6a9eba06435d1b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -211,6 +211,16 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 		WMT_PLAT_ERR_FUNC("pre-flight mode (mtk_wcn_mainline.preflight_only=1): consys probe stops after the report, nothing written; Wi-Fi cannot be switched on\n");
+ 		return 0;
+ 	}
++	/*
++	 * mainline port: refuse normal probe before touching EMI remap or
++	 * clearing shared EMI if CONN was inherited in an unsafe state (or a
++	 * fault stayed latched from a previous binding).
++	 */
++	if (mtk_wcn_mainline_conn_fault()) {
++		WMT_PLAT_ERR_FUNC("CONN domain is not in safe OFF state (fault latched): refusing normal probe before EMI remap/clear\n");
++		iRet = -EIO;
++		goto err;
++	}
+ 
+ 	/* mainline port: the region must hold the 343 KiB window cleared below */
+ 	BUILD_BUG_ON(SZ_1M / 2 + CONSYS_EMI_MEM_SIZE > MTK_WCN_CONSYS_EMI_MIN_SIZE);
+@@ -1064,15 +1074,12 @@ P_CONSYS_EMI_ADDR_INFO mtk_wcn_consys_soc_get_emi_phy_add(VOID)
+ UINT32 mtk_wcn_consys_read_cpupcr(VOID)
+ {
+ 	/*
+-	 * mainline port: the CPU PC register is in the CONN domain; do not read
+-	 * it unless CONN is confirmed on and no fault is latched (debug paths
+-	 * call this from timeouts and asserts at any time).
++	 * mainline port: consys_ic_read_cpupcr() performs the read through
++	 * mtk_wcn_mainline_conn_mmio_read32(), which holds glue.mmio_lock
++	 * across the confirmed-on check and the MMIO read so a concurrent
++	 * power-down cannot gate CONN in between.
+ 	 */
+-	if (!mtk_wcn_mainline_conn_confirmed_on()) {
+-		pr_info_once("[WMT-CONSYS-HW] CPUPCR not read: CONN not confirmed on\n");
+-		return 0;
+-	}
+-	if (wmt_consys_ic_ops->consys_ic_read_cpupcr)
++	if (wmt_consys_ic_ops && wmt_consys_ic_ops->consys_ic_read_cpupcr)
+ 		return wmt_consys_ic_ops->consys_ic_read_cpupcr();
+ 	else
+ 		return 0;
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 2165d696d1b9ed333649302c30169d45678bfc77..816a1bd8949b4ebfa4a86a34b032c7239005f16a 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -281,16 +281,25 @@ int mtk_wcn_mainline_conn_pwr_on(void);
+ int mtk_wcn_mainline_conn_pwr_off(void);
+ bool mtk_wcn_mainline_conn_pwr_is_on(void);
+ /*
+- * CONN fault state. A power-on or power-off that is not confirmed by both SPM
+- * acknowledge bits latches a fault; only a confirmed power-off clears it
+- * (mtk_wcn_mainline_conn_pwr_off() retries one, mtk_wcn_mainline_conn_pwr_on()
+- * requires one first). may_be_on: a runtime-PM reference is held or a fault is
+- * latched, i.e. the rails CONSYS needs while powered must stay on.
+- * confirmed_on: held, both acks set, no fault: CONN registers may be accessed.
++ * CONN fault state. A power-on or power-off that does not reach the confirmed
++ * state (both SPM acks set on power-on; GENPD_NOTIFY_OFF plus both SPM acks
++ * clear, CONN_PWR_CON[4:0] == 0x12 [ISO+CLK_DIS, power requests and RST_B
++ * clear] and INFRACFG_AO bus-protect bits 13/14 set on power-off) latches a
++ * fault; only a confirmed power-off clears it. may_be_on: a runtime-PM
++ * reference is held or a fault is latched, i.e. the rails CONSYS needs while
++ * powered must stay on. confirmed_on: held, both acks set, no fault.
+  */
+ bool mtk_wcn_mainline_conn_fault(void);
+ bool mtk_wcn_mainline_conn_may_be_on(void);
+ bool mtk_wcn_mainline_conn_confirmed_on(void);
++/*
++ * Read a 32-bit CONN-domain register while holding the CONN power-state
++ * spinlock so concurrent power-down cannot gate the domain between the
++ * confirmed-on check and the MMIO read. Returns true and stores *val on
++ * success, or false (*val = 0) if CONN is not confirmed on or a fault is
++ * latched. Safe in process and atomic contexts.
++ */
++bool mtk_wcn_mainline_conn_mmio_read32(const void __iomem *addr, u32 *val);
+ 
+ /*
+  * Pre-flight mode (module parameter mtk_wcn_mainline.preflight_only, read
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 6a6d12029ebcb39dd5aef13e3f11adc2638b8fe9..760928ba7b1aa3dca194f1521485938e83a3ade2 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -35,6 +35,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/signal.h>
++#include <linux/spinlock.h>
+ #include <linux/stdarg.h>
+ #include <linux/string.h>
+ 
+@@ -47,6 +48,7 @@
+ /* State of the consys platform glue (one CONSYS per SoC). */
+ static struct mtk_wcn_consys_glue {
+ 	struct mutex lock;		/* serialises CONN power on/off */
++	spinlock_t mmio_lock;		/* guards conn_confirmed_on across CONN MMIO reads */
+ 	struct platform_device *pdev;	/* bound consys device */
+ 	struct reset_control *conn_rst;	/* "conn": TOPRGU bit 12 via mtk_wdt */
+ 	struct regmap *infracfg;	/* mediatek,infracfg syscon */
+@@ -60,13 +62,19 @@ static struct mtk_wcn_consys_glue {
+ 	bool conn_confirmed_on;		/* held, and both SPM acks confirmed set */
+ } glue = {
+ 	.lock = __MUTEX_INITIALIZER(glue.lock),
++	.mmio_lock = __SPIN_LOCK_UNLOCKED(glue.mmio_lock),
+ 	.conn_genpd_event = -1,
+ };
+ 
+-/* stock SPM CONN status registers (consys reg[3]), mt6739.h */
++/* stock SPM CONN status/control & INFRACFG bus-protect registers (mt6739.h) */
+ #define MTK_WCN_SPM_PWR_CONN_ACK	0x180
+ #define MTK_WCN_SPM_PWR_CONN_ACK_S	0x184
+ #define MTK_WCN_SPM_PWR_CONN_ACK_BIT	BIT(1)
++#define MTK_WCN_SPM_CONN_PWR_CON	0x32c
++#define MTK_WCN_SPM_CONN_PWR_CON_MASK	0x1fU
++#define MTK_WCN_SPM_CONN_PWR_CON_OFF	0x12U	/* ISO | CLK_DIS; RST_B=PWR_ON=PWR_ON_2ND=0 */
++#define MTK_WCN_INFRA_PROT_STA1		0x228
++#define MTK_WCN_INFRA_PROT_CONN		(BIT(13) | BIT(14))
+ 
+ /*
+  * Latched CONN fault: a power transition that was not confirmed by both SPM
+@@ -282,6 +290,57 @@ static int mtk_wcn_conn_wait_acks(bool on, u32 *acks)
+ 				 MTK_WCN_CONN_ACK_POLL_US, MTK_WCN_CONN_ACK_TIMEOUT_US, false);
+ }
+ 
++/*
++ * Safe OFF state of the CONN power domain:
++ *  - both SPM power-ack bits clear (0x180 and 0x184 bit 1)
++ *  - CONN_PWR_CON bits[4:0] == 0x12 (RST_B=0, ISO=1, PWR_ON=0, PWR_ON_2ND=0,
++ *    CLK_DIS=1): power requests deasserted, isolated, clock disabled, in reset
++ *  - INFRACFG_AO TOPAXI_PROTECTSTA1 (0x228) readable with bits 13/14 both set
++ */
++static bool mtk_wcn_conn_hw_safe_off(u32 *acks_out, u32 *pwr_con_out,
++				     unsigned int *prot_out, int *prot_ret_out)
++{
++	u32 acks = mtk_wcn_conn_acks();
++	u32 pwr_con = readl(glue.spm + MTK_WCN_SPM_CONN_PWR_CON);
++	unsigned int prot = 0;
++	int r_prot = glue.infracfg ?
++		regmap_read(glue.infracfg, MTK_WCN_INFRA_PROT_STA1, &prot) : -ENODEV;
++
++	if (acks_out)
++		*acks_out = acks;
++	if (pwr_con_out)
++		*pwr_con_out = pwr_con;
++	if (prot_out)
++		*prot_out = prot;
++	if (prot_ret_out)
++		*prot_ret_out = r_prot;
++
++	return acks == 0 &&
++	       (pwr_con & MTK_WCN_SPM_CONN_PWR_CON_MASK) == MTK_WCN_SPM_CONN_PWR_CON_OFF &&
++	       r_prot == 0 &&
++	       (prot & MTK_WCN_INFRA_PROT_CONN) == MTK_WCN_INFRA_PROT_CONN;
++}
++
++static void mtk_wcn_set_conn_confirmed_on(bool on)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&glue.mmio_lock, flags);
++	glue.conn_confirmed_on = on;
++	spin_unlock_irqrestore(&glue.mmio_lock, flags);
++}
++
++static void mtk_wcn_set_conn_fault(bool fault)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&glue.mmio_lock, flags);
++	conn_fault = fault;
++	if (fault)
++		glue.conn_confirmed_on = false;
++	spin_unlock_irqrestore(&glue.mmio_lock, flags);
++}
++
+ static void mtk_wcn_glue_clear(void *data)
+ {
+ 	gConEmiPhyBase = 0;
+@@ -311,12 +370,12 @@ static void mtk_wcn_conn_pd_detach(void *data)
+ {
+ 	struct device *pd = data;
+ 
++	mtk_wcn_set_conn_confirmed_on(false);
+ 	dev_pm_genpd_remove_notifier(pd);
+ 	dev_pm_domain_detach(pd, true);
+ 	glue.conn_pd = NULL;
+ 	glue.conn_genpd_event = -1;
+ 	glue.conn_held = false;
+-	glue.conn_confirmed_on = false;
+ 	/* conn_fault is kept on purpose (see its definition) */
+ }
+ 
+@@ -428,19 +487,25 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 		return ret;
+ 
+ 	/*
+-	 * CONN must be off before the first power-on (stock: off since boot,
+-	 * mtk-pm-domains KEEP_DEFAULT_OFF). A domain that already reports power
+-	 * was left on by an earlier, faulted driver instance (whose latch was
+-	 * lost if this module was reloaded): latch the fault, so the first
+-	 * power-on has to obtain a confirmed power-off first.
++	 * CONN must be in the safe OFF state before the first power-on (stock:
++	 * off since boot, mtk-pm-domains KEEP_DEFAULT_OFF): both SPM acks
++	 * clear, CONN_PWR_CON[4:0] == 0x12 (ISO+CLK_DIS, requests and RST_B
++	 * clear), and bus protection bits 13/14 set. Any other state latches
++	 * conn_fault so pre-flight still reports it while normal probe refuses
++	 * before remapping/clearing shared EMI.
+ 	 */
+-	if (mtk_wcn_conn_acks()) {
+-		conn_fault = true;
+-		dev_err(dev, "CONN domain reports power before the first power-on (SPM 0x180=0x%08x 0x184=0x%08x): fault latched\n",
+-			readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK),
+-			readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK_S));
+-	} else if (conn_fault) {
+-		dev_warn(dev, "CONN fault latched by the previous binding: a confirmed power-off is required first\n");
++	{
++		u32 acks = 0, pwr_con = 0;
++		unsigned int prot = 0;
++		int r_prot = 0;
++
++		if (!mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot)) {
++			mtk_wcn_set_conn_fault(true);
++			dev_err(dev, "CONN domain not in safe OFF state at probe (acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): fault latched\n",
++				acks, pwr_con, r_prot, prot);
++		} else if (conn_fault) {
++			dev_warn(dev, "CONN fault latched by the previous binding: a confirmed power-off is required first\n");
++		}
+ 	}
+ 
+ 	gConEmiPhyBase = rmem->base;
+@@ -456,6 +521,8 @@ void mtk_wcn_mainline_consys_remove(struct platform_device *pdev)
+ {
+ 	if (glue.pdev != pdev)
+ 		return;
++	/* fence off CONN MMIO debug reads before power-off / devm iounmap */
++	mtk_wcn_set_conn_confirmed_on(false);
+ 	/* teardown step 1: CONN must be off before detach (5a "Teardown") */
+ 	if ((glue.conn_held || conn_fault) && !preflight_only) {
+ 		dev_err(&pdev->dev, "CONN may still be powered at remove, switching it off\n");
+@@ -511,10 +578,7 @@ EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
+ #define MTK_WCN_PMIC_DCXO_CW00	0x788
+ #define MTK_WCN_PMIC_SRCLKEN3	0x44a
+ #define MTK_WCN_SPM_POWERON_CFG	0x000
+-#define MTK_WCN_SPM_CONN_PWR_CON 0x32c
+ #define MTK_WCN_TOPRGU_SWSYSRST	0x18
+-#define MTK_WCN_INFRA_PROT_STA1	0x228
+-#define MTK_WCN_INFRA_PROT_CONN	(BIT(13) | BIT(14))
+ #define MTK_WCN_PF_INFRA_EMI_REMAP 0x380	/* = MTK_WCN_INFRA_EMI_REMAP below */
+ 
+ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
+@@ -637,60 +701,64 @@ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_get);
+ /*
+  * caller holds glue.lock and a runtime-PM reference: drop it and confirm the
+  * power-off (5a power-off step 2). Confirmed = genpd reported GENPD_NOTIFY_OFF
+- * and both SPM acks read clear within the bound (mtk-pm-domains returns as
+- * soon as either is clear; stock waits for both). Otherwise the fault latches.
++ * AND hardware is proven in safe OFF state (both SPM acks clear within the
++ * bound, CONN_PWR_CON[4:0] == 0x12 with power requests/RST_B deasserted and
++ * ISO+CLK_DIS set, and INFRACFG bus-protect bits 13/14 set). Otherwise the
++ * fault stays latched and rails stay on.
+  */
+ static int mtk_wcn_conn_off_locked(void)
+ {
+ 	struct device *dev = &glue.pdev->dev;
+ 	int event;
+-	u32 acks = 0;
++	u32 acks = 0, pwr_con = 0;
++	unsigned int prot = 0;
++	int r_prot = 0;
++	bool safe_off;
+ 	int ret;
+ 
+-	glue.conn_confirmed_on = false;
++	/* fence off CONN MMIO debug reads strictly before powering down */
++	mtk_wcn_set_conn_confirmed_on(false);
+ 	glue.conn_genpd_event = -1;
+ 	pm_runtime_put_sync(glue.conn_pd);
+ 	glue.conn_held = false;
+ 
+ 	ret = mtk_wcn_conn_wait_acks(false, &acks);
+ 	event = READ_ONCE(glue.conn_genpd_event);
+-	if (ret || event != GENPD_NOTIFY_OFF) {
+-		conn_fault = true;
+-		dev_err(dev, "CONN power-off NOT confirmed (genpd event %d, SPM acks 0x%x after %u us): fault latched, rails kept\n",
+-			event, acks, MTK_WCN_CONN_ACK_TIMEOUT_US);
++	safe_off = mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot);
++	if (ret || event != GENPD_NOTIFY_OFF || !safe_off) {
++		mtk_wcn_set_conn_fault(true);
++		dev_err(dev, "CONN power-off NOT confirmed (genpd event %d, acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x after %u us): fault latched, rails kept\n",
++			event, acks, pwr_con, r_prot, prot, MTK_WCN_CONN_ACK_TIMEOUT_US);
+ 		return -EIO;
+ 	}
+ 	if (conn_fault)
+-		dev_info(dev, "CONN confirmed off, fault cleared\n");
+-	conn_fault = false;
++		dev_info(dev, "CONN confirmed safe OFF, fault cleared\n");
++	mtk_wcn_set_conn_fault(false);
+ 	return 0;
+ }
+ 
+ /*
+  * caller holds glue.lock, nothing held, fault latched: obtain a confirmed
+- * power-off with one runtime-PM get/put cycle. The cycle covers both ways a
+- * fault arises: genpd rejected a power-off (it still has the domain on; the
+- * get then runs no sequence and the put retries the off sequence), or genpd
+- * has it off while the hardware is not (half-on after a failed power-on, or a
+- * single ack left set; the get runs the on sequence, the put the off sequence).
++ * power-off with one runtime-PM get/put cycle. Never clears an existing fault
++ * when pm_runtime_resume_and_get() fails (a provider timeout can leave
++ * PWR_ON/PWR_ON_2ND asserted even with acks == 0): retaining the rails and
++ * fault latch until reboot is the safe fallback.
+  */
+ static int mtk_wcn_conn_retry_off_locked(void)
+ {
+ 	struct device *dev = &glue.pdev->dev;
+-	u32 acks;
++	u32 acks = 0, pwr_con = 0;
++	unsigned int prot = 0;
++	int r_prot = 0;
+ 	int ret;
+ 
+ 	dev_warn(dev, "CONN fault latched: retrying the power-off\n");
+ 	ret = pm_runtime_resume_and_get(glue.conn_pd);
+ 	if (ret) {
+-		/* genpd has it off and could not power it on: off only if no ack is left */
+-		acks = mtk_wcn_conn_acks();
+-		if (!acks) {
+-			dev_info(dev, "CONN reports no power (genpd power-on failed: %d): fault cleared\n", ret);
+-			conn_fault = false;
+-			return 0;
+-		}
+-		dev_err(dev, "CONN fault: power-off retry impossible (get %d, SPM acks 0x%x)\n", ret, acks);
++		mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot);
++		mtk_wcn_set_conn_fault(true);
++		dev_err(dev, "CONN fault: power-off retry failed (get %d, acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): keeping fault and rails\n",
++			ret, acks, pwr_con, r_prot, prot);
+ 		return -EIO;
+ 	}
+ 	glue.conn_held = true;
+@@ -733,14 +801,22 @@ int mtk_wcn_mainline_conn_pwr_on(void)
+ 	}
+ 	ret = pm_runtime_resume_and_get(glue.conn_pd);
+ 	if (ret) {
+-		/* genpd keeps it "off"; the hardware may be half on (D3) */
+-		acks = mtk_wcn_conn_acks();
+-		if (acks) {
+-			conn_fault = true;
+-			dev_err(dev, "CONN power-on failed (%d) with SPM acks 0x%x left set: fault latched\n",
+-				ret, acks);
++		/*
++		 * genpd keeps it "off", but scpsys_ctl_pwrseq_on() leaves
++		 * PWR_ON/PWR_ON_2ND asserted on timeout even when acks == 0:
++		 * latch conn_fault unless hardware is proven in safe OFF state.
++		 */
++		u32 pwr_con = 0;
++		unsigned int prot = 0;
++		int r_prot = 0;
++
++		if (!mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot)) {
++			mtk_wcn_set_conn_fault(true);
++			dev_err(dev, "CONN power-on failed (%d) and hardware not in safe OFF state (acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): fault latched, rails kept\n",
++				ret, acks, pwr_con, r_prot, prot);
+ 		} else {
+-			dev_err(dev, "CONN power-on failed: %d\n", ret);
++			dev_err(dev, "CONN power-on failed (%d); hardware confirmed still in safe OFF state\n",
++				ret);
+ 		}
+ 		goto out;
+ 	}
+@@ -753,7 +829,7 @@ int mtk_wcn_mainline_conn_pwr_on(void)
+ 		ret = -EIO;
+ 		goto out;
+ 	}
+-	glue.conn_confirmed_on = true;
++	mtk_wcn_set_conn_confirmed_on(true);
+ out:
+ 	mutex_unlock(&glue.lock);
+ 	return ret;
+@@ -763,7 +839,7 @@ EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_on);
+ /*
+  * Power-off: drop our reference and confirm; with a latched fault and no
+  * reference held, retry the confirmed power-off. 0 only when CONN is
+- * confirmed off (or was never powered).
++ * confirmed safe OFF.
+  */
+ int mtk_wcn_mainline_conn_pwr_off(void)
+ {
+@@ -776,12 +852,24 @@ int mtk_wcn_mainline_conn_pwr_off(void)
+ 	if (!glue.conn_pd)
+ 		return -ENODEV;
+ 	mutex_lock(&glue.lock);
+-	if (glue.conn_held)
++	if (glue.conn_held) {
+ 		ret = mtk_wcn_conn_off_locked();
+-	else if (conn_fault)
++	} else if (conn_fault) {
+ 		ret = mtk_wcn_conn_retry_off_locked();
+-	else
+-		pr_debug("CONN power-off while not held: nothing to do\n");
++	} else {
++		u32 acks = 0, pwr_con = 0;
++		unsigned int prot = 0;
++		int r_prot = 0;
++
++		if (!mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot)) {
++			mtk_wcn_set_conn_fault(true);
++			dev_err(&glue.pdev->dev, "CONN power-off while unheld found unsafe HW state (acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): retrying off\n",
++				acks, pwr_con, r_prot, prot);
++			ret = mtk_wcn_conn_retry_off_locked();
++		} else {
++			pr_debug("CONN power-off while not held: hardware already safe OFF\n");
++		}
++	}
+ 	mutex_unlock(&glue.lock);
+ 	return ret;
+ }
+@@ -811,6 +899,29 @@ bool mtk_wcn_mainline_conn_confirmed_on(void)
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_conn_confirmed_on);
+ 
++bool mtk_wcn_mainline_conn_mmio_read32(const void __iomem *addr, u32 *val)
++{
++	unsigned long flags;
++	bool ok = false;
++	u32 v = 0;
++
++	if (!addr) {
++		if (val)
++			*val = 0;
++		return false;
++	}
++	spin_lock_irqsave(&glue.mmio_lock, flags);
++	if (glue.conn_confirmed_on && !conn_fault) {
++		v = readl(addr);
++		ok = true;
++	}
++	spin_unlock_irqrestore(&glue.mmio_lock, flags);
++	if (val)
++		*val = v;
++	return ok;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_mmio_read32);
++
+ int mtk_wcn_mainline_conn_mcu_reset(bool assert)
+ {
+ 	int ret;

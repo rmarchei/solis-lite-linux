@@ -1,0 +1,25 @@
+source_repo: . (git, read-only object access)
+source_commit: 385747ccdd57efd1769696ecde0938d8818d3ed6
+source_subject: kernel7: Stage 2 (Rev 7) eMMC/pinctrl/PMIC/RTC verified live (Trial #4)
+source_date: Tue Nov 24 19:18:05 2026 +0100
+source_path: kernel7/patches/
+copied_utc: 2026-11-24T18:57:09Z
+method: git -C $WS show 385747c:kernel7/patches/<name> > <name>
+files:
+35544 0001-clk-mediatek-add-MT6739-apmixedsys-topckgen-and-infr.patch
+121199 0002-pinctrl-mediatek-add-MT6739-pin-controller.patch
+2236 0003-soc-mediatek-pwrap-add-MT6739.patch
+2945 0004-i2c-mt65xx-add-MT6739.patch
+2030 0005-Input-mtk-pmic-keys-fix-MT6357-long-press-reset-bit-.patch
+10527 0006-leds-add-driver-for-the-Etek-ET6034A-15-channel-I2C-.patch
+1030 0007-ARM-mediatek-add-MACH_MT6739-GICv3-architected-timer.patch
+23161 0008-ARM-dts-mediatek-add-MT6739-and-the-Skyroam-Solis-Li.patch
+9296 0009-ARM-configs-add-solis_defconfig-for-the-Skyroam-Soli.patch
+3377 0010-watchdog-mtk_wdt-reset-through-TOPRGU-before-PSCI-on.patch
+5430 0011-watchdog-mtk_wdt-log-TOPRGU-state-around-reloads-bri.patch
+6165 0012-soc-mediatek-pwrap-preserve-bootloader-config-on-MT6.patch
+4151 0013-Input-mtk-pmic-keys-enable-MT6357-release-IRQ-and-ha.patch
+1588 0014-mmc-block-add-default_ro_main-boot-parameter-for-rea.patch
+2692 0015-ARM-dts-mediatek-solis-lite-stage2-add-empty-mmc0-pi.patch
+1481 0016-ARM-configs-solis_defconfig-Stage-2-eMMC-read-only-g.patch
+previous snapshot (Rev 4, patches 0001-0010): ../base-patches-r4/

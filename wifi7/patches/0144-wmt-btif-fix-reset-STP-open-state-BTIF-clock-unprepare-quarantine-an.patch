@@ -1,0 +1,279 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 02:44:27 +0100
+Subject: [PATCH] wmt/btif: fix reset STP open state, BTIF clock unprepare
+ quarantine, and PSM dpidle errors
+
+Close remaining Step 2 audit findings:
+- wmt_lib/wmt_ctrl: preserve WMT_STAT_STP_OPEN/EN/RDY across wmt_lib_hw_rst_op() so opfunc_hw_rst() can cleanly un-ready, disable, and close STP before WMT_CTRL_HW_RST without falsely latching a transport fault; treat RDY=0/EN=0 on already-closed STP as an idempotent no-op.
+- mtk_btif: skip hal_btif_clk_unprepare() in mtk_btif_remove() when BTIF DMA is faulted so clock prepare and enable references stay balanced until reboot.
+- psm_core: check mt_combo_plt_enter_deep_idle() before committing INACT/dropping wake_lock (rolling back to ACT on failure), and check mt_combo_plt_exit_deep_idle() before invoking wmt_notify(WAKEUP/HOST_AWAKE) (rolling back to INACT and dropping wake_lock on failure).
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 1d504a4e610285d03a14c209b92a6a94b859c2de..3c35d6e3a744fe58bc201f0098f24b15f2ae1ca5 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -255,6 +255,7 @@ struct platform_driver mtk_btif_dev_drv = {
+ static bool btif_probed;
+ static int btif_sw_init(void);
+ static void btif_sw_deinit(void);
++static inline bool _btif_dma_faulted(p_mtk_btif p_btif);
+ 
+ bool mtk_btif_ready(void)
+ {
+@@ -314,11 +315,23 @@ static int mtk_btif_probe(struct platform_device *pdev)
+ 
+ static void mtk_btif_remove(struct platform_device *pdev)
+ {
++	unsigned int index;
++	bool dma_faulted = false;
++
+ 	BTIF_INFO_FUNC("DO BTIF REMOVE\n");
+ 	WRITE_ONCE(btif_probed, false);
+ 	btif_sw_deinit();
++	for (index = 0; index < BTIF_PORT_NR; index++) {
++		if (_btif_dma_faulted(&g_btif[index]) ||
++		    g_dma[index][BTIF_TX].dma_fault ||
++		    g_dma[index][BTIF_RX].dma_fault)
++			dma_faulted = true;
++	}
+ #if !defined(CONFIG_MTK_CLKMGR)
+-	hal_btif_clk_unprepare();
++	if (dma_faulted)
++		BTIF_ERR_FUNC("BTIF DMA faulted: retaining BTIF/APDMA clock prepare and enable references until reboot\n");
++	else
++		hal_btif_clk_unprepare();
+ #endif
+ 	platform_set_drvdata(pdev, NULL);
+ 	g_btif[0].private_data = NULL;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index b903d8e9074ceb948fb56e1784bb7109fe137632..56820822bb7acbe0eaf6d4ef03d8597c78b6a28c 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -946,25 +946,42 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		else
+ 			_stp_psm_start_monitor(stp_psm);
+ 	} else if (osal_test_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag)) {
++		INT32 dpidle_ret = 0;
++
+ 		osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 		_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+-		_stp_psm_set_state(stp_psm, INACT);
+ 		STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle++\n");
+ 		if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-			mt_combo_plt_enter_deep_idle(COMBO_IF_BTIF);
++			dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_BTIF);
+ 		else {
+ 			switch (wmt_plat_get_comm_if_type()) {
+ 			case STP_UART_IF_TX:
+-				mt_combo_plt_enter_deep_idle(COMBO_IF_UART);
++				dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_UART);
+ 				break;
+ 			case STP_SDIO_IF_TX:
+-				mt_combo_plt_enter_deep_idle(COMBO_IF_MSDC);
++				dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_MSDC);
+ 				break;
+ 			default:
+ 				break;
+ 			}
+ 		}
+ 		STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle--\n");
++		if (dpidle_ret) {
++			/*
++			 * mainline port: deep-idle entry failed (e.g. BTIF TX
++			 * timeout kept clocks on). Do not commit INACT or drop
++			 * wake_lock; roll back to ACT and re-arm the monitor.
++			 */
++			STP_PSM_ERR_FUNC("enter deep idle failed(%d), aborting sleep transition and keeping wake_lock\n",
++					 dpidle_ret);
++			_stp_psm_release_data(stp_psm);
++			osal_clear_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++			_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
++			_stp_psm_set_state(stp_psm, ACT);
++			_stp_psm_start_monitor(stp_psm);
++			return STP_PSM_OPERATION_FAIL;
++		}
++		_stp_psm_set_state(stp_psm, INACT);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+ 		osal_wake_unlock(&stp_psm->wake_lock);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock#(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+@@ -1152,7 +1169,7 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			if (stp_psm->wmt_notify) {
+ 				ret = stp_psm->wmt_notify(SLEEP);
+ 				if (!ret)
+-					_stp_psm_wait_wmt_event_wq(stp_psm);
++					ret = _stp_psm_wait_wmt_event_wq(stp_psm);
+ 				else
+ 					STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
+ 
+@@ -1177,6 +1194,8 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 	case INACT:
+ 
+ 		if (action == WAKEUP) {
++			INT32 dpidle_ret = 0;
++
+ 			_stp_psm_set_state(stp_psm, INACT_ACT);
+ 
+ 			if (stp_psm->wmt_notify) {
+@@ -1188,31 +1207,44 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 
+ 				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle++\n");
+ 				if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-					mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
++					dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
+ 				else {
+ 					switch (wmt_plat_get_comm_if_type()) {
+ 					case STP_UART_IF_TX:
+-						mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
++						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
+ 						break;
+ 					case STP_SDIO_IF_TX:
+-						mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
++						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
+ 						break;
+ 					default:
+ 						break;
+ 					}
+ 				}
+ 				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle--\n");
+-
+-				ret = stp_psm->wmt_notify(WAKEUP);
+-				if (!ret)
+-					_stp_psm_wait_wmt_event_wq(stp_psm);
+-				else
+-					STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++				if (dpidle_ret) {
++					STP_PSM_ERR_FUNC("exit deep idle failed(%d) on WAKEUP, rolling back to INACT\n",
++							 dpidle_ret);
++					_stp_psm_set_state(stp_psm, INACT);
++					osal_wake_unlock(&stp_psm->wake_lock);
++					ret = STP_PSM_OPERATION_FAIL;
++				} else {
++					ret = stp_psm->wmt_notify(WAKEUP);
++					if (!ret)
++						ret = _stp_psm_wait_wmt_event_wq(stp_psm);
++					else {
++						STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++						_stp_psm_set_state(stp_psm, INACT);
++						osal_wake_unlock(&stp_psm->wake_lock);
++					}
++				}
+ 			} else {
+ 				STP_PSM_ERR_FUNC("stp_psm->wmt_notify = NULL\n");
++				_stp_psm_set_state(stp_psm, INACT);
+ 				ret = STP_PSM_OPERATION_FAIL;
+ 			}
+ 		} else if (action == HOST_AWAKE) {
++			INT32 dpidle_ret = 0;
++
+ 			_stp_psm_set_state(stp_psm, INACT_ACT);
+ 
+ 			if (stp_psm->wmt_notify) {
+@@ -1224,28 +1256,39 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 
+ 				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle++\n");
+ 				if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-					mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
++					dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
+ 				else {
+ 					switch (wmt_plat_get_comm_if_type()) {
+ 					case STP_UART_IF_TX:
+-						mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
++						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
+ 						break;
+ 					case STP_SDIO_IF_TX:
+-						mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
++						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
+ 						break;
+ 					default:
+ 						break;
+ 					}
+ 				}
+ 				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle--\n");
+-
+-				ret = stp_psm->wmt_notify(HOST_AWAKE);
+-				if (!ret)
+-					_stp_psm_wait_wmt_event_wq(stp_psm);
+-				else
+-					STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++				if (dpidle_ret) {
++					STP_PSM_ERR_FUNC("exit deep idle failed(%d) on HOST_AWAKE, rolling back to INACT\n",
++							 dpidle_ret);
++					_stp_psm_set_state(stp_psm, INACT);
++					osal_wake_unlock(&stp_psm->wake_lock);
++					ret = STP_PSM_OPERATION_FAIL;
++				} else {
++					ret = stp_psm->wmt_notify(HOST_AWAKE);
++					if (!ret)
++						ret = _stp_psm_wait_wmt_event_wq(stp_psm);
++					else {
++						STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++						_stp_psm_set_state(stp_psm, INACT);
++						osal_wake_unlock(&stp_psm->wake_lock);
++					}
++				}
+ 			} else {
+ 				STP_PSM_ERR_FUNC("stp_psm->wmt_notify = NULL\n");
++				_stp_psm_set_state(stp_psm, INACT);
+ 				ret = STP_PSM_OPERATION_FAIL;
+ 			}
+ 		} else if (action == SLEEP) {
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+index 5a182021fbfa53b1bdede7828192eec26a3d40e9..4cac1ad1b0e17b8a58e82a2de48df653d1d873f4 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+@@ -728,13 +728,30 @@ INT32 wmt_ctrl_stp_conf(P_WMT_CTRL_DATA pWmtCtrlData)
+ 	UINT32 type;
+ 	UINT32 value;
+ 
++	type = pWmtCtrlData->au4CtrlData[0];
++	value = pWmtCtrlData->au4CtrlData[1];
++
+ 	if (!osal_test_bit(WMT_STAT_STP_OPEN, &pDev->state)) {
++		if ((type == WMT_STP_CONF_EN || type == WMT_STP_CONF_RDY) && value == 0) {
++			/*
++			 * mainline port: STP is already closed/unopened (e.g. a
++			 * retry after a clean STP close or failed open unwind);
++			 * clearing EN/RDY is an idempotent no-op rather than an
++			 * error that would latch a transport fault.
++			 */
++			iRet = wmt_ctrl_stp_conf_ex(type, 0);
++			if (!iRet) {
++				if (type == WMT_STP_CONF_EN)
++					osal_clear_bit(WMT_STAT_STP_EN, &pDev->state);
++				else
++					osal_clear_bit(WMT_STAT_STP_RDY, &pDev->state);
++			}
++			return iRet;
++		}
+ 		WMT_WARN_FUNC("CTRL_STP_ENABLE but invalid Handle of WmtStp\n");
+ 		return -1;
+ 	}
+ 
+-	type = pWmtCtrlData->au4CtrlData[0];
+-	value = pWmtCtrlData->au4CtrlData[1];
+ 	iRet = wmt_ctrl_stp_conf_ex(type, value);
+ 
+ 	if (!iRet) {
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 78f9a2492e53b9020e072deab0358e6c9a5d0a11..a74601ec9a8ea243c512d2f807d9f7195a106065 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -1962,10 +1962,14 @@ static INT32 wmt_lib_hw_rst_op(VOID)
+ 
+ 	wmt_lib_state_init();
+ 
++	/*
++	 * mainline port: keep WMT_STAT_STP_OPEN/EN/RDY intact until
++	 * opfunc_hw_rst() (serialized on mtk_wmtd) un-readies, disables, and
++	 * closes STP/BTIF cleanly before WMT_CTRL_HW_RST; clearing
++	 * WMT_STAT_STP_OPEN here caused wmt_ctrl_stp_conf(RDY/EN=0) to fail
++	 * with -1 and falsely latch a reboot-only transport fault.
++	 */
+ 	osal_clear_bit(WMT_STAT_STP_REG, &pDevWmt->state);
+-	osal_clear_bit(WMT_STAT_STP_OPEN, &pDevWmt->state);
+-	osal_clear_bit(WMT_STAT_STP_EN, &pDevWmt->state);
+-	osal_clear_bit(WMT_STAT_STP_RDY, &pDevWmt->state);
+ 	osal_clear_bit(WMT_STAT_RX, &pDevWmt->state);
+ 	osal_clear_bit(WMT_STAT_CMD, &pDevWmt->state);
+ 

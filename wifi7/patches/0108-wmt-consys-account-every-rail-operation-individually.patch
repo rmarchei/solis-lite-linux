@@ -1,0 +1,712 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:10:18 +0100
+Subject: [PATCH] wmt: consys: account every rail operation individually
+
+Finding (Codex audit BLOCKER 2d): consys_rail_vote() cleared a vote after
+the "off" call even when regulator_disable() or a PMIC write had failed
+(mtk_wcn_consys_hw.c:394 at 0edc2e997), and the rail functions returned
+one error for several operations. Failing scenario: regulator_disable()
+of vcn18 fails (the regulator core then keeps the consumer enabled); the
+vote is cleared anyway, so the enable is never retried, the bookkeeping
+no longer matches the hardware, and devres later puts an enabled handle
+(regulator-core WARN). Equally, a failed undo inside a failed "on" left
+effects nobody recorded.
+
+Fix:
+ - mt6739.c rail functions take a per-user state word and record each
+   effect individually (regulator enabled through our handle, VCN18_EN
+   written outside the framework, VCN33 HW0_OP_EN possibly 1). "On" records
+   an effect as soon as it may exist and undoes what it did on failure;
+   "off" undoes only what is recorded, in vendor order, clears each bit
+   only when its undo succeeded, continues after failures and returns the
+   first error; calling it again finishes the job.
+ - an enable count per regulator handle mirrors the regulator core's
+   consumer enable_count (successful enables/disables only).
+ - the vote layer keeps a vote while its "on" completed or any state is
+   recorded; it is cleared only when "off" left nothing; a new "on" first
+   finishes a leftover "off". The vendor PMIC writes of the "off" path that
+   only rewrite the value "on" left (VCN18_EN/SW_OP_EN := 1) have nothing to
+   finish and are reported, not recorded.
+ - regulators are taken with regulator_get() and released by a devm action
+   that puts only handles we no longer hold enabled (used by the fault
+   handling of the next commit; on a normal remove all counts are 0).
+
+Behaviour with no failures is unchanged (same calls, same order).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+index 84e5c362f31c122871f03b4277f0c3d0f0a3d4bc..e15a137a8851ad1b42a87f5db5e4e2f79df8619d 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+@@ -118,11 +118,11 @@ typedef VOID(*UPDATE_CONSYS_ROM_DESEL_VALUE) (VOID);
+ typedef VOID(*CONSYS_HANG_DEBUG)(VOID);
+ typedef VOID(*CONSYS_IC_ARC_REG_SETTING) (VOID);
+ typedef VOID(*CONSYS_IC_AFE_REG_SETTING) (VOID);
+-typedef INT32(*CONSYS_IC_HW_VCN18_CTRL) (MTK_WCN_BOOL enable);
++typedef INT32(*CONSYS_IC_HW_VCN18_CTRL) (MTK_WCN_BOOL enable, PUINT32 state);	/* mainline port: + per-user rail state */
+ typedef INT32(*CONSYS_IC_VCN28_HW_MODE_CTRL) (UINT32 enable);	/* mainline port: was VOID */
+-typedef INT32(*CONSYS_IC_HW_VCN28_CTRL) (UINT32 enable);
+-typedef INT32(*CONSYS_IC_HW_WIFI_VCN33_CTRL) (UINT32 enable);
+-typedef INT32(*CONSYS_IC_HW_BT_VCN33_CTRL) (UINT32 enable);
++typedef INT32(*CONSYS_IC_HW_VCN28_CTRL) (UINT32 enable, PUINT32 state);	/* mainline port: + per-user rail state */
++typedef INT32(*CONSYS_IC_HW_WIFI_VCN33_CTRL) (UINT32 enable, PUINT32 state);	/* mainline port: + per-user rail state */
++typedef INT32(*CONSYS_IC_HW_BT_VCN33_CTRL) (UINT32 enable, PUINT32 state);	/* mainline port: + per-user rail state */
+ typedef UINT32(*CONSYS_IC_SOC_CHIPID_GET) (VOID);
+ typedef INT32(*CONSYS_IC_EMI_MPU_SET_REGION_PROTECTION) (VOID);
+ typedef INT32(*CONSYS_IC_EMI_SET_REMAPPING_REG) (VOID);	/* mainline port: was UINT32 */
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index ae181e99bdf66d58fcd608181c65feeefe8090da..9025aff82eb2912f9d77acc62c4cc6f0656fc5fc 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -86,11 +86,11 @@ static INT32 consys_ahb_clock_ctrl(MTK_WCN_BOOL enable);
+ static INT32 polling_consys_chipid(VOID);
+ static VOID consys_acr_reg_setting(VOID);
+ static VOID consys_afe_reg_setting(VOID);
+-static INT32 consys_hw_vcn18_ctrl(MTK_WCN_BOOL enable);
++static INT32 consys_hw_vcn18_ctrl(MTK_WCN_BOOL enable, PUINT32 state);
+ static INT32 consys_vcn28_hw_mode_ctrl(UINT32 enable);
+-static INT32 consys_hw_vcn28_ctrl(UINT32 enable);
+-static INT32 consys_hw_wifi_vcn33_ctrl(UINT32 enable);
+-static INT32 consys_hw_bt_vcn33_ctrl(UINT32 enable);
++static INT32 consys_hw_vcn28_ctrl(UINT32 enable, PUINT32 state);
++static INT32 consys_hw_wifi_vcn33_ctrl(UINT32 enable, PUINT32 state);
++static INT32 consys_hw_bt_vcn33_ctrl(UINT32 enable, PUINT32 state);
+ static UINT32 consys_soc_chipid_get(VOID);
+ static INT32 consys_emi_mpu_set_region_protection(VOID);
+ static INT32 consys_emi_set_remapping_reg(VOID);
+@@ -363,6 +363,69 @@ static INT32 consys_clk_get_from_dts(struct platform_device *pdev)
+ 	return 0;
+ }
+ 
++/*
++ * Mainline port: our enable count per regulator handle. Every successful
++ * regulator_enable()/regulator_disable() on the handle is counted here, so
++ * it equals the consumer's enable_count in the regulator core (this driver
++ * is the only user of each handle). A failed disable leaves it unchanged,
++ * as the core does.
++ */
++enum consys_reg_id {
++	CONSYS_REG_VCN18 = 0,
++	CONSYS_REG_VCN28,
++	CONSYS_REG_VCN33_BT,
++	CONSYS_REG_VCN33_WIFI,
++	CONSYS_REG_NR
++};
++static UINT32 consys_reg_en_cnt[CONSYS_REG_NR];
++static const char * const consys_reg_name[CONSYS_REG_NR] = {
++	"vcn18", "vcn28", "vcn33_bt", "vcn33_wifi"
++};
++
++static struct regulator **consys_reg_handle(enum consys_reg_id id)
++{
++	switch (id) {
++	case CONSYS_REG_VCN18:
++		return &reg_VCN18;
++	case CONSYS_REG_VCN28:
++		return &reg_VCN28;
++	case CONSYS_REG_VCN33_BT:
++		return &reg_VCN33_BT;
++	default:
++		return &reg_VCN33_WIFI;
++	}
++}
++
++/*
++ * devm action, runs after remove() (or on a failed probe): put every handle
++ * that we no longer hold enabled. A handle still enabled at this point is
++ * the deliberate result of a latched CONN fault (mtk_wcn_consys_hw.c keeps
++ * the rails a possibly powered CONSYS needs): regulator_put() of an enabled
++ * consumer WARNs in the regulator core and would not switch the rail off
++ * anyway, so the handle and its enable are leaked, loudly. The regulator core
++ * keeps the rail on through the leaked consumer; the consys platform device
++ * it refers to is created from DT at boot and outlives this driver.
++ */
++static void consys_pmic_put(void *data)
++{
++	INT32 i;
++	struct regulator **reg;
++
++	for (i = 0; i < CONSYS_REG_NR; i++) {
++		reg = consys_reg_handle(i);
++		if (IS_ERR_OR_NULL(*reg))
++			continue;
++		if (consys_reg_en_cnt[i]) {
++			WMT_PLAT_ERR_FUNC("regulator %s still enabled (%u) after remove: CONN not confirmed off, enable and handle deliberately leaked\n",
++					  consys_reg_name[i], consys_reg_en_cnt[i]);
++		} else {
++			regulator_put(*reg);
++		}
++		*reg = NULL;
++		consys_reg_en_cnt[i] = 0;
++	}
++}
++
+ static INT32 consys_pmic_get_from_dts(struct platform_device *pdev)
+ {
+ #ifdef CONFIG_OF		/*use DT */
+@@ -371,28 +434,26 @@ static INT32 consys_pmic_get_from_dts(struct platform_device *pdev)
+ 	/*
+ 	 * Mainline port: regulator_get() returns ERR_PTR, never NULL (the vendor
+ 	 * NULL checks never fired and an error pointer would have been used).
+-	 * devm_ so that a failed or deferred probe and remove() release them;
+-	 * the error (including -EPROBE_DEFER) is returned to the probe.
++	 * The handles are released by consys_pmic_put() (devm action), which
++	 * a failed or deferred probe and remove() run; the error (including
++	 * -EPROBE_DEFER) is returned to the probe.
+ 	 */
+-	reg_VCN18 = devm_regulator_get(&pdev->dev, "vcn18");
+-	if (IS_ERR(reg_VCN18)) {
+-		WMT_PLAT_ERR_FUNC("Regulator_get VCN_1V8 fail\n");
+-		return PTR_ERR(reg_VCN18);
+-	}
+-	reg_VCN28 = devm_regulator_get(&pdev->dev, "vcn28");
+-	if (IS_ERR(reg_VCN28)) {
+-		WMT_PLAT_ERR_FUNC("Regulator_get VCN_2V8 fail\n");
+-		return PTR_ERR(reg_VCN28);
+-	}
+-	reg_VCN33_BT = devm_regulator_get(&pdev->dev, "vcn33_bt");
+-	if (IS_ERR(reg_VCN33_BT)) {
+-		WMT_PLAT_ERR_FUNC("Regulator_get VCN33_BT fail\n");
+-		return PTR_ERR(reg_VCN33_BT);
+-	}
+-	reg_VCN33_WIFI = devm_regulator_get(&pdev->dev, "vcn33_wifi");
+-	if (IS_ERR(reg_VCN33_WIFI)) {
+-		WMT_PLAT_ERR_FUNC("Regulator_get VCN33_WIFI fail\n");
+-		return PTR_ERR(reg_VCN33_WIFI);
++	INT32 i, ret;
++	struct regulator **reg;
++
++	ret = devm_add_action_or_reset(&pdev->dev, consys_pmic_put, NULL);
++	if (ret)
++		return ret;
++	for (i = 0; i < CONSYS_REG_NR; i++) {
++		reg = consys_reg_handle(i);
++		consys_reg_en_cnt[i] = 0;
++		*reg = regulator_get(&pdev->dev, consys_reg_name[i]);
++		if (IS_ERR(*reg)) {
++			ret = PTR_ERR(*reg);
++			*reg = NULL;
++			WMT_PLAT_ERR_FUNC("regulator_get %s fail(%d)\n", consys_reg_name[i], ret);
++			return ret;
++		}
+ 	}
+ #endif
+ #endif
+@@ -793,97 +854,157 @@ static VOID consys_afe_reg_setting(VOID)
+ }
+ 
+ /*
+- * Mainline port: the five rail functions below are written for the only
++ * Mainline port: the rail functions below are written for the only
+  * configuration mt6739.c is built in (CONSYS_PMIC_CTRL_ENABLE, MT6357 PMIC,
+  * no CONFIG_MTK_LEGACY, CONSYS_BT_WIFI_SHARE_V33 0); the MT6351 / legacy
+  * hwPowerOn variants of the vendor file were dropped from them (see git
+  * history). Vendor order, voltages and PMIC field writes are unchanged.
+- * Changes forced by the regulator framework and by the "abort a failed
+- * power-on" rule:
+- *  - every regulator_set_voltage()/regulator_enable() and PMIC write is
+- *    checked; an enable either fully succeeds or is undone and returns the
+- *    error (the vendor logged and carried on);
+- *  - a disable is only reached for a rail this driver enabled: the callers
+- *    in mtk_wcn_consys_hw.c hold one vote per user and call these functions
+- *    only on a vote change, so regulator enables/disables stay balanced.
++ *
++ * Every operation is accounted individually in *state (one word per
++ * logical user, kept by mtk_wcn_consys_hw.c), so that a failure leaves the
++ * state as it really is:
++ *  - "on" sets a state bit as soon as the effect may exist (a PMIC write
++ *    that turns something on is recorded before it is attempted), and on a
++ *    failure undoes what it did; what cannot be undone stays recorded;
++ *  - "off" undoes only what *state records, in vendor order, clears each
++ *    bit only when its undo succeeded, continues after failures and returns
++ *    the first error. Calling it again finishes the job.
++ * The caller clears its vote only when *state is 0.
++ * PMIC writes of the vendor "off" sequence that set a bit to the value the
++ * "on" sequence left (VCN18_EN/SW_OP_EN := 1 before each regulator disable)
++ * change nothing that would need finishing: their errors are reported but
++ * not recorded.
+  */
+-static INT32 consys_rail_on(struct regulator *reg, int uV, const char *name)
+-{
+-	INT32 iRet = regulator_set_voltage(reg, uV, uV);
++#define CONSYS_RAIL_ST_EN18		BIT(0)	/* VCN18_EN possibly 1 outside the regulator framework */
++#define CONSYS_RAIL_ST_REG18		BIT(1)	/* vcn18 enabled through our handle */
++#define CONSYS_RAIL_ST_REG33BT		BIT(2)	/* vcn33_bt enabled through our handle */
++#define CONSYS_RAIL_ST_REG33WIFI	BIT(3)	/* vcn33_wifi enabled through our handle */
++#define CONSYS_RAIL_ST_REG28		BIT(4)	/* vcn28 enabled through our handle */
++#define CONSYS_RAIL_ST_OP33		BIT(5)	/* VCN33 HW0_OP_EN possibly 1 (written by this user) */
+ 
++static INT32 consys_rail_on(enum consys_reg_id id, int uV)
++{
++	struct regulator *reg = *consys_reg_handle(id);
++	INT32 iRet;
++
++	if (!reg)
++		return -ENODEV;
++	iRet = regulator_set_voltage(reg, uV, uV);
+ 	if (iRet) {
+-		WMT_PLAT_ERR_FUNC("set %s to %d uV fail(%d)\n", name, uV, iRet);
++		WMT_PLAT_ERR_FUNC("set %s to %d uV fail(%d)\n", consys_reg_name[id], uV, iRet);
+ 		return iRet;
+ 	}
+ 	iRet = regulator_enable(reg);
+-	if (iRet)
+-		WMT_PLAT_ERR_FUNC("enable %s fail(%d)\n", name, iRet);
+-	return iRet;
++	if (iRet) {
++		WMT_PLAT_ERR_FUNC("enable %s fail(%d)\n", consys_reg_name[id], iRet);
++		return iRet;
++	}
++	consys_reg_en_cnt[id]++;
++	return 0;
++}
++
++static INT32 consys_rail_off(enum consys_reg_id id)
++{
++	struct regulator *reg = *consys_reg_handle(id);
++	INT32 iRet;
++
++	if (!reg || !consys_reg_en_cnt[id]) {
++		WMT_PLAT_ERR_FUNC("disable %s: not enabled by us\n", consys_reg_name[id]);
++		return -EINVAL;
++	}
++	iRet = regulator_disable(reg);
++	if (iRet) {
++		WMT_PLAT_ERR_FUNC("disable %s fail(%d): still enabled\n", consys_reg_name[id], iRet);
++		return iRet;
++	}
++	consys_reg_en_cnt[id]--;
++	return 0;
++}
++
++/* first error of a sequence that continues after errors */
++#define CONSYS_FIRST_ERR(first, r) do { if (!(first)) (first) = (r); } while (0)
++
++static INT32 consys_hw_vcn18_off(PUINT32 state)
++{
++	INT32 first = 0, r;
++
++	if (*state & CONSYS_RAIL_ST_REG33BT) {
++		r = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 1);
++		CONSYS_FIRST_ERR(first, r);
++		r = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_SW_OP_EN, 1);
++		CONSYS_FIRST_ERR(first, r);
++		r = consys_rail_off(CONSYS_REG_VCN33_BT);
++		if (!r)
++			*state &= ~CONSYS_RAIL_ST_REG33BT;
++		CONSYS_FIRST_ERR(first, r);
++	}
++	if (*state & CONSYS_RAIL_ST_REG18) {
++		/*AP power off MT6351L VCN_1V8 LDO */
++		r = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 1);
++		CONSYS_FIRST_ERR(first, r);
++		r = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_SW_OP_EN, 1);
++		CONSYS_FIRST_ERR(first, r);
++		r = consys_rail_off(CONSYS_REG_VCN18);
++		if (!r) {
++			*state &= ~CONSYS_RAIL_ST_REG18;
++			WMT_PLAT_DBG_FUNC("disable VCN_1V8 ok\n");
++		} else {
++			WMT_PLAT_ERR_FUNC("disable VCN_1V8 fail!\n");
++		}
++		CONSYS_FIRST_ERR(first, r);
++	}
++	if (*state & CONSYS_RAIL_ST_EN18) {
++		/* EN written without the regulator enable succeeding (error path only) */
++		r = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 0);
++		if (!r)
++			*state &= ~CONSYS_RAIL_ST_EN18;
++		CONSYS_FIRST_ERR(first, r);
++	}
++	return first;
+ }
+ 
+ /* Wayne Chen - This function was copied from mt6759.c */
+-static INT32 consys_hw_vcn18_ctrl(MTK_WCN_BOOL enable)
++static INT32 consys_hw_vcn18_ctrl(MTK_WCN_BOOL enable, PUINT32 state)
+ {
+-	INT32 iRet = 0;
+-	INT32 iRet2;
++	INT32 iRet;
+ 
+-	if (enable) {
+-		/*need PMIC driver provide new API protocol */
+-		/*1.AP power on VCN_1V8 LDO (with PMIC_WRAP API) VCN_1V8  */
+-		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 1);
+-		if (iRet)
+-			return iRet;
+-		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_SW_OP_EN, 1);
+-		if (iRet)
+-			goto err_en;
+-		/* VOL_DEFAULT, VOL_1200, VOL_1300, VOL_1500, VOL_1800... */
+-		iRet = consys_rail_on(reg_VCN18, 1800000, "VCN18");
+-		if (iRet)
+-			goto err_en;
+-		WMT_PLAT_DBG_FUNC("enable VCN18 ok\n");
++	if (!enable)
++		return consys_hw_vcn18_off(state);
+ 
+-		iRet = consys_rail_on(reg_VCN33_BT, 3300000, "VCN33_BT");
+-		if (iRet) {
+-			WMT_PLAT_ERR_FUNC("WMT do BT PMIC on fail!\n");
+-			goto err_18;
+-		}
+-
+-		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 0);
+-		if (!iRet)
+-			iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
+-		if (iRet)
+-			goto err_33;
+-		return 0;
+-
+-err_33:
+-		regulator_disable(reg_VCN33_BT);
+-err_18:
+-		regulator_disable(reg_VCN18);
+-		return iRet;
+-err_en:
+-		/* undo the direct EN write above (error path only; not in the vendor code) */
+-		KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 0);
+-		return iRet;
+-	}
+-
+-	/* off: vendor order, carried on to the end, first error returned */
++	/*need PMIC driver provide new API protocol */
++	/*1.AP power on VCN_1V8 LDO (with PMIC_WRAP API) VCN_1V8  */
++	*state |= CONSYS_RAIL_ST_EN18;
+ 	iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 1);
+-	iRet2 = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_SW_OP_EN, 1);
+-	iRet = iRet ? iRet : iRet2;
+-	iRet2 = regulator_disable(reg_VCN33_BT);
+-	iRet = iRet ? iRet : iRet2;
++	if (iRet)
++		goto undo;
++	iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_SW_OP_EN, 1);
++	if (iRet)
++		goto undo;
++	/* VOL_DEFAULT, VOL_1200, VOL_1300, VOL_1500, VOL_1800... */
++	iRet = consys_rail_on(CONSYS_REG_VCN18, 1800000);
++	if (iRet)
++		goto undo;
++	/* the regulator framework owns VCN18_EN from here on */
++	*state = (*state & ~CONSYS_RAIL_ST_EN18) | CONSYS_RAIL_ST_REG18;
++	WMT_PLAT_DBG_FUNC("enable VCN18 ok\n");
+ 
+-	/*AP power off MT6351L VCN_1V8 LDO */
+-	iRet2 = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_EN, 1);
+-	iRet = iRet ? iRet : iRet2;
+-	iRet2 = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN18_SW_OP_EN, 1);
+-	iRet = iRet ? iRet : iRet2;
+-	iRet2 = regulator_disable(reg_VCN18);
+-	if (iRet2)
+-		WMT_PLAT_ERR_FUNC("disable VCN_1V8 fail!\n");
+-	else
+-		WMT_PLAT_DBG_FUNC("disable VCN_1V8 ok\n");
+-	return iRet ? iRet : iRet2;
++	iRet = consys_rail_on(CONSYS_REG_VCN33_BT, 3300000);
++	if (iRet) {
++		WMT_PLAT_ERR_FUNC("WMT do BT PMIC on fail!\n");
++		goto undo;
++	}
++	*state |= CONSYS_RAIL_ST_REG33BT;
++
++	iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 0);
++	if (!iRet)
++		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
++	if (iRet)
++		goto undo;
++	return 0;
++
++undo:
++	consys_hw_vcn18_off(state);	/* what cannot be undone stays in *state */
++	return iRet;
+ }
+ 
+ /* Wayne Chen - This function was copied from mt6759.c */
+@@ -904,93 +1025,109 @@ static INT32 consys_vcn28_hw_mode_ctrl(UINT32 enable)
+ }
+ 
+ /* Wayne Chen - This function was copied from mt6759.c */
+-static INT32 consys_hw_vcn28_ctrl(UINT32 enable)
++static INT32 consys_hw_vcn28_ctrl(UINT32 enable, PUINT32 state)
+ {
+-	INT32 iRet;
++	INT32 iRet = 0;
+ 
+ 	if (enable) {
+ 		/*in co-clock mode,need to turn on vcn28 when fm on */
+-		iRet = consys_rail_on(reg_VCN28, 2800000, "VCN28");
++		iRet = consys_rail_on(CONSYS_REG_VCN28, 2800000);
+ 		if (iRet) {
+ 			WMT_PLAT_ERR_FUNC("WMT do VCN28 PMIC on fail!\n");
+ 			return iRet;
+ 		}
++		*state |= CONSYS_RAIL_ST_REG28;
+ 		WMT_PLAT_INFO_FUNC("turn on vcn28 for fm/gps usage in co-clock mode\n");
+-	} else {
+-		/*in co-clock mode,need to turn off vcn28 when fm off */
+-		iRet = regulator_disable(reg_VCN28);
+-		WMT_PLAT_INFO_FUNC("turn off vcn28 for fm/gps usage in co-clock mode\n");
++		return 0;
+ 	}
++	/*in co-clock mode,need to turn off vcn28 when fm off */
++	if (*state & CONSYS_RAIL_ST_REG28) {
++		iRet = consys_rail_off(CONSYS_REG_VCN28);
++		if (!iRet)
++			*state &= ~CONSYS_RAIL_ST_REG28;
++	}
++	WMT_PLAT_INFO_FUNC("turn off vcn28 for fm/gps usage in co-clock mode\n");
+ 	return iRet;
+ }
+ 
+-static INT32 consys_hw_bt_vcn33_ctrl(UINT32 enable)
++/* VCN33 BT or Wi-Fi output with the shared HW0 op-mode bits */
++static INT32 consys_hw_vcn33_off(enum consys_reg_id id, UINT32 st_reg, PUINT32 state)
++{
++	INT32 first = 0, r, r2;
++
++	if (*state & CONSYS_RAIL_ST_OP33) {
++		/*switch PALDO control from HW mode to SW mode */
++		r = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 0);
++		r2 = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
++		if (!r && !r2)
++			*state &= ~CONSYS_RAIL_ST_OP33;
++		CONSYS_FIRST_ERR(first, r);
++		CONSYS_FIRST_ERR(first, r2);
++	}
++	if (*state & st_reg) {
++		r = consys_rail_off(id);
++		if (!r)
++			*state &= ~st_reg;
++		CONSYS_FIRST_ERR(first, r);
++	}
++	return first;
++}
++
++static INT32 consys_hw_vcn33_on(enum consys_reg_id id, UINT32 st_reg, PUINT32 state)
++{
++	INT32 iRet;
++
++	/* VOL_DEFAULT, VOL_3300, VOL_3400, VOL_3500, VOL_3600 */
++	iRet = consys_rail_on(id, 3300000);
++	if (iRet)
++		return iRet;
++	*state |= st_reg;
++	/*switch PALDO control from SW mode to HW mode */
++	*state |= CONSYS_RAIL_ST_OP33;
++	iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 1);
++	if (!iRet)
++		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
++	if (iRet)
++		consys_hw_vcn33_off(id, st_reg, state);
++	return iRet;
++}
++
++static INT32 consys_hw_bt_vcn33_ctrl(UINT32 enable, PUINT32 state)
+ {
+ 	INT32 iRet;
+-	INT32 iRet2;
+ 
+ 	if (enable) {
+ 		/*do BT PMIC on,depenency PMIC API ready */
+-		/*switch BT PALDO control from SW mode to HW mode:0x416[5]-->0x1 */
+-		/* VOL_DEFAULT, VOL_3300, VOL_3400, VOL_3500, VOL_3600 */
+-		iRet = consys_rail_on(reg_VCN33_BT, 3300000, "VCN33_BT");
+-		if (iRet) {
++		iRet = consys_hw_vcn33_on(CONSYS_REG_VCN33_BT, CONSYS_RAIL_ST_REG33BT, state);
++		if (iRet)
+ 			WMT_PLAT_ERR_FUNC("WMT do BT PMIC on fail!\n");
+-			return iRet;
+-		}
+-		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 1);
+-		if (!iRet)
+-			iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
+-		if (iRet) {
+-			regulator_disable(reg_VCN33_BT);
+-			return iRet;
+-		}
+-		WMT_PLAT_DBG_FUNC("WMT do BT PMIC on\n");
+-		return 0;
++		else
++			WMT_PLAT_DBG_FUNC("WMT do BT PMIC on\n");
++		return iRet;
+ 	}
+-
+ 	/*do BT PMIC off */
+-	/*switch BT PALDO control from HW mode to SW mode:0x416[5]-->0x0 */
+-	iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 0);
+-	iRet2 = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
+-	iRet = iRet ? iRet : iRet2;
+-	iRet2 = regulator_disable(reg_VCN33_BT);
++	iRet = consys_hw_vcn33_off(CONSYS_REG_VCN33_BT, CONSYS_RAIL_ST_REG33BT, state);
+ 	WMT_PLAT_DBG_FUNC("WMT do BT PMIC off\n");
+-	return iRet ? iRet : iRet2;
++	return iRet;
+ }
+ 
+-static INT32 consys_hw_wifi_vcn33_ctrl(UINT32 enable)
++static INT32 consys_hw_wifi_vcn33_ctrl(UINT32 enable, PUINT32 state)
+ {
+ 	INT32 iRet;
+-	INT32 iRet2;
+ 
+ 	if (enable) {
+ 		/*do WIFI PMIC on,depenency PMIC API ready */
+-		/*switch WIFI PALDO control from SW mode to HW mode:0x418[14]-->0x1 */
+-		iRet = consys_rail_on(reg_VCN33_WIFI, 3300000, "VCN33_WIFI");
+-		if (iRet) {
++		iRet = consys_hw_vcn33_on(CONSYS_REG_VCN33_WIFI, CONSYS_RAIL_ST_REG33WIFI, state);
++		if (iRet)
+ 			WMT_PLAT_ERR_FUNC("WMT do WIFI PMIC on fail!\n");
+-			return iRet;
+-		}
+-		iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 1);
+-		if (!iRet)
+-			iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
+-		if (iRet) {
+-			regulator_disable(reg_VCN33_WIFI);
+-			return iRet;
+-		}
+-		WMT_PLAT_DBG_FUNC("WMT do WIFI PMIC on\n");
+-		return 0;
++		else
++			WMT_PLAT_DBG_FUNC("WMT do WIFI PMIC on\n");
++		return iRet;
+ 	}
+-
+ 	/*do WIFI PMIC off */
+-	/*switch WIFI PALDO control from HW mode to SW mode:0x418[14]-->0x0 */
+-	iRet = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_EN, 0);
+-	iRet2 = KERNEL_pmic_set_register_value(PMIC_RG_LDO_VCN33_HW0_OP_CFG, 0);
+-	iRet = iRet ? iRet : iRet2;
+-	iRet2 = regulator_disable(reg_VCN33_WIFI);
++	iRet = consys_hw_vcn33_off(CONSYS_REG_VCN33_WIFI, CONSYS_RAIL_ST_REG33WIFI, state);
+ 	WMT_PLAT_DBG_FUNC("WMT do WIFI PMIC off\n");
+-	return iRet ? iRet : iRet2;
++	return iRet;
+ }
+ 
+ static INT32 consys_emi_mpu_set_region_protection(VOID)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index d7249af344f8da2187a3b686732c43777cc12d96..864908ed428e4c8d60d29505fb926aabe1cfbfc4 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -344,32 +344,43 @@ enum consys_rail_vote {
+ static const char * const consys_rail_vote_name[CONSYS_VOTE_NR] = {
+ 	"CORE", "VCN28_NOCO", "EFUSE", "BT", "WIFI_WMT", "WIFI_WLAN", "FM", "GPS"
+ };
+-static unsigned long consys_rail_votes;
++/*
++ * Per vote: consys_rail_on_votes bit = the "on" operation completed;
++ * consys_rail_state = the effects the platform rail function recorded as in
++ * place (see mt6739.c). A vote is held while either is non-zero; it is only
++ * cleared when the "off" operation left nothing behind, so a failed
++ * regulator_disable() or PMIC write keeps the vote and a later release
++ * finishes the job.
++ */
++static unsigned long consys_rail_on_votes;
++static UINT32 consys_rail_state[CONSYS_VOTE_NR];
+ static DEFINE_MUTEX(consys_rail_lock);
+ static bool consys_drv_registered;
+ 
+ static INT32 consys_rail_vote_op(enum consys_rail_vote v, UINT32 enable)
+ {
++	PUINT32 st = &consys_rail_state[v];
++
+ 	switch (v) {
+ 	case CONSYS_VOTE_CORE:
+ 		if (wmt_consys_ic_ops->consys_ic_hw_vcn18_ctrl)
+-			return wmt_consys_ic_ops->consys_ic_hw_vcn18_ctrl(enable);
++			return wmt_consys_ic_ops->consys_ic_hw_vcn18_ctrl(enable, st);
+ 		break;
+ 	case CONSYS_VOTE_VCN28_NOCO:
+ 	case CONSYS_VOTE_EFUSE:
+ 	case CONSYS_VOTE_FM:
+ 	case CONSYS_VOTE_GPS:
+ 		if (wmt_consys_ic_ops->consys_ic_hw_vcn28_ctrl)
+-			return wmt_consys_ic_ops->consys_ic_hw_vcn28_ctrl(enable);
++			return wmt_consys_ic_ops->consys_ic_hw_vcn28_ctrl(enable, st);
+ 		break;
+ 	case CONSYS_VOTE_BT:
+ 		if (wmt_consys_ic_ops->consys_ic_hw_bt_vcn33_ctrl)
+-			return wmt_consys_ic_ops->consys_ic_hw_bt_vcn33_ctrl(enable);
++			return wmt_consys_ic_ops->consys_ic_hw_bt_vcn33_ctrl(enable, st);
+ 		break;
+ 	case CONSYS_VOTE_WIFI_WMT:
+ 	case CONSYS_VOTE_WIFI_WLAN:
+ 		if (wmt_consys_ic_ops->consys_ic_hw_wifi_vcn33_ctrl)
+-			return wmt_consys_ic_ops->consys_ic_hw_wifi_vcn33_ctrl(enable);
++			return wmt_consys_ic_ops->consys_ic_hw_wifi_vcn33_ctrl(enable, st);
+ 		break;
+ 	default:
+ 		break;
+@@ -377,6 +388,11 @@ static INT32 consys_rail_vote_op(enum consys_rail_vote v, UINT32 enable)
+ 	return 0;
+ }
+ 
++static bool consys_rail_vote_held(enum consys_rail_vote v)
++{
++	return test_bit(v, &consys_rail_on_votes) || consys_rail_state[v];
++}
++
+ static INT32 consys_rail_vote(enum consys_rail_vote v, UINT32 enable)
+ {
+ 	INT32 iRet = 0;
+@@ -387,25 +403,48 @@ static INT32 consys_rail_vote(enum consys_rail_vote v, UINT32 enable)
+ 		return enable ? -ENODEV : 0;
+ 	}
+ 	mutex_lock(&consys_rail_lock);
+-	if (enable && !test_bit(v, &consys_rail_votes)) {
++	if (enable) {
++		if (test_bit(v, &consys_rail_on_votes)) {
++			WMT_PLAT_DBG_FUNC("rail vote %s already on\n", consys_rail_vote_name[v]);
++			goto out;
++		}
++		if (consys_rail_state[v]) {
++			/* left over from a failed "off": finish it before switching on */
++			iRet = consys_rail_vote_op(v, 0);
++			if (consys_rail_state[v]) {
++				WMT_PLAT_ERR_FUNC("rail vote %s: cannot clear leftover state 0x%x\n",
++						  consys_rail_vote_name[v], consys_rail_state[v]);
++				iRet = iRet ? iRet : -EIO;
++				goto out;
++			}
++		}
+ 		iRet = consys_rail_vote_op(v, 1);
+ 		if (!iRet)
+-			set_bit(v, &consys_rail_votes);
+-	} else if (!enable && test_bit(v, &consys_rail_votes)) {
+-		/* the rail function disables the rail even if a PMIC write fails */
+-		iRet = consys_rail_vote_op(v, 0);
+-		clear_bit(v, &consys_rail_votes);
++			set_bit(v, &consys_rail_on_votes);
++		else if (consys_rail_state[v])
++			WMT_PLAT_ERR_FUNC("rail vote %s: failed on, could not undo everything (state 0x%x)\n",
++					  consys_rail_vote_name[v], consys_rail_state[v]);
+ 	} else {
+-		WMT_PLAT_DBG_FUNC("rail vote %s already %s\n",
+-				  consys_rail_vote_name[v], enable ? "on" : "off");
++		if (!consys_rail_vote_held(v)) {
++			WMT_PLAT_DBG_FUNC("rail vote %s already off\n", consys_rail_vote_name[v]);
++			goto out;
++		}
++		clear_bit(v, &consys_rail_on_votes);
++		iRet = consys_rail_vote_op(v, 0);
++		if (consys_rail_state[v]) {
++			WMT_PLAT_ERR_FUNC("rail vote %s not fully off (state 0x%x): kept for a later release\n",
++					  consys_rail_vote_name[v], consys_rail_state[v]);
++			iRet = iRet ? iRet : -EIO;
++		}
+ 	}
++out:
+ 	mutex_unlock(&consys_rail_lock);
+ 	return iRet;
+ }
+ 
+ static VOID consys_rail_vote_release(enum consys_rail_vote v)
+ {
+-	if (test_bit(v, &consys_rail_votes)) {
++	if (consys_rail_vote_held(v)) {
+ 		WMT_PLAT_WARN_FUNC("rail vote %s still held, releasing\n",
+ 				   consys_rail_vote_name[v]);
+ 		consys_rail_vote(v, 0);

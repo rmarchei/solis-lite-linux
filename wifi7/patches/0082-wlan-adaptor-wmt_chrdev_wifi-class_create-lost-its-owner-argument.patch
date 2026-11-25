@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:59:56 +0100
+Subject: [PATCH] wlan: adaptor: wmt_chrdev_wifi: class_create() lost its owner
+ argument
+
+The only API change the /dev/wmtWifi adaptor needs. Behaviour is the
+stock one: static major 153 (module parameter WIFI_major), node created
+with device_create() ("wmtWifi", default mode 0600 under devtmpfs;
+stock Android init changed it), first written character selects
+0 = off, 1 = on, A = AP (ap0), S/P = STA+P2P (p2p0); exports
+register_set_p2p_mode_handler(), wifi_reset_start() and
+wifi_reset_end() to wlan_drv_gen2.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index 58035a952de598922487ee1474783b8e58d417bf..00960a190599d58ecfe3a08674be0dd9efa17f32 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -419,7 +419,8 @@ static int WIFI_init(void)
+ 		goto error;
+ 
+ #if CREATE_NODE_DYNAMIC	/* mknod replace */
+-	wmtwifi_class = class_create(THIS_MODULE, "wmtWifi");
++	/* mainline: class_create() lost its owner argument */
++	wmtwifi_class = class_create("wmtWifi");
+ 	if (IS_ERR(wmtwifi_class))
+ 		goto error;
+ 	wmtwifi_dev = device_create(wmtwifi_class, NULL, dev, NULL, "wmtWifi");

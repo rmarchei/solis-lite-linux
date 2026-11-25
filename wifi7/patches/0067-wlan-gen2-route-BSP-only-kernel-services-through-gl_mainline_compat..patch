@@ -1,0 +1,457 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:29:13 +0100
+Subject: [PATCH] wlan: gen2: route BSP-only kernel services through
+ gl_mainline_compat.h
+
+The vendor driver was built against the MT6739 4.4 BSP kernel and uses
+services that mainline does not have. Add one header,
+os/linux/include/gl_mainline_compat.h, with an individually named and
+commented shim for each of them, and include it where the vendor code
+included the BSP headers:
+
+ - AEE (mt-plat/aee.h): aee_kernel_{exception,warning,reminding} print
+   the message (stock only recorded a crash database for the AEE daemon).
+ - Android wakelocks (linux/wakelock.h): struct wake_lock on top of a
+   registered wakeup_source, with the old semantics (timeout in
+   jiffies). gl_kal.h no longer gates the KAL_WAKE_LOCK_* macros on
+   CONFIG_ANDROID, which does not exist in mainline: the stock build had
+   CONFIG_ANDROID=y, so wakelocks stay active as in stock (no-ops while
+   CONFIG_PM_SLEEP=n).
+ - set_logtoomuch_enable() (MTK printk flood detector): no-op.
+ - connectivity_export_show_stack / _tracing_record_cmdline (BSP
+   build-in adapter): sched_show_task() / no-op.
+ - spm_resource_req() and mt_ppm_sysboost_freq() (plat/mt6739
+   kalBoostCpu): hardware/perf hints with no mainline provider; they log
+   once (pr_warn_once) and do nothing. Constants taken from the stock
+   binary (SPM user 5, mask 0x1f, BOOST_BY_WIFI 1).
+ - emi_mpu_set_region_protection() (hif/ahb/mt6739 HifPdmaInit): logs
+   once and returns -ENODEV; the MT6739 SET_ACCESS_PERMISSON macros are
+   kept so the call site still computes the stock permission word
+   0x00b6da2d. gConEmiPhyBase is declared extern (to be exported by the
+   WMT side).
+ - fb notifier: <linux/fb.h> is no longer included (it pulls in
+   linux/acpi.h, whose ACPI_STATE_D0 macro breaks the vendor enum of the
+   same name), and mainline has no FB_EVENT_BLANK producer anyway; the
+   shim keeps the registration call and the callback, which can never
+   run, i.e. the driver behaves as if the screen were always on.
+
+A port switch CFG_WLAN_ANDROID_DEBUG_IO (default 0, set in the Makefile)
+is declared here for the later commits that gate kernel-side file writes
+and Android-only debug hooks.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/config.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/config.h
+index 5a11d3c28146d61b1734128bf486083e72c83d6e..2bdd3a9e4375daaefc9ace13ca6e53a9245fbdbf 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/config.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/config.h
+@@ -53,9 +53,8 @@
+ #define CFG_ENABLE_AEE_MSG          0
+ #endif
+ 
+-#if CFG_ENABLE_AEE_MSG
+-#include <mt-plat/aee.h>
+-#endif
++/* mainline: AEE and the other BSP-only services are shimmed here */
++#include "gl_mainline_compat.h"
+ 
+ /* 2 Flags for Driver Features */
+ #define CFG_TX_FRAGMENT                 1	/*
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/debug.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/debug.h
+index f1dca9aa957927c86532ea0a1e07edfe6276da70..371c9743cd5a4ba2d7279cc18259e29ba9619b98 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/debug.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/debug.h
+@@ -31,7 +31,6 @@ extern UINT_8 aucDebugModule[];
+ extern UINT_32 u4DriverLogLevel;
+ extern UINT_32 u4FwLogLevel;
+ 
+-extern void set_logtoomuch_enable(int value);
+ extern int get_logtoomuch_enable(void);
+ 
+ /*******************************************************************************
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+index 9b60ac2d0a32748c754f6a6e48f984d3aca8d04c..1d8a52c88e1dd31ba09089a642181e41f54f5b05 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+@@ -29,9 +29,6 @@
+ #include <linux/jiffies.h>	/* jiffies */
+ #include <linux/delay.h>	/* udelay and mdelay macro */
+ 
+-#if CONFIG_ANDROID
+-#include <linux/wakelock.h>
+-#endif
+ 
+ #include <linux/irq.h>		/* IRQT_FALLING */
+ 
+@@ -75,9 +72,7 @@
+ #include "hif_pdma.h"
+ #include "gl_os.h"
+ 
+-#ifdef CONFIG_MTK_EMI_MPU
+-#include <mach/emi_mpu.h>
+-#endif
++/* mainline: EMI MPU API shimmed in gl_mainline_compat.h (via gl_os.h) */
+ 
+ /* #if (CONF_MTK_AHB_DMA == 1) */
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 10dd4cfb6f9820c64f660f961a85b3a842f5fb1d..78fb8a15c75ad6db3ad8588342f8dc5afb1895bc 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -67,8 +67,6 @@ extern PUINT8 mtk_wcn_consys_emi_virt_addr_get(UINT32 ctrl_state_offset);
+ extern BOOLEAN fgIsUnderSuspend;
+ 
+ /* for built-in WMT */
+-extern void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp);
+-extern void connectivity_export_tracing_record_cmdline(struct task_struct *tsk);
+ /*******************************************************************************
+ *                              C O N S T A N T S
+ ********************************************************************************
+@@ -172,7 +170,7 @@ enum ENUM_BUILD_VARIANT_E {
+ 	MTK_BUILD_VAR_USER = 3	/*user load*/
+ };
+ 
+-#if CONFIG_ANDROID		/* Defined in Android kernel source */
++#if 1		/* mainline: wakelocks always provided by gl_mainline_compat.h */
+ typedef struct wake_lock KAL_WAKE_LOCK_T, *P_KAL_WAKE_LOCK_T;
+ #else
+ typedef UINT_32 KAL_WAKE_LOCK_T, *P_KAL_WAKE_LOCK_T;
+@@ -252,7 +250,7 @@ struct KAL_HALT_CTRL_T {
+ /*----------------------------------------------------------------------------*/
+ /* Macros of wake_lock operations for using in Driver Layer                   */
+ /*----------------------------------------------------------------------------*/
+-#if CONFIG_ANDROID		/* Defined in Android kernel source */
++#if 1		/* mainline: wakelocks always provided by gl_mainline_compat.h */
+ #define KAL_WAKE_LOCK_INIT(_prAdapter, _prWakeLock, _pcName) \
+ 	wake_lock_init(_prWakeLock, WAKE_LOCK_SUSPEND, _pcName)
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b096368681a9807de6b2fe26c3d27b4cb54aba9
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -0,0 +1,277 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * gl_mainline_compat.h - shims for MediaTek-BSP-only kernel services used by
++ * the wlan gen2 driver, for the mainline (7.3.6) port.
++ *
++ * The vendor driver was built against the MT6739 Android 4.4 BSP kernel,
++ * which provided a number of services that do not exist in mainline. Every
++ * such service the driver uses is routed through this one header, each with
++ * an individually named and commented shim, so that the platform-glue step
++ * can find and implement the ones that matter.
++ *
++ * Rules:
++ *  - a shim that stands in for something that affects the hardware (power,
++ *    clocks, memory protection, CPU/bus performance hints) never silently
++ *    pretends success: it logs once (pr_warn_once) naming the missing
++ *    service;
++ *  - pure bookkeeping/debug services (AEE crash database, log throttling)
++ *    are mapped to the closest plain-kernel equivalent.
++ *
++ * Nothing in here changes what is sent to the firmware or over the air.
++ */
++#ifndef _GL_MAINLINE_COMPAT_H
++#define _GL_MAINLINE_COMPAT_H
++
++#include <linux/kernel.h>
++#include <linux/printk.h>
++#include <linux/jiffies.h>
++#include <linux/device.h>	/* pm_wakeup.h */
++#include <linux/notifier.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/types.h>
++
++/* ------------------------------------------------------------------------ */
++/* Port switch: kernel-side file writes and Android-only debug hooks.        */
++/* ------------------------------------------------------------------------ */
++/*
++ * CFG_WLAN_ANDROID_DEBUG_IO (default 0, set in gen2/Makefile) gates every
++ * path in which the vendor driver writes files from kernel context or relies
++ * on Android-only debug infrastructure:
++ *   - kalWriteToFile() users (version/info files under /data, dump files),
++ *   - kalCfgDataWrite16() (NVRAM write back to /vendor/nvdata),
++ *   - MET profiling trace markers (kallsyms_lookup_name("tracing_mark_write")).
++ * With 0 these paths log once and return failure, as if the file system
++ * refused the operation.
++ */
++#ifndef CFG_WLAN_ANDROID_DEBUG_IO
++#define CFG_WLAN_ANDROID_DEBUG_IO 0
++#endif
++
++/* ------------------------------------------------------------------------ */
++/* AEE (Android Exception Engine, mt-plat/aee.h)                              */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock: aee_kernel_{exception,warning,reminding}(module, fmt, ...) go to
++ * aee_kernel_*_api(), which records a crash database for the AEE daemon and
++ * prints the message. No effect on the driver state. Mainline: print it.
++ * Callers in gen2 pass (module, fmt, ...) where fmt is sometimes __func__,
++ * so the format is passed through a "%s"-safe helper.
++ */
++#define DB_OPT_DEFAULT 0
++__printf(5, 6)
++static inline void gl_compat_aee(const char *kind, const char *file, int line,
++				 const char *module, const char *fmt, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	pr_warn("wlan_gen2: AEE %s [%s] %pV (%s:%d)\n", kind, module, &vaf,
++		file, line);
++	va_end(args);
++}
++#define aee_kernel_exception(module, msg...) \
++	gl_compat_aee("exception", __FILE__, __LINE__, module, msg)
++#define aee_kernel_warning(module, msg...) \
++	gl_compat_aee("warning", __FILE__, __LINE__, module, msg)
++#define aee_kernel_reminding(module, msg...) \
++	gl_compat_aee("reminding", __FILE__, __LINE__, module, msg)
++
++/* ------------------------------------------------------------------------ */
++/* Android wakelocks (linux/wakelock.h, removed from mainline)                */
++/* ------------------------------------------------------------------------ */
++/*
++ * The 4.4 Android kernel implemented struct wake_lock on top of an embedded
++ * wakeup_source (wake_lock_timeout() takes jiffies). Same semantics here
++ * with a registered wakeup_source. With CONFIG_PM_SLEEP=n all of these are
++ * no-ops (nothing to block), exactly like the mainline wakeup API.
++ */
++#define WAKE_LOCK_SUSPEND 0
++struct wake_lock {
++	struct wakeup_source *ws;
++};
++
++static inline void wake_lock_init(struct wake_lock *lock, int type,
++				  const char *name)
++{
++	lock->ws = wakeup_source_register(NULL, name);
++}
++
++static inline void wake_lock_destroy(struct wake_lock *lock)
++{
++	wakeup_source_unregister(lock->ws);	/* relaxes it first */
++	lock->ws = NULL;
++}
++
++static inline void wake_lock(struct wake_lock *lock)
++{
++	__pm_stay_awake(lock->ws);
++}
++
++static inline void wake_lock_timeout(struct wake_lock *lock, long timeout)
++{
++	__pm_wakeup_event(lock->ws, jiffies_to_msecs(timeout));
++}
++
++static inline void wake_unlock(struct wake_lock *lock)
++{
++	__pm_relax(lock->ws);
++}
++
++static inline int wake_lock_active(struct wake_lock *lock)
++{
++	return lock->ws ? lock->ws->active : 0;
++}
++
++/* ------------------------------------------------------------------------ */
++/* MTK printk throttling (kernel/printk "log too much" detector)             */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock: set_logtoomuch_enable(0) disables the MTK printk flood detector
++ * while the driver dumps debug data. Mainline has no such detector.
++ */
++static inline void set_logtoomuch_enable(int value)
++{
++}
++
++/* ------------------------------------------------------------------------ */
++/* connectivity_build_in_adapter debug exports                                */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock: connectivity_export_show_stack() -> show_stack(tsk, sp) and
++ * connectivity_export_tracing_record_cmdline() -> tracing_record_cmdline(),
++ * both exported by the BSP's connectivity_build_in_adapter.c because the
++ * kernel functions are not exported. In mainline neither is exported to
++ * modules either. sched_show_task() (exported) prints the same backtrace
++ * for another task; the trace cmdline record is only needed for the MET
++ * trace markers, which are compiled out (CFG_WLAN_ANDROID_DEBUG_IO).
++ */
++static inline void connectivity_export_show_stack(struct task_struct *tsk,
++						  unsigned long *sp)
++{
++	if (tsk)
++		sched_show_task(tsk);
++}
++
++static inline void connectivity_export_tracing_record_cmdline(struct task_struct *tsk)
++{
++}
++
++/* ------------------------------------------------------------------------ */
++/* SPM deep-idle/SODI resource request (base/power spm_resource_req)          */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock (plat/mt6739 kalBoostCpu): spm_resource_req(SPM_RESOURCE_USER_CONN,
++ * SPM_RESOURCE_ALL) keeps the SoC out of deep idle/SODI while throughput is
++ * high, spm_resource_req(..., 0) releases it. Values from the stock binary
++ * (r0 = 5, r1 = 0x1f). Mainline has no MT6739 SPM idle driver, so there is
++ * no deep idle to keep the SoC out of; hardware-affecting, so warn once.
++ */
++#define SPM_RESOURCE_USER_CONN	5
++#define SPM_RESOURCE_ALL	0x1f
++static inline bool spm_resource_req(unsigned int user, unsigned int req_mask)
++{
++	pr_warn_once("wlan_gen2: spm_resource_req(user %u, mask 0x%x) not available on mainline (MTK SPM deep-idle control), ignored\n",
++		     user, req_mask);
++	return false;
++}
++
++/* ------------------------------------------------------------------------ */
++/* PPM CPU frequency boost (mach/mtk_ppm_api.h mt_ppm_sysboost_freq)          */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock (plat/mt6739 kalBoostCpu): mt_ppm_sysboost_freq(BOOST_BY_WIFI,
++ * 23400000 or 0) raises the CPU frequency floor under heavy traffic.
++ * Mainline: no PPM; a cpufreq QoS request would be the equivalent. Warn once.
++ */
++enum ppm_sysboost_user {
++	BOOST_BY_UT = 0,
++	BOOST_BY_WIFI,
++};
++static inline void mt_ppm_sysboost_freq(enum ppm_sysboost_user user,
++					unsigned int freq)
++{
++	pr_warn_once("wlan_gen2: mt_ppm_sysboost_freq(user %d, %u) not available on mainline (MTK PPM CPU boost), ignored\n",
++		     user, freq);
++}
++
++/* ------------------------------------------------------------------------ */
++/* EMI MPU region protection (emi_mpu/mt6739, mach/emi_mpu.h)                 */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock (hif/ahb/mt6739 HifPdmaInit): programs EMI MPU region 21 over the
++ * first 512 KiB of the CONSYS reserved memory with the AP domain forbidden
++ * (permission word 0x00b6da2d), through the ATF SMC 0x82000209. Mainline has
++ * no emi_mpu driver. Function is not affected (the region only REMOVES AP
++ * access), but it is a hardware protection, so warn once. The macros are the
++ * MT6739 ones, so the call site computes the identical permission word.
++ */
++#define NO_PROTECTION	0
++#define SEC_RW		1
++#define SEC_RW_NSEC_R	2
++#define SEC_RW_NSEC_W	3
++#define SEC_R_NSEC_R	4
++#define FORBIDDEN	5
++#define SEC_R_NSEC_RW	6
++#define LOCK		1
++#define UNLOCK		0
++#define SET_ACCESS_PERMISSON(lock, d7, d6, d5, d4, d3, d2, d1, d0) \
++((((unsigned int) d7) << 21) | (((unsigned int) d6) << 18) | (((unsigned int) d5) << 15) | \
++(((unsigned int) d4)  << 12) | (((unsigned int) d3) <<  9) | (((unsigned int) d2) <<  6) | \
++(((unsigned int) d1)  <<  3) | ((unsigned int) d0) | ((unsigned long long) lock << 26))
++
++static inline int emi_mpu_set_region_protection(unsigned long long start_addr,
++						unsigned long long end_addr,
++						int region,
++						unsigned int access_permission)
++{
++	pr_warn_once("wlan_gen2: emi_mpu_set_region_protection(0x%llx-0x%llx, region %d, apc 0x%08x) not available on mainline (MTK EMI MPU), region left unprotected\n",
++		     start_addr, end_addr, region, access_permission);
++	return -ENODEV;
++}
++
++/*
++ * gConEmiPhyBase: physical base of the 2 MiB "mediatek,consys-reserve-memory"
++ * region. Stock: defined and exported by the BSP's
++ * connectivity/common/connectivity_build_in_adapter.c (reserved-memory hook).
++ * In the port it must be provided (EXPORT_SYMBOL) by the WMT side, which owns
++ * the reserved-memory lookup. Used here only for the EMI MPU call above and
++ * its log line.
++ */
++extern phys_addr_t gConEmiPhyBase;
++
++/* ------------------------------------------------------------------------ */
++/* fb notifier blank events (linux/fb.h fb_register_client, FB_EVENT_BLANK)   */
++/* ------------------------------------------------------------------------ */
++/*
++ * Stock: gl_kal.c registers an fb notifier and switches its "screen off"
++ * power policy (wlan_fb_power_down, perf monitor off) on FB_EVENT_BLANK.
++ * Mainline removed FB_EVENT_BLANK; nothing in 7.3.6 sends blank events, so
++ * even a real fb_register_client() would never call back. <linux/fb.h> is
++ * not included (it drags in linux/acpi.h, whose ACPI_STATE_D0 macro breaks
++ * the vendor enum of the same name in nic/wlan_def.h). The callback is kept
++ * but can never run: the driver behaves as with the screen permanently on.
++ * Not hardware-affecting by itself (it is a host-side policy input).
++ * Values are the historical linux/fb.h ones.
++ */
++#define FB_EVENT_BLANK		0x09
++#define FB_BLANK_UNBLANK	0
++#define FB_BLANK_POWERDOWN	4
++struct fb_event {
++	void *info;
++	void *data;
++};
++static inline int fb_register_client(struct notifier_block *nb)
++{
++	pr_info("wlan_gen2: no framebuffer blank events on mainline, screen-off power policy inactive\n");
++	return 0;
++}
++static inline int fb_unregister_client(struct notifier_block *nb)
++{
++	return 0;
++}
++
++#endif /* _GL_MAINLINE_COMPAT_H */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index d2395956ecb32bf790dbaeddb8ca6ee01d27931b..574d5491f12e45fe5465a954361dec69da2a7b70 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -124,9 +124,8 @@
+ #include <linux/jiffies.h>	/* jiffies */
+ #include <linux/delay.h>	/* udelay and mdelay macro */
+ 
+-#if CONFIG_ANDROID
+-#include <linux/wakelock.h>
+-#endif
++/* mainline: Android wakelocks are provided by gl_mainline_compat.h */
++#include "gl_mainline_compat.h"
+ 
+ #include <linux/irq.h>		/* IRQT_FALLING */
+ 
+@@ -153,7 +152,7 @@
+ #include <linux/cdev.h>		/* for cdev interface */
+ 
+ #include <linux/firmware.h>	/* for firmware download */
+-#include <linux/fb.h>
++/* mainline: <linux/fb.h> not used, see gl_mainline_compat.h (fb notifier) */
+ 
+ #if defined(_HIF_SDIO)
+ #include <linux/mmc/sdio.h>
+@@ -203,9 +202,6 @@
+ #include "wlan_lib.h"
+ #include "wlan_oid.h"
+ 
+-#if CFG_ENABLE_AEE_MSG
+-#include <mt-plat/aee.h>
+-#endif
+ 
+ extern BOOLEAN fgIsBusAccessFailed;
+ extern const struct ieee80211_iface_combination *p_mtk_sta_iface_combos;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/plat/mt6739/plat_priv.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/plat/mt6739/plat_priv.c
+index 318b28385fd091b72c0f9b0cb455f6ada770cb9b..b237c33df8d0a763f83aa4e2195a617cd29a5d30 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/plat/mt6739/plat_priv.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/plat/mt6739/plat_priv.c
+@@ -11,7 +11,7 @@
+ 
+ #include "gl_typedef.h"
+ #include "typedef.h"
+-#include "connectivity_build_in_adapter.h"
++#include "gl_mainline_compat.h"
+ 
+ #define MAX_CPU_FREQ     23400000
+ 

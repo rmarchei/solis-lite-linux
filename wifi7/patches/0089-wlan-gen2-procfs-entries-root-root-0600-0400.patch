@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:59:33 +0100
+Subject: [PATCH] wlan: gen2: procfs entries root:root, 0600/0400
+
+Stock created /proc/net/wlan/{dbgLevel,TxDoneCfg,autoPerfCfg,country,
+wlanThermo,setCAM,cfg} with mode 0664 and cmdDebug with 0444, and gave
+the directory and most entries to uid 2000/gid 1010 (Android's shell and
+wifi ids). On a normal distribution those ids belong to arbitrary
+accounts. The proc_set_user() calls are removed; every writable entry is
+0600 and cmdDebug (TX resource and command queue state) 0400, all owned
+by root. /proc/net/wlan0/met_{ctrl,port} were created with mode 0
+(0444 with a write handler) and are 0600 now.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index b97eef6affbea06224b57ecb93a24185a6368fae..8e63cdd6f8ce6f22df1411d5b3eb8ee83e30042f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -4247,8 +4247,9 @@ int kalMetInitProcfs(IN P_GLUE_INFO_T prGlueInfo)
+ 	 * |-- met_port         (PROC_MET_PROF_PORT)
+ 	 */
+ 	/* proc_create(PROC_MET_PROF_CTRL, 0x0644, pMetProcDir, &rMetProcFops); */
+-	proc_create(PROC_MET_PROF_CTRL, 0, pMetProcDir, &rMetProcCtrlFops);
+-	proc_create(PROC_MET_PROF_PORT, 0, pMetProcDir, &rMetProcPortFops);
++	/* port (hardening): mode 0 meant 0444 with a write handler; root only */
++	proc_create(PROC_MET_PROF_CTRL, 0600, pMetProcDir, &rMetProcCtrlFops);
++	proc_create(PROC_MET_PROF_PORT, 0600, pMetProcDir, &rMetProcPortFops);
+ 
+ 	pMetGlobalData = (void *)prGlueInfo;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+index 9bf76b2f1078e5bfe13ef115f2f7f3e4648c19b2..1f077b4b8a7351c71022ff527ac5d09449d756d1 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+@@ -53,8 +53,15 @@
+ #define PROC_DBG_LEVEL_MAX_USER_INPUT_LEN       (20*10)
+ #define PROC_DBG_LEVEL_MAX_DISPLAY_STR_LEN      8
+ 
+-#define PROC_UID_SHELL							2000
+-#define PROC_GID_WIFI							1010
++/*
++ * port (hardening): stock created the entries below 0664 (cmdDebug 0444) and
++ * handed /proc/net/wlan and most entries to uid 2000/gid 1010 (Android's
++ * "shell"/"wifi"). On a normal distribution those ids are arbitrary
++ * accounts, so the proc_set_user() calls are gone and every entry is
++ * root:root: 0600 for the writable ones (dbgLevel, TxDoneCfg, autoPerfCfg,
++ * country, wlanThermo, setCAM, cfg), 0400 for cmdDebug (internal TX
++ * resource and command queue state).
++ */
+ 
+ /*******************************************************************************
+ *                             D A T A   T Y P E S
+@@ -1039,34 +1046,30 @@ INT_32 procInitFs(VOID)
+ 		DBGLOG(INIT, ERROR, "gprProcRoot == NULL\n");
+ 		return -ENOENT;
+ 	}
+-	proc_set_user(gprProcRoot, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ 
+ 	gprProcCfgEntry = kalMemAlloc(sizeof(PROC_CFG_ENTRY), PHY_MEM_TYPE);
+ 	kalMemZero(gprProcCfgEntry, sizeof(PROC_CFG_ENTRY));
+ 
+-	gprProcCfgEntry->prEntryDbgLevel = proc_create(PROC_DBG_LEVEL_NAME, 0664, gprProcRoot, &dbglevel_ops);
++	gprProcCfgEntry->prEntryDbgLevel = proc_create(PROC_DBG_LEVEL_NAME, 0600, gprProcRoot, &dbglevel_ops);
+ 
+ 	if (gprProcCfgEntry->prEntryDbgLevel == NULL) {
+ 		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_DBG_LEVEL_NAME);
+ 		return -1;
+ 	}
+-	proc_set_user(gprProcCfgEntry->prEntryDbgLevel, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ 
+-	gprProcCfgEntry->prEntryTxDoneCfg = proc_create(PROC_NEED_TX_DONE, 0664, gprProcRoot, &proc_txdone_ops);
++	gprProcCfgEntry->prEntryTxDoneCfg = proc_create(PROC_NEED_TX_DONE, 0600, gprProcRoot, &proc_txdone_ops);
+ 	if (gprProcCfgEntry->prEntryTxDoneCfg == NULL) {
+ 		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_NEED_TX_DONE);
+ 		return -1;
+ 	}
+-	proc_set_user(gprProcCfgEntry->prEntryTxDoneCfg, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ 
+-	gprProcCfgEntry->prEntryAutoPerCfg = proc_create(PROC_AUTO_PERF_CFG, 0664, gprProcRoot, &auto_perf_ops);
++	gprProcCfgEntry->prEntryAutoPerCfg = proc_create(PROC_AUTO_PERF_CFG, 0600, gprProcRoot, &auto_perf_ops);
+ 	if (gprProcCfgEntry->prEntryAutoPerCfg == NULL) {
+ 		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_AUTO_PERF_CFG);
+ 		return -1;
+ 	}
+-	proc_set_user(gprProcCfgEntry->prEntryAutoPerCfg, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ 
+-	gprProcCfgEntry->prEntryCountry = proc_create(PROC_COUNTRY, 0664, gprProcRoot, &country_ops);
++	gprProcCfgEntry->prEntryCountry = proc_create(PROC_COUNTRY, 0600, gprProcRoot, &country_ops);
+ 	if (gprProcCfgEntry->prEntryCountry == NULL) {
+ 		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_COUNTRY);
+ 		return -1;
+@@ -1157,7 +1160,7 @@ INT_32 procCreateFsEntry(P_GLUE_INFO_T prGlueInfo)
+ 	if (gprProcCfgEntry->prEntryWlanThermo)
+ 		DBGLOG(INIT, WARN, "proc entry %s is exist\n", PROC_WLAN_THERMO);
+ 
+-	gprProcCfgEntry->prEntryWlanThermo = proc_create(PROC_WLAN_THERMO, 0664, gprProcRoot, &proc_fops);
++	gprProcCfgEntry->prEntryWlanThermo = proc_create(PROC_WLAN_THERMO, 0600, gprProcRoot, &proc_fops);
+ 	if (gprProcCfgEntry->prEntryWlanThermo == NULL) {
+ 		DBGLOG(INIT, WARN, "Unable to create /proc entry %s\n", PROC_WLAN_THERMO);
+ 		return -1;
+@@ -1166,23 +1169,21 @@ INT_32 procCreateFsEntry(P_GLUE_INFO_T prGlueInfo)
+ 	if (gprProcCfgEntry->prEntryCmdDbg)
+ 		DBGLOG(INIT, WARN, "proc entry %s is exist\n", PROC_CMD_DEBUG_NAME);
+ 
+-	gprProcCfgEntry->prEntryCmdDbg = proc_create(PROC_CMD_DEBUG_NAME, 0444, gprProcRoot, &proc_CmdDebug_ops);
++	gprProcCfgEntry->prEntryCmdDbg = proc_create(PROC_CMD_DEBUG_NAME, 0400, gprProcRoot, &proc_CmdDebug_ops);
+ 	if (gprProcCfgEntry->prEntryCmdDbg == NULL) {
+ 		DBGLOG(INIT, WARN, "Unable to create /proc entry %s\n", PROC_CMD_DEBUG_NAME);
+ 		return -1;
+ 	}
+-	proc_set_user(gprProcCfgEntry->prEntryCmdDbg, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ 
+ #if CFG_SUPPORT_SET_CAM_BY_PROC
+ 	if (gprProcCfgEntry->prEntrySetCAM)
+ 		DBGLOG(INIT, WARN, "proc entry %s is exist\n", PROC_SET_CAM);
+ 
+-	gprProcCfgEntry->prEntrySetCAM = proc_create(PROC_SET_CAM, 0664, gprProcRoot, &proc_set_cam_ops);
++	gprProcCfgEntry->prEntrySetCAM = proc_create(PROC_SET_CAM, 0600, gprProcRoot, &proc_set_cam_ops);
+ 	if (gprProcCfgEntry->prEntrySetCAM == NULL) {
+ 		DBGLOG(INIT, WARN, "Unable to create /proc entry %s\n", PROC_SET_CAM);
+ 		return -1;
+ 	}
+-	proc_set_user(gprProcCfgEntry->prEntrySetCAM, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ #endif
+ 
+ 	return 0;
+@@ -1318,13 +1319,12 @@ INT_32 cfgCreateProcEntry(P_GLUE_INFO_T prGlueInfo)
+ 	prGlueInfo->pProcRoot = gprProcRoot;
+ 	gprGlueInfo = prGlueInfo;
+ 
+-	gprProcCfgEntry->prEntryCfg = proc_create(PROC_CFG_NAME, 0664, gprProcRoot, &cfg_ops);
++	gprProcCfgEntry->prEntryCfg = proc_create(PROC_CFG_NAME, 0600, gprProcRoot, &cfg_ops);
+ 
+ 	if (gprProcCfgEntry->prEntryCfg == NULL) {
+ 		DBGLOG(INIT, ERROR, "Unable to create /proc entry cfg\n\r");
+ 		return -1;
+ 	}
+-	proc_set_user(gprProcCfgEntry->prEntryCfg, KUIDT_INIT(PROC_UID_SHELL), KGIDT_INIT(PROC_GID_WIFI));
+ 
+ 	return 0;
+ }

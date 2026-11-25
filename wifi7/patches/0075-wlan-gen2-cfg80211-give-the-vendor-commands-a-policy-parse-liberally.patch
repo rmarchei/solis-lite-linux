@@ -1,0 +1,374 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:46:14 +0100
+Subject: [PATCH] wlan: gen2: cfg80211: give the vendor commands a policy,
+ parse liberally
+
+wiphy_register() now refuses (WARN + -EINVAL) any vendor command without
+a policy, which would make both wiphys fail to register. The driver's
+vendor handlers (Google/QCA OUIs, used by the Android Wi-Fi HAL) parse
+NL80211_ATTR_VENDOR_DATA themselves - several by treating
+"data - NLA_HDRLEN" as the enclosing attribute - so the only policy
+that keeps their input exactly as in 4.4 is VENDOR_CMD_RAW_DATA (no
+validation by nl80211, raw payload passed through). All 20 STA and 4
+P2P commands get it.
+
+nla_parse_nested() is strict in 7.3 and gained an extack argument; the
+vendor code was written for the old liberal parser (unknown attributes
+ignored, trailing data tolerated), so it now uses
+nla_parse_nested_deprecated(..., NULL), which is that parser.
+
+The handlers do little length checking of their own; that is unchanged
+and listed in the port notes (security section).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 04b2b0be33c346cc30c52e76bae19d1c137243d5..90681b08b2bfd2e4487299c1926485330168c179 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -292,7 +292,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_GET_CHANNEL_LIST
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_channel_list
++		.doit = mtk_cfg80211_vendor_get_channel_list,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -300,7 +301,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_SET_COUNTRY_CODE
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_country_code
++		.doit = mtk_cfg80211_vendor_set_country_code,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -308,7 +310,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_GET_ROAMING_CAPABILITIES
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_roaming_capabilities
++		.doit = mtk_cfg80211_vendor_get_roaming_capabilities,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -316,7 +319,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_CONFIG_ROAMING
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_config_roaming
++		.doit = mtk_cfg80211_vendor_config_roaming,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -324,7 +328,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_ENABLE_ROAMING
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_enable_roaming
++		.doit = mtk_cfg80211_vendor_enable_roaming,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	/* GSCAN */
+ #if CFG_SUPPORT_GSCN
+@@ -334,7 +339,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_GET_CAPABILITIES
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_gscan_capabilities
++		.doit = mtk_cfg80211_vendor_get_gscan_capabilities,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -342,7 +348,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_SET_CONFIG
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_config
++		.doit = mtk_cfg80211_vendor_set_config,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -350,7 +357,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_SET_SCAN_CONFIG
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_scan_config
++		.doit = mtk_cfg80211_vendor_set_scan_config,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -358,7 +366,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_ENABLE_GSCAN
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_enable_scan
++		.doit = mtk_cfg80211_vendor_enable_scan,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -366,7 +375,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_ENABLE_FULL_SCAN_RESULTS
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_enable_full_scan_results
++		.doit = mtk_cfg80211_vendor_enable_full_scan_results,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -374,7 +384,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_GET_SCAN_RESULTS
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_gscan_result
++		.doit = mtk_cfg80211_vendor_get_gscan_result,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ #endif
+ 	{
+@@ -383,7 +394,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_SET_SIGNIFICANT_CHANGE_CONFIG
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_significant_change
++		.doit = mtk_cfg80211_vendor_set_significant_change,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -391,7 +403,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = GSCAN_SUBCMD_SET_HOTLIST
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_hotlist
++		.doit = mtk_cfg80211_vendor_set_hotlist,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	/* RTT */
+ 	{
+@@ -400,7 +413,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = RTT_SUBCMD_GETCAPABILITY
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_rtt_capabilities
++		.doit = mtk_cfg80211_vendor_get_rtt_capabilities,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	/* Link Layer Statistics */
+ 	{
+@@ -409,7 +423,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = LSTATS_SUBCMD_GET_INFO
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_llstats_get_info
++		.doit = mtk_cfg80211_vendor_llstats_get_info,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	/* RSSI Monitoring */
+ 	{
+@@ -418,7 +433,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_SET_RSSI_MONITOR
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_rssi_monitoring
++		.doit = mtk_cfg80211_vendor_set_rssi_monitoring,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	/* Packet Keep Alive */
+ 	{
+@@ -427,7 +443,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_OFFLOAD_START_MKEEP_ALIVE
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_packet_keep_alive_start
++		.doit = mtk_cfg80211_vendor_packet_keep_alive_start,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -435,7 +452,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = WIFI_OFFLOAD_STOP_MKEEP_ALIVE
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_packet_keep_alive_stop
++		.doit = mtk_cfg80211_vendor_packet_keep_alive_stop,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -443,7 +461,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = QCA_NL80211_VENDOR_SUBCMD_SETBAND
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_band
++		.doit = mtk_cfg80211_vendor_set_band,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -451,7 +470,8 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 			.subcmd = QCA_NL80211_VENDOR_SUBCMD_ROAMING
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_roaming_policy
++		.doit = mtk_cfg80211_vendor_set_roaming_policy,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ };
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 1fc737aa8873c037d6a10a92a31b6ecbd44818f4..0f69faa1d960d7c013e5d020ecc3204ab1b16f2a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -107,7 +107,8 @@ static const struct wiphy_vendor_command mtk_p2p_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_GET_CHANNEL_LIST
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_channel_list
++		.doit = mtk_cfg80211_vendor_get_channel_list,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -115,7 +116,8 @@ static const struct wiphy_vendor_command mtk_p2p_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_SET_COUNTRY_CODE
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_country_code
++		.doit = mtk_cfg80211_vendor_set_country_code,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -123,7 +125,8 @@ static const struct wiphy_vendor_command mtk_p2p_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_GET_ROAMING_CAPABILITIES
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_roaming_capabilities
++		.doit = mtk_cfg80211_vendor_get_roaming_capabilities,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ 	{
+ 		{
+@@ -131,7 +134,8 @@ static const struct wiphy_vendor_command mtk_p2p_vendor_ops[] = {
+ 			.subcmd = WIFI_SUBCMD_CONFIG_ROAMING
+ 		},
+ 		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_config_roaming
++		.doit = mtk_cfg80211_vendor_config_roaming,
++		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+ };
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+index 6f605a7fe7f9000dfb029c3b4f580cf727d713a2..e9f215bf643764b7688cde959e2c5cb235d1245e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+@@ -407,8 +407,8 @@ int mtk_cfg80211_vendor_set_config(struct wiphy *wiphy, struct wireless_dev *wde
+ 	kalMemZero(prWifiScanCmd, sizeof(PARAM_WIFI_GSCAN_CMD_PARAMS));
+ 	kalMemZero(attr, sizeof(struct nlattr *) * (GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD + 1));
+ 
+-	nla_parse_nested(attr, GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD, (struct nlattr *)(data - NLA_HDRLEN),
+-			nla_parse_gscan_policy);
++	nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD, (struct nlattr *)(data - NLA_HDRLEN),
++			nla_parse_gscan_policy, NULL);
+ 	len_basic = 0;
+ 	for (k = GSCAN_ATTRIBUTE_NUM_BUCKETS; k <= GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD; k++) {
+ 		if (attr[k]) {
+@@ -433,8 +433,8 @@ int mtk_cfg80211_vendor_set_config(struct wiphy *wiphy, struct wireless_dev *wde
+ 	DBGLOG(REQ, TRACE, "+++basic attribute size=%d pbucket=%p\r\n", len_basic, pbucket);
+ 
+ 	for (i = 0; i < prWifiScanCmd->num_buckets; i++) {
+-		if (nla_parse_nested(attr, GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD, (struct nlattr *)pbucket,
+-			nla_parse_gscan_policy) < 0)
++		if (nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD, (struct nlattr *)pbucket,
++			nla_parse_gscan_policy, NULL) < 0)
+ 			goto nla_put_failure;
+ 		len_bucket = 0;
+ 		for (k = GSCAN_ATTRIBUTE_NUM_BUCKETS; k <= GSCAN_ATTRIBUTE_BUCKET_MAX_PERIOD; k++) {
+@@ -554,8 +554,8 @@ int mtk_cfg80211_vendor_set_scan_config(struct wiphy *wiphy, struct wireless_dev
+ 	kalMemZero(prWifiScanCmd, sizeof(PARAM_WIFI_GSCAN_CMD_PARAMS));
+ 	kalMemZero(attr, sizeof(struct nlattr *) * (GSCAN_ATTRIBUTE_NUM_SCANS_TO_CACHE + 1));
+ 
+-	if (nla_parse_nested(attr, GSCAN_ATTRIBUTE_NUM_SCANS_TO_CACHE,
+-		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_gscan_policy) < 0)
++	if (nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_NUM_SCANS_TO_CACHE,
++		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_gscan_policy, NULL) < 0)
+ 		goto nla_put_failure;
+ 	for (k = GSCAN_ATTRIBUTE_NUM_AP_PER_SCAN; k <= GSCAN_ATTRIBUTE_NUM_SCANS_TO_CACHE; k++) {
+ 		if (attr[k]) {
+@@ -628,8 +628,8 @@ int mtk_cfg80211_vendor_set_significant_change(struct wiphy *wiphy, struct wirel
+ 		goto nla_put_failure;
+ 	kalMemZero(attr, sizeof(struct nlattr *) * (GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH + 1));
+ 
+-	if (nla_parse_nested(attr, GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH,
+-		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_gscan_policy) < 0)
++	if (nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH,
++		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_gscan_policy, NULL) < 0)
+ 		goto nla_put_failure;
+ 	len_basic = 0;
+ 	for (k = GSCAN_ATTRIBUTE_RSSI_SAMPLE_SIZE; k <= GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH; k++) {
+@@ -667,8 +667,8 @@ int mtk_cfg80211_vendor_set_significant_change(struct wiphy *wiphy, struct wirel
+ 		paplist = (struct nlattr *)((UINT_8 *) paplist + NLA_HDRLEN);
+ 
+ 	for (i = 0; i < prWifiChangeCmd->num_ap; i++) {
+-		if (nla_parse_nested(attr, GSCAN_ATTRIBUTE_RSSI_HIGH, (struct nlattr *)paplist,
+-				nla_parse_gscan_policy) < 0)
++		if (nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_RSSI_HIGH, (struct nlattr *)paplist,
++				nla_parse_gscan_policy, NULL) < 0)
+ 			goto nla_put_failure;
+ 		paplist = (struct nlattr *)((UINT_8 *) paplist + NLA_HDRLEN);
+ 		/* request.attr_start(i) as nested attribute */
+@@ -751,8 +751,8 @@ int mtk_cfg80211_vendor_set_hotlist(struct wiphy *wiphy, struct wireless_dev *wd
+ 		goto nla_put_failure;
+ 	kalMemZero(attr, sizeof(struct nlattr *) * (GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH + 1));
+ 
+-	if (nla_parse_nested(attr, GSCAN_ATTRIBUTE_NUM_AP, (struct nlattr *)(data - NLA_HDRLEN),
+-				nla_parse_gscan_policy) < 0)
++	if (nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_NUM_AP, (struct nlattr *)(data - NLA_HDRLEN),
++				nla_parse_gscan_policy, NULL) < 0)
+ 		goto nla_put_failure;
+ 	len_basic = 0;
+ 	for (k = GSCAN_ATTRIBUTE_HOTLIST_FLUSH; k <= GSCAN_ATTRIBUTE_NUM_AP; k++) {
+@@ -782,8 +782,8 @@ int mtk_cfg80211_vendor_set_hotlist(struct wiphy *wiphy, struct wireless_dev *wd
+ 		paplist = (struct nlattr *)((UINT_8 *) paplist + NLA_HDRLEN);
+ 
+ 	for (i = 0; i < prWifiHotlistCmd->num_ap; i++) {
+-		if (nla_parse_nested(attr, GSCAN_ATTRIBUTE_RSSI_HIGH, (struct nlattr *)paplist,
+-				nla_parse_gscan_policy) < 0)
++		if (nla_parse_nested_deprecated(attr, GSCAN_ATTRIBUTE_RSSI_HIGH, (struct nlattr *)paplist,
++				nla_parse_gscan_policy, NULL) < 0)
+ 			goto nla_put_failure;
+ 		paplist = (struct nlattr *)((UINT_8 *) paplist + NLA_HDRLEN);
+ 		/* request.attr_start(i) as nested attribute */
+@@ -1199,8 +1199,8 @@ int mtk_cfg80211_vendor_set_rssi_monitoring(struct wiphy *wiphy, struct wireless
+ 		goto nla_put_failure;
+ 	kalMemZero(attr, sizeof(struct nlattr *) * (WIFI_ATTRIBUTE_RSSI_MONITOR_START + 1));
+ 
+-	if (nla_parse_nested(attr, WIFI_ATTRIBUTE_RSSI_MONITOR_START,
+-		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_wifi_policy) < 0) {
++	if (nla_parse_nested_deprecated(attr, WIFI_ATTRIBUTE_RSSI_MONITOR_START,
++		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_wifi_policy, NULL) < 0) {
+ 		DBGLOG(REQ, ERROR, "%s nla_parse_nested failed\n", __func__);
+ 		goto nla_put_failure;
+ 	}
+@@ -1264,8 +1264,8 @@ int mtk_cfg80211_vendor_packet_keep_alive_start(struct wiphy *wiphy, struct wire
+ 	kalMemZero(attr, sizeof(struct nlattr *) * (MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC + 1));
+ 
+ 	prPkt->enable = TRUE; /*start packet keep alive*/
+-	if (nla_parse_nested(attr, MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC,
+-		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_offloading_policy) < 0) {
++	if (nla_parse_nested_deprecated(attr, MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC,
++		(struct nlattr *)(data - NLA_HDRLEN), nla_parse_offloading_policy, NULL) < 0) {
+ 		DBGLOG(REQ, ERROR, "%s nla_parse_nested failed\n", __func__);
+ 		goto nla_put_failure;
+ 	}

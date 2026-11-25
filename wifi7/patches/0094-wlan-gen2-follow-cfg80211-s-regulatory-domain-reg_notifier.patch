@@ -1,0 +1,597 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:23:06 +0100
+Subject: [PATCH] wlan: gen2: follow cfg80211's regulatory domain
+ (reg_notifier)
+
+Stock: both wiphys set REGULATORY_CUSTOM_REG without ever applying a
+custom domain, so cfg80211 ignored its own (world) domain for them, and
+wlanUpdateChannelTable() rewrote flags/orig_flags of the shared channel
+tables from the driver's country table. With the staged NVRAM (country
+0x0000, channel-list map 0) that is the driver's default domain:
+2.4 GHz 1-13 and 5 GHz 36-165 enabled with no NO_IR/radar flags, and an
+empty passive-scan list for the firmware. No reg_notifier existed, so
+`iw reg set` changed cfg80211's view only.
+
+Now cfg80211 is the authority:
+- neither wiphy claims REGULATORY_CUSTOM_REG; the core's current domain
+  (world at boot, user/driver/country-IE hints later) applies to the
+  channel flags. The P2P wiphy gets its own channel tables
+  (glP2pInitChannelTables()): with shared tables it would have taken the
+  station wiphy's regulated flags as orig_flags at wiphy_register().
+- wlanUpdateChannelTable() no longer touches cfg80211's flags (stock body
+  kept under #if 0).
+- the firmware's channel plan is derived from the station wiphy's flags
+  (glRegBuildDomains()): allowed = not DISABLED, passive = NO_IR or
+  RADAR, run-length encoded into DOMAIN_INFO_ENTRY (runs split by radar,
+  which sets fgDfs); runs beyond MAX_SUBBAND_NUM are dropped, so the
+  plan can only be smaller than cfg80211's. rlm_domain.c uses it when
+  REG_INFO_T.fgDomainFromCfg80211 is set (new fields), for both the
+  channel domain and the passive-scan domain. The alpha2 is forwarded as
+  the country code that selects the vendor's TX power limit table ("00"
+  and intersection codes map to no country).
+- pushed at adapter start (glRegApplyCfg80211Domain() in
+  wlanAdapterStart(), so the firmware never gets the permissive default),
+  again when the card is ready, and on every change by mtk_reg_notifier()
+  (new OID wlanoidSetRegDomain(), run by the main thread).
+- the NVRAM country code, if it is a real alpha2, becomes a
+  regulatory_hint(); /proc/net/wlan/country writes and the Android
+  set_country_code vendor command also become regulatory hints instead
+  of setting the driver's country directly.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index d3ae74d135632734d0560bc22ccb65a7c6677c90..666cbb79424a987f46eb90c533fa32fbdc12d0d8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -3916,6 +3916,8 @@ WLAN_STATUS wlanLoadManufactureData(IN P_ADAPTER_T prAdapter, IN P_REG_INFO_T pr
+ #endif
+ 
+ 	/* 6. Set domain and channel information to chip */
++	/* port: the channel plan follows cfg80211's regulatory domain */
++	glRegApplyCfg80211Domain(prAdapter->prGlueInfo);
+ 	rlmDomainSendCmd(prAdapter, FALSE);
+ 	/* Update supported channel list in channel table */
+ 	wlanUpdateChannelTable(prAdapter->prGlueInfo);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index 79d88d820004480962abd641cde083c09b11914b..2b052bb09614247bc3f6aeee8b8c4f39322b2efc 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -8591,6 +8591,37 @@ wlanoidSetCountryCode(IN P_ADAPTER_T prAdapter,
+ 	return WLAN_STATUS_SUCCESS;
+ }
+ 
++/*
++ * port: apply cfg80211's regulatory domain (built by mtk_reg_notifier() in
++ * gl_init.c from the wiphy's channel flags) to the firmware: allowed and
++ * passive-scan channel plans, and the country code that selects the
++ * vendor's per-country TX power limit table (CFG_SUPPORT_PWR_LIMIT_COUNTRY).
++ */
++WLAN_STATUS
++wlanoidSetRegDomain(IN P_ADAPTER_T prAdapter,
++		    IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen)
++{
++	P_PARAM_REG_DOMAIN_T prParam = (P_PARAM_REG_DOMAIN_T) pvSetBuffer;
++	P_REG_INFO_T prRegInfo;
++
++	ASSERT(prAdapter);
++	*pu4SetInfoLen = sizeof(PARAM_REG_DOMAIN_T);
++	if (!prParam || u4SetBufferLen < sizeof(PARAM_REG_DOMAIN_T))
++		return WLAN_STATUS_INVALID_LENGTH;
++
++	prRegInfo = &prAdapter->prGlueInfo->rRegInfo;
++	kalMemCopy(&prRegInfo->rDomainInfo, &prParam->rActive, sizeof(DOMAIN_INFO_ENTRY));
++	kalMemCopy(&prRegInfo->rPassiveDomainInfo, &prParam->rPassive, sizeof(DOMAIN_INFO_ENTRY));
++	prRegInfo->fgDomainFromCfg80211 = TRUE;
++	prAdapter->rWifiVar.rConnSettings.u2CountryCode = prParam->u2CountryCode;
++	prAdapter->rWifiVar.rConnSettings.u2CountryCodeBakup = prParam->u2CountryCode;
++
++	prAdapter->prDomainInfo = NULL;
++	rlmDomainSendCmd(prAdapter, FALSE);
++
++	return WLAN_STATUS_SUCCESS;
++}
++
+ #if 0
+ WLAN_STATUS
+ wlanoidSetNoaParam(IN P_ADAPTER_T prAdapter,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h
+index e4e67e87392bf470400fdb343b6a0b7bdc409d1b..05206142ee8f0f3e68606117640a4694fc3d1169 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h
+@@ -396,6 +396,13 @@ typedef struct _DOMAIN_INFO_ENTRY {
+ 	DOMAIN_SUBBAND_INFO rSubBand[MAX_SUBBAND_NUM];
+ } DOMAIN_INFO_ENTRY, *P_DOMAIN_INFO_ENTRY;
+ 
++/* port: argument of wlanoidSetRegDomain() (cfg80211 regulatory domain) */
++typedef struct _PARAM_REG_DOMAIN_T {
++	UINT_16 u2CountryCode;
++	DOMAIN_INFO_ENTRY rActive;	/* allowed channels */
++	DOMAIN_INFO_ENTRY rPassive;	/* channels to scan passively */
++} PARAM_REG_DOMAIN_T, *P_PARAM_REG_DOMAIN_T;
++
+ 
+ #if CFG_SUPPORT_PWR_LIMIT_COUNTRY
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+index eafe0c3540531929208f66e78c00ce4423c2b6d9..fc8f4b3c3ee012f07e0c70bb939267e27322311f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+@@ -309,6 +309,15 @@ typedef struct _REG_INFO_T {
+ #endif
+ 	/* NVRAM - Functional Data -END- */
+ 
++	/*
++	 * port: channel plan derived from cfg80211's regulatory domain
++	 * (glRegBuildDomains() in gl_init.c). When set, rDomainInfo holds the
++	 * allowed channels and rPassiveDomainInfo the passive-scan channels,
++	 * replacing the NVRAM/country-table lookups in rlm_domain.c.
++	 */
++	BOOLEAN fgDomainFromCfg80211;
++	DOMAIN_INFO_ENTRY rPassiveDomainInfo;
++
+ } REG_INFO_T, *P_REG_INFO_T;
+ 
+ /* for divided firmware loading */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
+index a441e7f18c4decb30808eb9607f1e49214298d8d..461d197730f5cb038d2c97efbfc59e3de2865b2a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
+@@ -1546,6 +1546,10 @@ WLAN_STATUS
+ wlanoidSetCountryCode(IN P_ADAPTER_T prAdapter,
+ 		      IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);
+ 
++WLAN_STATUS
++wlanoidSetRegDomain(IN P_ADAPTER_T prAdapter,
++		    IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);
++
+ #ifdef CFG_TC1_FEATURE /* for Passive Scan */
+ WLAN_STATUS
+ wlanoidSetPassiveScan(IN P_ADAPTER_T  prAdapter,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c
+index 4928eb27db248ed0b7063f281b0622582c1b1979..7f574acd4da8d598672d414cf97cf51a3b5a89f8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c
+@@ -788,7 +788,10 @@ P_DOMAIN_INFO_ENTRY rlmDomainGetDomainInfo(P_ADAPTER_T prAdapter)
+ 	* customized, or searched by country code,
+ 	* only one is set among these three methods in NVRAM.
+ 	*/
+-	if (prRegInfo->eRegChannelListMap == REG_CH_MAP_TBL_IDX &&
++	if (prRegInfo->fgDomainFromCfg80211) {
++		/* port: cfg80211's regulatory domain overrides all three */
++		prDomainInfo = &prRegInfo->rDomainInfo;
++	} else if (prRegInfo->eRegChannelListMap == REG_CH_MAP_TBL_IDX &&
+ 			prRegInfo->ucRegChannelListIndex < REG_DOMAIN_GROUP_NUM) {
+ 		/* by given table idx */
+ 		DBGLOG(RLM, TRACE, "ucRegChannelListIndex=%d\n", prRegInfo->ucRegChannelListIndex);
+@@ -1062,6 +1065,10 @@ VOID rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	if (i >= REG_DOMAIN_PASSIVE_GROUP_NUM)
+ 		prDomainInfo = &arSupportedRegDomains_Passive[REG_DOMAIN_PASSIVE_DEF_IDX];
+ 
++	/* port: passive-scan channels of cfg80211's regulatory domain (NO_IR/radar) */
++	if (prAdapter->prGlueInfo->rRegInfo.fgDomainFromCfg80211)
++		prDomainInfo = &prAdapter->prGlueInfo->rRegInfo.rPassiveDomainInfo;
++
+ 	for (i = 0; i < MAX_SUBBAND_NUM; i++) {
+ 		prSubBand = &prDomainInfo->rSubBand[i];
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 92a8bd6497ef0687b565124c55ef20eb5fd93b9b..220e3ae82b79211db219309307ba49ee9f58fca5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -196,6 +196,56 @@ struct ieee80211_supported_band mtk_band_5ghz = {
+ 	.ht_cap = WLAN_HT_CAP,
+ };
+ 
++/*
++ * port: the P2P wiphy gets its own channel tables. cfg80211 rewrites the
++ * channel flags per wiphy and copies flags to orig_flags in wiphy_register().
++ * With the tables shared (stock), the P2P wiphy, registered second, took the
++ * station wiphy's already regulated flags as its "original" ones, so a more
++ * permissive domain set later could never be applied to either wiphy (stock
++ * did not notice because both wiphys ignored cfg80211, REGULATORY_CUSTOM_REG).
++ */
++static struct ieee80211_channel mtk_p2p_2ghz_channels[ARRAY_SIZE(mtk_2ghz_channels)];
++static struct ieee80211_channel mtk_p2p_5ghz_channels[ARRAY_SIZE(mtk_5ghz_channels)];
++
++struct ieee80211_supported_band mtk_p2p_band_2ghz = {
++	.band = NL80211_BAND_2GHZ,
++	.channels = mtk_p2p_2ghz_channels,
++	.n_channels = ARRAY_SIZE(mtk_p2p_2ghz_channels),
++	.bitrates = mtk_g_rates,
++	.n_bitrates = mtk_g_rates_size,
++	.ht_cap = WLAN_HT_CAP,
++};
++
++struct ieee80211_supported_band mtk_p2p_band_5ghz = {
++	.band = NL80211_BAND_5GHZ,
++	.channels = mtk_p2p_5ghz_channels,
++	.n_channels = ARRAY_SIZE(mtk_p2p_5ghz_channels),
++	.bitrates = mtk_a_rates,
++	.n_bitrates = mtk_a_rates_size,
++	.ht_cap = WLAN_HT_CAP,
++};
++
++/* fill the P2P tables with the unregulated channel definitions (before wiphy_register()) */
++VOID glP2pInitChannelTables(VOID)
++{
++	UINT_32 i;
++
++	for (i = 0; i < ARRAY_SIZE(mtk_2ghz_channels); i++)
++		mtk_p2p_2ghz_channels[i] = (struct ieee80211_channel) {
++			.band = NL80211_BAND_2GHZ,
++			.center_freq = mtk_2ghz_channels[i].center_freq,
++			.hw_value = mtk_2ghz_channels[i].hw_value,
++			.max_power = 30,	/* as CHAN2G() */
++		};
++	for (i = 0; i < ARRAY_SIZE(mtk_5ghz_channels); i++)
++		mtk_p2p_5ghz_channels[i] = (struct ieee80211_channel) {
++			.band = NL80211_BAND_5GHZ,
++			.center_freq = mtk_5ghz_channels[i].center_freq,
++			.hw_value = mtk_5ghz_channels[i].hw_value,
++			.max_power = 30,	/* as CHAN5G() */
++		};
++}
++
+ const UINT_32 mtk_cipher_suites[] = {
+ 	/* keep WEP first, it may be removed below */
+ 	WLAN_CIPHER_SUITE_WEP40,
+@@ -1117,6 +1167,8 @@ static int wlanDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
+ */
+ /*----------------------------------------------------------------------------*/
+ 
++static void mtk_reg_notifier(struct wiphy *wiphy, struct regulatory_request *request);
++
+ static struct delayed_work workq;
+ static struct net_device *gPrDev;
+ static BOOLEAN fgIsWorkMcStart = FALSE;
+@@ -1182,7 +1234,14 @@ static void createWirelessDevice(void)
+ 			| WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
+ 	/* mainline: WIPHY_FLAG_SUPPORTS_SCHED_SCAN became max_sched_scan_reqs */
+ 	prWiphy->max_sched_scan_reqs = 1;
+-	prWiphy->regulatory_flags = REGULATORY_CUSTOM_REG;
++	/*
++	 * port: no REGULATORY_CUSTOM_REG (stock set it but never applied a
++	 * custom domain, so cfg80211 ignored its world domain and advertised
++	 * every channel the driver's country table enabled). cfg80211's domain
++	 * now applies, and mtk_reg_notifier() forwards it to the firmware.
++	 */
++	prWiphy->regulatory_flags = 0;
++	prWiphy->reg_notifier = mtk_reg_notifier;
+ #if CFG_SUPPORT_TDLS
+ 	TDLSEX_WIPHY_FLAGS_INIT(prWiphy->flags);
+ #endif /* CFG_SUPPORT_TDLS */
+@@ -1752,6 +1811,18 @@ static int wlanStop(struct net_device *prDev)
+  */
+ /*----------------------------------------------------------------------------*/
+ VOID wlanUpdateChannelTable(P_GLUE_INFO_T prGlueInfo)
++{
++	/*
++	 * port: cfg80211 owns the channel flags now (see mtk_reg_notifier()).
++	 * Stock rewrote flags and orig_flags of the shared channel tables here
++	 * from the driver's country table, which re-enabled channels that
++	 * cfg80211's domain had disabled. The driver's plan is derived from
++	 * cfg80211's flags instead, so there is nothing to update.
++	 */
++}
++
++#if 0	/* port: stock implementation, see above */
++VOID wlanUpdateChannelTable(P_GLUE_INFO_T prGlueInfo)
+ {
+ 	UINT_8 i, j;
+ 	UINT_8 ucNumOfChannel;
+@@ -1803,6 +1874,169 @@ VOID wlanUpdateChannelTable(P_GLUE_INFO_T prGlueInfo)
+ 		}
+ 	}
+ }
++#endif
++
++/*
++ * port: regulatory domain.
++ *
++ * Both wiphys share mtk_2ghz_channels/mtk_5ghz_channels and no longer
++ * claim REGULATORY_CUSTOM_REG, so cfg80211 applies its current domain (the
++ * world domain at boot, then user `iw reg set`, driver and country-IE
++ * hints) to these flags. The firmware's channel plan is derived from them:
++ *   allowed channels = not IEEE80211_CHAN_DISABLED,
++ *   passive channels = allowed with IEEE80211_CHAN_NO_IR or _RADAR,
++ * run-length encoded into the driver's DOMAIN_INFO_ENTRY format (at most
++ * MAX_SUBBAND_NUM runs each; runs that do not fit are dropped, so the
++ * firmware's plan can only be smaller than cfg80211's). Runs are also split
++ * by the radar flag, which becomes the subband's fgDfs. The alpha2 is
++ * forwarded as the country code that selects the vendor's per-country TX
++ * power limit table; "00" and the intersection codes map to no country.
++ * Pushed at adapter start (glRegApplyCfg80211Domain()), after the card is
++ * ready (glRegSync()) and on every regulatory change (mtk_reg_notifier()).
++ */
++static UINT_8 glRegClassOf(ENUM_BAND_T eBand, UINT_8 ucCh)
++{
++	if (eBand == BAND_2G4)
++		return (ucCh == 14) ? 82 : 81;
++	if (ucCh < 52)
++		return 115;
++	if (ucCh < 100)
++		return 118;
++	if (ucCh < 149)
++		return 121;
++	if (ucCh <= 177)
++		return 125;
++	return 0;
++}
++
++static UINT_8 glRegAddRuns(const struct ieee80211_channel *prChs, UINT_32 u4Num, ENUM_BAND_T eBand,
++			   BOOLEAN fgPassiveOnly, P_DOMAIN_INFO_ENTRY prDomain, UINT_8 ucUsed)
++{
++	const UINT_8 ucStep = (eBand == BAND_2G4) ? 1 : 4;
++	P_DOMAIN_SUBBAND_INFO prRun = NULL;
++	UINT_32 i;
++
++	for (i = 0; i < u4Num; i++) {
++		const struct ieee80211_channel *prCh = &prChs[i];
++		UINT_8 ucCh = (UINT_8) prCh->hw_value;
++		BOOLEAN fgRadar = (prCh->flags & IEEE80211_CHAN_RADAR) ? TRUE : FALSE;
++		BOOLEAN fgUse = (prCh->flags & IEEE80211_CHAN_DISABLED) ? FALSE : TRUE;
++		BOOLEAN fgOnGrid = prRun && ((ucCh - prRun->ucFirstChannelNum) % ucStep) == 0;
++
++		if (fgPassiveOnly && !(prCh->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR)))
++			fgUse = FALSE;
++		if (!fgUse) {
++			/* a gap on the run's grid ends it; off-grid channels (5 GHz 34..46) do not */
++			if (fgOnGrid)
++				prRun = NULL;
++			continue;
++		}
++		if (prRun && fgOnGrid && prRun->fgDfs == fgRadar &&
++		    ucCh == prRun->ucFirstChannelNum + prRun->ucNumChannels * ucStep &&
++		    !(eBand == BAND_2G4 && ucCh == 14)) {
++			prRun->ucNumChannels++;
++			continue;
++		}
++		if (ucUsed >= MAX_SUBBAND_NUM) {
++			pr_warn_once("wlan_gen2: regulatory domain needs more than %d channel ranges; channels from %u up are not used\n",
++				     MAX_SUBBAND_NUM, ucCh);
++			return ucUsed;
++		}
++		prRun = &prDomain->rSubBand[ucUsed++];
++		prRun->ucRegClass = glRegClassOf(eBand, ucCh);
++		prRun->ucBand = (UINT_8) eBand;
++		prRun->ucChannelSpan = (eBand == BAND_2G4) ? CHNL_SPAN_5 : CHNL_SPAN_20;
++		prRun->ucFirstChannelNum = ucCh;
++		prRun->ucNumChannels = 1;
++		prRun->fgDfs = fgRadar;
++	}
++	return ucUsed;
++}
++
++/* channel flags must not change meanwhile: callers hold RTNL or run before the netdev exists */
++static VOID glRegBuildDomains(P_GLUE_INFO_T prGlueInfo, P_DOMAIN_INFO_ENTRY prActive,
++			      P_DOMAIN_INFO_ENTRY prPassive)
++{
++	struct wiphy *prWiphy = priv_to_wiphy(prGlueInfo);
++	BOOLEAN fg5G = prWiphy->bands[NL80211_BAND_5GHZ] && prGlueInfo->prAdapter->fgEnable5GBand;
++	UINT_8 ucUsed;
++
++	kalMemZero(prActive, sizeof(*prActive));
++	kalMemZero(prPassive, sizeof(*prPassive));
++
++	ucUsed = glRegAddRuns(mtk_2ghz_channels, ARRAY_SIZE(mtk_2ghz_channels), BAND_2G4, FALSE, prActive, 0);
++	if (fg5G)
++		glRegAddRuns(mtk_5ghz_channels, ARRAY_SIZE(mtk_5ghz_channels), BAND_5G, FALSE, prActive, ucUsed);
++
++	ucUsed = glRegAddRuns(mtk_2ghz_channels, ARRAY_SIZE(mtk_2ghz_channels), BAND_2G4, TRUE, prPassive, 0);
++	if (fg5G)
++		glRegAddRuns(mtk_5ghz_channels, ARRAY_SIZE(mtk_5ghz_channels), BAND_5G, TRUE, prPassive, ucUsed);
++}
++
++static UINT_16 glRegCountryCode(const UINT_8 *pucAlpha2)
++{
++	if (pucAlpha2[0] >= 'A' && pucAlpha2[0] <= 'Z' && pucAlpha2[1] >= 'A' && pucAlpha2[1] <= 'Z')
++		return ((UINT_16) pucAlpha2[0] << 8) | (UINT_16) pucAlpha2[1];
++	return COUNTRY_CODE_NULL;
++}
++
++/* adapter start (wlanAdapterStart(), probe context): first plan the firmware gets */
++VOID glRegApplyCfg80211Domain(P_GLUE_INFO_T prGlueInfo)
++{
++	P_REG_INFO_T prRegInfo = &prGlueInfo->rRegInfo;
++	P_ADAPTER_T prAdapter = prGlueInfo->prAdapter;
++
++	glRegBuildDomains(prGlueInfo, &prRegInfo->rDomainInfo, &prRegInfo->rPassiveDomainInfo);
++	prRegInfo->fgDomainFromCfg80211 = TRUE;
++	prAdapter->rWifiVar.rConnSettings.u2CountryCode = glRegCountryCode(prGlueInfo->aucRegAlpha2);
++	prAdapter->rWifiVar.rConnSettings.u2CountryCodeBakup = prAdapter->rWifiVar.rConnSettings.u2CountryCode;
++	prAdapter->prDomainInfo = NULL;
++}
++
++/* running adapter: rebuild the plan and hand it to the main thread */
++static VOID glRegSync(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgTakeRtnl)
++{
++	PARAM_REG_DOMAIN_T rParam;
++	UINT_32 u4SetInfoLen = 0;
++
++	if (!prGlueInfo->prAdapter || prGlueInfo->u4ReadyFlag == 0 || kalIsHalted())
++		return;	/* applied at the next adapter start */
++
++	if (fgTakeRtnl)
++		rtnl_lock();
++	glRegBuildDomains(prGlueInfo, &rParam.rActive, &rParam.rPassive);
++	if (fgTakeRtnl)
++		rtnl_unlock();
++	rParam.u2CountryCode = glRegCountryCode(prGlueInfo->aucRegAlpha2);
++
++	if (kalIoctl(prGlueInfo, wlanoidSetRegDomain, &rParam, sizeof(rParam),
++		     FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen) != WLAN_STATUS_SUCCESS)
++		DBGLOG(RLM, WARN, "regulatory domain update failed\n");
++}
++
++/* cfg80211 calls this (with RTNL held) after it updated the channel flags */
++static void mtk_reg_notifier(struct wiphy *wiphy, struct regulatory_request *request)
++{
++	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++
++	prGlueInfo->aucRegAlpha2[0] = request->alpha2[0];
++	prGlueInfo->aucRegAlpha2[1] = request->alpha2[1];
++	DBGLOG(RLM, INFO, "cfg80211 regulatory domain %c%c (initiator %d)\n",
++	       request->alpha2[0], request->alpha2[1], request->initiator);
++	glRegSync(prGlueInfo, FALSE);
++}
++
++/* the NVRAM country code (bytes 0x0a/0x0b), if set, becomes a driver hint to cfg80211 */
++static VOID glRegHintNvramCountry(P_GLUE_INFO_T prGlueInfo)
++{
++	char acAlpha2[3];
++
++	acAlpha2[0] = (char) prGlueInfo->rRegInfo.au2CountryCode[0];
++	acAlpha2[1] = (char) prGlueInfo->rRegInfo.au2CountryCode[1];
++	acAlpha2[2] = '\0';
++	if (glRegCountryCode((const UINT_8 *) acAlpha2) != COUNTRY_CODE_NULL)
++		regulatory_hint(priv_to_wiphy(prGlueInfo), acAlpha2);
++}
+ 
+ /*----------------------------------------------------------------------------*/
+ /*!
+@@ -2938,6 +3172,13 @@ static INT_32 wlanProbe(PVOID pvData)
+ #endif
+ 			}
+ 		}
++		/*
++		 * port: regulatory. Re-push cfg80211's current domain (a change
++		 * between adapter start and now was skipped by the notifier) and
++		 * offer the NVRAM country, if any, to cfg80211 as a driver hint.
++		 */
++		glRegSync(prGlueInfo, TRUE);
++		glRegHintNvramCountry(prGlueInfo);
+ #ifdef FW_CFG_SUPPORT
+ 		{
+ 			if (wlanFwArrayCfg(prAdapter) != WLAN_STATUS_FAILURE)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 44d2320206b7ef3cf6c24ff98b942a5c3c19454f..7234c3420989a50c88e841b3f257fb94af86e11b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -726,8 +726,10 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ 	prWiphy->iface_combinations = mtk_p2p_iface_combos;
+ 	prWiphy->n_iface_combinations = ARRAY_SIZE(mtk_p2p_iface_combos);
+ 
+-	prWiphy->bands[NL80211_BAND_2GHZ] = &mtk_band_2ghz;
+-	prWiphy->bands[NL80211_BAND_5GHZ] = &mtk_band_5ghz;
++	/* port: own channel tables, see glP2pInitChannelTables() */
++	glP2pInitChannelTables();
++	prWiphy->bands[NL80211_BAND_2GHZ] = &mtk_p2p_band_2ghz;
++	prWiphy->bands[NL80211_BAND_5GHZ] = &mtk_p2p_band_5ghz;
+ 
+ 	prWiphy->mgmt_stypes = mtk_cfg80211_default_mgmt_stypes;
+ 	prWiphy->max_remain_on_channel_duration = 500;
+@@ -737,7 +739,8 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ #if (CFG_SUPPORT_TDLS == 1)
+ 	TDLSEX_WIPHY_FLAGS_INIT(prWiphy->flags);
+ #endif /* CFG_SUPPORT_TDLS */
+-	prWiphy->regulatory_flags = REGULATORY_CUSTOM_REG;
++	/* port: no REGULATORY_CUSTOM_REG, see glRegBuildDomains() in gl_init.c */
++	prWiphy->regulatory_flags = 0;
+ 	prWiphy->ap_sme_capa = 1;
+ 
+ 	prWiphy->max_scan_ssids = MAX_SCAN_LIST_NUM;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+index 1f077b4b8a7351c71022ff527ac5d09449d756d1..352e993bfc06b734ef1779123481336db8a33daf 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+@@ -740,9 +740,8 @@ static ssize_t procCountryRead(struct file *filp, char __user *buf, size_t count
+ 
+ static ssize_t procCountryWrite(struct file *file, const char __user *buffer, size_t count, loff_t *data)
+ {
+-	UINT_32 u4BufLen = 0;
+-	WLAN_STATUS rStatus;
+ 	UINT_32 u4CopySize = sizeof(aucProcBuf);
++	char acAlpha2[3];
+ 
+ 	kalMemSet(aucProcBuf, 0, u4CopySize);
+ 	u4CopySize = (count < u4CopySize) ? count : (u4CopySize - 1);
+@@ -753,12 +752,18 @@ static ssize_t procCountryWrite(struct file *file, const char __user *buffer, si
+ 	}
+ 
+ 	aucProcBuf[u4CopySize] = '\0';
+-	rStatus = kalIoctl(g_prGlueInfo_proc,
+-				wlanoidSetCountryCode, &aucProcBuf[0], 2, FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+-	if (rStatus != WLAN_STATUS_SUCCESS) {
+-		DBGLOG(INIT, INFO, "failed set country code: %s\n", aucProcBuf);
++	/*
++	 * port: stock set the driver's country directly (wlanoidSetCountryCode),
++	 * bypassing cfg80211. It is now a regulatory hint: cfg80211 decides, and
++	 * mtk_reg_notifier() applies the result to the firmware.
++	 */
++	if (!g_prGlueInfo_proc || !isalpha(aucProcBuf[0]) || !isalpha(aucProcBuf[1]))
++		return -EINVAL;
++	acAlpha2[0] = toupper(aucProcBuf[0]);
++	acAlpha2[1] = toupper(aucProcBuf[1]);
++	acAlpha2[2] = '\0';
++	if (regulatory_hint(priv_to_wiphy(g_prGlueInfo_proc), acAlpha2))
+ 		return -EINVAL;
+-	}
+ 	return count;
+ }
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+index 76abda202020e1c5203af797479dc6fd5c4e232e..04a1198bc8829030c10d56126a8fec1b239d71f2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+@@ -271,7 +271,18 @@ int mtk_cfg80211_vendor_set_country_code(struct wiphy *wiphy, struct wireless_de
+ 	if (!prGlueInfo)
+ 		return -EFAULT;
+ 
+-	rStatus = kalIoctl(prGlueInfo, wlanoidSetCountryCode, country, 2, FALSE, FALSE, TRUE, FALSE, &u4BufLen);
++	/*
++	 * port: a regulatory hint instead of setting the driver's country
++	 * directly; cfg80211 decides and mtk_reg_notifier() applies the result.
++	 */
++	{
++		char acAlpha2[3] = { toupper(country[0]), toupper(country[1]), '\0' };
++
++		if (!isalpha(acAlpha2[0]) || !isalpha(acAlpha2[1]))
++			return -EINVAL;
++		rStatus = regulatory_hint(wiphy, acAlpha2) ? WLAN_STATUS_FAILURE : WLAN_STATUS_SUCCESS;
++	}
++	u4BufLen = 0;
+ 	if (rStatus != WLAN_STATUS_SUCCESS) {
+ 		DBGLOG(REQ, ERROR, "Set country code error: %x\n", rStatus);
+ 		return -EFAULT;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 050eb2b1bf74a01848300005d551e012e01f9958..965ee0de1b4dbd524ce7a1fada5486e277bcc52b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -791,6 +791,8 @@ VOID glNvramRelease(P_GLUE_INFO_T prGlueInfo);
+ 
+ BOOLEAN glNvramStartAllowed(P_GLUE_INFO_T prGlueInfo);
+ 
++VOID glRegApplyCfg80211Domain(P_GLUE_INFO_T prGlueInfo);
++
+ INT_32 kalRequestCfgFile(IN P_GLUE_INFO_T prGlueInfo, IN const char *pcName, OUT PUINT_8 pucData,
+ 			 IN UINT_32 u4Size, OUT PUINT_32 pu4ReadSize);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 91dbc3b3d1745f0f06c7140a332004cf6eedadb7..78e10b183b5ed5b2fa8dd0a45b26b6f47afd2477 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -529,6 +529,9 @@ struct _GLUE_INFO_T {
+ 	const struct firmware *prNvramBlob;
+ 	BOOLEAN fgNvramBlobRequested;
+ 
++	/* port: alpha2 of cfg80211's current regulatory domain (mtk_reg_notifier) */
++	UINT_8 aucRegAlpha2[2];
++
+ 	BOOLEAN fgMcrAccessAllowed;
+ 
+ 	/* MAC Address Overridden by IOCTL */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h
+index d221d47933604a5fd17a85fa77b1d81ed8b1e4a8..d1d4bb335e26e43c0d5a4de98c6829e7b09f5707 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h
+@@ -278,6 +278,10 @@ typedef enum _ENUM_TESTMODE_AVAILABLE_CHAN_ATTR {
+ #if CFG_ENABLE_WIFI_DIRECT_CFG_80211
+ extern struct ieee80211_supported_band mtk_band_2ghz;
+ extern struct ieee80211_supported_band mtk_band_5ghz;
++/* port: the P2P wiphy's own channel tables, see gl_init.c */
++extern struct ieee80211_supported_band mtk_p2p_band_2ghz;
++extern struct ieee80211_supported_band mtk_p2p_band_5ghz;
++VOID glP2pInitChannelTables(VOID);
+ extern UINT_32 mtk_cipher_suites[6];
+ #endif
+ 

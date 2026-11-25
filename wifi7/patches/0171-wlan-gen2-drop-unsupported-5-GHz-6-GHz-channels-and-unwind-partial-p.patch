@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 21:01:07 +0100
+Subject: [PATCH] wlan-gen2: drop unsupported 5 GHz/6 GHz channels and unwind
+ partial per-interface procfs
+
+Addresses both findings from Codex's audit of 00704484a:
+
+1. Trim mtk_5ghz_channels[] (and therefore mtk_p2p_5ghz_channels[], which
+   glP2pInitChannelTables() mirrors from it) to the 26 MT6625LN-supported
+   5 GHz channels (36..48, 52..64, 100..140, 149..173) matching rlm_domain.c
+   and nicFreq2ChannelNum(). Drops unsupported 6 GHz channels 200..216
+   (6000..6080 MHz), 4.9 GHz channels 184..196, and legacy JP 34/38/42/46 so
+   the packaged regulatory.db rules for DE, US, 00, GB, JP, and CA all fit
+   within MAX_SUBBAND_NUM (6) with zero regulatory-range warnings.
+
+2. Unwind partially created per-interface procfs entries inside
+   procCreateFsEntry() (and clear gprGlueInfo/pProcRoot on cfgCreateProcEntry()
+   failure), remove per-interface procfs before wlanAdapterStop() on both
+   PROC_INIT_FAIL and FW_CFG_PROC_FAIL in wlanProbe(), and NULL-guard
+   g_prGlueInfo_proc/gprGlueInfo in wlan_get_thermo_power(),
+   wlan_get_link_mode(), and cfgWrite().
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 1b73b04a486cd56ee0e6faa7eebaf2bb3ef25f01..b47a722519b6e13eb63c7be3ecbdec580c5e8f21 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -104,11 +104,17 @@ static struct ieee80211_channel mtk_2ghz_channels[] = {
+ 	.max_power          = 30,                       \
+ }
+ 
++/*
++ * MT6625LN supported 5 GHz channels (matching rlm_domain.c and
++ * nicFreq2ChannelNum()). Obsolete pre-2007 JP channels (34/38/42/46),
++ * 4.9 GHz public-safety channels (184..196) and 6 GHz channels (200..216,
++ * 6000..6080 MHz) are omitted so cfg80211 does not enable unsupported bands
++ * or exhaust MAX_SUBBAND_NUM (6) under DE/US regdb rules.
++ * mtk_p2p_5ghz_channels[] is copied from this table in glP2pInitChannelTables().
++ */
+ static struct ieee80211_channel mtk_5ghz_channels[] = {
+-	CHAN5G(34, 0), CHAN5G(36, 0),
+-	CHAN5G(38, 0), CHAN5G(40, 0),
+-	CHAN5G(42, 0), CHAN5G(44, 0),
+-	CHAN5G(46, 0), CHAN5G(48, 0),
++	CHAN5G(36, 0), CHAN5G(40, 0),
++	CHAN5G(44, 0), CHAN5G(48, 0),
+ 	CHAN5G(52, 0), CHAN5G(56, 0),
+ 	CHAN5G(60, 0), CHAN5G(64, 0),
+ 	CHAN5G(100, 0), CHAN5G(104, 0),
+@@ -120,11 +126,6 @@ static struct ieee80211_channel mtk_5ghz_channels[] = {
+ 	CHAN5G(153, 0), CHAN5G(157, 0),
+ 	CHAN5G(161, 0), CHAN5G(165, 0),
+ 	CHAN5G(169, 0), CHAN5G(173, 0),
+-	CHAN5G(184, 0), CHAN5G(188, 0),
+-	CHAN5G(192, 0), CHAN5G(196, 0),
+-	CHAN5G(200, 0), CHAN5G(204, 0),
+-	CHAN5G(208, 0), CHAN5G(212, 0),
+-	CHAN5G(216, 0),
+ };
+ 
+ #define RATETAB_ENT(_rate, _rateid, _flags) \
+@@ -3500,6 +3501,11 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			 * notifiers registered (registered twice on the next
+ 			 * probe) and, for FW_CFG_PROC_FAIL, did nothing at all.
+ 			 */
++#ifdef WLAN_INCLUDE_PROC
++			if (eFailReason == FW_CFG_PROC_FAIL ||
++			    eFailReason == PROC_INIT_FAIL)
++				procRemoveProcfs();
++#endif
+ 			kalSetHalted(TRUE);
+ 			glQuiesceEntries();
+ 			kalHaltLockDrain();
+@@ -3508,10 +3514,6 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			wlanAdapterStop(prAdapter);
+ 			kalHaltUnlock();
+ 			if (eFailReason != NET_REGISTER_FAIL) {
+-#ifdef WLAN_INCLUDE_PROC
+-				if (eFailReason == FW_CFG_PROC_FAIL)
+-					procRemoveProcfs();
+-#endif
+ 				wlanUnregisterNotifier();
+ 				wlanNetUnregister(prWdev);
+ 			}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+index b4c6c7631e9818002003cd0c0787faab209cfcd5..921de0439a79d636adae5aa2ee2fa9ad28dc20b6 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+@@ -874,6 +874,8 @@ INT32 wlan_get_thermo_power(void)
+ {
+ 	P_ADAPTER_T prAdapter;
+ 
++	if (!g_prGlueInfo_proc || !g_prGlueInfo_proc->prAdapter)
++		return -ENODEV;
+ 	prAdapter = g_prGlueInfo_proc->prAdapter;
+ 
+ 	if (prAdapter->u4AirDelayTotal > 100)
+@@ -892,6 +894,8 @@ INT32 wlan_get_link_mode(void)
+ 	P_ADAPTER_T prAdapter;
+ 	BOOLEAN fgIsAPmode;
+ 
++	if (!g_prGlueInfo_proc || !g_prGlueInfo_proc->prAdapter)
++		return -ENODEV;
+ 	prAdapter = g_prGlueInfo_proc->prAdapter;
+ 	fgIsAPmode = p2pFuncIsAPMode(prAdapter->rWifiVar.prP2pFsmInfo);
+ 
+@@ -1191,7 +1195,7 @@ INT_32 procCreateFsEntry(P_GLUE_INFO_T prGlueInfo)
+ 	gprProcCfgEntry->prEntryWlanThermo = proc_create(PROC_WLAN_THERMO, 0600, gprProcRoot, &proc_fops);
+ 	if (gprProcCfgEntry->prEntryWlanThermo == NULL) {
+ 		DBGLOG(INIT, WARN, "Unable to create /proc entry %s\n", PROC_WLAN_THERMO);
+-		return -1;
++		goto err_unwind;
+ 	}
+ 
+ 	if (gprProcCfgEntry->prEntryCmdDbg)
+@@ -1200,7 +1204,7 @@ INT_32 procCreateFsEntry(P_GLUE_INFO_T prGlueInfo)
+ 	gprProcCfgEntry->prEntryCmdDbg = proc_create(PROC_CMD_DEBUG_NAME, 0400, gprProcRoot, &proc_CmdDebug_ops);
+ 	if (gprProcCfgEntry->prEntryCmdDbg == NULL) {
+ 		DBGLOG(INIT, WARN, "Unable to create /proc entry %s\n", PROC_CMD_DEBUG_NAME);
+-		return -1;
++		goto err_unwind;
+ 	}
+ 
+ #if CFG_SUPPORT_SET_CAM_BY_PROC
+@@ -1210,11 +1214,16 @@ INT_32 procCreateFsEntry(P_GLUE_INFO_T prGlueInfo)
+ 	gprProcCfgEntry->prEntrySetCAM = proc_create(PROC_SET_CAM, 0600, gprProcRoot, &proc_set_cam_ops);
+ 	if (gprProcCfgEntry->prEntrySetCAM == NULL) {
+ 		DBGLOG(INIT, WARN, "Unable to create /proc entry %s\n", PROC_SET_CAM);
+-		return -1;
++		goto err_unwind;
+ 	}
+ #endif
+ 
+ 	return 0;
++
++err_unwind:
++	procRemoveProcfs();
++	prGlueInfo->pProcRoot = NULL;
++	return -1;
+ }
+ 
+ #ifdef FW_CFG_SUPPORT
+@@ -1289,6 +1298,9 @@ static ssize_t cfgWrite(struct file *filp, const char __user *buf, size_t count,
+ 	UINT_32 u4CopySize = sizeof(aucCfgBuf);
+ 	UINT_8 token_num = 1;
+ 
++	if (!gprGlueInfo || !gprGlueInfo->prAdapter)
++		return -ENODEV;
++
+ 	kalMemSet(aucCfgBuf, '\0', u4CopySize);
+ 	u4CopySize = (count < u4CopySize) ? count : (u4CopySize - 1);
+ 
+@@ -1357,6 +1369,8 @@ INT_32 cfgCreateProcEntry(P_GLUE_INFO_T prGlueInfo)
+ 
+ 	if (gprProcCfgEntry->prEntryCfg == NULL) {
+ 		DBGLOG(INIT, ERROR, "Unable to create /proc entry cfg\n\r");
++		gprGlueInfo = NULL;
++		prGlueInfo->pProcRoot = NULL;
+ 		return -1;
+ 	}
+ 

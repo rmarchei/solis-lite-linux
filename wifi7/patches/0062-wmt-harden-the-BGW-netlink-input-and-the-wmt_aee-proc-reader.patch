@@ -1,0 +1,152 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:07:18 +0100
+Subject: [PATCH] wmt: harden the BGW netlink input and the wmt_aee proc reader
+
+Both interfaces exist only with MTK_COMBO_LEGACY_UAPI; fixed anyway since
+the changes are contained.
+
+BGW desense netlink (protocol 17), nl_data_handler():
+ - require CAP_NET_ADMIN of the sender (any user could register itself as
+   the "BGW daemon" and receive the desense commands);
+ - check nlmsg_len against the skb and need 3 payload bytes (the vendor
+   copied 128 bytes from any message of at least a header: out-of-bounds
+   read);
+ - drop the skb_get() that leaked a reference on every early return.
+bgw_destroy_netlink_kernel() clears the socket pointer and the recorded
+port id.
+
+/proc/driver/wmt_aee: readers share pBuf/g_buf_len; concurrent reads could
+advance the pointer past the XML buffer. Reads are serialised; the file is
+created 0600 (vendor 0664, chowned by the Android loader).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c
+index 27c6376114276056681ca2a21c3cdb15d561d4c0..1d8dce4c2671abf653ea5f5259c7964b4413204d 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c
+@@ -34,6 +34,8 @@ void bgw_destroy_netlink_kernel(void)
+ 	if (g_nl_sk != NULL) {
+ 		/* sock_release(g_nl_sk->sk_socket); */
+ 		netlink_kernel_release(g_nl_sk);
++		g_nl_sk = NULL;	/* mainline port: no stale socket for send_command_to_daemon() */
++		pid = 0;
+ 		MSG("release socket\n");
+ 		return;
+ 	}
+@@ -83,40 +85,46 @@ void send_command_to_daemon(const int command /*struct sk_buff *skb */)
+ 	ERR("send to user space process done, data length = %d\n", res);
+ }
+ 
+-static void nl_data_handler(struct sk_buff *__skb)
++/*
++ * Mainline port: the netlink input callback does not own __skb (the vendor
++ * took an extra reference with skb_get() and leaked it on every early return),
++ * copied 128 bytes regardless of the message length (out-of-bounds read) and
++ * accepted the "BGW" registration from any user. Now: CAP_NET_ADMIN only,
++ * length checked, no extra reference. Behaviour is otherwise unchanged
++ * (record the sender's port id, answer ACK). Only registered with
++ * MTK_COMBO_LEGACY_UAPI.
++ */
++static void nl_data_handler(struct sk_buff *skb)
+ {
+-	struct sk_buff *skb;
+ 	struct nlmsghdr *nlh;
+-	int i;
+-	int len;
+-	char str[128];
++	char str[3];
+ 
+ 	MSG("we got netlink message\n");
+-	len = NLMSG_SPACE(MAX_NL_MSG_LEN);
+-	skb = skb_get(__skb);
+-	if (skb == NULL)
+-		ERR("skb_get return NULL");
+-	if (skb->len >= NLMSG_SPACE(0)) {	/*presume there is 5byte payload at leaset */
+-		MSG("length is enough\n");
+-		nlh = nlmsg_hdr(skb);	/* point to data which include in skb */
+-		memcpy(str, NLMSG_DATA(nlh), sizeof(str));
+-		for (i = 0; i < 3; i++)
+-			MSG("str[%d = %c]", i, str[i]);
+-		MSG("str[0] = %d, str[1] = %d, str[2] = %d\n", str[0], str[1], str[2]);
+-		if (str[0] == 'B' && str[1] == 'G' && str[2] == 'W') {
+-			MSG("got native daemon init command, record it's pid\n");
+-			pid = nlh->nlmsg_pid;	/*record the native process PID */
+-			MSG("native daemon pid is %d\n", pid);
+-		} else {
+-			ERR("this is not BGW message, ignore it\n");
+-			return;
+-		}
+-	} else {
++	if (!netlink_capable(skb, CAP_NET_ADMIN)) {
++		ERR("sender lacks CAP_NET_ADMIN, ignored\n");
++		return;
++	}
++	if (skb->len < NLMSG_HDRLEN) {
+ 		ERR("not engouth data length\n");
+ 		return;
+ 	}
+-
+-	kfree_skb(skb);
++	nlh = nlmsg_hdr(skb);	/* point to data which include in skb */
++	if (nlh->nlmsg_len < NLMSG_HDRLEN || nlh->nlmsg_len > skb->len ||
++	    nlmsg_len(nlh) < (int)sizeof(str)) {
++		ERR("not engouth data length\n");
++		return;
++	}
++	MSG("length is enough\n");
++	memcpy(str, NLMSG_DATA(nlh), sizeof(str));
++	MSG("str[0] = %d, str[1] = %d, str[2] = %d\n", str[0], str[1], str[2]);
++	if (str[0] == 'B' && str[1] == 'G' && str[2] == 'W') {
++		MSG("got native daemon init command, record it's pid\n");
++		pid = nlh->nlmsg_pid;	/*record the native process PID */
++		MSG("native daemon pid is %d\n", pid);
++	} else {
++		ERR("this is not BGW message, ignore it\n");
++		return;
++	}
+ 
+ 	send_command_to_daemon(ACK);
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 5c4daa21325fe973a777c4937e4365db4fdcdc00..fc8187fb22f05e570abed172ffb0df4d4999d280 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -298,8 +298,28 @@ MTK_WCN_BOOL wmt_dev_get_early_suspend_state(VOID)
+ }
+ 
+ #if CFG_WMT_PROC_FOR_AEE
++/*
++ * mainline port: the read state (pBuf, g_buf_len) is global; serialise
++ * readers (concurrent reads advanced the shared pointer past the buffer).
++ */
++static DEFINE_MUTEX(wmt_aee_read_lock);
++
++static ssize_t wmt_dev_proc_for_aee_read_locked(struct file *filp, char __user *buf, size_t count,
++		loff_t *f_pos);
++
+ static ssize_t wmt_dev_proc_for_aee_read(struct file *filp, char __user *buf, size_t count,
+ 		loff_t *f_pos)
++{
++	ssize_t ret;
++
++	mutex_lock(&wmt_aee_read_lock);
++	ret = wmt_dev_proc_for_aee_read_locked(filp, buf, count, f_pos);
++	mutex_unlock(&wmt_aee_read_lock);
++	return ret;
++}
++
++static ssize_t wmt_dev_proc_for_aee_read_locked(struct file *filp, char __user *buf, size_t count,
++		loff_t *f_pos)
+ {
+ 	INT32 retval = 0;
+ 	UINT32 len = 0;
+@@ -364,7 +384,8 @@ INT32 wmt_dev_proc_for_aee_setup(VOID)
+ 		.proc_write = wmt_dev_proc_for_aee_write,
+ 	};
+ 
+-	gWmtAeeEntry = proc_create(WMT_AEE_PROCNAME, 0664, NULL, &wmt_aee_fops);
++	/* mainline port: root only (vendor 0664, chowned to shell:system by the loader) */
++	gWmtAeeEntry = proc_create(WMT_AEE_PROCNAME, 0600, NULL, &wmt_aee_fops);
+ 	if (gWmtAeeEntry == NULL) {
+ 		WMT_ERR_FUNC("Unable to create /proc entry\n\r");
+ 		return -1;

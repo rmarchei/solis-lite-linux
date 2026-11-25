@@ -1,0 +1,1306 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:35:10 +0100
+Subject: [PATCH] wlan: teardown - quiesce entries, own the halt lock, check
+ thread creation
+
+Codex audit BLOCKER 6.
+
+Finding: wlanRemove() called kalHaltLock(3000) and ignored its result
+(kalHaltLock returns -ETIME after the timeout), tore the adapter down and
+then called kalHaltUnlock() unconditionally. If a kalIoctl() owner was
+still waiting for its OID (up to 30 s), the adapter was stopped and freed
+under it (it then dumps prAdapter queues: use-after-free) and the extra
+up() left the semaphore at 2, so two kalIoctl() callers could own it
+afterwards. The chip-reset path (WMT HW_RST -> wifi func_off ->
+HifAhbRemove -> wlanRemove) runs the same code. kthread_run() for
+tx_thread was unchecked: on failure the probe succeeded, every OID waited
+30 s and wlanRemove() waited forever for rHaltComp inside the WMT worker.
+
+Fix:
+ - Quiesce flag: kalIsHalted() (set at the start of teardown) is now
+   checked before the halt lock in kalIoctl(), at the top of every
+   cfg80211 op of both wiphys except suspend/resume (they already
+   trylock+check and must return 0), every vendor command, both TDLS ops,
+   the wext funnels and private gates (wlan and p2p), SIOCDEVPRIVATE,
+   ndo_set_rx_mode and xmit (drops). GLUE_QUIESCE_RETURN* in gl_kal.h.
+   kalSetHalted()/kalIsHalted() use WRITE_ONCE+smp_mb/READ_ONCE.
+ - glQuiesceEntries(): after the flag is set, wait for entries that got
+   past the check just before it: synchronize_net() (xmit), rtnl
+   (wext, SIOCDEVPRIVATE, regulatory notifier), both wiphy mutexes
+   (cfg80211 ops). Done before taking the halt lock, because a kalIoctl()
+   caller can own the halt lock while holding rtnl or a wiphy mutex.
+ - kalHaltLockDrain(): take the halt lock with real ownership, waiting in
+   1 s slices and reporting the owner every 5 s; it never proceeds without
+   the lock. Bounded-wait policy: wlanRemove()'s callers are the WMT
+   worker (function-off and chip reset; a /dev/wmtWifi writer or the
+   reset thread waits for it with a WMT op timeout) and probe unwinding
+   (also the WMT worker); rmmod cannot reach it with Wi-Fi on (HifAhbProbe
+   holds a module reference). The owners are kalIoctl() (waits for the
+   main thread: answer, 2 s OID timeout, 300 ms while resetting, or gives
+   up after 30 s itself) and three short sections. The main thread takes
+   no WMT op, rtnl, wiphy mutex or adaptor lock (its only blocking points
+   are bounded HIF transfers; the one WMT call in mgmt/ais_fsm.c is #if 0).
+   So no owner waits for anything the callers hold, every owner releases
+   within ~35 s, and waiting is the only safe choice - proceeding would
+   free the adapter under the owner.
+ - kalHaltUnlock() refuses (WARN_ON_ONCE) when the caller is not the
+   owner. All pairs checked: kalIoctl, multicast work (also: the
+   allocation was used unchecked), cfg80211 suspend/resume, fb notifier,
+   wlanRemove, probe unwinding - balanced.
+ - glStopMainThread(): HALT bit, wake, wait in 5 s slices with a report.
+ - wlanProbe(): kthread_run() checked with IS_ERR (tx_thread; rx_thread
+   under CFG_SUPPORT_MULTITHREAD) -> THREAD_START_FAIL unwinds with
+   wlanAdapterStop(). NET_REGISTER_FAIL/PROC_INIT_FAIL now quiesce, drain
+   and stop like wlanRemove (stock: interruptible wait, flag left open,
+   inet notifiers left registered so the next probe registered them
+   twice). cfgCreateProcEntry() failure (FW_CFG_SUPPORT is on) left
+   everything running with no unwind at all; it gets its own reason.
+
+Relative to stock: wlanRemove() no longer returns early after 3 s with an
+owner inside; entries fail fast with -ENETDOWN / ADAPTER_NOT_READY during
+teardown instead of queueing; a WARN_ON_ONCE reports unbalanced unlocks.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+index 09d5aed54233b63c1aff944f34235720ae33ad2b..332a096362c5fdbcb6e759e9aca8f4c457126192 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+@@ -3843,6 +3843,7 @@ TdlsexCfg80211TdlsMgmt(struct wiphy *wiphy, struct net_device *dev,
+ 	 */
+ 
+ 	/* sanity check */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if ((wiphy == NULL) || (peer == NULL)) {
+ 		DBGLOG(TDLS, ERROR, "<tdls_cfg> %s: wrong 0x%p 0x%p!\n", __func__, wiphy, peer);
+ 		return -EINVAL;
+@@ -3942,6 +3943,7 @@ int TdlsexCfg80211TdlsOper(struct wiphy *wiphy, struct net_device *dev,
+ 	TDLS_CMD_LINK_T rCmdLink;
+ 
+ 	/* sanity check */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if (peer == NULL) {
+ 		DBGLOG(TDLS, ERROR, "<tdls_cfg> %s: peer == NULL!\n", __func__);
+ 		return -EINVAL;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+index a8a93e07c31bf12f26ce536ebe6e97eab73005c9..4da7426da802229e89965122da26391cbb2b8d0e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+@@ -93,6 +93,7 @@ mtk_cfg80211_change_iface(struct wiphy *wiphy,
+ 	ENUM_PARAM_OP_MODE_T eOpMode;
+ 	UINT_32 u4BufLen;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -155,6 +156,7 @@ mtk_cfg80211_add_key(struct wiphy *wiphy,
+ 	UINT_8 tmp1[8];
+ 	UINT_8 tmp2[8];
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -232,6 +234,7 @@ mtk_cfg80211_get_key(struct wiphy *wiphy,
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+ 
+@@ -261,6 +264,7 @@ int mtk_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev, int lin
+ 	UINT_32 u4BufLen = 0;
+ 	INT_32 i4Rslt = -EINVAL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -311,6 +315,7 @@ mtk_cfg80211_set_default_key(struct wiphy *wiphy, struct net_device *ndev, int l
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+ 
+@@ -333,6 +338,7 @@ mtk_cfg80211_set_default_key(struct wiphy *wiphy, struct net_device *ndev, int l
+ /*----------------------------------------------------------------------------*/
+ int mtk_cfg80211_set_default_mgmt_key(struct wiphy *wiphy, struct wireless_dev *wdev, int link_id, u8 key_index)
+ {
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	return 0;
+ }
+ 
+@@ -359,6 +365,7 @@ int mtk_cfg80211_get_station(struct wiphy *wiphy, struct wireless_dev *wdev, con
+ 	INT_32 i4Rssi = 0;
+ 	PARAM_802_11_STATISTICS_STRUCT_T rStatistics;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, TRACE, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -554,6 +561,7 @@ int mtk_cfg80211_change_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	UINT_32 u4BufLen, u4Temp;
+ 
+ 	/* sanity check */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if ((wiphy == NULL) || (mac == NULL) || (params == NULL))
+ 		return -EINVAL;
+ 
+@@ -666,6 +674,7 @@ int mtk_cfg80211_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	WLAN_STATUS rStatus;
+ 	UINT_32 u4BufLen;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if ((wiphy == NULL) || (mac == NULL) || (params == NULL))
+ 		return -EINVAL;
+ 
+@@ -766,6 +775,7 @@ int mtk_cfg80211_add_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ /*----------------------------------------------------------------------------*/
+ int mtk_cfg80211_del_station(struct wiphy *wiphy, struct wireless_dev *wdev, struct station_del_parameters *params)
+ {
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	return 0;
+ }
+ 
+@@ -797,6 +807,7 @@ int mtk_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request
+ #endif
+ /* PARAM_SCAN_REQUEST_EXT_T rScanRequest; */
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+ 
+@@ -941,6 +952,7 @@ void mtk_cfg80211_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
+ 	WLAN_STATUS rStatus;
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN_VOID();	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+ 
+@@ -979,6 +991,7 @@ int mtk_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev, struct cf
+ 	struct wireless_dev *wdev = NULL;
+ 
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+ 
+@@ -1391,6 +1404,7 @@ int mtk_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *ndev, u16 re
+ 	WLAN_STATUS rStatus;
+ 	UINT_32 u4BufLen;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1425,6 +1439,7 @@ int mtk_cfg80211_join_ibss(struct wiphy *wiphy, struct net_device *ndev, struct
+ 	WLAN_STATUS rStatus;
+ 	struct ieee80211_channel *channel = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1474,6 +1489,7 @@ int mtk_cfg80211_leave_ibss(struct wiphy *wiphy, struct net_device *ndev)
+ 	WLAN_STATUS rStatus;
+ 	UINT_32 u4BufLen;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1507,6 +1523,7 @@ int mtk_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *ndev, bo
+ 	UINT_32 u4BufLen;
+ 	PARAM_POWER_MODE ePowerMode;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, TRACE, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1557,6 +1574,7 @@ int mtk_cfg80211_set_pmksa(struct wiphy *wiphy, struct net_device *ndev, struct
+ 	UINT_32 u4BufLen;
+ 	P_PARAM_PMKID_T prPmkid;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1597,6 +1615,7 @@ int mtk_cfg80211_set_pmksa(struct wiphy *wiphy, struct net_device *ndev, struct
+ int mtk_cfg80211_del_pmksa(struct wiphy *wiphy, struct net_device *ndev, struct cfg80211_pmksa *pmksa)
+ {
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	return 0;
+ }
+ 
+@@ -1618,6 +1637,7 @@ int mtk_cfg80211_flush_pmksa(struct wiphy *wiphy, struct net_device *ndev)
+ 	UINT_32 u4BufLen;
+ 	P_PARAM_PMKID_T prPmkid;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1660,6 +1680,7 @@ void mtk_cfg80211_update_mgmt_frame_registrations(IN struct wiphy *wiphy,
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 	BOOLEAN reg;
+ 
++	GLUE_QUIESCE_RETURN_VOID();	/* port: quiesce gate */
+ 	do {
+ 
+ 		DBGLOG(REQ, LOUD, "mtk_cfg80211_mgmt_frame_register\n");
+@@ -1740,6 +1761,7 @@ int mtk_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_MSG_REMAIN_ON_CHANNEL_T prMsgChnlReq = (P_MSG_REMAIN_ON_CHANNEL_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (wdev == NULL) || (chan == NULL))
+ 			break;
+@@ -1811,6 +1833,7 @@ int mtk_cfg80211_cancel_remain_on_channel(struct wiphy *wiphy,
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_MSG_CANCEL_REMAIN_ON_CHANNEL_T prMsgChnlAbort = (P_MSG_CANCEL_REMAIN_ON_CHANNEL_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (wdev == NULL))
+ 			break;
+@@ -1864,6 +1887,7 @@ mtk_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 	P_MSDU_INFO_T prMgmtFrame = (P_MSDU_INFO_T) NULL;
+ 	PUINT_8 pucFrameBuf = (PUINT_8) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ #if 1
+ 		DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+@@ -1971,6 +1995,7 @@ mtk_cfg80211_sched_scan_start(IN struct wiphy *wiphy,
+ 	UINT_32 num = 0;
+ #endif
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s() n_ssid:%d , match_set:%d\n", __func__, request->n_ssids, request->n_match_sets);
+ 
+ 
+@@ -2089,6 +2114,7 @@ int mtk_cfg80211_sched_scan_stop(IN struct wiphy *wiphy, IN struct net_device *n
+ 	WLAN_STATUS rStatus;
+ 	UINT_32 u4BufLen;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -2136,6 +2162,7 @@ int mtk_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev, struct cfg8
+ 	WLAN_STATUS rStatus;
+ 	UINT_32 u4BufLen;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -3061,6 +3088,7 @@ int mtk_cfg80211_testmode_cmd(IN struct wiphy *wiphy, IN struct wireless_dev *wd
+ 	INT_32 i4Status = -EINVAL;
+ 
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -3283,6 +3311,7 @@ int mtk_cfg80211_update_ft_ies(struct wiphy *wiphy, struct net_device *dev,
+ 	WLAN_STATUS rStatus = WLAN_STATUS_FAILURE;
+ 
+ #if !CFG_SUPPORT_802_11R
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(OID, INFO, "802.11R is not enabled\n");
+ 	return 0;
+ #endif
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 7e647a3f9c0c3f6f1844671e2bb43fd1b749621d..5ff5f0838f51983afade4c5bc931b93c4343d7e8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1152,6 +1152,7 @@ int wlanDoIOCTL(struct net_device *prDev, struct ifreq *prIfReq, int i4Cmd)
+ static int wlanDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
+ 				void __user *data, int i4Cmd)
+ {
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	return wlanDoIOCTL(prDev, prIfReq, i4Cmd);
+@@ -1334,6 +1335,7 @@ static void destroyWirelessDevice(void)
+ 
+ static void wlanSetMulticastList(struct net_device *prDev)
+ {
++	GLUE_QUIESCE_RETURN_VOID();	/* port: quiesce gate */
+ 	gPrDev = prDev;
+ 	schedule_delayed_work(&workq, 0);
+ }
+@@ -1417,6 +1419,12 @@ static void wlanSetMulticastListWorkQueue(struct work_struct *work)
+ 		}
+ 
+ 		prMCAddrList = kalMemAlloc(MAX_NUM_GROUP_ADDR * ETH_ALEN, VIR_MEM_TYPE);
++		if (!prMCAddrList) {
++			/* port: stock wrote through the NULL pointer */
++			fgIsWorkMcStart = FALSE;
++			kalHaltUnlock();
++			return;
++		}
+ 
+ 		netdev_for_each_mc_addr(ha, prDev) {
+ 			if ((i < MAX_NUM_GROUP_ADDR) && (ha != NULL)) {
+@@ -1519,8 +1527,8 @@ netdev_tx_t wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev)
+ 		}
+ 	}
+ #endif
+-	/* check if WiFi is halt */
+-	if (prGlueInfo->ulFlag & GLUE_FLAG_HALT) {
++	/* check if WiFi is halt (port: or teardown started, see glQuiesceEntries) */
++	if ((prGlueInfo->ulFlag & GLUE_FLAG_HALT) || kalIsHalted()) {
+ 		DBGLOG(INIT, INFO, "GLUE_FLAG_HALT skip tx\n");
+ 		dev_kfree_skb(prSkb);
+ 		prGlueInfo->u8SkbFreed++;
+@@ -2803,6 +2811,58 @@ VOID wlanProcessInfoFile(IN P_ADAPTER_T prAdapter)
+ 
+ }
+ #endif
++
++/*
++ * port (BLOCKER 6): teardown helpers shared by wlanRemove() and the probe
++ * unwinding once the main thread runs. Order: kalSetHalted(TRUE) (quiesce),
++ * glQuiesceEntries(), kalHaltLockDrain(), glStopMainThread(), adapter
++ * teardown, kalHaltUnlock().
++ *
++ * glQuiesceEntries(): every cfg80211/wext/ioctl entry and kalIoctl() check
++ * kalIsHalted() first and xmit drops when it is set. This waits for entries
++ * that passed the check just before the flag was set: xmit runs under
++ * RCU-bh and the tx lock (synchronize_net()), wext and SIOCDEVPRIVATE under
++ * rtnl, cfg80211 ops (and the regulatory notifier) under rtnl and/or the
++ * wiphy mutex. It must run before kalHaltLockDrain(): a kalIoctl() caller
++ * may hold rtnl or a wiphy mutex while it owns the halt lock.
++ */
++static VOID glQuiesceEntries(VOID)
++{
++	synchronize_net();
++	rtnl_lock();
++	rtnl_unlock();
++	if (gprWdev && gprWdev->wiphy) {
++		wiphy_lock(gprWdev->wiphy);
++		wiphy_unlock(gprWdev->wiphy);
++	}
++#if CFG_ENABLE_WIFI_DIRECT
++	glP2pQuiesceEntries();
++#endif
++}
++
++/*
++ * glStopMainThread(): the main thread exits at its next loop iteration and
++ * completes any outstanding OID on the way out (wlanReleasePendingOid). Its
++ * only blocking points are HIF transfers, which are bounded, so this waits
++ * in slices and reports; it never returns while the thread can still touch
++ * the adapter.
++ */
++static VOID glStopMainThread(P_GLUE_INFO_T prGlueInfo)
++{
++	UINT_32 u4WaitedSec = 0;
++
++	if (IS_ERR_OR_NULL(prGlueInfo->main_thread))
++		return;
++
++	set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag);
++	wake_up_interruptible(&prGlueInfo->waitq);
++	while (!wait_for_completion_timeout(&prGlueInfo->rHaltComp, 5 * HZ)) {
++		u4WaitedSec += 5;
++		DBGLOG(INIT, ERROR, "teardown: main thread still running after %u s\n", u4WaitedSec);
++	}
++	prGlueInfo->main_thread = NULL;
++}
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+ * \brief Wlan probe function. This function probes and initializes the device.
+@@ -2823,8 +2883,10 @@ static INT_32 wlanProbe(PVOID pvData)
+ 		NET_CREATE_FAIL,
+ 		BUS_SET_IRQ_FAIL,
+ 		ADAPTER_START_FAIL,
++		THREAD_START_FAIL,	/* port: kthread_run() result is checked */
+ 		NET_REGISTER_FAIL,
+ 		PROC_INIT_FAIL,
++		FW_CFG_PROC_FAIL,	/* port: stock left everything running here */
+ 		FAIL_REASON_NUM
+ 	} eFailReason;
+ 	P_WLANDEV_INFO_T prWlandevInfo = NULL;
+@@ -3022,8 +3084,24 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			prWdev->wiphy->bands[NL80211_BAND_5GHZ] = &mtk_band_5ghz;
+ 
+ 		prGlueInfo->main_thread = kthread_run(tx_thread, prGlueInfo->prDevHandler, "tx_thread");
++		if (IS_ERR(prGlueInfo->main_thread)) {
++			/* port: stock carried on and later waited forever for this thread */
++			i4Status = PTR_ERR(prGlueInfo->main_thread);
++			prGlueInfo->main_thread = NULL;
++			DBGLOG(INIT, ERROR, "wlanProbe: cannot start tx_thread (%d)\n", i4Status);
++			eFailReason = THREAD_START_FAIL;
++			break;
++		}
+ #if CFG_SUPPORT_MULTITHREAD
+ 		prGlueInfo->rx_thread = kthread_run(rx_thread, prGlueInfo->prDevHandler, "rx_thread");
++		if (IS_ERR(prGlueInfo->rx_thread)) {
++			i4Status = PTR_ERR(prGlueInfo->rx_thread);
++			prGlueInfo->rx_thread = NULL;
++			DBGLOG(INIT, ERROR, "wlanProbe: cannot start rx_thread (%d)\n", i4Status);
++			glStopMainThread(prGlueInfo);
++			eFailReason = THREAD_START_FAIL;
++			break;
++		}
+ #endif
+ 		kalChangeSchedParams(prGlueInfo, TRUE);
+ 		kalSetHalted(FALSE);
+@@ -3185,6 +3263,7 @@ static INT_32 wlanProbe(PVOID pvData)
+ 		i4Status = cfgCreateProcEntry(prGlueInfo);
+ 		if (i4Status < 0) {
+ 			DBGLOG(INIT, ERROR, "fw cfg proc failed\n");
++			eFailReason = FW_CFG_PROC_FAIL;
+ 			break;
+ 		}
+ #endif
+@@ -3221,15 +3300,32 @@ static INT_32 wlanProbe(PVOID pvData)
+ 	if (i4Status != WLAN_STATUS_SUCCESS) {
+ 		DBGLOG(INIT, INFO, "%s eFailReasone:%d\n", __func__, eFailReason);
+ 		switch (eFailReason) {
++		case FW_CFG_PROC_FAIL:
+ 		case PROC_INIT_FAIL:
+-			wlanNetUnregister(prWdev);
+-			set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag);
+-			/* wake up main thread */
+-			wake_up_interruptible(&prGlueInfo->waitq);
+-			/* wait main thread stops */
+-			wait_for_completion_interruptible(&prGlueInfo->rHaltComp);
++		case NET_REGISTER_FAIL:
++			/*
++			 * port (BLOCKER 6): the main thread runs and entries are
++			 * open (kalSetHalted(FALSE)): same quiesce, drain and stop
++			 * as wlanRemove(). Stock only stopped the thread, with an
++			 * interruptible wait, left the flag open, left the
++			 * notifiers registered (registered twice on the next
++			 * probe) and, for FW_CFG_PROC_FAIL, did nothing at all.
++			 */
++			kalSetHalted(TRUE);
++			glQuiesceEntries();
++			kalHaltLockDrain();
++			glStopMainThread(prGlueInfo);
+ 			KAL_WAKE_LOCK_DESTROY(prAdapter, &prAdapter->rTxThreadWakeLock);
+ 			wlanAdapterStop(prAdapter);
++			kalHaltUnlock();
++			if (eFailReason != NET_REGISTER_FAIL) {
++#ifdef WLAN_INCLUDE_PROC
++				if (eFailReason == FW_CFG_PROC_FAIL)
++					procRemoveProcfs();
++#endif
++				wlanUnregisterNotifier();
++				wlanNetUnregister(prWdev);
++			}
+ 			glBusFreeIrq(prWdev->netdev, *((P_GLUE_INFO_T *) netdev_priv(prWdev->netdev)));
+ 			KAL_WAKE_LOCK_DESTROY(prAdapter, &prGlueInfo->rAhbIsrWakeLock);
+ #if CFG_SUPPORT_MULTITHREAD
+@@ -3240,13 +3336,8 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			/* Set NULL value for local prAdapter as well */
+ 			prAdapter = NULL;
+ 			break;
+-		case NET_REGISTER_FAIL:
+-			set_bit(GLUE_FLAG_HALT_BIT, &prGlueInfo->ulFlag);
+-			/* wake up main thread */
+-			wake_up_interruptible(&prGlueInfo->waitq);
+-			/* wait main thread stops */
+-			wait_for_completion_interruptible(&prGlueInfo->rHaltComp);
+-			KAL_WAKE_LOCK_DESTROY(prAdapter, &prAdapter->rTxThreadWakeLock);
++		case THREAD_START_FAIL:
++			/* adapter started, no thread ever ran, entries never opened */
+ 			wlanAdapterStop(prAdapter);
+ 			glBusFreeIrq(prWdev->netdev, *((P_GLUE_INFO_T *) netdev_priv(prWdev->netdev)));
+ 			KAL_WAKE_LOCK_DESTROY(prAdapter, &prGlueInfo->rAhbIsrWakeLock);
+@@ -3254,8 +3345,6 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			KAL_WAKE_LOCK_DESTROY(prAdapter, &prGlueInfo->rTimeoutWakeLock);
+ #endif
+ 			wlanNetDestroy(prWdev);
+-			/* prGlueInfo->prAdapter is released in wlanNetDestroy */
+-			/* Set NULL value for local prAdapter as well */
+ 			prAdapter = NULL;
+ 			break;
+ 		case ADAPTER_START_FAIL:
+@@ -3349,7 +3438,6 @@ static INT_32 wlanProbe(PVOID pvData)
+ /*----------------------------------------------------------------------------*/
+ static VOID wlanRemove(VOID)
+ {
+-#define KAL_WLAN_REMOVE_TIMEOUT_MSEC			3000
+ 	struct net_device *prDev = NULL;
+ 	P_WLANDEV_INFO_T prWlandevInfo = NULL;
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+@@ -3446,8 +3534,18 @@ static VOID wlanRemove(VOID)
+ 
+ 	flush_delayed_work(&sched_workq);
+ 
++	/*
++	 * port (BLOCKER 6): stock waited 3 s for the halt lock, ignored the
++	 * timeout, tore the adapter down under the owner (a kalIoctl() still
++	 * waiting for its OID) and then released a lock it did not hold. Now:
++	 * wait for entries that passed the quiesce check, then take the lock
++	 * with real ownership (see kalHaltLockDrain() for why this terminates
++	 * and why waiting cannot deadlock with the WMT worker or the adaptor).
++	 * The chip-reset path (WMT HW_RST -> wifi func_off) comes through here.
++	 */
++	glQuiesceEntries();
+ 	DBGLOG(INIT, INFO, "down g_halt_sem...\n");
+-	kalHaltLock(KAL_WLAN_REMOVE_TIMEOUT_MSEC);
++	kalHaltLockDrain();
+ #if CFG_SPM_WORKAROUND_FOR_HOTSPOT
+ 	if (glIsChipNeedWakelock(prGlueInfo))
+ 		KAL_WAKE_LOCK_DESTROY(prGlueInfo->prAdapter, &prGlueInfo->prAdapter->rApWakeLock);
+@@ -3467,13 +3565,8 @@ static VOID wlanRemove(VOID)
+ 
+ 	DBGLOG(INIT, TRACE, "waiting for tx_thread stop...\n");
+ 
+-	/* wake up main thread */
+-	wake_up_interruptible(&prGlueInfo->waitq);
+-
+-	DBGLOG(INIT, TRACE, "wait_for_completion_interruptible\n");
+-
+-	/* wait main thread stops */
+-	wait_for_completion(&prGlueInfo->rHaltComp);
++	/* wake up main thread and wait until it stopped */
++	glStopMainThread(prGlueInfo);
+ 
+ 	DBGLOG(INIT, TRACE, "wlan thread(s) stopped\n");
+ 
+@@ -3525,7 +3618,7 @@ static VOID wlanRemove(VOID)
+ 	/* 4 <5> Release the Bus */
+ 	glBusRelease(prDev);
+ 
+-	kalHaltUnlock();
++	kalHaltUnlock();	/* owned since kalHaltLockDrain() */
+ 	wlanDebugUninit();
+ 	/* 4 <6> Unregister the card */
+ 	wlanNetUnregister(prDev->ieee80211_ptr);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index e4dd59a25d0d0d34b4a166c8ff5a9844f7c4b354..702bfd6b61f06dbca4127155338f855c1a7fb370 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1653,6 +1653,15 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 	if (wlanEngModeRefused(pfnOidHandler))
+ 		return WLAN_STATUS_NOT_SUPPORTED;
+ 
++	/*
++	 * port (BLOCKER 6): quiesce gate before the halt lock. Once teardown
++	 * started, new requests fail at once instead of queuing behind it; the
++	 * check under the lock below still catches requests that got past this
++	 * one just before the flag was set.
++	 */
++	if (kalIsHalted())
++		return WLAN_STATUS_ADAPTER_NOT_READY;
++
+ 	/* <1> Check if driver is halt */
+ 	/* if (prGlueInfo->u4Flag & GLUE_FLAG_HALT) { */
+ 	/* return WLAN_STATUS_ADAPTER_NOT_READY; */
+@@ -4221,6 +4230,13 @@ INT_32 kalHaltTryLock(VOID)
+ 
+ VOID kalHaltUnlock(VOID)
+ {
++	/*
++	 * port (BLOCKER 6): only the task that took the lock may release it.
++	 * Stock wlanRemove() released it after a timed-out kalHaltLock(), which
++	 * raised the semaphore count to 2 and let two owners in.
++	 */
++	if (WARN_ON_ONCE(rHaltCtrl.owner != current))
++		return;
+ 	if (kalGetTimeTick() - rHaltCtrl.u4HoldStart > WLAN_OID_TIMEOUT_THRESHOLD * 2 &&
+ 		rHaltCtrl.owner)
+ 		DBGLOG(INIT, ERROR, "process %s pid %d hold halt lock longer than 4s!\n",
+@@ -4229,14 +4245,61 @@ VOID kalHaltUnlock(VOID)
+ 	up(&rHaltCtrl.lock);
+ }
+ 
++/*----------------------------------------------------------------------------*/
++/*!
++ * \brief port (BLOCKER 6): take the halt lock for teardown, with real ownership.
++ *
++ * Called after kalSetHalted(TRUE) and while the main thread still runs.
++ * Who can own the lock, and for how long:
++ *  - kalIoctl(): while its OID is outstanding. The main thread completes it
++ *    (answer, OID timeout WLAN_OID_TIMEOUT_THRESHOLD, 300 ms while resetting);
++ *    if the main thread is stuck kalIoctl() gives up after 30 s by itself.
++ *    The main thread's only blocking points are HIF transfers (bounded, see
++ *    HifAhbDmaXfer) - it takes no WMT op, rtnl, wiphy mutex or adaptor lock.
++ *  - wlanSetMulticastListWorkQueue(), cfg80211 suspend/resume, the fb
++ *    notifier: short sections without blocking calls.
++ * wlanRemove()'s callers (the WMT worker for function-off and chip reset;
++ * a /dev/wmtWifi writer waiting for it; probe unwinding) hold nothing any
++ * owner needs, so every owner releases within KAL_HALT_DRAIN_EXPECT_MS.
++ * The wait is therefore done in slices with the owner reported; it never
++ * proceeds without the lock, because the caller frees the adapter next.
++ */
++/*----------------------------------------------------------------------------*/
++#define KAL_HALT_DRAIN_SLICE_MS		1000
++#define KAL_HALT_DRAIN_EXPECT_MS	35000	/* > kalIoctl()'s 30 s + one OID timeout */
++VOID kalHaltLockDrain(VOID)
++{
++	UINT_32 u4Waited = 0;
++
++	while (down_timeout(&rHaltCtrl.lock, MSEC_TO_JIFFIES(KAL_HALT_DRAIN_SLICE_MS))) {
++		struct task_struct *owner;
++
++		u4Waited += KAL_HALT_DRAIN_SLICE_MS;
++		if (u4Waited % 5000 && u4Waited != KAL_HALT_DRAIN_EXPECT_MS)
++			continue;
++		/* the owner task may exit right after up(): task_struct is RCU-freed */
++		rcu_read_lock();
++		owner = READ_ONCE(rHaltCtrl.owner);
++		DBGLOG(INIT, ERROR, "teardown: waited %u ms for the halt lock, owner %s/%d%s\n", u4Waited,
++		       owner ? owner->comm : "-", owner ? owner->pid : 0,
++		       u4Waited >= KAL_HALT_DRAIN_EXPECT_MS ?
++		       " - longer than any owner should hold it, still waiting (never proceeding without it)" : "");
++		rcu_read_unlock();
++	}
++	rHaltCtrl.owner = current;
++	rHaltCtrl.u4HoldStart = kalGetTimeTick();
++}
++
+ VOID kalSetHalted(BOOLEAN fgHalt)
+ {
+-	rHaltCtrl.fgHalt = fgHalt;
++	/* port: ordered against the entry checks (kalIsHalted) on other CPUs */
++	WRITE_ONCE(rHaltCtrl.fgHalt, fgHalt);
++	smp_mb();
+ }
+ 
+ BOOLEAN kalIsHalted(VOID)
+ {
+-	return rHaltCtrl.fgHalt;
++	return READ_ONCE(rHaltCtrl.fgHalt);
+ }
+ 
+ VOID kalPerMonDump(IN P_GLUE_INFO_T prGlueInfo)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index da0382e85da1d878a2c9f8ff345f9700d946677e..7b9d9616951556801570a117ebfd80c4ac376000 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -227,6 +227,7 @@ static int mtk_p2p_wext_priv_gate(struct net_device *prDev, struct iw_request_in
+ {
+ 	UINT_32 u4Idx = info->cmd - SIOCIWFIRSTPRIV;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	if (u4Idx >= ARRAY_SIZE(rP2PIwPrivHandlerImpl) || !rP2PIwPrivHandlerImpl[u4Idx])
+@@ -379,6 +380,7 @@ static int p2pDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
+ 			       void __user *data, int i4Cmd)
+ {
+ 	/* port (hardening): only entry of the "driver" commands on p2p0 */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	return p2pDoIOCTL(prDev, prIfReq, i4Cmd);
+@@ -816,6 +818,17 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ 	return FALSE;
+ }
+ 
++/* port (BLOCKER 6): wait for P2P cfg80211 ops that passed the quiesce gate */
++VOID glP2pQuiesceEntries(VOID)
++{
++#if CFG_ENABLE_WIFI_DIRECT_CFG_80211
++	if (gprP2pWdev && gprP2pWdev->wiphy) {
++		wiphy_lock(gprP2pWdev->wiphy);
++		wiphy_unlock(gprP2pWdev->wiphy);
++	}
++#endif
++}
++
+ void glP2pDestroyWirelessDevice(VOID)
+ {
+ #if CFG_ENABLE_WIFI_DIRECT_CFG_80211
+@@ -1248,6 +1261,7 @@ static void p2pSetMulticastList(IN struct net_device *prDev)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN_VOID();	/* port: quiesce gate */
+ 	prGlueInfo = (prDev != NULL) ? *((P_GLUE_INFO_T *) netdev_priv(prDev)) : NULL;
+ 
+ 	ASSERT(prDev);
+@@ -1379,7 +1393,7 @@ netdev_tx_t p2pHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prD
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 	prGlueInfo->u8SkbToDriver++;
+ 
+-	if (prGlueInfo->ulFlag & GLUE_FLAG_HALT) {
++	if ((prGlueInfo->ulFlag & GLUE_FLAG_HALT) || kalIsHalted()) {
+ 		DBGLOG(P2P, ERROR, "GLUE_FLAG_HALT skip tx\n");
+ 		prGlueInfo->u8SkbFreed++;
+ 		dev_kfree_skb(prSkb);
+@@ -1693,6 +1707,7 @@ mtk_p2p_wext_mlme_handler(IN struct net_device *prDev,
+ 	P_MSG_P2P_CONNECTION_ABORT_T prMsgP2PConnAbt = (P_MSG_P2P_CONNECTION_ABORT_T) NULL;
+ 	P_BSS_INFO_T prP2pBssInfo = (P_BSS_INFO_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(prDev);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+@@ -2098,6 +2113,7 @@ int p2pSetMACAddress(IN struct net_device *prDev, void *addr)
+ 	P_ADAPTER_T prAdapter = NULL;
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(prDev);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+@@ -2131,6 +2147,7 @@ mtk_p2p_wext_set_auth(IN struct net_device *prDev,
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 	struct iw_param *prAuth = (struct iw_param *)wrqu;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(prDev);
+ 	ASSERT(prAuth);
+ 	if (GLUE_CHK_PR2(prDev, prAuth) == FALSE)
+@@ -2193,6 +2210,7 @@ mtk_p2p_wext_set_key(IN struct net_device *prDev,
+ 	WLAN_STATUS rStatus = WLAN_STATUS_SUCCESS;
+ 	UINT_32 u4BufLen = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 
+ 	do {
+@@ -2560,6 +2578,7 @@ mtk_p2p_wext_discovery_results(IN struct net_device *prDev,
+ 	P_EVENT_P2P_DEV_DISCOVER_RESULT_T prTargetResult = (P_EVENT_P2P_DEV_DISCOVER_RESULT_T) NULL;
+ 	P_PARAM_VARIABLE_IE_T prDesiredIE = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(prDev);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+@@ -4193,6 +4212,7 @@ mtk_p2p_wext_get_rssi(IN struct net_device *prDev,
+ 	INT_32 i4Rssi;
+ 	struct iw_statistics *pStats = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(prDev);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+@@ -4233,6 +4253,7 @@ struct iw_statistics *mtk_p2p_wext_get_wireless_stats(struct net_device *prDev)
+ 	INT_32 i4Rssi;
+ 	UINT_32 bufLen = 0;
+ 
++	GLUE_QUIESCE_RETURN(NULL);	/* port: quiesce gate */
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 	ASSERT(prGlueInfo);
+ 	if (!prGlueInfo)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+index aa0014343151d8bfda775e712106d1fe38bf2804..9eda9fe8462657d6903c2e8ffe9b5a047a645e9e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+@@ -131,6 +131,7 @@ int mtk_p2p_cfg80211_add_key(struct wiphy *wiphy,
+ 	UINT_32 u4BufLen = 0;
+ 	P2P_PARAM_KEY_T rKey;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -191,6 +192,7 @@ int mtk_p2p_cfg80211_get_key(struct wiphy *wiphy,
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -210,6 +212,7 @@ int mtk_p2p_cfg80211_del_key(struct wiphy *wiphy,
+ 	WLAN_STATUS rStatus = WLAN_STATUS_SUCCESS;
+ 	UINT_32 u4BufLen = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -244,6 +247,7 @@ mtk_p2p_cfg80211_set_default_key(struct wiphy *wiphy,
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -262,6 +266,7 @@ int mtk_p2p_cfg80211_get_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	P_GL_P2P_INFO_T prP2pGlueInfo = (P_GL_P2P_INFO_T) NULL;
+ 	P2P_STATION_INFO_T rP2pStaInfo;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	do {
+@@ -304,6 +309,7 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req
+ 
+ 	/* [---------Channel---------] [---------SSID---------][---------IE---------] */
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (request == NULL))
+ 			break;
+@@ -439,6 +445,7 @@ void mtk_p2p_cfg80211_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
+ 	WLAN_STATUS rStatus;
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN_VOID();	/* port: quiesce gate */
+ 	DBGLOG(P2P, INFO, "mtk_p2p_cfg80211_abort_scan\n");
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -455,6 +462,7 @@ int mtk_p2p_cfg80211_set_wiphy_params(struct wiphy *wiphy, int radio_idx, u32 ch
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if (wiphy == NULL)
+ 			break;
+@@ -497,6 +505,7 @@ int mtk_p2p_cfg80211_join_ibss(struct wiphy *wiphy, struct net_device *dev, stru
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -510,6 +519,7 @@ int mtk_p2p_cfg80211_leave_ibss(struct wiphy *wiphy, struct net_device *dev)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -525,6 +535,7 @@ int mtk_p2p_cfg80211_set_txpower(struct wiphy *wiphy,
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -540,6 +551,7 @@ int mtk_p2p_cfg80211_get_txpower(struct wiphy *wiphy,
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -555,6 +567,7 @@ int mtk_p2p_cfg80211_set_power_mgmt(struct wiphy *wiphy, struct net_device *dev,
+ 	INT_32 value;
+ 	UINT_32 u4Leng;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	if (enabled)
+@@ -577,6 +590,7 @@ int mtk_p2p_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev, struc
+ 	P_MSG_P2P_START_AP_T prP2pStartAPMsg = (P_MSG_P2P_START_AP_T) NULL;
+ 	PUINT_8 pucBuffer = (PUINT_8) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (settings == NULL))
+ 			break;
+@@ -677,6 +691,7 @@ int mtk_p2p_cfg80211_change_beacon(struct wiphy *wiphy, struct net_device *dev,
+ 	P_MSG_P2P_BEACON_UPDATE_T prP2pBcnUpdateMsg = (P_MSG_P2P_BEACON_UPDATE_T) NULL;
+ 	PUINT_8 pucBuffer = (PUINT_8) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (beacon == NULL))
+ 			break;
+@@ -748,6 +763,7 @@ int mtk_p2p_cfg80211_stop_ap(struct wiphy *wiphy, struct net_device *dev, unsign
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_MSG_P2P_SWITCH_OP_MODE_T prP2pSwitchMode = (P_MSG_P2P_SWITCH_OP_MODE_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if (wiphy == NULL)
+ 			break;
+@@ -783,6 +799,7 @@ int mtk_p2p_cfg80211_deauth(struct wiphy *wiphy, struct net_device *dev, struct
+ {
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -798,6 +815,7 @@ int mtk_p2p_cfg80211_disassoc(struct wiphy *wiphy, struct net_device *dev, struc
+ {
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -822,6 +840,7 @@ int mtk_p2p_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 	P_P2P_CHNL_REQ_INFO_T prChnlReqInfo = (P_P2P_CHNL_REQ_INFO_T)NULL;
+ 	P_P2P_FSM_INFO_T prP2pFsmInfo = (P_P2P_FSM_INFO_T)NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (wdev == NULL) || (chan == NULL))
+ 			break;
+@@ -898,6 +917,7 @@ int mtk_p2p_cfg80211_cancel_remain_on_channel(struct wiphy *wiphy,
+ 	P_MSG_P2P_CHNL_ABORT_T prMsgChnlAbort = (P_MSG_P2P_CHNL_ABORT_T) NULL;
+ 	P_P2P_FSM_INFO_T prP2pFsmInfo = (P_P2P_FSM_INFO_T)NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (wdev == NULL))
+ 			break;
+@@ -951,6 +971,7 @@ int mtk_p2p_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 	UINT_32 u4OriRegValue = 0;
+ 	UINT_32 u4NextRegValue = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(P2P, INFO, "--> %s() ext list,wait :%d\n"
+ 		, __func__, params->wait);
+ 
+@@ -1051,6 +1072,7 @@ int mtk_p2p_cfg80211_change_bss(struct wiphy *wiphy, struct net_device *dev, str
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 	INT_32 i4Rslt = -EINVAL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+@@ -1115,6 +1137,7 @@ int mtk_p2p_cfg80211_del_station(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	UINT_8 aucBcMac[] = BC_MAC_ADDR;
+ 	const UINT_8 *mac = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (dev == NULL))
+ 			break;
+@@ -1165,6 +1188,7 @@ int mtk_p2p_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev, struct
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 	P_MSG_P2P_CONNECTION_REQUEST_T prConnReqMsg = (P_MSG_P2P_CONNECTION_REQUEST_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (dev == NULL) || (sme == NULL))
+ 			break;
+@@ -1213,6 +1237,7 @@ int mtk_p2p_cfg80211_disconnect(struct wiphy *wiphy, struct net_device *dev, u16
+ 	P_MSG_P2P_CONNECTION_ABORT_T prDisconnMsg = (P_MSG_P2P_CONNECTION_ABORT_T) NULL;
+ 	UINT_8 aucBCAddr[] = BC_MAC_ADDR;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (dev == NULL))
+ 			break;
+@@ -1254,6 +1279,7 @@ int mtk_p2p_cfg80211_change_iface(IN struct wiphy *wiphy,
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_MSG_P2P_SWITCH_OP_MODE_T prSwitchModeMsg = (P_MSG_P2P_SWITCH_OP_MODE_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (ndev == NULL))
+ 			break;
+@@ -1315,6 +1341,7 @@ int mtk_p2p_cfg80211_set_channel(IN struct wiphy *wiphy, struct net_device *dev,
+ 	RF_CHANNEL_INFO_T rRfChnlInfo = {0, 0};
+ 	P_P2P_CONNECTION_SETTINGS_T prP2pConnSettings = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if (wiphy == NULL)
+ 			break;
+@@ -1342,6 +1369,7 @@ int mtk_p2p_cfg80211_set_bitrate_mask(IN struct wiphy *wiphy,
+ 	INT_32 i4Rslt = -EINVAL;
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (dev == NULL) || (mask == NULL))
+ 			break;
+@@ -1374,6 +1402,7 @@ void mtk_p2p_cfg80211_update_mgmt_frame_registrations(IN struct wiphy *wiphy,
+ 	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) NULL;
+ 	BOOLEAN reg;
+ 
++	GLUE_QUIESCE_RETURN_VOID();	/* port: quiesce gate */
+ 	do {
+ 		if ((wiphy == NULL) || (wdev == NULL))
+ 			break;
+@@ -1445,6 +1474,7 @@ int mtk_p2p_cfg80211_testmode_cmd(IN struct wiphy *wiphy, IN struct wireless_dev
+ 	INT_32 i4Status = -EINVAL;
+ 	P_P2P_CHNL_REQ_INFO_T prChnlReqInfo = NULL;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+index 04a1198bc8829030c10d56126a8fec1b239d71f2..dae0af03bcb416784fffb3de4387fac32fad0967 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+@@ -171,6 +171,7 @@ int mtk_cfg80211_vendor_get_channel_list(struct wiphy *wiphy, struct wireless_de
+ 	wifi_channel channels[64];
+ 	struct sk_buff *skb;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy && wdev);
+ 	attr = mtkVendorFirstAttr(data, data_len, 0);	/* port (hardening) */
+ 	if (!attr)
+@@ -253,6 +254,7 @@ int mtk_cfg80211_vendor_set_country_code(struct wiphy *wiphy, struct wireless_de
+ 	struct nlattr *attr;
+ 	UINT_8 country[2] = {0, 0};
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy && wdev);
+ 	attr = mtkVendorFirstAttr(data, data_len, 0);	/* port (hardening) */
+ 	if (!attr)
+@@ -297,6 +299,7 @@ int mtk_cfg80211_vendor_get_roaming_capabilities(struct wiphy *wiphy,
+ 	UINT_32 maxNumOfList[2] = { MAX_FW_ROAMING_BLACKLIST_SIZE, MAX_FW_ROAMING_WHITELIST_SIZE };
+ 	struct sk_buff *skb;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);	/* change to if (wiphy == NULL) then return? */
+ 	ASSERT(wdev);	/* change to if (wiphy == NULL) then return? */
+ 
+@@ -326,6 +329,7 @@ int mtk_cfg80211_vendor_config_roaming(struct wiphy *wiphy,
+ 	UINT_32 u4ResultLen = 0;
+ 	WLAN_STATUS rStatus;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, INFO, "Receives roaming blacklist & whitelist with data_len=%d\n", data_len);
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+@@ -377,6 +381,7 @@ int mtk_cfg80211_vendor_enable_roaming(struct wiphy *wiphy,
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 	struct nlattr *attr;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);	/* change to if (wiphy == NULL) then return? */
+ 	ASSERT(wdev);	/* change to if (wiphy == NULL) then return? */
+ 
+@@ -404,6 +409,7 @@ int mtk_cfg80211_vendor_get_gscan_capabilities(struct wiphy *wiphy, struct wirel
+ 	PARAM_WIFI_GSCAN_CAPABILITIES_STRUCT_T rGscanCapabilities;
+ 	struct sk_buff *skb;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, TRACE, "vendor command: data_len=%d\r\n", data_len);
+ 
+ 	ASSERT(wiphy);
+@@ -462,6 +468,7 @@ int mtk_cfg80211_vendor_set_config(struct wiphy *wiphy, struct wireless_dev *wde
+ 	int i, j, k;
+ 	uint_32 u4ArySize;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -612,6 +619,7 @@ int mtk_cfg80211_vendor_set_scan_config(struct wiphy *wiphy, struct wireless_dev
+ 	/* UINT_32 num_scans = 0; */	/* another attribute */
+ 	int k;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -685,6 +693,7 @@ int mtk_cfg80211_vendor_set_significant_change(struct wiphy *wiphy, struct wirel
+ 	int i, k;
+ 	UINT_32 len_basic, len_aplist;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -809,6 +818,7 @@ int mtk_cfg80211_vendor_set_hotlist(struct wiphy *wiphy, struct wireless_dev *wd
+ 	int i, k;
+ 	UINT_32 len_basic, len_aplist;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -925,6 +935,7 @@ int mtk_cfg80211_vendor_enable_scan(struct wiphy *wiphy, struct wireless_dev *wd
+ 	struct nlattr *attr;
+ 	UINT_8 gGScanEn = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -962,6 +973,7 @@ int mtk_cfg80211_vendor_enable_full_scan_results(struct wiphy *wiphy, struct wir
+ 	struct nlattr *attr;
+ 	UINT_8 gFullScanResultsEn = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -1000,6 +1012,7 @@ int mtk_cfg80211_vendor_get_gscan_result(struct wiphy *wiphy, struct wireless_de
+ 	/*UINT_32 scan_id;*/
+ 
+ 	ASSERT(wiphy);
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+ 		goto nla_put_failure;
+@@ -1164,6 +1177,7 @@ int mtk_cfg80211_vendor_get_rtt_capabilities(struct wiphy *wiphy, struct wireles
+ 	PARAM_WIFI_RTT_CAPABILITIES rRttCapabilities;
+ 	struct sk_buff *skb;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	DBGLOG(REQ, TRACE, "vendor command\r\n");
+ 
+ 	ASSERT(wiphy);
+@@ -1206,6 +1220,7 @@ int mtk_cfg80211_vendor_llstats_get_info(struct wiphy *wiphy, struct wireless_de
+ 	struct sk_buff *skb;
+ 	UINT_32 u4BufLen = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 
+@@ -1266,6 +1281,7 @@ int mtk_cfg80211_vendor_set_rssi_monitoring(struct wiphy *wiphy, struct wireless
+ 	struct nlattr *attr[WIFI_ATTRIBUTE_RSSI_MONITOR_START + 1];
+ 	UINT_32 i = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 
+@@ -1325,6 +1341,7 @@ int mtk_cfg80211_vendor_packet_keep_alive_start(struct wiphy *wiphy, struct wire
+ 	struct nlattr *attr[MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC + 1];
+ 	UINT_32 i = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -1413,6 +1430,7 @@ int mtk_cfg80211_vendor_packet_keep_alive_stop(struct wiphy *wiphy, struct wirel
+ 	P_PARAM_PACKET_KEEPALIVE_T prPkt = NULL;
+ 	struct nlattr *attr;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	if ((data == NULL) || !data_len)
+@@ -1771,6 +1789,7 @@ int mtk_cfg80211_vendor_set_band(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	UINT_8 setBand = 0;
+ 	ENUM_BAND_T band;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 
+@@ -1816,6 +1835,7 @@ int mtk_cfg80211_vendor_set_roaming_policy(struct wiphy *wiphy, struct wireless_
+ 	UINT_32 setRoaming = 0;
+ 	UINT_32 u4BufLen = 0;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+index 53699bd5bd7a44ee152f15e540527a368df1c3f2..82229cac5ba0955273fa9731dfbf154cb7e266cc 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+@@ -175,6 +175,7 @@ static int wext_priv_gate(struct net_device *prNetDev, struct iw_request_info *p
+ {
+ 	UINT_32 u4Idx = prIwReqInfo->cmd - SIOCIWFIRSTPRIV;
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	if (u4Idx >= ARRAY_SIZE(rIwPrivHandlerImpl) || !rIwPrivHandlerImpl[u4Idx])
+@@ -3901,6 +3902,7 @@ static int wext_std_ioctl(struct net_device *prDev, struct iw_request_info *prIn
+ 	/* the core passes &iwr->u (or &iwr->u.data, at the same offset) */
+ 	struct iwreq *prIwr = container_of(prWrqu, struct iwreq, u);
+ 
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	return wext_support_ioctl(prDev, (struct ifreq *)prIwr, prInfo->cmd);
+ }
+ 
+@@ -3908,6 +3910,7 @@ static int wext_std_get_range(struct net_device *prDev, struct iw_request_info *
+ 			      union iwreq_data *prWrqu, char *pcExtra)
+ {
+ 	/* core: extra holds sizeof(struct iw_range) bytes, user size checked after */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	memset(pcExtra, 0, sizeof(struct iw_range));
+ 	prWrqu->data.length = sizeof(struct iw_range);
+ 	return wext_get_range(prDev, NULL, &prWrqu->data, pcExtra);
+@@ -3917,12 +3920,14 @@ static int wext_std_get_scan(struct net_device *prDev, struct iw_request_info *p
+ 			     union iwreq_data *prWrqu, char *pcExtra)
+ {
+ 	/* NOMAX: data.length is the user buffer size, extra is at least as big */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	return wext_get_scan(prDev, NULL, &prWrqu->data, pcExtra);
+ }
+ 
+ static int wext_std_get_essid(struct net_device *prDev, struct iw_request_info *prInfo,
+ 			      union iwreq_data *prWrqu, char *pcExtra)
+ {
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	return wext_get_essid(prDev, NULL, &prWrqu->essid, pcExtra);
+ }
+ 
+@@ -3930,6 +3935,7 @@ static int wext_std_get_encode(struct net_device *prDev, struct iw_request_info
+ 			       union iwreq_data *prWrqu, char *pcExtra)
+ {
+ 	/* no key material is ever returned (IW_ENCODE_NOKEY); copy nothing back */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prWrqu->encoding.length = 0;
+ 	return wext_get_encode(prDev, NULL, &prWrqu->encoding, NULL);
+ }
+@@ -3938,6 +3944,7 @@ static int wext_std_get_genie(struct net_device *prDev, struct iw_request_info *
+ 			      union iwreq_data *prWrqu, char *pcExtra)
+ {
+ 	/* vendor: SIOCGIWGENIE is a no-op returning 0; return no data */
++	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prWrqu->data.length = 0;
+ 	return 0;
+ }
+@@ -4133,6 +4140,7 @@ struct iw_statistics *wext_get_wireless_stats(struct net_device *prDev)
+ 	INT_32 i4Rssi;
+ 	UINT_32 bufLen = 0;
+ 
++	GLUE_QUIESCE_RETURN(NULL);	/* port: quiesce gate */
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 	ASSERT(prGlueInfo);
+ 	if (!prGlueInfo)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 965ee0de1b4dbd524ce7a1fada5486e277bcc52b..3adc6f5c60cc787600b741c5d152ee5a30b2317d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -884,8 +884,21 @@ BOOLEAN kalIsWakeupByWlan(P_ADAPTER_T  prAdapter);
+ INT_32 kalHaltLock(UINT_32 waitMs);
+ INT_32 kalHaltTryLock(VOID);
+ VOID kalHaltUnlock(VOID);
++VOID kalHaltLockDrain(VOID);
+ VOID kalSetHalted(BOOLEAN fgHalt);
+ BOOLEAN kalIsHalted(VOID);
++
++/*
++ * port (BLOCKER 6): quiesce gate for every cfg80211/wext/ioctl entry.
++ * kalIsHalted() is TRUE before the first probe, from the start of teardown
++ * (wlanRemove, probe unwinding) and after it, until the next probe has its
++ * main thread running. Entries that got past the check just before the flag
++ * was set are waited for by glQuiesceEntries() in gl_init.c.
++ */
++#define GLUE_QUIESCE_RETURN(_ret) \
++	do { if (kalIsHalted()) return _ret; } while (0)
++#define GLUE_QUIESCE_RETURN_VOID() \
++	do { if (kalIsHalted()) return; } while (0)
+ VOID kalGetAPMCUMen(IN P_GLUE_INFO_T prGlueInfo, IN UINT32 u4StartAddr
+ 		, IN UINT32 u4Offset, IN UINT32 index, OUT PUINT_8 pucBuffer, IN UINT_32 u4BufferLen);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
+index 6595363075b82b75b4e1b2d36e83753c370d9eff..2dc3e941a4b01eeff8970fdc19985052740c4095 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
+@@ -253,6 +253,8 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo);
+ 
+ VOID glP2pDestroyWirelessDevice(VOID);
+ 
++VOID glP2pQuiesceEntries(VOID);
++
+ VOID p2pSetMulticastListWorkQueueWrapper(P_GLUE_INFO_T prGlueInfo);
+ 
+ 

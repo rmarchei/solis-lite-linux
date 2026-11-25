@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:32:22 +0100
+Subject: [PATCH] wlan: gen2: replace sched_setscheduler() with an exported
+ equivalent
+
+sched_setscheduler() is no longer exported to modules. The driver uses
+it in kalChangeSchedParams() to move tx_thread/rx_thread between
+SCHED_NORMAL and SCHED_FIFO with the RT priority from wifi.cfg ("RTPri",
+default 0, i.e. the normal-thread path), and in the compiled-out WFD
+thread adjustment of p2p_func.c.
+
+gl_compat_sched_setscheduler() (gl_mainline_compat.h) does what the
+core's _sched_setscheduler() does - policy and priority from the
+caller, nice value preserved - through sched_setattr_nocheck(), which
+keeps the exact priority (sched_set_fifo() would force 50). The direct
+writes to task_struct->static_prio are left as in the vendor code.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/p2p_func.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/p2p_func.c
+index 9dfd76db35f4162dfc3b1474dc874667c6516696..60b00ad64e7dc20a21effa9a28425aae85e2cbf2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/p2p_func.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/p2p_func.c
+@@ -3749,14 +3749,14 @@ WLAN_STATUS wfdAdjustThread(IN P_ADAPTER_T prAdapter, IN BOOLEAN fgEnable)
+ 			/* Or the API shall be put in os glue layer */
+ 			struct sched_param param = {.sched_priority = WFD_TX_THREAD_PRIORITY };
+ 
+-			sched_setscheduler(prAdapter->prGlueInfo->main_thread, SCHED_RR, &param);
++			gl_compat_sched_setscheduler(prAdapter->prGlueInfo->main_thread, SCHED_RR, &param);
+ #endif
+ 		} else {
+ #ifdef LINUX
+ 			/* TODO the change schedule API shall be provided by OS glue layer */
+ 			struct sched_param param = {.sched_priority = 0 };
+ 
+-			sched_setscheduler(prAdapter->prGlueInfo->main_thread, SCHED_NORMAL, &param);
++			gl_compat_sched_setscheduler(prAdapter->prGlueInfo->main_thread, SCHED_NORMAL, &param);
+ #endif
+ 		}
+ 	} else {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 3e9a7af2f50da5a1c0ae7f8140522fd20e906d35..d870e0be94ae98639a4ca11eec5899c8ce9f7ab8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -4828,22 +4828,22 @@ VOID kalChangeSchedParams(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgNormalThread)
+ 		param.sched_priority = prGlueInfo->i4Priority;
+ 		DBGLOG(INIT, INFO, "RT priority %d\n", param.sched_priority);
+ 		if (prGlueInfo->main_thread && prGlueInfo->main_thread->policy != SCHED_FIFO)
+-			sched_setscheduler(prGlueInfo->main_thread, SCHED_FIFO, &param);
++			gl_compat_sched_setscheduler(prGlueInfo->main_thread, SCHED_FIFO, &param);
+ #if CFG_SUPPORT_MULTITHREAD
+ 		if (prGlueInfo->rx_thread && prGlueInfo->rx_thread->policy != SCHED_FIFO)
+-			sched_setscheduler(prGlueInfo->rx_thread, SCHED_FIFO, &param);
++			gl_compat_sched_setscheduler(prGlueInfo->rx_thread, SCHED_FIFO, &param);
+ #endif
+ 		return;
+ 	}
+ 	/* For normal thread */
+ 	if (prGlueInfo->main_thread && prGlueInfo->main_thread->policy != SCHED_NORMAL) {
+-		sched_setscheduler(prGlueInfo->main_thread, SCHED_NORMAL, &param);
++		gl_compat_sched_setscheduler(prGlueInfo->main_thread, SCHED_NORMAL, &param);
+ 		/* set main_thread to highest normal priority */
+ 		prGlueInfo->main_thread->static_prio = DEFAULT_PRIO - 19;
+ 	}
+ #if CFG_SUPPORT_MULTITHREAD
+ 	if (prGlueInfo->rx_thread && prGlueInfo->rx_thread->policy != SCHED_NORMAL) {
+-		sched_setscheduler(prGlueInfo->rx_thread, SCHED_NORMAL, &param);
++		gl_compat_sched_setscheduler(prGlueInfo->rx_thread, SCHED_NORMAL, &param);
+ 		/* set rx_thread to highest normal priority */
+ 		prGlueInfo->rx_thread->static_prio = DEFAULT_PRIO - 19;
+ 	}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index 3f6aa6039b7d4528dd618e3a5ec7f9484126f4dd..6c0d490a55b3677074efbc1b574528b1f879699f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -29,6 +29,7 @@
+ #include <linux/notifier.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
++#include <uapi/linux/sched/types.h>
+ #include <linux/types.h>
+ #include <linux/string.h>
+ 
+@@ -275,6 +276,30 @@ static inline int fb_unregister_client(struct notifier_block *nb)
+ 	return 0;
+ }
+ 
++/* ------------------------------------------------------------------------ */
++/* sched_setscheduler() (not exported to modules any more)                    */
++/* ------------------------------------------------------------------------ */
++/*
++ * The vendor code switches its tx/rx kernel threads between SCHED_NORMAL
++ * and SCHED_FIFO with an explicit RT priority ("RTPri" in wifi.cfg).
++ * sched_set_fifo() cannot express the priority, so do what
++ * _sched_setscheduler() does (keep the nice value) through the exported
++ * sched_setattr_nocheck(). Called from kernel context on the driver's own
++ * threads, so skipping the permission check changes nothing.
++ */
++static inline int gl_compat_sched_setscheduler(struct task_struct *p, int policy,
++					       const struct sched_param *param)
++{
++	struct sched_attr attr = {
++		.size		= sizeof(attr),
++		.sched_policy	= policy,
++		.sched_priority	= param->sched_priority,
++		.sched_nice	= task_nice(p),
++	};
++
++	return sched_setattr_nocheck(p, &attr);
++}
++
+ /* ------------------------------------------------------------------------ */
+ /* Kernel string helpers removed from mainline                                */
+ /* ------------------------------------------------------------------------ */

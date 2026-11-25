@@ -1,0 +1,85 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:37:47 +0100
+Subject: [PATCH] wmt: wmt_conf: do not store an uninitialised value for a bad
+ number
+
+Finding (found while auditing the osal_strtol() callers for M5, not on
+the review list): wmt_conf_parse_char/short/int() ignore osal_strtol()'s
+result.  kstrto*() leaves the output untouched on failure, and `res` is
+an uninitialised local, so a WMT_SOC.cfg value that does not parse
+(e.g. "coex_wmt_ant_mode=1a", "0x" followed by nothing valid) stores
+stack garbage into the P_DEV_WMT field that is later sent to the
+firmware.
+
+Fix: return -1 when osal_strtol() fails, before touching the field.
+wmt_conf_parse_pair() already logs "failed to parse" and the parse loop
+continues with the next line, so the field keeps its default.
+
+Stock difference: a malformed value leaves the default instead of an
+indeterminate value; well-formed files parse as before.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_conf.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_conf.c
+index ce29c50d5434e87fd4c536ab09426f19f0821e0f..9a54461a0d2836016b3dc8a25e6d1331eb0a3037 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_conf.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_conf.c
+@@ -159,6 +159,11 @@ static const struct parse_data wmtcfg_fields[] = {
+ 
+ #define NUM_WMTCFG_FIELDS (osal_sizeof(wmtcfg_fields) / osal_sizeof(wmtcfg_fields[0]))
+ 
++/*
++ * mainline port: the three parsers ignored osal_strtol()'s result and
++ * stored the uninitialised `res` for a value that did not parse.  They now
++ * fail, which wmt_conf_parse_pair() logs, and the field keeps its default.
++ */
+ static INT32 wmt_conf_parse_char(P_DEV_WMT pWmtDev, const struct parse_data *data, const PINT8 pos)
+ {
+ 	PUINT8 dst;
+@@ -167,11 +172,13 @@ static INT32 wmt_conf_parse_char(P_DEV_WMT pWmtDev, const struct parse_data *dat
+ 	dst = (PINT8)(((PUINT8) pWmtDev) + (long)data->param1);
+ 
+ 	if ((osal_strlen(pos) > 2) && ((*pos) == '0') && (*(pos + 1) == 'x')) {
+-		osal_strtol(pos + 2, 16, &res);
++		if (osal_strtol(pos + 2, 16, &res))
++			return -1;
+ 		*dst = (UINT8)res;
+ 		WMT_DBG_FUNC("wmtcfg==> %s=0x%x\n", data->name, *dst);
+ 	} else {
+-		osal_strtol(pos, 10, &res);
++		if (osal_strtol(pos, 10, &res))
++			return -1;
+ 		*dst = (UINT8)res;
+ 		WMT_DBG_FUNC("wmtcfg==> %s=%d\n", data->name, *dst);
+ 	}
+@@ -208,11 +215,13 @@ static INT32 wmt_conf_parse_short(P_DEV_WMT pWmtDev, const struct parse_data *da
+ 	/* WMT_INFO_FUNC(">strlen(pos)=%d\n", strlen(pos)); */
+ 
+ 	if ((osal_strlen(pos) > 2) && ((*pos) == '0') && (*(pos + 1) == 'x')) {
+-		osal_strtol(pos + 2, 16, &res);
++		if (osal_strtol(pos + 2, 16, &res))
++			return -1;
+ 		*dst = (UINT16)res;
+ 		WMT_DBG_FUNC("wmtcfg==> %s=0x%x\n", data->name, *dst);
+ 	} else {
+-		osal_strtol(pos, 10, &res);
++		if (osal_strtol(pos, 10, &res))
++			return -1;
+ 		*dst = (UINT16)res;
+ 		WMT_DBG_FUNC("wmtcfg==> %s=%d\n", data->name, *dst);
+ 	}
+@@ -251,11 +260,13 @@ static INT32 wmt_conf_parse_int(P_DEV_WMT pWmtDev, const struct parse_data *data
+ 	/* WMT_INFO_FUNC(">strlen(pos)=%d\n", strlen(pos)); */
+ 
+ 	if ((osal_strlen(pos) > 2) && ((*pos) == '0') && (*(pos + 1) == 'x')) {
+-		osal_strtol(pos + 2, 16, &res);
++		if (osal_strtol(pos + 2, 16, &res))
++			return -1;
+ 		*dst = (UINT32)res;
+ 		WMT_DBG_FUNC("wmtcfg==> %s=0x%x\n", data->name, *dst);
+ 	} else {
+-		osal_strtol(pos, 10, &res);
++		if (osal_strtol(pos, 10, &res))
++			return -1;
+ 		*dst = (UINT32)res;
+ 		WMT_DBG_FUNC("wmtcfg==> %s=%d\n", data->name, *dst);
+ 	}

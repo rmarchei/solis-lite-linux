@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:09:47 +0100
+Subject: [PATCH] wmt: do not hand uninitialised memory to user space or the
+ firmware
+
+Contained fixes from the port's security review (all on interfaces that
+are off by default):
+ - BGW netlink reply: only byte 0 of the 1024-byte payload was set; zero it
+   (stale kmalloc data went to the registered daemon; M2);
+ - btm_core fake "coredump end" message: 30 bytes of a 32-byte stack
+   buffer are sent to the STP_DBG listeners, 25 were set; zero it (B10);
+ - DYNAMIC_DUMP_CTRL: entries not parsed from the user string were stack
+   bytes written into the firmware's EMI area; zero the array (L3);
+ - stp_sdio Tx/Rx buffers: kzalloc, the txdbg proc dump prints slots that
+   were never written on this SoC (B12);
+ - /proc/driver/wmt_aee write() returned 0, so a writer retried forever;
+   it now consumes the (ignored) input (L4).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+index 60c8da1b820c2c7ca5f81ef5692a8a2cafc96852..e4a8d2f929c83992ddce2af2ee28c9bf455119b6 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+@@ -131,7 +131,7 @@ static INT32 _stp_btm_handler(MTKSTP_BTM_T *stp_btm, P_STP_BTM_OP pStpOp)
+ #define FAKECOREDUMPEND "coredump end - fake"
+ 		dump_sink = mtk_wcn_stp_coredump_flag_get();
+ 		if (dump_sink == 2) {
+-			UINT8 tmp[32];
++			UINT8 tmp[32] = { 0 };	/* mainline port: 30 bytes are sent */
+ 
+ 			tmp[0] = '[';
+ 			tmp[1] = 'M';
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c
+index 1d8dce4c2671abf653ea5f5259c7964b4413204d..f0970cffbe2ec5c3c509a17bd50a53687c318bf7 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/bgw_desense.c
+@@ -73,6 +73,8 @@ void send_command_to_daemon(const int command /*struct sk_buff *skb */)
+ 		kfree_skb(nl_skb);
+ 		return;
+ 	}
++	/* mainline port: only byte 0 is set; do not send 1023 stale heap bytes */
++	memset(NLMSG_DATA(nlh), 0, MAX_NL_MSG_LEN);
+ 	NETLINK_CB(nl_skb).portid = 0;
+ 
+ /* memcpy(NLMSG_DATA(nlh), ACK, 5); */
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+index 0f678884a78879727cc818e1de655b1aac30a126..f5a7de5445a8c56d0dadeb89c17c9950644f4769 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+@@ -326,7 +326,8 @@ static _osal_inline_ INT32 stp_sdio_host_info_op(INT32 opId)
+ 	static PUINT8 p_rx_buffer;
+ 
+ 	if (p_tx_buffer == NULL) {
+-		p_tx_buffer = kmalloc(STP_SDIO_TX_BUF_CNT * STP_SDIO_TX_ENTRY_SIZE, GFP_ATOMIC);
++		/* mainline port: zeroed, the txdbg dump prints unsent slots */
++		p_tx_buffer = kzalloc(STP_SDIO_TX_BUF_CNT * STP_SDIO_TX_ENTRY_SIZE, GFP_ATOMIC);
+ 		if (p_tx_buffer == NULL) {
+ 			STPSDIO_ERR_FUNC
+ 			    ("memory allocate for g_stp_sdio_host_info.pkt_buf.tx_buf fail!\n");
+@@ -342,7 +343,7 @@ static _osal_inline_ INT32 stp_sdio_host_info_op(INT32 opId)
+ 		iRet = 0;
+ 	}
+ 	if (p_rx_buffer == NULL) {
+-		p_rx_buffer = kmalloc(STP_SDIO_RX_BUF_SIZE, GFP_ATOMIC);
++		p_rx_buffer = kzalloc(STP_SDIO_RX_BUF_SIZE, GFP_ATOMIC);	/* mainline port: zeroed */
+ 		if (p_rx_buffer == NULL) {
+ 			STPSDIO_ERR_FUNC
+ 			    ("memory allocate for g_stp_sdio_host_info.pkt_buf.rx_buf fail!\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index fc8187fb22f05e570abed172ffb0df4d4999d280..02131660f5225e85e4a3d3254fc0521b0d77279c 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -373,7 +373,7 @@ static ssize_t wmt_dev_proc_for_aee_write(struct file *filp, const char __user *
+ 		loff_t *f_pos)
+ {
+ 	WMT_TRC_FUNC();
+-	return 0;
++	return count;	/* mainline port: input is ignored; 0 made write() retry forever */
+ }
+ 
+ INT32 wmt_dev_proc_for_aee_setup(VOID)
+@@ -1480,7 +1480,7 @@ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ 		do {
+ 			UINT32 i = 0, j = 0, k = 0;
+ 			PUINT8 pBuf = NULL;
+-			UINT32 int_buf[10];
++			UINT32 int_buf[10] = { 0 };	/* mainline port: unparsed entries were stack bytes sent to EMI */
+ 			INT8 Buffer[10][11];
+ 
+ 			pBuf = kmalloc(DYNAMIC_DUMP_BUF + 1, GFP_KERNEL);

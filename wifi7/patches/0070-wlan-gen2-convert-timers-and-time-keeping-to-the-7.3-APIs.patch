@@ -1,0 +1,157 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:31:30 +0100
+Subject: [PATCH] wlan: gen2: convert timers and time keeping to the 7.3 APIs
+
+ - The single OS timer (prGlueInfo->tickfn, multiplexed by cnm_timer)
+   uses timer_setup()/timer_container_of() instead of init_timer() and
+   the .data cookie; kalTimeoutHandler() takes the timer_list.
+   del_timer_sync() is timer_delete_sync() (same return values, so
+   kalCancelTimer() still always reports TRUE as before).
+ - kalGetBootTime(): get_monotonic_boottime(struct timespec) ->
+   ktime_get_boottime_ts64(struct timespec64). Same clock, still
+   returned in microseconds (used for scan-result/blacklist ages and the
+   beacon timestamp of indicated management frames).
+ - wlanFillTimestamp() (VoE 5.7 jitter test stamps written into UDP test
+   packets when fgVoE5_7Test is set): do_gettimeofday() ->
+   ktime_get_real_ts64(); the payload still gets the low 32 bits of the
+   seconds and the microseconds, big-endian, as before.
+ - sched_clock() now needs <linux/sched/clock.h> (debug/stats time
+   stamps, nanoseconds as before).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+index 8b57265530751fe78e2b9182de59faa4a84644e8..5266d61a679d70ea578c98fb2ee8c11cde2d6d21 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+@@ -1337,7 +1337,7 @@ VOID wlanFillTimestamp(P_ADAPTER_T prAdapter, PVOID pvPacket, UINT_8 ucPhase)
+ 	PUINT_8 pucEth = NULL;
+ 	UINT_32 u4Length = 0;
+ 	PUINT_8 pucUdp = NULL;
+-	struct timeval tval;
++	struct timespec64 tval;
+ 
+ 	if (!prAdapter || !prAdapter->rDebugInfo.fgVoE5_7Test || !skb)
+ 		return;
+@@ -1351,7 +1351,8 @@ VOID wlanFillTimestamp(P_ADAPTER_T prAdapter, PVOID pvPacket, UINT_8 ucPhase)
+ 	pucUdp = &pucEth[ETH_HLEN+28];
+ 	if (kalStrnCmp(pucUdp, "1345678", 7))
+ 		return;
+-	do_gettimeofday(&tval);
++	/* mainline: do_gettimeofday() is gone; same wall clock, usec below */
++	ktime_get_real_ts64(&tval);
+ 	switch (ucPhase) {
+ 	case PHASE_XMIT_RCV: /* xmit */
+ 		pucUdp += 20;
+@@ -1364,7 +1365,7 @@ VOID wlanFillTimestamp(P_ADAPTER_T prAdapter, PVOID pvPacket, UINT_8 ucPhase)
+ 		break;
+ 	}
+ 	wlanSetBE32(tval.tv_sec, pucUdp);
+-	wlanSetBE32(tval.tv_usec, pucUdp+4);
++	wlanSetBE32(tval.tv_nsec / NSEC_PER_USEC, pucUdp+4);
+ }
+ /* End: Functions used to breakdown packet jitter, for test case VoE 5.7 */
+ VOID wlanDebugCommandRecodTime(P_CMD_INFO_T prCmdInfo)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index f897e43b47b232af824a1912c5c443bee9866653..3e9a7af2f50da5a1c0ae7f8140522fd20e906d35 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -3008,14 +3008,16 @@ UINT_32 kalGetTxPendingCmdCount(IN P_GLUE_INFO_T prGlueInfo)
+ 
+ /* static struct timer_list tickfn; */
+ 
+-VOID kalOsTimerInitialize(IN P_GLUE_INFO_T prGlueInfo, IN PVOID prTimerHandler)
++VOID kalOsTimerInitialize(IN P_GLUE_INFO_T prGlueInfo, IN void (*prTimerHandler)(struct timer_list *))
+ {
+ 
+ 	ASSERT(prGlueInfo);
+ 
+-	init_timer(&(prGlueInfo->tickfn));
+-	prGlueInfo->tickfn.function = prTimerHandler;
+-	prGlueInfo->tickfn.data = (ULONG) prGlueInfo;
++	/*
++	 * mainline: timer callbacks receive the timer_list and recover the
++	 * context with timer_container_of() instead of a .data cookie.
++	 */
++	timer_setup(&(prGlueInfo->tickfn), prTimerHandler, 0);
+ }
+ 
+ /* Todo */
+@@ -3032,7 +3034,7 @@ VOID kalOsTimerInitialize(IN P_GLUE_INFO_T prGlueInfo, IN PVOID prTimerHandler)
+ BOOLEAN kalSetTimer(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Interval)
+ {
+ 	ASSERT(prGlueInfo);
+-	del_timer_sync(&(prGlueInfo->tickfn));
++	timer_delete_sync(&(prGlueInfo->tickfn));
+ 
+ 	prGlueInfo->tickfn.expires = jiffies + u4Interval * HZ / MSEC_PER_SEC;
+ 	add_timer(&(prGlueInfo->tickfn));
+@@ -3056,7 +3058,7 @@ BOOLEAN kalCancelTimer(IN P_GLUE_INFO_T prGlueInfo)
+ 
+ 	clear_bit(GLUE_FLAG_TIMEOUT_BIT, &prGlueInfo->ulFlag);
+ 
+-	if (del_timer_sync(&(prGlueInfo->tickfn)) >= 0)
++	if (timer_delete_sync(&(prGlueInfo->tickfn)) >= 0)
+ 		return TRUE;
+ 	else
+ 		return FALSE;
+@@ -3121,10 +3123,10 @@ UINT_32 kalRandomNumber(VOID)
+  * \retval (none)
+  */
+ /*----------------------------------------------------------------------------*/
+-VOID kalTimeoutHandler(ULONG arg)
++VOID kalTimeoutHandler(struct timer_list *t)
+ {
+ 
+-	P_GLUE_INFO_T prGlueInfo = (P_GLUE_INFO_T) arg;
++	P_GLUE_INFO_T prGlueInfo = timer_container_of(prGlueInfo, t, tickfn);
+ 
+ 	ASSERT(prGlueInfo);
+ 
+@@ -4233,10 +4235,11 @@ int kalMetRemoveProcfs(void)
+ #endif
+ UINT_64 kalGetBootTime(void)
+ {
+-	struct timespec ts;
++	struct timespec64 ts;
+ 	UINT_64 bootTime = 0;
+ 
+-	get_monotonic_boottime(&ts);
++	/* mainline: y2038-safe variant, same clock (CLOCK_BOOTTIME), same units */
++	ktime_get_boottime_ts64(&ts);
+ 	/*
+ 	 * we assign ts.tv_sec to bootTime first, then multiply USEC_PER_SEC
+ 	 * this will prevent multiply result turn to a negative value on 32bit system
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 1b0c6faa2c2b33dd529ed25d80dde2cfe2fbd605..e9abd87debb4ed7ad5b2d4e4ebb2dfa5ca170323 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -548,7 +548,7 @@ VOID kalPacketFree(IN P_GLUE_INFO_T prGlueInfo, IN PVOID pvPacket);
+ 
+ PVOID kalPacketAlloc(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Size, OUT PPUINT_8 ppucData);
+ 
+-VOID kalOsTimerInitialize(IN P_GLUE_INFO_T prGlueInfo, IN PVOID prTimerHandler);
++VOID kalOsTimerInitialize(IN P_GLUE_INFO_T prGlueInfo, IN void (*prTimerHandler)(struct timer_list *));
+ 
+ BOOLEAN kalSetTimer(IN P_GLUE_INFO_T prGlueInfo, IN OS_SYSTIME rInterval);
+ 
+@@ -746,7 +746,7 @@ VOID kalScanDone(IN P_GLUE_INFO_T prGlueInfo, IN ENUM_KAL_NETWORK_TYPE_INDEX_T e
+ 
+ UINT_32 kalRandomNumber(VOID);
+ 
+-VOID kalTimeoutHandler(ULONG arg);
++VOID kalTimeoutHandler(struct timer_list *t);
+ 
+ VOID kalSetEvent(P_GLUE_INFO_T pr);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 79537d6d9adabb1bd6bb2e29ad7607dadd06b408..0cc2e7171e7e6c191fac063e2d75e327162b7718 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -163,6 +163,7 @@
+ 
+ #include <linux/lockdep.h>
+ #include <linux/time.h>
++#include <linux/sched/clock.h>	/* sched_clock(), moved out of linux/sched.h */
+ 
+ #include <linux/io.h>		/* readw and writew */
+ 

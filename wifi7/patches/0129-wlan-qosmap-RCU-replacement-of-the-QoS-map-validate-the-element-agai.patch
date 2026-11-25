@@ -1,0 +1,372 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:53:29 +0100
+Subject: [PATCH] wlan: qosmap - RCU replacement of the QoS map, validate the
+ element against the frame
+
+Codex audit IMPORTANT (QoS map use-after-free and IE bounds, qosmap.c:139,
+:210).
+
+Findings:
+ - qosHandleQosMapConfigure() freed prStaRec->qosMapSet in place and then
+   stored the new map; getUpFromDscp() dereferences the pointer per TX
+   packet. Any reader not serialised with the writer uses freed memory.
+   Reader contexts verified: getUpFromDscp() is reached only from
+   kalQoSFrameClassifierAndPacketInfo() <- nicTxFillMsduInfo() <-
+   wlanEnqueueTxPacket() (tx_thread) and nicRxProcessForwardPkt()
+   (tx_thread RX path); the writers (action frame, association response,
+   cnmStaRecFree()) also run in tx_thread or after it stopped. So the UAF
+   needs a reader outside tx_thread, which nothing enforces in the
+   per-packet TX path.
+ - Real defects found on the way: mqmProcessAssocRsp() overwrote the
+   pointer without freeing (leak per association/QoS Map element, and a
+   missing break); QosMapSetFree() left the pointer dangling for callers
+   that did not clear it.
+ - IE bounds: the element pointer was taken from the frame and IE_LEN
+   (up to 58) bytes were read with no check against u2PacketLen
+   (out-of-bounds read on a short frame); an odd length was accepted; any
+   byte was accepted as user priority and returned to the TX path, which
+   uses it as TID/priority index.
+
+Fix:
+ - STA_RECORD_T.qosMapSet is __rcu. Readers: rcu_read_lock() +
+   rcu_dereference() (valid in any context, BH-disabled xmit included).
+   Writers: qosMapSetReplace() publishes with xchg() (fully ordered, no
+   writer lock needed) and frees the previous map with kfree_rcu(); used
+   by the action frame, the association response and QosMapSetRelease().
+   The map is kzalloc'ed (struct_size_t, flexible array) instead of
+   vmalloc so kfree_rcu() can reclaim it.
+ - qosParseQosMapSet() takes the bytes available from the element to the
+   end of its buffer: frame length for the action frame (and the frame
+   must hold the element header), IE buffer remainder for the association
+   response (IE_FOR_EACH already bounds it). Checks: header and length fit,
+   16 <= len <= 58 and even, DSCP exceptions dscp 0..63 or 255 and UP
+   0..7, ranges low <= high <= 63 or both 255 (IEEE 802.11-2016 9.4.2.95).
+   An invalid element leaves no map, as stock did after its free.
+
+Relative to stock: an element stock accepted but that violates the
+standard is now ignored (no QoS map, priorities from the IP precedence).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/cnm_mem.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/cnm_mem.h
+index a1f1717db3ae12e996a62fdc82ca2fe3038ba53f..10fc02c5ff4f65576667648ab79fac08c3c5705c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/cnm_mem.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/cnm_mem.h
+@@ -208,10 +208,15 @@ struct _DSCP_RANGE {
+ 	UINT_8 hDscp;
+ };
+ 
++/*
++ * port: published through STA_RECORD_T.qosMapSet with RCU (see qosmap.c);
++ * allocated with kmalloc and freed with kfree_rcu() after a replacement.
++ */
+ struct _QOS_MAP_SET {
++	struct rcu_head rcu;
+ 	struct _DSCP_RANGE dscpRange[8];
+ 	UINT_8 dscpExceptionNum;
+-	struct _DSCP_EXCEPTION dscpException[1];
++	struct _DSCP_EXCEPTION dscpException[];
+ };
+ #endif
+ 
+@@ -500,7 +505,7 @@ struct _STA_RECORD_T {
+ 	UINT8 ucStatsGenDisplayCnt;
+ #endif				/* CFG_SUPPORT_STATISTICS */
+ #ifdef DSCP_SUPPORT
+-	struct _QOS_MAP_SET *qosMapSet;
++	struct _QOS_MAP_SET __rcu *qosMapSet;	/* port: RCU, write via qosMapSetReplace() */
+ #endif
+ 	UINT_16 u2MaxIdlePeriod;
+ 	UINT_8 ucIdleOption;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/qosmap.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/qosmap.h
+index 96f06a380eae5cd47211edebef61efd3c6d4a82d..a681fd4c4e1f42cc5ddb35c6c45745baeb293d50 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/qosmap.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/qosmap.h
+@@ -56,7 +56,9 @@ VOID handleQosMapConf(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb);
+ 
+ int qosHandleQosMapConfigure(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb);
+ 
+-struct _QOS_MAP_SET *qosParseQosMapSet(IN P_ADAPTER_T prAdapter, IN PUINT_8 qosMapSet);
++struct _QOS_MAP_SET *qosParseQosMapSet(IN P_ADAPTER_T prAdapter, IN PUINT_8 qosMapSet, IN UINT_32 u4AvailLen);
++
++void qosMapSetReplace(IN P_STA_RECORD_T prStaRec, IN struct _QOS_MAP_SET *prNew);
+ 
+ UINT_8 getUpFromDscp(IN P_GLUE_INFO_T prGlueInfo, IN int type, IN int dscp);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/cnm_mem.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/cnm_mem.c
+index c1e0dbd323b5b454ec806b1fb14eda75cb7199aa..2ed595cc2652ecaa5976c3b8fe19ae7b7743b2a7 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/cnm_mem.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/cnm_mem.c
+@@ -423,7 +423,7 @@ VOID cnmStaRecInit(P_ADAPTER_T prAdapter)
+ 
+ 		prStaRec->ucIndex = (UINT_8) i;
+ 		prStaRec->fgIsInUse = FALSE;
+-		prStaRec->qosMapSet = NULL;
++		RCU_INIT_POINTER(prStaRec->qosMapSet, NULL);
+ 	}
+ }
+ 
+@@ -544,10 +544,7 @@ VOID cnmStaRecFree(P_ADAPTER_T prAdapter, P_STA_RECORD_T prStaRec, BOOLEAN fgSyn
+ 
+ 	prStaRec->fgIsInUse = FALSE;
+ 
+-	if (prStaRec->qosMapSet) {
+-		QosMapSetRelease(prStaRec);
+-		prStaRec->qosMapSet = NULL;
+-	}
++	QosMapSetRelease(prStaRec);	/* port: RCU replacement with NULL */
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/qosmap.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/qosmap.c
+index 913701b0a4bd3335055adf68d7aa3bf8c44e2ec0..afb366f74241f3207ddbd3278d498ef72f70ee9f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/qosmap.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/qosmap.c
+@@ -69,30 +69,44 @@
+ *      Called by: Handle Rx mgmt request
+ */
+ /*----------------------------------------------------------------------------*/
++/*
++ * port: synchronisation of STA_RECORD_T.qosMapSet.
++ *
++ * Reader: getUpFromDscp(), from kalQoSFrameClassifierAndPacketInfo() via
++ * nicTxFillMsduInfo(), i.e. wlanEnqueueTxPacket() in tx_thread and
++ * nicRxProcessForwardPkt() (AP forwarding) in the tx_thread RX path.
++ * Writers: QoS Map Configure action frames and association responses (both
++ * tx_thread RX processing) and cnmStaRecFree() (tx_thread FSMs/OIDs, or
++ * teardown once tx_thread stopped). Today every access is therefore in one
++ * thread, but nothing enforces that, and the reader sits in the per-packet
++ * TX path where a later change (e.g. ndo_select_queue) would run it in
++ * xmit/softirq context. Stock freed the old map in place, so such a reader
++ * would use freed memory. Now: readers use rcu_read_lock()/rcu_dereference()
++ * (valid in any context, including BH-disabled xmit); writers publish with
++ * an atomic xchg() (fully ordered, so concurrent writers need no lock) and
++ * reclaim the previous map with kfree_rcu() after all readers are done.
++ */
+ static struct _QOS_MAP_SET *QosMapSetMalloc(IN UINT_8 dscpExcNum)
+ {
+-	if (dscpExcNum)
+-		return (struct _QOS_MAP_SET *)kalMemAlloc((sizeof(struct _QOS_MAP_SET) +
+-				((dscpExcNum - 1) * sizeof(struct _DSCP_EXCEPTION))), VIR_MEM_TYPE);
+-	else
+-		return (struct _QOS_MAP_SET *)kalMemAlloc(sizeof(struct _QOS_MAP_SET), VIR_MEM_TYPE);
++	return kzalloc(struct_size_t(struct _QOS_MAP_SET, dscpException, dscpExcNum), GFP_KERNEL);
+ }
+ 
+-static void QosMapSetFree(IN P_STA_RECORD_T prStaRec)
++void qosMapSetReplace(IN P_STA_RECORD_T prStaRec, IN struct _QOS_MAP_SET *prNew)
+ {
+-	if (prStaRec && prStaRec->qosMapSet) {
+-		if (prStaRec->qosMapSet->dscpExceptionNum) {
+-			kalMemFree(prStaRec->qosMapSet, VIR_MEM_TYPE,
+-				(sizeof(struct _QOS_MAP_SET) +
+-				((prStaRec->qosMapSet->dscpExceptionNum - 1) * sizeof(struct _DSCP_EXCEPTION))));
+-		} else
+-			kalMemFree(prStaRec->qosMapSet, VIR_MEM_TYPE, sizeof(struct _QOS_MAP_SET));
++	struct _QOS_MAP_SET *prOld;
++
++	if (!prStaRec) {
++		kfree(prNew);
++		return;
+ 	}
++	prOld = unrcu_pointer(xchg(&prStaRec->qosMapSet, RCU_INITIALIZER(prNew)));
++	if (prOld)
++		kfree_rcu(prOld, rcu);
+ }
+ 
+ void QosMapSetRelease(IN P_STA_RECORD_T prStaRec)
+ {
+-	QosMapSetFree(prStaRec);
++	qosMapSetReplace(prStaRec, NULL);
+ }
+ 
+ VOID handleQosMapConf(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
+@@ -124,11 +138,18 @@ int qosHandleQosMapConfigure(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
+ {
+ 	struct _ACTION_QOS_MAP_CONFIGURE_FRAME *prRxFrame = NULL;
+ 	P_STA_RECORD_T prStaRec;
++	const UINT_32 u4IeOffset = offsetof(struct _ACTION_QOS_MAP_CONFIGURE_FRAME, qosMapSet);
+ 
+ 	prRxFrame = (struct _ACTION_QOS_MAP_CONFIGURE_FRAME *) prSwRfb->pvHeader;
+ 	if (!prRxFrame)
+ 		return -1;
+ 
++	/* port: the element must lie inside the received frame */
++	if (prSwRfb->u2PacketLen < u4IeOffset + ELEM_HDR_LEN) {
++		DBGLOG(INIT, WARN, "QoS Map Configure frame too short: %u\n", prSwRfb->u2PacketLen);
++		return -1;
++	}
++
+ 	prStaRec = cnmGetStaRecByIndex(prAdapter, prSwRfb->ucStaRecIdx);
+ 	if ((!prStaRec) || (!prStaRec->fgIsInUse))
+ 		return -1;
+@@ -136,30 +157,66 @@ int qosHandleQosMapConfigure(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb)
+ 	DBGLOG(INIT, INFO, "IEEE 802.11: Received Qos Map Configure Frame from " MACSTR "\n",
+ 		MAC2STR(prStaRec->aucMacAddr));
+ 
+-	if (prStaRec->qosMapSet)
+-		QosMapSetFree(prStaRec);
+-	prStaRec->qosMapSet = qosParseQosMapSet(prAdapter, prRxFrame->qosMapSet);
++	/*
++	 * port: stock freed the old map and then stored the new one; a reader
++	 * in between used freed memory. An invalid element now leaves no map
++	 * (as stock did after its free), through the same RCU replacement.
++	 */
++	qosMapSetReplace(prStaRec, qosParseQosMapSet(prAdapter, prRxFrame->qosMapSet,
++						     prSwRfb->u2PacketLen - u4IeOffset));
+ 
+ 	return 0;
+ }
+ 
+-struct _QOS_MAP_SET *qosParseQosMapSet(IN P_ADAPTER_T prAdapter, IN PUINT_8 qosMapSet)
++/*
++ * port: u4AvailLen is the number of bytes from qosMapSet to the end of the
++ * buffer it was found in. Checks (IEEE 802.11-2016 9.4.2.95): the header and
++ * the advertised length fit u4AvailLen; length = 16 + 2 * n with n <= 21;
++ * every DSCP exception has DSCP 0..63 (or 255) and UP 0..7; every range is
++ * low <= high <= 63, or both 255 (UP not used). Stock read IE_LEN (up to 58)
++ * bytes regardless of the frame length and returned any byte as a user
++ * priority, which the TX path uses as TID/priority index.
++ */
++struct _QOS_MAP_SET *qosParseQosMapSet(IN P_ADAPTER_T prAdapter, IN PUINT_8 qosMapSet, IN UINT_32 u4AvailLen)
+ {
+ 	UINT_8 dscpExcNum = 0;
+ 	struct _QOS_MAP_SET *prQos = NULL;
+ 	int i, j = 0;
+ 	PUINT_8 tempq = qosMapSet + 2;
+ 
++	if (u4AvailLen < ELEM_HDR_LEN) {
++		DBGLOG(INIT, WARN, "QosMapSet IE truncated (%u bytes)\n", u4AvailLen);
++		return NULL;
++	}
+ 	if (IE_ID(qosMapSet) != ELEM_ID_QOS_MAP_SET) {
+ 		DBGLOG(INIT, WARN, "Wrong QosMapSet IE ID: %d\n", IE_ID(qosMapSet));
+ 		return NULL;
+ 	}
+-	if ((IE_LEN(qosMapSet) < 16) || (IE_LEN(qosMapSet) > 58)) {
+-		DBGLOG(INIT, WARN, "Error in QosMapSet IE len: %d\n", IE_LEN(qosMapSet));
++	if ((IE_LEN(qosMapSet) < 16) || (IE_LEN(qosMapSet) > 58) || (IE_LEN(qosMapSet) & 1) ||
++	    (UINT_32)ELEM_HDR_LEN + IE_LEN(qosMapSet) > u4AvailLen) {
++		DBGLOG(INIT, WARN, "Error in QosMapSet IE len: %d (%u bytes available)\n",
++		       IE_LEN(qosMapSet), u4AvailLen);
+ 		return NULL;
+ 	}
+ 	dscpExcNum = (IE_LEN(qosMapSet) - 16) / 2;
+ 
++	for (i = 0; i < dscpExcNum; i++) {
++		UINT_8 dscp = qosMapSet[2 + 2 * i], up = qosMapSet[3 + 2 * i];
++
++		if ((dscp > 63 && dscp != 255) || up > 7) {
++			DBGLOG(INIT, WARN, "QosMapSet DSCP exception %d invalid (dscp %u, up %u)\n", i, dscp, up);
++			return NULL;
++		}
++	}
++	for (j = 0; j < 8; j++) {
++		UINT_8 l = qosMapSet[2 + 2 * dscpExcNum + 2 * j], h = qosMapSet[3 + 2 * dscpExcNum + 2 * j];
++
++		if (!(l == 255 && h == 255) && (l > h || h > 63)) {
++			DBGLOG(INIT, WARN, "QosMapSet DSCP range %d invalid (%u..%u)\n", j, l, h);
++			return NULL;
++		}
++	}
++
+ 	prQos = QosMapSetMalloc(dscpExcNum);
+ 	if (!prQos) {
+ 		DBGLOG(INIT, WARN, "can't alloc qosmap\n");
+@@ -178,14 +235,8 @@ struct _QOS_MAP_SET *qosParseQosMapSet(IN P_ADAPTER_T prAdapter, IN PUINT_8 qosM
+ 		tempq++;
+ 		prQos->dscpRange[j].hDscp = *tempq;
+ 		tempq++;
+-		if (prQos->dscpRange[j].hDscp < prQos->dscpRange[j].lDscp)
+-			DBGLOG(INIT, WARN, "CHECK: dscp h val should larger than dscp l val, i: %d\n", j);
+ 		/* TODO: Here skip the overlap check */
+ 	}
+-	/*
+-	 * kalMemCopy(prQos->dscpException, qosMapSet + 2, dscpExcNum * 2);
+-	 * kalMemCopy(prQos->dscpRange, qosMapSet + 2 * dscpExcNum + 2, 16);
+-	 */
+ 
+ 	DBGLOG(INIT, INFO, "QosMapSet DSCP Exception number: %d\n", dscpExcNum);
+ 
+@@ -196,32 +247,36 @@ UINT_8 getUpFromDscp(IN P_GLUE_INFO_T prGlueInfo, IN int type, IN int dscp)
+ {
+ 	P_BSS_INFO_T prAisBssInfo;
+ 	P_STA_RECORD_T prStaRec;
+-
++	struct _QOS_MAP_SET *prQos;
++	UINT_8 ucUp = 0xFF;
+ 	int i, j = 0;
+ 
+ 	prAisBssInfo = &(prGlueInfo->prAdapter->rWifiVar.arBssInfo[type]);
+-	if (prAisBssInfo)
+-		prStaRec = prAisBssInfo->prStaRecOfAP;
+-	else {
+-		DBGLOG(INIT, WARN, "qosmap type: %d\n", type);
++	prStaRec = prAisBssInfo->prStaRecOfAP;
++	if (!prStaRec)
+ 		return 0xFF;
+-	}
+ 
+-	if (prStaRec && prStaRec->qosMapSet) {
+-		for (i = 0; i < prStaRec->qosMapSet->dscpExceptionNum; i++) {
+-			if (dscp == prStaRec->qosMapSet->dscpException[i].dscp)
+-				return prStaRec->qosMapSet->dscpException[i].userPriority;
++	/* port: see the synchronisation note above */
++	rcu_read_lock();
++	prQos = rcu_dereference(prStaRec->qosMapSet);
++	if (prQos) {
++		for (i = 0; i < prQos->dscpExceptionNum; i++) {
++			if (dscp == prQos->dscpException[i].dscp) {
++				ucUp = prQos->dscpException[i].userPriority;
++				goto out;
++			}
+ 		}
+ 		for (j = 0; j < 8; j++) {
+-			if (prStaRec->qosMapSet->dscpRange[j].lDscp == 255 &&
+-				prStaRec->qosMapSet->dscpRange[j].hDscp == 255)
++			if (prQos->dscpRange[j].lDscp == 255 && prQos->dscpRange[j].hDscp == 255)
+ 				continue;
+-			if (dscp >= prStaRec->qosMapSet->dscpRange[j].lDscp &&
+-				dscp <= prStaRec->qosMapSet->dscpRange[j].hDscp)
+-				return j;
++			if (dscp >= prQos->dscpRange[j].lDscp && dscp <= prQos->dscpRange[j].hDscp) {
++				ucUp = j;
++				goto out;
++			}
+ 		}
+-		return 0xFF;
+-	} else
+-		return 0xFF;
++	}
++out:
++	rcu_read_unlock();
++	return ucUp;
+ }
+ #endif
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+index 5562340b7fee6e92890d83e783bb6d8e4ef25303..62f6120fc3741a84ef18b215fb0ab92b99a85e0f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+@@ -3825,8 +3825,14 @@ VOID mqmProcessAssocRsp(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, IN PUIN
+ 			break;
+ 		case ELEM_ID_QOS_MAP_SET:
+ 			DBGLOG(QM, WARN, "QM: received assoc resp qosmapset ie\n");
+-			prStaRec->qosMapSet = qosParseQosMapSet(prAdapter, pucIE);
++			/*
++			 * port: IE_FOR_EACH guarantees the element fits the IE
++			 * buffer; replacement frees the previous map (stock
++			 * overwrote the pointer and leaked it)
++			 */
++			qosMapSetReplace(prStaRec, qosParseQosMapSet(prAdapter, pucIE, u2IELength - u2Offset));
+ 			hasnoQosMapSetIE = FALSE;
++			break;
+ 		default:
+ 			break;
+ 		}
+@@ -3835,7 +3841,6 @@ VOID mqmProcessAssocRsp(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, IN PUIN
+ 	if (hasnoQosMapSetIE) {
+ 		DBGLOG(QM, WARN, "QM: remove assoc resp qosmapset ie\n");
+ 		QosMapSetRelease(prStaRec);
+-		prStaRec->qosMapSet = NULL;
+ 	}
+ 
+ 	/* Parse AC parameters and write to HW CRs */

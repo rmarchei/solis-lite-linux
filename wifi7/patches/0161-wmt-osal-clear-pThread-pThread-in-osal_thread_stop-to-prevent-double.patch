@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 16:59:45 +0100
+Subject: [PATCH] wmt: osal: clear pThread->pThread in osal_thread_stop() to
+ prevent double kthread_stop() rmmod hang
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+index 153a76066ef9c01072b8fbf0d638d2623c3d0d98..4e15ecc520deeef4c39d3169bcc2ab96418e97bf 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+@@ -375,8 +375,14 @@ INT32 osal_thread_stop(P_OSAL_THREAD pThread)
+ 	INT32 iRet;
+ 
+ 	if ((pThread) && (pThread->pThread)) {
++		/*
++		 * mainline port: clear pThread->pThread once kthread_stop()
++		 * consumes the task_struct reference so a follow-up
++		 * osal_thread_destroy() (e.g. wmt_lib_deinit()) cannot call
++		 * kthread_stop() a second time and hang rmmod / UAF the task.
++		 */
+ 		iRet = kthread_stop(pThread->pThread);
+-		/* pThread->pThread = NULL; */
++		pThread->pThread = NULL;
+ 		return iRet;
+ 	}
+ 	return -1;

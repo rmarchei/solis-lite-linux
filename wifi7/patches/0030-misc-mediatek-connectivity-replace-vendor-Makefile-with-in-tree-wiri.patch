@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:12:50 +0100
+Subject: [PATCH] misc: mediatek: connectivity: replace vendor Makefile with
+ in-tree wiring
+
+The imported vendor Makefile built the in-kernel 'connadp' build-in adapter
+(common/*.c) with vendor include paths that do not exist in mainline. Replace
+it with plain Kbuild wiring that descends into the WMT common driver (wmt/)
+and the Wi-Fi driver (wlan/). How the build-in adapter code under common/ is
+handled is decided in a later commit.
+
+diff --git a/drivers/misc/mediatek/connectivity/Makefile b/drivers/misc/mediatek/connectivity/Makefile
+index ba5e941971509a3c24e70559cdfd3243a5e9310e..2054da6d0f406699bc1451a726f0eebcdac96cf1 100644
+--- a/drivers/misc/mediatek/connectivity/Makefile
++++ b/drivers/misc/mediatek/connectivity/Makefile
+@@ -1,41 +1,3 @@
+-#
+-# Copyright (C) 2015 MediaTek Inc.
+-#
+-# This program is free software: you can redistribute it and/or modify
+-# it under the terms of the GNU General Public License version 2 as
+-# published by the Free Software Foundation.
+-#
+-# This program is distributed in the hope that it will be useful,
+-# but WITHOUT ANY WARRANTY; without even the implied warranty of
+-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+-# GNU General Public License for more details.
+-#
+-
+-# Connectivity combo driver
+-# If KERNELRELEASE is defined, we've been invoked from the
+-# kernel build system and can use its language.
+-ifneq ($(KERNELRELEASE),)
+-    subdir-ccflags-y += -I$(srctree)
+-    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include
+-    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include/clkbuf_v1
+-    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include/clkbuf_v1/$(MTK_PLATFORM)
+-    subdir-ccflags-y += -Werror -I$(srctree)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include
+-    subdir-ccflags-y += -Werror -I$(srctree)/drivers/misc/mediatek/include/mt-plat
+-    subdir-ccflags-y += -I$(srctree)/drivers/mmc/core
+-    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/eccci/$(MTK_PLATFORM)
+-    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/eccci/
+-
+-    # Do Nothing, move to standalone repo
+-    MODULE_NAME := connadp
+-    obj-y += $(MODULE_NAME).o
+-    $(MODULE_NAME)-objs += common/connectivity_build_in_adapter.o
+-    $(MODULE_NAME)-objs += common/wmt_build_in_adapter.o
+-
+-# Otherwise we were called directly from the command line;
+-# invoke the kernel build system.
+-else
+-    KERNELDIR ?= /lib/modules/$(shell uname -r)/build
+-    PWD  := $(shell pwd)
+-default:
+-	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
+-endif
++# SPDX-License-Identifier: GPL-2.0-only
++obj-$(CONFIG_MTK_COMBO)		+= wmt/
++obj-$(CONFIG_MTK_COMBO_WIFI)	+= wlan/

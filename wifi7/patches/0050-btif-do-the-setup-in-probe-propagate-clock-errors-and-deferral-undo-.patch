@@ -1,0 +1,567 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:43:19 +0100
+Subject: [PATCH] btif: do the setup in probe, propagate clock errors and
+ deferral, undo it in remove
+
+BTIF_init() registered the platform driver and then ran the whole setup,
+dereferencing g_btif[0].private_data, which only the probe sets: it relied
+on a synchronous probe and oopsed when the btif node is absent or the probe
+defers. The probe ignored hal_btif_clk_get_and_prepare() errors, and
+BTIF_exit() unprepared clocks that may never have been prepared, leaked the
+Tx workqueue, the buffers, the of_iomap() mappings and the debug char
+device (stale fops after unload), and hung in kthread_stop().
+
+Now:
+ - module init only registers the driver (plus the vendor "flag" driver
+   attribute); without a btif node nothing else happens;
+ - probe: clocks (error and -EPROBE_DEFER returned; a failed second prepare
+   undoes the first), then btif_sw_init() (the former BTIF_init body),
+   which now fails on missing registers/IRQs (base 0), returns errno codes
+   and frees its buffers on error; the debug char device is created here;
+   a second BTIF device is refused (single static instance);
+ - remove: btif_sw_deinit() (the former BTIF_exit body plus the Tx context,
+   buffers and char device it leaked; closes BTIF if the debug char device
+   left it open), then the clocks; register mappings are device-managed
+   (btif_devm_of_iomap(), no region request, like of_iomap());
+ - mtk_btif_ready() gates mtk_wcn_btif_open(), btif_open(),
+   btif_exp_srh_id() (all id-based exports) and
+   mtk_btif_rxd_be_blocked_flag_get(): -ENODEV/NULL/0 before the probe;
+ - suppress_bind_attrs: remove() only runs at module unload, when no user
+   module holds BTIF symbols;
+ - rx thread: kthread_stop() never returned because the thread sleeps in
+   wait_for_completion_interruptible() (no signals for kthreads);
+   complete_all() before kthread_stop(). The thread no longer exits with
+   rx_thread_mtx held, nor unlocks it after failing to take it.
+
+diff --git a/drivers/misc/mediatek/btif/common/btif_dma_plat.c b/drivers/misc/mediatek/btif/common/btif_dma_plat.c
+index 6c3d9d075da8ea392f405dba9e11e0587ec93110..9c24d8d5936db4b3ed4376d188050597b9735069 100644
+--- a/drivers/misc/mediatek/btif/common/btif_dma_plat.c
++++ b/drivers/misc/mediatek/btif/common/btif_dma_plat.c
+@@ -166,7 +166,9 @@ static void hal_dma_set_default_setting(ENUM_DMA_DIR dma_dir)
+ 		if (node) {
+ 			mtk_btif_rx_dma.p_irq->irq_id = irq_of_parse_and_map(node, 2);
+ 			/*fixme, be compitable arch 64bits*/
+-			mtk_btif_rx_dma.base = (unsigned long)of_iomap(node, 2);
++			/* mainline port: device-managed, so remove()/a failed probe unmap it */
++			mtk_btif_rx_dma.base = (unsigned long)btif_devm_of_iomap(
++					(struct device *)g_btif[0].private_data, 2);
+ 			BTIF_INFO_FUNC("get rx_dma irq(%d),register base(0x%lx)\n",
+ 				mtk_btif_rx_dma.p_irq->irq_id, mtk_btif_rx_dma.base);
+ 		} else {
+@@ -192,7 +194,9 @@ static void hal_dma_set_default_setting(ENUM_DMA_DIR dma_dir)
+ 		if (node) {
+ 			mtk_btif_tx_dma.p_irq->irq_id = irq_of_parse_and_map(node, 1);
+ 			/*fixme, be compitable arch 64bits*/
+-			mtk_btif_tx_dma.base = (unsigned long)of_iomap(node, 1);
++			/* mainline port: device-managed, so remove()/a failed probe unmap it */
++			mtk_btif_tx_dma.base = (unsigned long)btif_devm_of_iomap(
++					(struct device *)g_btif[0].private_data, 1);
+ 			BTIF_INFO_FUNC("get tx_dma irq(%d),register base(0x%lx)\n",
+ 				mtk_btif_tx_dma.p_irq->irq_id, mtk_btif_tx_dma.base);
+ 		} else {
+diff --git a/drivers/misc/mediatek/btif/common/btif_plat.c b/drivers/misc/mediatek/btif/common/btif_plat.c
+index 4c6c228f3559c556511af9329a5e3a0518130ec4..92201bc3d4e5f4b6ed4bfdb869e7525ed362b6cb 100644
+--- a/drivers/misc/mediatek/btif/common/btif_plat.c
++++ b/drivers/misc/mediatek/btif/common/btif_plat.c
+@@ -213,7 +213,9 @@ static void _btif_set_default_setting(void)
+ 	if (node) {
+ 		mtk_btif_info.p_irq->irq_id = irq_of_parse_and_map(node, 0);
+ 		/*fixme, be compitable arch 64bits*/
+-		mtk_btif_info.base = (unsigned long)of_iomap(node, 0);
++		/* mainline port: device-managed, so remove()/a failed probe unmap it */
++		mtk_btif_info.base = (unsigned long)btif_devm_of_iomap(
++				(struct device *)g_btif[0].private_data, 0);
+ 		BTIF_INFO_FUNC("get btif irq(%d),register base(0x%lx)\n",
+ 			mtk_btif_info.p_irq->irq_id, mtk_btif_info.base);
+ 	} else {
+@@ -302,6 +304,8 @@ int hal_btif_clk_get_and_prepare(struct platform_device *pdev)
+ 		i_ret = clk_prepare(clk_btif_apdma);
+ 		if (i_ret != 0) {
+ 			BTIF_ERR_FUNC("clk_prepare clk_btif_apdma failed! ret:%d\n", i_ret);
++			/* mainline port: undo the first prepare (the caller fails the probe) */
++			clk_unprepare(clk_btif);
+ 			return i_ret;
+ 		}
+ 		return i_ret;
+diff --git a/drivers/misc/mediatek/btif/common/inc/mtk_btif.h b/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
+index 02fc22d581d1f6c9079ab3b752249734fa01a2a5..0f3bf0f8303373564de873dd67ba82a59d4b46db 100644
+--- a/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
++++ b/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
+@@ -352,6 +352,7 @@ typedef struct _mtk_btif_user_ {
+ #define BTIF_MUTEX_UNLOCK(x) mutex_unlock(x)
+ 
+ extern mtk_btif g_btif[];
++bool mtk_btif_ready(void);	/* mainline port: true once the BTIF probe completed */
+ 
+ int btif_open(p_mtk_btif p_btif);
+ int btif_close(p_mtk_btif p_btif);
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 78bed26c6f8a60d580979e4c62a0bf7032a58ec7..1b085fcda2d54e86ddfd2f6c07ab09c6be87c6bd 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -224,6 +224,8 @@ struct platform_driver mtk_btif_dev_drv = {
+ 	.driver = {
+ 			.name = DRV_NAME,
+ 			.owner = THIS_MODULE,
++			/* mainline port: no sysfs unbind under a user (see mtk_btif_probe) */
++			.suppress_bind_attrs = true,
+ #ifdef CONFIG_PM
+ 			.pm = &mtk_btif_drv_pm_ops,
+ #endif
+@@ -239,25 +241,70 @@ struct platform_driver mtk_btif_dev_drv = {
+ 
+ /*-----------platform bus related operation APIs----------------*/
+ 
++/*
++ * Mainline port: BTIF_init() used to do the whole setup right after
++ * platform_driver_register(), dereferencing the device pointer this probe
++ * stored, i.e. it relied on a synchronous probe (oops without a btif node, or
++ * when the probe defers) and ignored clock errors. The setup now runs here,
++ * after the clocks, and is undone in remove(); module init only registers the
++ * driver. btif_probed gates every entry point that reaches the hardware.
++ * The driver suppresses sysfs bind/unbind, so remove() only runs when the
++ * module is unloaded, i.e. when no user module (wmt_drv) is loaded.
++ */
++static bool btif_probed;
++static int btif_sw_init(void);
++static void btif_sw_deinit(void);
++
++bool mtk_btif_ready(void)
++{
++	return READ_ONCE(btif_probed);
++}
++
+ static int mtk_btif_probe(struct platform_device *pdev)
+ {
+-/*Chaozhong: ToDo: to be implement*/
++	int i_ret;
++
+ /*register IRQ for BTIF and Tx Rx DMA and disable them by default*/
+ 	BTIF_INFO_FUNC("DO BTIF PROBE\n");
++	if (g_btif[0].private_data) {
++		/* g_btif[] is a single static instance */
++		dev_err(&pdev->dev, "only one BTIF device is supported\n");
++		return -EBUSY;
++	}
+ 	platform_set_drvdata(pdev, &g_btif[0]);
+ 	g_btif[0].private_data = (struct device *)&pdev->dev;
+ 
+ #if !defined(CONFIG_MTK_CLKMGR)
+-	hal_btif_clk_get_and_prepare(pdev);
++	i_ret = hal_btif_clk_get_and_prepare(pdev);
++	if (i_ret)
++		goto err_dev;
+ #endif
+ 
++	i_ret = btif_sw_init();
++	if (i_ret)
++		goto err_clk;
++
++	WRITE_ONCE(btif_probed, true);
+ 	return 0;
++
++err_clk:
++#if !defined(CONFIG_MTK_CLKMGR)
++	hal_btif_clk_unprepare();
++#endif
++err_dev:
++	platform_set_drvdata(pdev, NULL);
++	g_btif[0].private_data = NULL;
++	return dev_err_probe(&pdev->dev, i_ret, "BTIF probe failed\n");
+ }
+ 
+ static void mtk_btif_remove(struct platform_device *pdev)
+ {
+-/*Chaozhong: ToDo: to be implement*/
+ 	BTIF_INFO_FUNC("DO BTIF REMOVE\n");
++	WRITE_ONCE(btif_probed, false);
++	btif_sw_deinit();
++#if !defined(CONFIG_MTK_CLKMGR)
++	hal_btif_clk_unprepare();
++#endif
+ 	platform_set_drvdata(pdev, NULL);
+ 	g_btif[0].private_data = NULL;
+ }
+@@ -482,9 +529,11 @@ static int btif_chrdev_init(void)
+ 	if (i_ret) {
+ 		BTIF_ERR_FUNC("devuce number allocation failed, i_ret:%d\n",
+ 			      i_ret);
+-	} else {
+-		BTIF_INFO_FUNC("devuce number allocation succeed\n");
++		/* mainline port: the vendor went on with device number 0 */
++		btif_dev = 0;
++		return i_ret;
+ 	}
++	BTIF_INFO_FUNC("devuce number allocation succeed\n");
+ 	cdev_init(&btif_dev_c, &mtk_btif_fops);
+ 	btif_dev_c.owner = THIS_MODULE;
+ 	i_err = cdev_add(&btif_dev_c, btif_dev, 1);
+@@ -500,6 +549,8 @@ static int btif_chrdev_init(void)
+ 	p_btif_class = class_create(p_btif_dev_name);
+ 	if (IS_ERR(p_btif_class)) {
+ 		BTIF_ERR_FUNC("error happened when doing class_create\n");
++		p_btif_class = NULL;
++		cdev_del(&btif_dev_c);	/* mainline port: was missing */
+ 		unregister_chrdev_region(btif_dev, 1);
+ 		btif_dev = 0;
+ 		return -2;
+@@ -512,6 +563,7 @@ static int btif_chrdev_init(void)
+ 		BTIF_ERR_FUNC("error happened when doing device_create\n");
+ 		class_destroy(p_btif_class);
+ 		p_btif_class = NULL;
++		cdev_del(&btif_dev_c);	/* mainline port: was missing */
+ 		unregister_chrdev_region(btif_dev, 1);
+ 		btif_dev = 0;
+ 		return -3;
+@@ -521,6 +573,19 @@ static int btif_chrdev_init(void)
+ 	return 0;
+ }
+ 
++/* mainline port: the vendor never removed the char device (stale fops after unload) */
++static void btif_chrdev_deinit(void)
++{
++	if (!btif_dev)
++		return;
++	device_destroy(p_btif_class, btif_dev);
++	class_destroy(p_btif_class);
++	p_btif_class = NULL;
++	cdev_del(&btif_dev_c);
++	unregister_chrdev_region(btif_dev, 1);
++	btif_dev = 0;
++}
++
+ void btif_rx_notify_cb(void)
+ {
+ 	BTIF_DBG_FUNC("++\n");
+@@ -1524,6 +1589,9 @@ int btif_open(p_mtk_btif p_btif)
+ {
+ 	int i_ret = -1;
+ 
++	/* mainline port: covers the debug paths that bypass mtk_wcn_btif_open() */
++	if (!mtk_btif_ready())
++		return -ENODEV;
+ 	if (p_btif->enable)
+ 		return E_BTIF_ALREADY_OPEN;
+ 
+@@ -2236,6 +2304,9 @@ int mtk_btif_rxd_be_blocked_flag_get(void)
+ 	int ret = 0;
+ 	int condition1 = 0, condition2 = 0;
+ 
++	if (!mtk_btif_ready())	/* mainline port: rx log not initialised */
++		return 0;
++
+ 	condition1 = mtk_btif_rxd_be_blocked_by_timer();
+ 	condition2 = mtk_btif_rxd_be_blocked_by_data();
+ 	if (condition1 && condition2) {
+@@ -2257,14 +2328,16 @@ static int btif_rx_thread(void *p_data)
+ 	while (1) {
+ 		wait_for_completion_interruptible(&p_btif->rx_comp);
+ 		if (mutex_lock_killable(&(p_btif->rx_thread_mtx))) {
++			/* mainline port: the vendor unlocked the mutex it failed to take */
+ 			BTIF_ERR_FUNC(
+ 				"mutex lock(rx_thread_mtx) return failed\n");
+-			mutex_unlock(&(p_btif->rx_thread_mtx));
+ 			break;
+ 		}
+ 
+ 		if (kthread_should_stop()) {
+ 			BTIF_WARN_FUNC("btif rx thread stoping ...\n");
++			/* mainline port: do not exit with the mutex held */
++			mutex_unlock(&(p_btif->rx_thread_mtx));
+ 			break;
+ 		}
+ #if BTIF_RXD_BE_BLOCKED_DETECT
+@@ -2550,7 +2623,17 @@ static int _btif_rx_btm_deinit(p_mtk_btif p_btif)
+ 	if (p_btif->btm_type == BTIF_THREAD_CTX) {
+ 		if (p_btif->p_task != NULL) {
+ 			BTIF_INFO_FUNC("signaling btif rx thread to stop ...\n");
++			/*
++			 * mainline port: the thread sleeps in
++			 * wait_for_completion_interruptible(), which a kthread_stop()
++			 * wake-up alone does not end (kthreads get no signals): the
++			 * vendor kthread_stop() never returned. complete_all() keeps
++			 * every further wait from sleeping until the thread sees the
++			 * stop request (init_completion() at the next init resets it).
++			 */
++			complete_all(&p_btif->rx_comp);
+ 			kthread_stop(p_btif->p_task);
++			p_btif->p_task = NULL;
+ 		}
+ 		mutex_destroy(&p_btif->rx_thread_mtx);
+ 	} else if (p_btif->btm_type == BTIF_WQ_CTX) {
+@@ -3180,7 +3263,25 @@ int btif_rx_dma_mode_set(int en)
+ 	return 0;
+ }
+ 
+-static int BTIF_init(void)
++/* mainline port: buffers allocated by btif_sw_init() (the vendor exit leaked them) */
++static void btif_sw_free_bufs(p_mtk_btif p_btif)
++{
++	kfree(p_btif->btif_buf.p_buf);
++	p_btif->btif_buf.p_buf = NULL;
++	kfree(p_btif->tx_log.p_queue);
++	p_btif->tx_log.p_queue = NULL;
++	kfree(p_btif->rx_log.p_queue);
++	p_btif->rx_log.p_queue = NULL;
++}
++
++/*
++ * Mainline port: body of the vendor BTIF_init() after the driver
++ * registration, now called from mtk_btif_probe(). Changes: missing
++ * registers/irqs fail, error codes are returned, the buffers are freed on
++ * the error path, and the debug char device is created here (with the
++ * device) and removed again in btif_sw_deinit().
++ */
++static int btif_sw_init(void)
+ {
+ 	int i_ret = -1;
+ 	int index = 0;
+@@ -3192,30 +3293,19 @@ static int BTIF_init(void)
+ 
+ 	BTIF_DBG_FUNC("++\n");
+ 
+-/*Platform Driver initialization*/
+-	i_ret = platform_driver_register(&mtk_btif_dev_drv);
+-	if (i_ret) {
+-		BTIF_ERR_FUNC("BTIF platform driver registered failed, ret(%d)\n", i_ret);
+-		goto err_exit1;
+-	}
+-
+-	i_ret = driver_create_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
+-	if (i_ret)
+-		BTIF_ERR_FUNC("BTIF pdriver_create_file failed, ret(%d)\n", i_ret);
+-
+ /*SW init*/
+ 	for (index = 0; index < BTIF_PORT_NR; index++) {
+ 		p_btif_buffer = kmalloc(BTIF_RX_BUFFER_SIZE, GFP_ATOMIC);
+ 		if (!p_btif_buffer) {
+ 			BTIF_ERR_FUNC("p_btif_buffer kmalloc memory fail\n");
+-			return -1;
++			return -ENOMEM;
+ 		}
+ 		BTIF_INFO_FUNC("p_btif_buffer get memory 0x%p\n", p_btif_buffer);
+ 		p_tx_queue = kmalloc_array(BTIF_LOG_ENTRY_NUM, sizeof(BTIF_LOG_BUF_T), GFP_ATOMIC);
+ 		if (!p_tx_queue) {
+ 			BTIF_ERR_FUNC("p_tx_queue kmalloc memory fail\n");
+ 			kfree(p_btif_buffer);
+-			return -1;
++			return -ENOMEM;
+ 		}
+ 		BTIF_INFO_FUNC("p_tx_queue get memory 0x%p\n", p_tx_queue);
+ 		p_rx_queue = kmalloc_array(BTIF_LOG_ENTRY_NUM, sizeof(BTIF_LOG_BUF_T), GFP_ATOMIC);
+@@ -3223,7 +3313,7 @@ static int BTIF_init(void)
+ 			BTIF_ERR_FUNC("p_rx_queue kmalloc memory fail\n");
+ 			kfree(p_btif_buffer);
+ 			kfree(p_tx_queue);
+-			return -1;
++			return -ENOMEM;
+ 		}
+ 		BTIF_INFO_FUNC("p_rx_queue get memory 0x%p\n", p_rx_queue);
+ 
+@@ -3244,6 +3334,13 @@ static int BTIF_init(void)
+ 		g_btif[index].tx_log.p_queue = (P_BTIF_LOG_BUF_T) p_tx_queue;
+ 		g_btif[index].rx_log.p_queue = (P_BTIF_LOG_BUF_T) p_rx_queue;
+ 		btif_log_buf_init(&g_btif[index]);
++		/* mainline port: fail on missing resources instead of using 0 */
++		if (!g_btif[index].p_btif_info->base ||
++		    !g_btif[index].p_btif_info->p_irq->irq_id) {
++			BTIF_ERR_FUNC("BTIF registers or irq missing\n");
++			i_ret = -ENODEV;
++			goto err_exit2;
++		}
+ 
+ #if !(MTK_BTIF_ENABLE_CLK_REF_COUNTER)
+ /*enable BTIF clock gating by default*/
+@@ -3267,6 +3364,11 @@ static int BTIF_init(void)
+ 
+ /*DMA Tx vFIFO initialization*/
+ 		p_tx_dma->p_dma_info = hal_btif_dma_info_get(DMA_DIR_TX);
++		if (!p_tx_dma->p_dma_info->base || !p_tx_dma->p_dma_info->p_irq->irq_id) {
++			BTIF_ERR_FUNC("BTIF Tx DMA registers or irq missing\n");
++			i_ret = -ENODEV;
++			goto err_exit2;
++		}
+ /*spinlock init*/
+ 		spin_lock_init(&(p_tx_dma->iolock));
+ /*entry setup*/
+@@ -3302,6 +3404,11 @@ static int BTIF_init(void)
+ 
+ /*DMA Tx vFIFO initialization*/
+ 		p_rx_dma->p_dma_info = hal_btif_dma_info_get(DMA_DIR_RX);
++		if (!p_rx_dma->p_dma_info->base || !p_rx_dma->p_dma_info->p_irq->irq_id) {
++			BTIF_ERR_FUNC("BTIF Rx DMA registers or irq missing\n");
++			i_ret = -ENODEV;
++			goto err_exit2;
++		}
+ /*spinlock init*/
+ 		spin_lock_init(&(p_rx_dma->iolock));
+ /*entry setup*/
+@@ -3356,6 +3463,7 @@ static int BTIF_init(void)
+ /*Debug purpose initialization*/
+ 
+ #if BTIF_CDEV_SUPPORT
++	/* vendor ignored the result; a debug device is not worth failing the probe */
+ 	btif_chrdev_init();
+ #endif
+ 
+@@ -3377,25 +3485,24 @@ static int BTIF_init(void)
+ 		p_tx_dma = &g_dma[index][BTIF_TX];
+ 		p_rx_dma = &g_dma[index][BTIF_RX];
+ #if ENABLE_BTIF_TX_DMA
+-		_btif_vfifo_deinit(p_tx_dma);
++		if (p_tx_dma->p_dma_info)
++			_btif_vfifo_deinit(p_tx_dma);
+ #endif
+ 
+ #if ENABLE_BTIF_RX_DMA
+-		_btif_vfifo_deinit(p_rx_dma);
++		if (p_rx_dma->p_dma_info)
++			_btif_vfifo_deinit(p_rx_dma);
+ #endif
+ 		g_btif[index].open_counter = 0;
+ 		g_btif[index].enable = false;
++		btif_sw_free_bufs(&g_btif[index]);
+ 	}
+-	driver_remove_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
+-	platform_driver_unregister(&mtk_btif_dev_drv);
+-
+-err_exit1:
+-	i_ret = -1;
+ 	BTIF_DBG_FUNC("--\n");
+-	return i_ret;
++	return i_ret ? i_ret : -EINVAL;
+ }
+ 
+-static void BTIF_exit(void)
++/* mainline port: vendor BTIF_exit() body, plus what it leaked */
++static void btif_sw_deinit(void)
+ {
+ 	unsigned int index = 0;
+ 	p_mtk_btif_dma p_tx_dma = NULL;
+@@ -3403,7 +3510,19 @@ static void BTIF_exit(void)
+ 
+ 	BTIF_DBG_FUNC("++\n");
+ 
++#if BTIF_CDEV_SUPPORT
++	btif_chrdev_deinit();
++#endif
+ 	for (index = 0; index < BTIF_PORT_NR; index++) {
++		/*
++		 * mainline port: the debug char device can leave BTIF open (its
++		 * release() does not close it); free the IRQs and stop the DMA
++		 * before the buffers go away.
++		 */
++		if (g_btif[index].enable) {
++			BTIF_WARN_FUNC("BTIF still open at remove, closing\n");
++			btif_close(&g_btif[index]);
++		}
+ 		g_btif[index].open_counter = 0;
+ 		g_btif[index].enable = false;
+ 		p_tx_dma = &g_dma[index][BTIF_TX];
+@@ -3418,15 +3537,41 @@ static void BTIF_exit(void)
+ 		_btif_state_deinit(&(g_btif[index]));
+ 
+ 		_btif_rx_btm_deinit(&(g_btif[index]));
++		/* mainline port: the vendor exit leaked the Tx context and buffers */
++		_btif_tx_ctx_deinit(&(g_btif[index]));
++		btif_sw_free_bufs(&g_btif[index]);
+ 
+ 		mutex_destroy(&g_btif[index].ops_mtx);
+ 	}
++	BTIF_DBG_FUNC("--\n");
++}
+ 
+-#if !defined(CONFIG_MTK_CLKMGR)
+-		hal_btif_clk_unprepare();
+-#endif
++static int BTIF_init(void)
++{
++	int i_ret = -1;
+ 
++	BTIF_DBG_FUNC("++\n");
++
++/*Platform Driver initialization*/
++	i_ret = platform_driver_register(&mtk_btif_dev_drv);
++	if (i_ret) {
++		BTIF_ERR_FUNC("BTIF platform driver registered failed, ret(%d)\n", i_ret);
++		return i_ret;
++	}
++
++	i_ret = driver_create_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
++	if (i_ret)
++		BTIF_ERR_FUNC("BTIF pdriver_create_file failed, ret(%d)\n", i_ret);
++
++	BTIF_DBG_FUNC("--\n");
++	return 0;
++}
++
++static void BTIF_exit(void)
++{
++	BTIF_DBG_FUNC("++\n");
+ 	driver_remove_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
++	/* unbinds the device: mtk_btif_remove() undoes the probe-time setup */
+ 	platform_driver_unregister(&mtk_btif_dev_drv);
+ 	BTIF_DBG_FUNC("--\n");
+ }
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+index 4ec8326ca009e2377b76b565454a558aa85571df..765d3ceda75b69778a9cab58308715f1b279319c 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+@@ -29,6 +29,10 @@ p_mtk_btif btif_exp_srh_id(unsigned long u_id)
+ 	struct list_head *tmp = NULL;
+ 	p_mtk_btif_user p_user = NULL;
+ 
++	/* mainline port: the user lists only exist after the BTIF probe */
++	if (!mtk_btif_ready())
++		return NULL;
++
+ 	for (index = 0; (index < BTIF_PORT_NR) && (p_btif == NULL); index++) {
+ 		p_list = &(g_btif[index].user_list);
+ 		list_for_each(tmp, p_list) {
+@@ -82,6 +86,14 @@ int mtk_wcn_btif_open(char *p_owner, unsigned long *p_id)
+ 	BTIF_DBG_FUNC("++");
+ 	BTIF_DBG_FUNC("p_btif(0x%p)\n", p_btif);
+ 
++	/* mainline port: nothing below is initialised before the BTIF probe */
++	if (!mtk_btif_ready()) {
++		BTIF_ERR_FUNC("BTIF device not probed\n");
++		if (p_id)
++			*p_id = 0;
++		return -ENODEV;
++	}
++
+ 	if (mutex_lock_killable(&(p_btif->ops_mtx))) {
+ 		BTIF_ERR_FUNC("mutex_lock_killable return failed\n");
+ 		return E_BTIF_INTR;
+diff --git a/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h b/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
+index 3d7091a2dc5e3a85b686d909639fe1d854220174..ecc0a81400141fa9ed93387e4d9f3d79d15ab850 100644
+--- a/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
++++ b/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
+@@ -44,9 +44,26 @@
+ #include <linux/platform_device.h>
+ #endif /* defined(CONFIG_MTK_CLKMGR) */
+ #include <mtk_wcn_mainline.h>	/* BSP <sync_write.h> */
++#include <linux/device.h>
++#include <linux/io.h>
+ 
+ extern int mtk_btif_hal_get_log_lvl(void);
+ 
++/*
++ * Mainline port: device-managed replacement for of_iomap(node, index): like
++ * of_iomap() it does not request the region (the AP DMA channel windows sit
++ * inside the AP DMA block), but it is unmapped when the probe fails or the
++ * device is removed. NULL (base 0) on error, which btif_sw_init() rejects.
++ */
++static inline void __iomem *btif_devm_of_iomap(struct device *dev, int index)
++{
++	struct resource res;
++
++	if (!dev || of_address_to_resource(dev->of_node, index, &res))
++		return NULL;
++	return devm_ioremap(dev, res.start, resource_size(&res));
++}
++
+ #define MTK_BTIF_MARK_UNUSED_API
+ 
+ typedef irq_handler_t mtk_btif_irq_handler;

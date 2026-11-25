@@ -1,0 +1,231 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:46:06 +0100
+Subject: [PATCH] wlan: gen2: cfg80211: adapt scan, connect/roam and station
+ notifications
+
+ - cfg80211_scan_done() takes a struct cfg80211_scan_info; new helper
+   kalCfg80211ScanDone() fills in "aborted" only (no scan start TSF was
+   ever reported). Callers are unchanged otherwise: every request given
+   to .scan is completed exactly once (pointer cleared under
+   SPIN_LOCK_NET_DEV), including the abort in ndo_stop, which runs
+   before cfg80211's NETDEV_DOWN check of an un-notified scan request.
+   As in stock, an abort_scan request completes through the normal
+   SCAN_COMPLETE event, i.e. with aborted = false.
+ - cfg80211_roamed_bss(dev, bss, ...) is gone: use cfg80211_roamed()
+   with a cfg80211_roam_info whose links[0].bss is the same referenced
+   bss (ownership passes to cfg80211, as before).
+ - cfg80211_disconnected(): drop the pre-4.4 branch (locally_generated
+   was already passed).
+ - cfg80211_new_sta()/cfg80211_del_sta() take the wdev.
+ - kalP2PGOStationUpdate() left its struct station_info uninitialised
+   apart from three fields (its "filled" assignment only existed for
+   pre-4.4 kernels). 7.3 interprets every filled bit and kfree()s
+   sinfo->pertid and the link pointers afterwards
+   (cfg80211_sinfo_release_content), so the stack garbage would be
+   dereferenced and freed: zero it first. filled = 0 reports generation
+   and the association request IEs only, as 4.4 did.
+
+Not changed, kept as in the vendor code (noted for review): the connect
+indication still passes the BSSID and lets cfg80211 look the BSS up,
+and the BSS references taken by cfg80211_get_bss()/inform_bss() on that
+path are leaked exactly as in stock.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index e185a8bc9e89d5a712e898a653306470a34fc607..04b2b0be33c346cc30c52e76bae19d1c137243d5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1681,7 +1681,7 @@ static int wlanStop(struct net_device *prDev)
+ 	/* CFG80211 down */
+ 	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+ 	if (prGlueInfo->prScanRequest) {
+-		cfg80211_scan_done(prGlueInfo->prScanRequest, TRUE);
++		kalCfg80211ScanDone(prGlueInfo->prScanRequest, TRUE);
+ 		prGlueInfo->prScanRequest = NULL;
+ 	}
+ 	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index d1e6992e6629b0efd961e0b875cb55b91d4de954..f9319566d1bc15446fa4d26f08620fba85196689 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1093,13 +1093,8 @@ kalIndicateStatusAndComplete(IN P_GLUE_INFO_T prGlueInfo, IN WLAN_STATUS eStatus
+ 				DBGLOG(SCN, ERROR, "prChannel is NULL and ucChannelNum is %d\n", ucChannelNum);
+ 
+ 			/* ensure BSS exists */
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0))
+ 			bss = cfg80211_get_bss(priv_to_wiphy(prGlueInfo), prChannel, arBssid,
+ 				ssid.aucSsid, ssid.u4SsidLen, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+-#else
+-			bss = cfg80211_get_bss(priv_to_wiphy(prGlueInfo), prChannel, arBssid,
+-				ssid.aucSsid, ssid.u4SsidLen, 0, 0);
+-#endif
+ 			if (!bss)
+ 				DBGLOG(SCN, INFO, "cfg80211_get_bss failed: channel(%d)\n", ucChannelNum);
+ 
+@@ -1157,13 +1152,8 @@ kalIndicateStatusAndComplete(IN P_GLUE_INFO_T prGlueInfo, IN WLAN_STATUS eStatus
+ 			 * from A to B
+ 			 */
+ 			while (ucLoopCnt--) {
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0))
+ 				bss_others = cfg80211_get_bss(priv_to_wiphy(prGlueInfo), NULL, arBssid,
+ 					ssid.aucSsid, ssid.u4SsidLen, IEEE80211_BSS_TYPE_ESS, IEEE80211_PRIVACY_ANY);
+-#else
+-				bss_others = cfg80211_get_bss(priv_to_wiphy(prGlueInfo), NULL, arBssid,
+-					ssid.aucSsid, ssid.u4SsidLen, 0, 0);
+-#endif
+ 				if (bss && bss_others && bss_others != bss) {
+ 					DBGLOG(SCN, INFO, "remove BSSes that only channel different\n");
+ 					cfg80211_unlink_bss(priv_to_wiphy(prGlueInfo), bss_others);
+@@ -1173,11 +1163,21 @@ kalIndicateStatusAndComplete(IN P_GLUE_INFO_T prGlueInfo, IN WLAN_STATUS eStatus
+ 
+ 			/* CFG80211 Indication */
+ 			if (eStatus == WLAN_STATUS_ROAM_OUT_FIND_BEST) {
+-				cfg80211_roamed_bss(prGlueInfo->prDevHandler,
+-						    bss,
+-						    prGlueInfo->aucReqIe,
+-						    prGlueInfo->u4ReqIeLength,
+-						    prGlueInfo->aucRspIe, prGlueInfo->u4RspIeLength, GFP_KERNEL);
++				/*
++				 * mainline: cfg80211_roamed_bss() was folded into
++				 * cfg80211_roamed() with a struct cfg80211_roam_info.
++				 * As before, the bss reference is handed over to
++				 * cfg80211 (links[0].bss, link 0 = non-MLO).
++				 */
++				struct cfg80211_roam_info rRoamInfo = {
++					.links[0].bss = bss,
++					.req_ie = prGlueInfo->aucReqIe,
++					.req_ie_len = prGlueInfo->u4ReqIeLength,
++					.resp_ie = prGlueInfo->aucRspIe,
++					.resp_ie_len = prGlueInfo->u4RspIeLength,
++				};
++
++				cfg80211_roamed(prGlueInfo->prDevHandler, &rRoamInfo, GFP_KERNEL);
+ 			} else {
+ 				/*
+ 				 * to support user space roaming, cfg80211 will change the sme_state to connecting
+@@ -1229,12 +1229,8 @@ kalIndicateStatusAndComplete(IN P_GLUE_INFO_T prGlueInfo, IN WLAN_STATUS eStatus
+ 			/* CFG80211 Indication */
+ 			DBGLOG(AIS, INFO, "[wifi] %s cfg80211_disconnected: Reason=%d\n",
+ 				prGlueInfo->prDevHandler->name, u2DeauthReason);
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0))
+ 			cfg80211_disconnected(prGlueInfo->prDevHandler, u2DeauthReason, NULL, 0,
+ 				eStatus == WLAN_STATUS_MEDIA_DISCONNECT_LOCALLY ? true : false, GFP_KERNEL);
+-#else
+-			cfg80211_disconnected(prGlueInfo->prDevHandler, u2DeauthReason, NULL, 0, GFP_KERNEL);
+-#endif
+ 		}
+ 		kalMemFree(prGlueInfo->rFtIeForTx.pucIEBuf, VIR_MEM_TYPE, prGlueInfo->rFtIeForTx.u4IeLength);
+ 		kalMemZero(&prGlueInfo->rFtIeForTx, sizeof(prGlueInfo->rFtIeForTx));
+@@ -1251,7 +1247,7 @@ kalIndicateStatusAndComplete(IN P_GLUE_INFO_T prGlueInfo, IN WLAN_STATUS eStatus
+ 			   prGlueInfo->prScanRequest, ScanCnt, ScanDoneFailCnt);
+ 		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+ 		if (prGlueInfo->prScanRequest != NULL) {
+-			cfg80211_scan_done(prGlueInfo->prScanRequest, FALSE);
++			kalCfg80211ScanDone(prGlueInfo->prScanRequest, FALSE);
+ 			prGlueInfo->prScanRequest = NULL;
+ 		}
+ 		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 7cd5d1bf88133c585a51d22f2f6f65996565591b..1fc737aa8873c037d6a10a92a31b6ecbd44818f4 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -1119,7 +1119,7 @@ static int p2pStop(IN struct net_device *prDev)
+ 	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+ 
+ 	if (prScanRequest)
+-		cfg80211_scan_done(prScanRequest, TRUE);
++		kalCfg80211ScanDone(prScanRequest, TRUE);
+ #if 0
+ 
+ 	/* 1. stop TX queue */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c
+index df73c125a0f1735798847bb9e8538271cc123880..97d50a4b1438b2e18e6430e417f9e4387c7eeeb6 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c
+@@ -993,7 +993,7 @@ VOID kalP2PIndicateScanDone(IN P_GLUE_INFO_T prGlueInfo, IN BOOLEAN fgIsAbort)
+ 			scanReportBss2Cfg80211(prGlueInfo->prAdapter, BSS_TYPE_P2P_DEVICE, NULL);
+ 
+ 			DBGLOG(INIT, TRACE, "DBG:p2p_cfg_scan_done\n");
+-			cfg80211_scan_done(prScanRequest, fgIsAbort);
++			kalCfg80211ScanDone(prScanRequest, fgIsAbort);
+ 		}
+ 
+ 	} while (FALSE);
+@@ -1217,15 +1217,10 @@ kalP2PGCIndicateConnectionStatus(IN P_GLUE_INFO_T prGlueInfo,
+ 			prP2pConnInfo->fgIsConnRequest = FALSE;
+ 		} else {
+ 			/* Disconnect, what if u2StatusReason == 0? */
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0))
+ 			cfg80211_disconnected(prGlueP2pInfo->prDevHandler,	/* struct net_device * dev, */
+ 					      u2StatusReason, pucRxIEBuf, u2RxIELen,
+ 					      eStatus == WLAN_STATUS_MEDIA_DISCONNECT_LOCALLY ? true : false,
+ 					      GFP_KERNEL);
+-#else
+-			cfg80211_disconnected(prGlueP2pInfo->prDevHandler,	/* struct net_device * dev, */
+-					      u2StatusReason, pucRxIEBuf, u2RxIELen, GFP_KERNEL);
+-#endif
+ 		}
+ 
+ 	} while (FALSE);
+@@ -1244,20 +1239,28 @@ VOID kalP2PGOStationUpdate(IN P_GLUE_INFO_T prGlueInfo, IN P_STA_RECORD_T prCliS
+ 		prP2pGlueInfo = prGlueInfo->prP2PInfo;
+ 
+ 		if (fgIsNew) {
+-#if (LINUX_VERSION_CODE < KERNEL_VERSION(4, 4, 0))
+-			rStationInfo.filled = STATION_INFO_ASSOC_REQ_IES;
+-#endif
++			/*
++			 * mainline: the station_info used to be left uninitialised
++			 * except for the fields below ("filled" was only set before
++			 * 4.4). cfg80211_new_sta() now interprets every "filled" bit
++			 * and finally frees sinfo->pertid / sinfo->links via
++			 * cfg80211_sinfo_release_content(), so stack garbage would
++			 * be dereferenced and kfree()d. Zero it; filled = 0 means
++			 * only generation and the assoc request IEs are reported,
++			 * which is what 4.4 sent for this call.
++			 */
++			memset(&rStationInfo, 0, sizeof(rStationInfo));
+ 			rStationInfo.generation = ++prP2pGlueInfo->i4Generation;
+ 
+ 			rStationInfo.assoc_req_ies = prCliStaRec->pucAssocReqIe;
+ 			rStationInfo.assoc_req_ies_len = prCliStaRec->u2AssocReqIeLen;
+ 
+-			cfg80211_new_sta(prGlueInfo->prP2PInfo->prDevHandler,	/* struct net_device * dev, */
++			cfg80211_new_sta(prGlueInfo->prP2PInfo->prDevHandler->ieee80211_ptr,	/* mainline: wdev */
+ 					 prCliStaRec->aucMacAddr, &rStationInfo, GFP_KERNEL);
+ 		} else {
+ 			++prP2pGlueInfo->i4Generation;
+ 
+-			cfg80211_del_sta(prGlueInfo->prP2PInfo->prDevHandler,	/* struct net_device * dev, */
++			cfg80211_del_sta(prGlueInfo->prP2PInfo->prDevHandler->ieee80211_ptr,	/* mainline: wdev */
+ 					 prCliStaRec->aucMacAddr, GFP_KERNEL);
+ 		}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index e9abd87debb4ed7ad5b2d4e4ebb2dfa5ca170323..52504c361c5a9f6f5e733df6c249d0162558c8e5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -744,6 +744,23 @@ BOOLEAN kalCancelTimer(IN P_GLUE_INFO_T prGlueInfo);
+ 
+ VOID kalScanDone(IN P_GLUE_INFO_T prGlueInfo, IN ENUM_KAL_NETWORK_TYPE_INDEX_T eNetTypeIdx, IN WLAN_STATUS status);
+ 
++/*
++ * mainline: cfg80211_scan_done(request, bool aborted) became
++ * cfg80211_scan_done(request, struct cfg80211_scan_info *). The driver
++ * never reported a scan start TSF, so only "aborted" is filled in. As
++ * before, every request handed to the driver's .scan op must be completed
++ * exactly once; the callers clear their request pointer under
++ * SPIN_LOCK_NET_DEV to guarantee that.
++ */
++static inline VOID kalCfg80211ScanDone(struct cfg80211_scan_request *prRequest, BOOLEAN fgAborted)
++{
++	struct cfg80211_scan_info rInfo = {
++		.aborted = fgAborted,
++	};
++
++	cfg80211_scan_done(prRequest, &rInfo);
++}
++
+ UINT_32 kalRandomNumber(VOID);
+ 
+ VOID kalTimeoutHandler(struct timer_list *t);

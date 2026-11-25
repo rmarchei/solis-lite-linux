@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:02:43 +0100
+Subject: [PATCH] wlan: warnings: targeted
+ -Wno-missing-{prototypes,declarations} for gen2
+
+-Wmissing-prototypes/-Wmissing-declarations are on by default since
+6.8. The vendor gen2 code has 102 (prototypes) / 98 (declarations)
+instances - non-static functions declared nowhere or only locally - and
+fixing them would mean adding prototypes or "static" all over vendor
+code, which the port does not need. Disable exactly these two classes
+for gen2 (counts and reasoning in the Makefile and the port notes); all
+other warning classes stay enabled and the remaining 44 vendor warnings
+are listed in the notes.
+
+The adaptor gets real prototypes instead (4 functions: the three
+symbols exported to gen2 and the write handler).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index 00960a190599d58ecfe3a08674be0dd9efa17f32..56c31795a67cb4e21777192ae934e2cf475f010a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -97,6 +97,16 @@ typedef struct _PARAM_CUSTOM_P2P_SET_STRUCT_T {
+ } PARAM_CUSTOM_P2P_SET_STRUCT_T, *P_PARAM_CUSTOM_P2P_SET_STRUCT_T;
+ typedef INT32(*set_p2p_mode) (struct net_device *netdev, PARAM_CUSTOM_P2P_SET_STRUCT_T p2pmode);
+ 
++/*
++ * mainline: prototypes for the symbols exported to wlan_drv_gen2 (which
++ * declares them itself in precomp.h/gl_rst.h) and for the write handler,
++ * to satisfy -Wmissing-prototypes; no header is shared between the two.
++ */
++VOID register_set_p2p_mode_handler(set_p2p_mode handler);
++INT32 wifi_reset_start(VOID);
++INT32 wifi_reset_end(ENUM_RESET_STATUS_T status);
++ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
++
+ static set_p2p_mode pf_set_p2p_mode;
+ VOID register_set_p2p_mode_handler(set_p2p_mode handler)
+ {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+index f0e2806b53073ca3a23600c0fc424326d7835e37..90eabd0c37be255bb61ad83ae81121ee2cc8a8f5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+@@ -58,6 +58,17 @@ ccflags-y += -DCFG_WMT_LTE_COEX_HANDLING=0
+ # its own copies of the WMT enums (os/linux/include/gl_typedef.h,
+ # include/typedef.h) and only takes the non-abstract part of wmt_exp.h.
+ 
++# --- warnings ----------------------------------------------------------------
++# -Wmissing-prototypes is on by default since 6.8. The vendor code defines
++# ~100 non-static functions that are declared nowhere or only locally
++# (102 instances in this configuration, 105 with NL80211_TESTMODE and
++# CFG_WLAN_ANDROID_DEBUG_IO). Adding prototypes or "static" all over the
++# vendor code is restyling the port does not need, so this class is
++# disabled for gen2 only, together with its twin -Wmissing-declarations
++# (98 instances, the same functions; it shows up once the first is off).
++# All other warnings stay on (see the port notes).
++ccflags-y += -Wno-missing-prototypes -Wno-missing-declarations
++
+ # --- mainline port switches (not in the vendor build) ----------------------
+ # Kernel-side file writes and Android-only debug hooks. Default off; see
+ # os/linux/include/gl_mainline_compat.h for the list of gated paths.

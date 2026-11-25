@@ -1,0 +1,102 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:39:19 +0100
+Subject: [PATCH] wmt: stp_dbg: bound the firmware assert-string copies
+
+Finding (internal review M4), two firmware-controlled copies in
+stp_dbg.c:
+
+1. stp_dbg_core_dump_post_handle(): the "<ASSERT>" text is copied to
+   info[strlen(INFO_HEAD)] (offset 17) of info[STP_CORE_DUMP_INFO_SZ + 1]
+   (501 bytes).  With a '-' after "<ASSERT>" the length was clamped to
+   STP_CORE_DUMP_INFO_SZ (500), so a long first core-dump packet wrote
+   up to 16 bytes past info[] into the rest of WCN_CORE_DUMP_T, and the
+   terminator went to strlen(info) + 1, wherever that was.  Without a '-'
+   the clamp was right but the source length was head_len counted from
+   the "<ASSERT>" position instead of from the start of the head, so it
+   over-read the 512-byte head buffer by up to that offset.
+   Fix: copy at most min(rest of the head after "<ASSERT>", up to the
+   first '-' if any; STP_CORE_DUMP_INFO_SZ - strlen(INFO_HEAD)) bytes and
+   terminate right after them; the '-' search uses memchr() bounded by
+   the rest of the head instead of strchr().
+
+2. stp_dbg_parser_assert_str(STP_DBG_ASSERT_INFO): len is the distance
+   from "<ASSERT> " to the next space, uncapped; "assert@" + len was
+   copied into assert_info[164], and for len > 155 remain_array_len went
+   negative, so the "else" branch did memcpy(..., remain_array_len - 1)
+   with a huge size_t.
+   Fix: clamp len to 164 - strlen("assert@") - 2, so "assert@", the
+   module name, '_' and the NUL always fit and remain_array_len >= 1.
+   When the line ends right after '#', the fallback "one character"
+   pointer no longer steps past the terminator of the exactly-sized
+   tempbuf (one-byte heap over-read).
+
+Stock difference: none for assert strings that fit; longer ones are
+truncated instead of overflowing.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index a0db8714f4a9b61c8d3939d8df7da1a2071da03b..dc29d243d04e48fe259511f2e55ed7e63e1456d4 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -392,18 +392,24 @@ static _osal_inline_ INT32 stp_dbg_core_dump_post_handle(P_WCN_CORE_DUMP_T dmp)
+ 		/* set f/w assert information to warm reset */
+ 		pStr = osal_strnstr(pStr, "<ASSERT>", dmp->head_len);
+ 		if (pStr != NULL) {
+-			pDtr = osal_strchr(pStr, '-');
+-			if (pDtr != NULL) {
+-				tmp = pDtr - pStr;
+-				tmp = (tmp > STP_CORE_DUMP_INFO_SZ) ? STP_CORE_DUMP_INFO_SZ : tmp;
+-				osal_memcpy(&dmp->info[osal_strlen(INFO_HEAD)], pStr, tmp);
+-				dmp->info[osal_strlen(dmp->info) + 1] = '\0';
+-			} else {
+-				tmp = STP_CORE_DUMP_INFO_SZ - osal_strlen(INFO_HEAD);
+-				tmp = (dmp->head_len > tmp) ? tmp : dmp->head_len;
+-				osal_memcpy(&dmp->info[osal_strlen(INFO_HEAD)], pStr, tmp);
+-				dmp->info[STP_CORE_DUMP_INFO_SZ] = '\0';
+-			}
++			/*
++			 * mainline port: the copy goes to info[strlen(INFO_HEAD)]
++			 * of info[STP_CORE_DUMP_INFO_SZ + 1], so at most
++			 * STP_CORE_DUMP_INFO_SZ - strlen(INFO_HEAD) bytes fit (the
++			 * vendor allowed STP_CORE_DUMP_INFO_SZ in the '-' case: up
++			 * to 16 bytes past info[]); and the source is the rest of
++			 * the head after "<ASSERT>", not head_len bytes from there
++			 * (the vendor over-read the 512-byte head buffer in the
++			 * no-'-' case).  The '-' search stays inside the head.
++			 */
++			INT32 avail = (INT32)dmp->head_len - (INT32)(pStr - (PINT8)dmp->p_head);
++			INT32 room = STP_CORE_DUMP_INFO_SZ - osal_strlen(INFO_HEAD);
++
++			pDtr = memchr(pStr, '-', avail);
++			tmp = (pDtr != NULL) ? (INT32)(pDtr - pStr) : avail;
++			tmp = (tmp > room) ? room : tmp;
++			osal_memcpy(&dmp->info[osal_strlen(INFO_HEAD)], pStr, tmp);
++			dmp->info[osal_strlen(INFO_HEAD) + tmp] = '\0';
+ 		}
+ 	} else if ((dmp->p_head != NULL)
+ 		   && ((osal_strnstr(dmp->p_head, "ABT", dmp->head_len)) != NULL)) {
+@@ -1741,6 +1747,14 @@ static _osal_inline_ INT32 stp_dbg_parser_assert_str(PINT8 str, ENUM_ASSERT_INFO
+ 		}
+ 
+ 		len = pTemp - pDtr;
++		/*
++		 * mainline port: firmware-controlled length.  "assert@" + len +
++		 * '_' + NUL must fit assert_info[STP_ASSERT_INFO_SIZE]; the vendor
++		 * copied len unchecked and then computed a negative
++		 * remain_array_len, i.e. a huge memcpy below.
++		 */
++		if (len > STP_ASSERT_INFO_SIZE - osal_strlen("assert@") - 2)
++			len = STP_ASSERT_INFO_SIZE - osal_strlen("assert@") - 2;
+ 		osal_memcpy(&g_stp_dbg_cpupcr->assert_info[0], "assert@", osal_strlen("assert@"));
+ 		osal_memcpy(&g_stp_dbg_cpupcr->assert_info[osal_strlen("assert@")], pDtr, len);
+ 		g_stp_dbg_cpupcr->assert_info[osal_strlen("assert@") + len] = '_';
+@@ -1755,7 +1769,8 @@ static _osal_inline_ INT32 stp_dbg_parser_assert_str(PINT8 str, ENUM_ASSERT_INFO
+ 		pTemp2 = osal_strchr(pTemp, ' ');
+ 		if (pTemp2 == NULL) {
+ 			STP_DBG_ERR_FUNC("parser ' ' is not find\n");
+-			pTemp2 = pTemp + 1;
++			/* mainline port: not past the terminator if '#' was the last character */
++			pTemp2 = (*pTemp != '\0') ? pTemp + 1 : pTemp;
+ 		}
+ 		remain_array_len = osal_array_size(g_stp_dbg_cpupcr->assert_info) - (osal_strlen("assert@") + len + 1);
+ 		if (remain_array_len - 1 > pTemp2 - pTemp) {

@@ -1,0 +1,200 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:04:36 +0100
+Subject: [PATCH] misc: mediatek: debug command files only with
+ MTK_COMBO_DEBUG_PROC, root only
+
+With MTK_COMBO_DEBUG_PROC=n (default) these vendor debug files are not
+created; with =y they are created mode 0600:
+ - /proc/driver/wmt_dbg (vendor 0664; the Android loader chowned it to
+   system). In this (user-build, WMT_DBG_SUPPORT=0) configuration its write
+   handler only accepts command 0x15, the coredump mode;
+ - /proc/driver/stp_sdio_rxdbg, stp_sdio_txdbg, stp_sdio_own (vendor 0644;
+   a read of rxdbg dumps with msleep(20) per line, own writes the SDIO
+   ownership state). Their counters are still initialised unconditionally;
+ - the BTIF driver attribute "flag" (vendor 0644; BTIF open/write/close and
+   DMA-mode test commands), which now also requires a probed BTIF.
+
+Input bounding: the write handlers already reject >= sizeof(buffer) input;
+the parsed value now defaults to 0 when a token does not parse (wmt_dbg,
+stp_sdio_own read an uninitialised LONG then). wmt_dbg_read() sized its
+output by the larger of msg_info[512] and the user count, which overflows
+msg_info for 128 coex bytes and count >= 642; it now takes the smaller.
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 1973364e8b6de9b672149e3d80ff2ac7026d2c38..032c703b464c9298de81ce922a7daea7f516d374 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -806,6 +806,9 @@ static ssize_t driver_flag_set(struct device_driver *drv,
+ 		len = sizeof(buf) - 1;
+ 		return -1;
+ 	}
++	/* mainline port: the attribute exists without a bound device */
++	if (!mtk_btif_ready())
++		return -ENODEV;
+ 
+ 	mtk_wcn_strncpy(buf, buffer, count);
+ 	buf[count] = '\0';
+@@ -928,9 +931,13 @@ static ssize_t driver_flag_set(struct device_driver *drv,
+ 	return count;
+ }
+ 
+-/* mainline: DRIVER_ATTR() is gone; same name ("flag") and mode (0644) */
++/*
++ * mainline: DRIVER_ATTR() is gone; same name ("flag"). Mainline port: only
++ * with MTK_COMBO_DEBUG_PROC (see BTIF_init()) and root only (vendor 0644:
++ * the test commands open/write/close BTIF and change DMA modes).
++ */
+ static struct driver_attribute driver_attr_flag =
+-	__ATTR(flag, 0644, driver_flag_read, driver_flag_set);
++	__ATTR(flag, 0600, driver_flag_read, driver_flag_set);
+ 
+ /*-----------End of platform bus related operation APIs------------*/
+ 
+@@ -3564,9 +3571,11 @@ static int BTIF_init(void)
+ 		return i_ret;
+ 	}
+ 
+-	i_ret = driver_create_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
+-	if (i_ret)
+-		BTIF_ERR_FUNC("BTIF pdriver_create_file failed, ret(%d)\n", i_ret);
++	if (IS_ENABLED(CONFIG_MTK_COMBO_DEBUG_PROC)) {
++		i_ret = driver_create_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
++		if (i_ret)
++			BTIF_ERR_FUNC("BTIF pdriver_create_file failed, ret(%d)\n", i_ret);
++	}
+ 
+ 	BTIF_DBG_FUNC("--\n");
+ 	return 0;
+@@ -3575,7 +3584,8 @@ static int BTIF_init(void)
+ static void BTIF_exit(void)
+ {
+ 	BTIF_DBG_FUNC("++\n");
+-	driver_remove_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
++	if (IS_ENABLED(CONFIG_MTK_COMBO_DEBUG_PROC))
++		driver_remove_file(&mtk_btif_dev_drv.driver, &driver_attr_flag);
+ 	/* unbinds the device: mtk_btif_remove() undoes the probe-time setup */
+ 	platform_driver_unregister(&mtk_btif_dev_drv);
+ 	BTIF_DBG_FUNC("--\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+index b3a2096e9ff82bdd1345af1e5960b63cc933b69f..0f678884a78879727cc818e1de655b1aac30a126 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+@@ -3005,7 +3005,10 @@ INT32 stp_sdio_rxdbg_setup(VOID)
+ {
+ 	stp_sdio_rxdbg_cnt = 0;
+ 
+-	gStpSdioRxDbgEntry = proc_create(STP_SDIO_RXDBG_PROCNAME, 0644, NULL, &stp_sdio_rxdbg_fops);
++	/* mainline port: the file only with MTK_COMBO_DEBUG_PROC, root only (vendor 0644) */
++	if (!IS_ENABLED(CONFIG_MTK_COMBO_DEBUG_PROC))
++		return 0;
++	gStpSdioRxDbgEntry = proc_create(STP_SDIO_RXDBG_PROCNAME, 0600, NULL, &stp_sdio_rxdbg_fops);
+ 	if (gStpSdioRxDbgEntry == NULL) {
+ 		pr_warn(DFT_TAG "Unable to create /proc entry\n\r");
+ 		return -1;
+@@ -3251,7 +3254,7 @@ ssize_t stp_sdio_own_write(struct file *filp, const char __user *buffer, size_t
+ 	PINT8 pDelimiter = " \t";
+ 	INT32 x = 0;
+ 	INT8 buf[128] = { 0 };
+-	LONG res;
++	LONG res = 0;	/* mainline port: stays 0 if the token does not parse */
+ 
+ 	if (len >= osal_sizeof(buf)) {
+ 		STPSDIO_ERR_FUNC("input handling fail!\n");
+@@ -3310,12 +3313,10 @@ ssize_t stp_sdio_own_write(struct file *filp, const char __user *buffer, size_t
+  */
+ INT32 stp_sdio_txdbg_setup(VOID)
+ {
+-	gStpSdioTxDbgEntry = proc_create(STP_SDIO_TXDBG_PROCNAME, 0644, NULL, &stp_sdio_txdbg_fops);
+-	if (gStpSdioTxDbgEntry == NULL) {
+-		pr_warn(DFT_TAG "Unable to create /proc entry\n\r");
+-		return -1;
+-	}
+-
++	/*
++	 * mainline port: counters first, the file only with
++	 * MTK_COMBO_DEBUG_PROC, root only (vendor 0644)
++	 */
+ #if STP_SDIO_TXPERFDBG
+ 	stp_sdio_txperf_worker_cnt = 0;
+ 
+@@ -3331,6 +3332,14 @@ INT32 stp_sdio_txdbg_setup(VOID)
+ 	stp_sdio_txdbg_cnt = 0;
+ #endif
+ 
++	if (!IS_ENABLED(CONFIG_MTK_COMBO_DEBUG_PROC))
++		return 0;
++	gStpSdioTxDbgEntry = proc_create(STP_SDIO_TXDBG_PROCNAME, 0600, NULL, &stp_sdio_txdbg_fops);
++	if (gStpSdioTxDbgEntry == NULL) {
++		pr_warn(DFT_TAG "Unable to create /proc entry\n\r");
++		return -1;
++	}
++
+ 	return 0;
+ }
+ 
+@@ -3362,7 +3371,10 @@ INT32 stp_sdio_txdbg_remove(VOID)
+  */
+ INT32 stp_sdio_owndbg_setup(VOID)
+ {
+-	gStpSdioOwnEntry = proc_create(STP_SDIO_OWNDBG_PROCNAME, 0644, NULL, &stp_sdio_own_fops);
++	/* mainline port: only with MTK_COMBO_DEBUG_PROC, root only (vendor 0644) */
++	if (!IS_ENABLED(CONFIG_MTK_COMBO_DEBUG_PROC))
++		return 0;
++	gStpSdioOwnEntry = proc_create(STP_SDIO_OWNDBG_PROCNAME, 0600, NULL, &stp_sdio_own_fops);
+ 	if (gStpSdioOwnEntry == NULL) {
+ 		pr_warn(DFT_TAG "Unable to create /proc entry\n\r");
+ 		return -1;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c
+index 2039755f09990bae393cca4f1be93e1f8df5fd2b..147b3f2c2428ccfbdf43e66f806d270a3a2e5f01 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c
+@@ -1160,8 +1160,13 @@ ssize_t wmt_dbg_read(struct file *filp, char __user *buf, size_t count, loff_t *
+ 			/* no reason page buffer is not enough, */
+ 			/* a bomb is placed here on unexpected condition */
+ 			WMT_INFO_FUNC("%d bytes available\n", gCoexBuf.availSize);
++			/*
++			 * mainline port: bounded by the smaller of the local buffer and
++			 * the user buffer (the vendor took the larger one: 128 entries
++			 * of 5 bytes overflow msg_info[512] for count >= 642).
++			 */
+ 			max_num =
+-			    ((osal_sizeof(msg_info) >
++			    ((osal_sizeof(msg_info) <
+ 			      count ? osal_sizeof(msg_info) : count) - 1) / 5;
+ 
+ 			if (max_num > gCoexBuf.availSize) {
+@@ -1201,7 +1206,7 @@ ssize_t wmt_dbg_write(struct file *filp, const char __user *buffer, size_t count
+ 	INT32 x = 0, y = 0, z = 0;
+ 	PINT8 pToken = NULL;
+ 	PINT8 pDelimiter = " \t";
+-	LONG res;
++	LONG res = 0;	/* mainline port: stays 0 if a token does not parse */
+ 
+ 	WMT_INFO_FUNC("write parameter len = %d\n\r", (INT32) len);
+ 	if (len >= osal_sizeof(buf)) {
+@@ -1273,7 +1278,8 @@ INT32 wmt_dev_dbg_setup(VOID)
+ 	};
+ 	INT32 i_ret = 0;
+ 
+-	gWmtDbgEntry = proc_create(WMT_DBG_PROCNAME, 0664, NULL, &wmt_dbg_fops);
++	/* mainline port: root only (vendor 0664, chowned to system by the loader) */
++	gWmtDbgEntry = proc_create(WMT_DBG_PROCNAME, 0600, NULL, &wmt_dbg_fops);
+ 	if (gWmtDbgEntry == NULL) {
+ 		WMT_ERR_FUNC("Unable to create / wmt_aee proc entry\n\r");
+ 		i_ret = -1;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 3ac1c698d35e1cc2c964da664cb4c66cbab4f954..38b3583fc8514da632b3984c39498736af31240a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -1711,7 +1711,9 @@ static INT32 WMT_init(VOID)
+ 		goto err_cdev;
+ 	}
+ #if CFG_WMT_DBG_SUPPORT
+-	wmt_dev_dbg_setup();
++	/* mainline port: /proc/driver/wmt_dbg only with MTK_COMBO_DEBUG_PROC */
++	if (IS_ENABLED(CONFIG_MTK_COMBO_DEBUG_PROC))
++		wmt_dev_dbg_setup();
+ #endif
+ 
+ #if CFG_WMT_PROC_FOR_AEE

@@ -1,0 +1,116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:39:16 +0100
+Subject: [PATCH] misc: mediatek: wmt: mt6739: route the CONN power domain
+ through the shim
+
+mt6739.c has two ways to power the CONN subsystem, selected by
+CONSYS_PWR_ON_OFF_API_AVAILABLE in mt6739.h, now documented there as the
+single switch:
+ 1 (stock): power API - on the BSP the CCF clock "conn" (scpsys pg_conn,
+   spm_mtcmos_ctrl_conn() in the kernel). The stock wmt_drv.ko uses this
+   path: it imports devm_clk_get/clk_prepare/clk_enable and
+   consys_clk_get_from_dts() fetches "conn".
+ 0: the raw SPM register sequence in consys_hw_power_ctrl().
+
+Mainline has no MT6739 scpsys clock or CONN power domain, so path 1 now
+calls mtk_wcn_mainline_conn_pwr_get/on/off() instead of
+devm_clk_get()/clk_prepare_enable()/clk_disable_unprepare() on "conn";
+log strings are kept. In this version the shim's power-on returns
+-EOPNOTSUPP (logged by the vendor code, which ignores the return value as
+before), so the domain is never reported as powered. Path 0 is unchanged.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mt6739.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mt6739.h
+index b580f5c708531757a84329b4717fa375150b5a5c..692e41e7d2453acb1a0815d023db18e431d2b32a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mt6739.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mt6739.h
+@@ -30,6 +30,17 @@
+ #define CONSYS_EMI_MPU_SETTING		1
+ #define CONSYS_AHB_CLK_MAGEMENT		1
+ #define CONSYS_USE_PLATFORM_WRITE	1
++/*
++ * ===== CONN power-domain path: the single switch =====
++ * 1: power API path (stock). On the BSP this was the CCF clock "conn"
++ *    (scpsys pg_conn -> spm_mtcmos_ctrl_conn() in the kernel); the stock
++ *    wmt_drv.ko uses it (imports devm_clk_get/clk_prepare/clk_enable,
++ *    consys_clk_get_from_dts gets "conn"). On mainline it goes through the
++ *    shim: mtk_wcn_mainline_conn_pwr_get/on/off() in mtk_wcn_mainline.c.
++ * 0: raw SPM-register sequence in consys_hw_power_ctrl() (vendor fallback,
++ *    not used by stock; NOT identical to the stock MTCMOS sequence, see the
++ *    port notes).
++ */
+ #define CONSYS_PWR_ON_OFF_API_AVAILABLE	1
+ #define CONSYS_CLOCK_BUF_CTRL		1
+ #define CONSYS_AFE_REG_SETTING		0
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index d6fb4ab3581bd7533d2704e5364b9a906eb8e909..b8c114b8fd9385c763e53290f378d4f14a5a9320 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -38,8 +38,6 @@
+ 
+ #if defined(CONFIG_MTK_CLKMGR)
+ #include <mtk_clkmgr.h>
+-#else
+-#include <linux/clk.h>
+ #endif /* defined(CONFIG_MTK_LEGACY) */
+ #include <linux/delay.h>
+ #include <linux/memblock.h>
+@@ -113,11 +111,11 @@ static P_CONSYS_EMI_ADDR_INFO consys_soc_get_emi_phy_add(VOID);
+ struct bt_wifi_v33_status gBtWifiV33;
+ #endif
+ 
+-/* CCF part */
+-#if !defined(CONFIG_MTK_CLKMGR)
+-struct clk *clk_scp_conn_main;	/*ctrl conn_power_on/off */
+-/* struct clk *clk_infra_conn_main; */	/*ctrl infra_connmcu_bus clk */
+-#endif /* !defined(CONFIG_MTK_LEGACY) */
++/*
++ * CCF part: mainline port: the stock "conn" clock handle (clk_scp_conn_main)
++ * is replaced by the shim's CONN power-domain service, see
++ * CONSYS_PWR_ON_OFF_API_AVAILABLE in mt6739.h.
++ */
+ 
+ 
+ /* PMIC part */
+@@ -340,12 +338,16 @@ static INT32 consys_clk_get_from_dts(struct platform_device *pdev)
+ {
+ #ifdef CONFIG_OF		/*use DT */
+ #if !defined(CONFIG_MTK_CLKMGR)
+-	clk_scp_conn_main = devm_clk_get(&pdev->dev, "conn");
+-	if (IS_ERR(clk_scp_conn_main)) {
+-		WMT_PLAT_ERR_FUNC("[CCF]cannot get clk_scp_conn_main clock.\n");
+-		return PTR_ERR(clk_scp_conn_main);
++	/* stock: clk_scp_conn_main = devm_clk_get(&pdev->dev, "conn") */
++	{
++		INT32 iRet = mtk_wcn_mainline_conn_pwr_get(&pdev->dev);
++
++		if (iRet) {
++			WMT_PLAT_ERR_FUNC("[CCF]cannot get clk_scp_conn_main clock.\n");
++			return iRet;
++		}
+ 	}
+-	WMT_PLAT_DBG_FUNC("[CCF]clk_scp_conn_main=%p\n", clk_scp_conn_main);
++	WMT_PLAT_DBG_FUNC("[CCF]conn power control acquired (shim)\n");
+ #if 0
+ 	clk_infra_conn_main = devm_clk_get(&pdev->dev, "infra-sys-conn-main");
+ 	if (IS_ERR(clk_infra_conn_main)) {
+@@ -470,7 +472,8 @@ static INT32 consys_hw_power_ctrl(MTK_WCN_BOOL enable)
+ 			WMT_PLAT_ERR_FUNC("conn_power_on fail(%d)\n", iRet);
+ 		WMT_PLAT_DBG_FUNC("conn_power_on ok\n");
+ #else
+-		iRet = clk_prepare_enable(clk_scp_conn_main);
++		/* stock: clk_prepare_enable(clk_scp_conn_main) */
++		iRet = mtk_wcn_mainline_conn_pwr_on();
+ 		if (iRet)
+ 			WMT_PLAT_ERR_FUNC("clk_prepare_enable(clk_scp_conn_main) fail(%d)\n", iRet);
+ 		WMT_PLAT_DBG_FUNC("clk_prepare_enable(clk_scp_conn_main) ok\n");
+@@ -553,7 +556,8 @@ static INT32 consys_hw_power_ctrl(MTK_WCN_BOOL enable)
+ 			WMT_PLAT_ERR_FUNC("conn_power_off fail(%d)\n", iRet);
+ 		WMT_PLAT_DBG_FUNC("conn_power_off ok\n");
+ #else
+-		clk_disable_unprepare(clk_scp_conn_main);
++		/* stock: clk_disable_unprepare(clk_scp_conn_main) */
++		mtk_wcn_mainline_conn_pwr_off();
+ 		WMT_PLAT_DBG_FUNC("clk_disable_unprepare(clk_scp_conn_main) calling\n");
+ #endif /* defined(CONFIG_MTK_LEGACY) */
+ 

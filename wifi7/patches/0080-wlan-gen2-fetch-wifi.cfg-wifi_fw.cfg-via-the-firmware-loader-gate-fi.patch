@@ -1,0 +1,253 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:58:36 +0100
+Subject: [PATCH] wlan: gen2: fetch wifi.cfg/wifi_fw.cfg via the firmware
+ loader, gate file writes
+
+Read-only configuration files:
+ - wifi.cfg (wlanProbe, CFG_SUPPORT_CFG_FILE + ENABLED_IN_ENGUSERDEBUG):
+   /data/misc/wifi.cfg, /data/misc/wifi/wifi.cfg, /etc/firmware/wifi.cfg
+   -> firmware-loader file "wifi.cfg";
+ - wifi_fw.cfg (wlanFwFileCfg, FW_CFG_SUPPORT):
+   /etc/firmware/, /vendor/firmware/, /data/misc/wifi/wifi_fw.cfg
+   -> firmware-loader file "wifi_fw.cfg".
+ Both are optional (absent on the stock unit), so the new
+ kalRequestCfgFile() uses firmware_request_nowarn(); it keeps the
+ kalReadToFile() contract (copy at most the buffer size, 0/-1 result),
+ so the parsers see the same bytes.
+
+Kernel-side file access (set_fs()-based kalFileOpen/Read/Write,
+kalReadToFile, kalWriteToFile) is now built only with
+CFG_WLAN_ANDROID_DEBUG_IO=1, implemented with filp_open() +
+kernel_read()/kernel_write(). With the default 0, kalWriteToFile() and
+kalReadToFile() fail with a one-time warning. Remaining users: the
+memory-dump-to-/sdcard path of the "get_mem" private command
+(nic_cmd_event.c) and TC10-only code that is not built.
+
+MET profiling: the systrace markers looked up "tracing_mark_write" with
+kallsyms_lookup_name(), which is not exported since 5.7; that part is
+compiled out. The MET procfs knobs stay (they only set fields).
+
+The WIFI_RAM_CODE_<chip> download already used request_firmware() in
+the vendor code (OPEN_FIRMWARE_BY_REQUEST=1) and is unchanged; its
+filp_open() alternative remains compiled out as before.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/fwcfg.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/fwcfg.c
+index 2b46f25b8e790298bda3f7d2cdd01a0ceabe3b43..b2d65da1d2825851283f6349f70181532dfb3479 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/fwcfg.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/fwcfg.c
+@@ -144,15 +144,13 @@ WLAN_STATUS wlanFwFileCfg(IN P_ADAPTER_T prAdapter)
+ 
+ 	kalMemZero(pucFwCfgBuf, WLAN_CFG_FILE_BUF_SIZE);
+ 
+-	if (kalReadToFile(FW_CFG_FILE_1, pucFwCfgBuf,
++	/*
++	 * mainline: the three Android locations (FW_CFG_FILE_1..3) collapse
++	 * into one optional firmware-loader file of the same base name.
++	 */
++	if (kalRequestCfgFile(prAdapter->prGlueInfo, FW_CFG_FW_NAME, pucFwCfgBuf,
+ 		WLAN_CFG_FILE_BUF_SIZE, &u4FwCfgReadLen) == 0)
+-		DBGLOG(INIT, INFO, "read wifi_fw.cfg :%s\n", FW_CFG_FILE_1);
+-	else if (kalReadToFile(FW_CFG_FILE_2, pucFwCfgBuf,
+-		WLAN_CFG_FILE_BUF_SIZE, &u4FwCfgReadLen) == 0)
+-		DBGLOG(INIT, INFO, "read wifi_fw.cfg :%s\n", FW_CFG_FILE_2);
+-	else if (kalReadToFile(FW_CFG_FILE_3, pucFwCfgBuf,
+-		WLAN_CFG_FILE_BUF_SIZE, &u4FwCfgReadLen) == 0)
+-		DBGLOG(INIT, INFO, "read wifi_fw.cfg :%s\n", FW_CFG_FILE_3);
++		DBGLOG(INIT, INFO, "read wifi_fw.cfg :%s\n", FW_CFG_FW_NAME);
+ 
+ 	if (pucFwCfgBuf[0] != '\0' && u4FwCfgReadLen > 0) {
+ 		/* Here limited the file length < 2048, bcz only for dbg purpose
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h
+index 26e6de008266d3d430422ff617eddbfc39b3b8f8..860a490536750f59a354f311dd32bf1d48dbe15d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h
+@@ -47,6 +47,8 @@
+ #define FW_CFG_FILE_1 "/etc/firmware/wifi_fw.cfg"
+ #define FW_CFG_FILE_2 "/vendor/firmware/wifi_fw.cfg"
+ #define FW_CFG_FILE_3 "/data/misc/wifi/wifi_fw.cfg"
++/* mainline: name looked up with the firmware loader instead of the paths above */
++#define FW_CFG_FW_NAME "wifi_fw.cfg"
+ 
+ /*******************************************************************************
+ *                             D A T A   T Y P E S
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 0fc4446bc2bb1beb8c653c705762546f8b5e9281..2d776135c5b5fb977ab25ed7eef3b200d202d4bb 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2733,16 +2733,14 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			DBGLOG(INIT, LOUD, "CFG_FILE: Read File...\n");
+ 			if (pucConfigBuf) {
+ 				kalMemZero(pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE);
+-				if (kalReadToFile("/data/misc/wifi.cfg",
++				/*
++				 * mainline: /data/misc/wifi.cfg, /data/misc/wifi/wifi.cfg
++				 * and /etc/firmware/wifi.cfg (tried in that order) become
++				 * one optional firmware-loader file "wifi.cfg".
++				 */
++				if (kalRequestCfgFile(prGlueInfo, "wifi.cfg",
+ 						pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
+-					DBGLOG(INIT, LOUD, "CFG_FILE: Read /data/misc/wifi.cfg\n");
+-
+-				} else if (kalReadToFile("/data/misc/wifi/wifi.cfg",
+-						pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
+-					DBGLOG(INIT, LOUD, "CFG_FILE: Read /data/misc/wifi/wifi.cfg\n");
+-				} else if (kalReadToFile("/etc/firmware/wifi.cfg",
+-						pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
+-					DBGLOG(INIT, LOUD, "CFG_FILE: Read /etc/firmware/wifi.cfg\n");
++					DBGLOG(INIT, LOUD, "CFG_FILE: Read wifi.cfg\n");
+ 				}
+ 
+ 				if (pucConfigBuf[0] != '\0' && u4ConfigReadLen > 0)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index c396e0d77aa1221d125cc207070c4055bfb1c9db..4af3114ea93874e3e9416be942de64f38efebc35 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -3625,16 +3625,28 @@ UINT_32 kalGetMfpSetting(IN P_GLUE_INFO_T prGlueInfo)
+ }
+ #endif
+ 
++/*
++ * mainline: kernel-context file access.
++ *
++ * The vendor helpers below opened arbitrary paths with set_fs(KERNEL_DS)
++ * around filp_open()/vfs_read()/vfs_write(); set_fs() is gone. Read-only
++ * configuration files are now fetched through the firmware loader
++ * (kalRequestCfgFile(), and the NVRAM blob in platform.c). The generic
++ * helpers remain only for the paths gated by CFG_WLAN_ANDROID_DEBUG_IO
++ * (default 0): with it off, kalWriteToFile() and kalReadToFile() fail as if
++ * the file system had refused the access. Remaining callers when on:
++ *   kalWriteToFile: memory dump to /sdcard/dump_*.hex (nic_cmd_event.c,
++ *                   iwpriv "get_mem" path); TC10-only info files (not
++ *                   built, CFG_TC10_FEATURE=0)
++ *   kalReadToFile:  TC10-only (not built)
++ */
++#if CFG_WLAN_ANDROID_DEBUG_IO
+ struct file *kalFileOpen(const char *path, int flags, int rights)
+ {
+ 	struct file *filp = NULL;
+-	mm_segment_t oldfs;
+ 	int err = 0;
+ 
+-	oldfs = get_fs();
+-	set_fs(get_ds());
+ 	filp = filp_open(path, flags, rights);
+-	set_fs(oldfs);
+ 	if (IS_ERR(filp)) {
+ 		err = PTR_ERR(filp);
+ 		return NULL;
+@@ -3649,30 +3661,16 @@ VOID kalFileClose(struct file *file)
+ 
+ UINT_32 kalFileRead(struct file *file, UINT_64 offset, UINT_8 *data, UINT_32 size)
+ {
+-	mm_segment_t oldfs;
+-	INT_32 ret;
++	loff_t pos = offset;
+ 
+-	oldfs = get_fs();
+-	set_fs(get_ds());
+-
+-	ret = vfs_read(file, data, size, &offset);
+-
+-	set_fs(oldfs);
+-	return ret;
++	return kernel_read(file, data, size, &pos);
+ }
+ 
+ UINT_32 kalFileWrite(struct file *file, UINT_64 offset, UINT_8 *data, UINT_32 size)
+ {
+-	mm_segment_t oldfs;
+-	INT_32 ret;
++	loff_t pos = offset;
+ 
+-	oldfs = get_fs();
+-	set_fs(get_ds());
+-
+-	ret = vfs_write(file, data, size, &offset);
+-
+-	set_fs(oldfs);
+-	return ret;
++	return kernel_write(file, data, size, &pos);
+ }
+ 
+ UINT_32 kalWriteToFile(const PUINT_8 pucPath, BOOLEAN fgDoAppend, PUINT_8 pucData, UINT_32 u4Size)
+@@ -3712,6 +3710,45 @@ INT_32 kalReadToFile(const PUINT_8 pucPath, PUINT_8 pucData, UINT_32 u4Size, PUI
+ 	}
+ 	return ret;
+ }
++#else /* !CFG_WLAN_ANDROID_DEBUG_IO */
++UINT_32 kalWriteToFile(const PUINT_8 pucPath, BOOLEAN fgDoAppend, PUINT_8 pucData, UINT_32 u4Size)
++{
++	pr_warn_once("wlan_gen2: file write to %s refused: kernel file writes are disabled (CFG_WLAN_ANDROID_DEBUG_IO=0)\n",
++		     pucPath);
++	return (UINT_32)-1;
++}
++
++INT_32 kalReadToFile(const PUINT_8 pucPath, PUINT_8 pucData, UINT_32 u4Size, PUINT_32 pu4ReadSize)
++{
++	pr_warn_once("wlan_gen2: file read of %s refused: kernel file access is disabled (CFG_WLAN_ANDROID_DEBUG_IO=0)\n",
++		     pucPath);
++	return -1;
++}
++#endif /* CFG_WLAN_ANDROID_DEBUG_IO */
++
++/*
++ * mainline: optional read-only configuration file (wifi.cfg, wifi_fw.cfg),
++ * fetched through the firmware loader by its vendor base name instead of
++ * opening Android paths. Same contract as kalReadToFile(): copies at most
++ * u4Size bytes, returns 0 and the copied length on success, -1 if absent.
++ */
++INT_32 kalRequestCfgFile(IN P_GLUE_INFO_T prGlueInfo, IN const char *pcName, OUT PUINT_8 pucData,
++			 IN UINT_32 u4Size, OUT PUINT_32 pu4ReadSize)
++{
++	const struct firmware *prFw = NULL;
++	UINT_32 u4ReadSize;
++
++	if (firmware_request_nowarn(&prFw, pcName, prGlueInfo->rHifInfo.Dev))
++		return -1;
++
++	u4ReadSize = min_t(size_t, prFw->size, u4Size);
++	memcpy(pucData, prFw->data, u4ReadSize);
++	release_firmware(prFw);
++
++	if (pu4ReadSize)
++		*pu4ReadSize = u4ReadSize;
++	return 0;
++}
+ 
+ /*----------------------------------------------------------------------------*/
+ /*!
+@@ -4011,6 +4048,7 @@ BOOLEAN kalIndicateAgpsNotify(P_ADAPTER_T prAdapter, UINT_8 cmd, PUINT_8 data, U
+ 
+ struct proc_dir_entry *pMetProcDir;
+ void *pMetGlobalData;
++#if 0	/* mainline: kallsyms_lookup_name() is not exported (5.7+); MET trace markers dropped */
+ static unsigned long __read_mostly tracing_mark_write_addr;
+ 
+ static inline void __mt_update_tracing_mark_write_addr(void)
+@@ -4018,6 +4056,7 @@ static inline void __mt_update_tracing_mark_write_addr(void)
+ 	if (unlikely(tracing_mark_write_addr == 0))
+ 		tracing_mark_write_addr = kallsyms_lookup_name("tracing_mark_write");
+ }
++#endif
+ 
+ VOID kalMetProfilingStart(IN P_GLUE_INFO_T prGlueInfo, IN struct sk_buff *prSkb)
+ {
+@@ -4049,7 +4088,7 @@ VOID kalMetProfilingStart(IN P_GLUE_INFO_T prGlueInfo, IN struct sk_buff *prSkb)
+ 					 * trace_printk("S|%d|%s|%d\n", current->tgid, "WIFI-CHIP", u2RtpSn);
+ 					 * //frm_sequence);
+ 					 */
+-#ifdef CONFIG_TRACING
++#if 0	/* mainline: needs kallsyms_lookup_name(), not exported since 5.7 */
+ 					__mt_update_tracing_mark_write_addr();
+ 					if (tracing_mark_write_addr != 0) {
+ 						KERNEL_event_trace_printk(tracing_mark_write_addr, "S|%d|%s|%d\n",
+@@ -4094,7 +4133,7 @@ VOID kalMetProfilingFinish(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo
+ 					 * trace_printk("F|%d|%s|%d\n", current->tgid, "WIFI-CHIP", u2RtpSn);
+ 					 * //frm_sequence);
+ 					 */
+-#ifdef CONFIG_TRACING
++#if 0	/* mainline: needs kallsyms_lookup_name(), not exported since 5.7 */
+ 					__mt_update_tracing_mark_write_addr();
+ 					if (tracing_mark_write_addr != 0) {
+ 						KERNEL_event_trace_printk(tracing_mark_write_addr, "F|%d|%s|%d\n",

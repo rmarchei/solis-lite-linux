@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 02:44:27 +0100
+Subject: [PATCH] wlan: ahb: latch CONSYS transport fault inside
+ HifPdmaQuarantine() and glResetHif() clock error
+
+Move mtk_wcn_mainline_latch_transport_fault() into HifPdmaQuarantine() so probe failure (HifPdmaInit), transfer failure (HifAhbDmaXfer), and ordinary WLAN removal (glResetHif) all keep CONSYS powered until reboot when PDMA cannot be proven idle; also latch on glResetHif() clock enable failure.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index 116a10ab0dc3625bf50e9bab236ffce899d1e550..5a16f0c80e5db344a51244a335557513c531aa88 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -317,12 +317,15 @@ VOID glResetHif(GLUE_INFO_T *GlueInfo)
+ 	 * engine proven idle or quarantined; this is the last check before the
+ 	 * adapter is stopped.
+ 	 */
+-	if (HifInfo->DmaOps->DmaClockCtrl(TRUE) != 0)
++	if (HifInfo->DmaOps->DmaClockCtrl(TRUE) != 0) {
++		WlanDmaFatalErr = 1;
++		mtk_wcn_mainline_latch_transport_fault("WLAN PDMA clock enable failed in glResetHif");
+ 		return;
++	}
+ 	if (HifInfo->DmaOps->DmaReset(HifInfo)) {
+ 		HifInfo->DmaOps->DmaClockCtrl(FALSE);
+ 	} else {
+-		HifPdmaQuarantine(HifInfo);	/* keeps the clock reference */
++		HifPdmaQuarantine(HifInfo);	/* keeps the clock reference and latches transport fault */
+ 		WlanDmaFatalErr = 1;
+ 	}
+ }
+@@ -947,10 +950,9 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 		DBGLOG(HAL, ERROR, "PDMA %s: channel still active, resetting\n", (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX");
+ 		if (!prDmaOps->DmaReset(HifInfo)) {
+ 			/* not proven idle: clock stays on, coherent buffer stays allocated,
+-			 * and latch CONSYS transport fault so reset/power-off never cuts
+-			 * remote power while PDMA could still be active. */
++			 * and HifPdmaQuarantine() latches CONSYS transport fault so reset/power-off
++			 * never cuts remote power while PDMA could still be active. */
+ 			HifPdmaQuarantine(HifInfo);
+-			mtk_wcn_mainline_latch_transport_fault("WLAN PDMA engine not proven idle");
+ 			WlanDmaFatalErr = 1;
+ 			return FALSE;
+ 		}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+index c47d2de77393e0da2bf6ce808902365c5ecb32d0..032d7436b66dafb1e77e895a8823568f62a87a3f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+@@ -363,11 +363,11 @@ VOID HifPdmaUninit(GL_HIF_INFO_T *HifInfo)
+ * \brief port: latch "PDMA engine not proven idle".
+ *
+ * Called with one wifi-dma clock reference held by the caller, after
+-* HifPdmaReset() failed. The reference is kept (the clock is never gated under
+-* an active engine) and the bounce buffer is neither synced, unmapped nor
+-* freed: this is a deliberate leak until a later HifPdmaInit() proves the
+-* channel idle. The caller latches the HIF fault so every further transfer
+-* fails and the chip-reset path takes over.
++* HifPdmaReset() failed (from HifPdmaInit(), glResetHif(), or HifAhbDmaXfer()).
++* The reference is kept (the clock is never gated under an active engine), the
++* bounce buffer is neither synced, unmapped nor freed, and the shared CONSYS
++* transport fault is latched so WMT power-off and whole-chip reset keep CONSYS
++* powered until reboot.
+ */
+ /*----------------------------------------------------------------------------*/
+ VOID HifPdmaQuarantine(GL_HIF_INFO_T *HifInfo)
+@@ -378,9 +378,10 @@ VOID HifPdmaQuarantine(GL_HIF_INFO_T *HifInfo)
+ 
+ 	if (!gPdmaQuarantined)
+ 		DBGLOG(INIT, ERROR,
+-		       "PDMA: engine not proven idle; keeping the %u-byte DMA buffer at %pad mapped and allocated and the wifi-dma clock on (deliberate leak until a re-init proves the channel idle)\n",
++		       "PDMA: engine not proven idle; keeping the %u-byte DMA buffer at %pad mapped and allocated and the wifi-dma clock on (deliberate leak until reboot)\n",
+ 		       (UINT_32)HIF_PDMA_BUF_SIZE, &gPdmaBufPa);
+ 	gPdmaQuarantined = TRUE;
++	mtk_wcn_mainline_latch_transport_fault("WLAN PDMA engine not proven idle");
+ }
+ 
+ /*----------------------------------------------------------------------------*/

@@ -1,0 +1,2013 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:24:52 +0100
+Subject: [PATCH] misc: mediatek: add mtk_wcn_mainline shim for BSP-only kernel
+ services
+
+The BTIF, WMT and gen2 vendor drivers call MediaTek-only kernel services
+that the MT6739 BSP kernel provided (mostly through the in-kernel
+"build-in adapter" under connectivity/common/). Mainline has none of them.
+Route all of them through one shim:
+
+  include/mtk_wcn_mainline.h   declarations under the vendor names, with
+                               per-service contract (what the BSP call did,
+                               what the stub returns and why)
+  mtk_wcn_mainline.c           implementations, module mtk_wcn_mainline.ko
+                               (hidden tristate MTK_WCN_MAINLINE, selected by
+                               MTK_BTIF and MTK_COMBO)
+
+Services: PMIC register API (pmic_config/read_interface,
+pmic_set/get_register_value, upmu_set_reg_value; MT6357 field ids are the
+stock pmu_flags_table indices), clock buffer (clk_buf_ctrl), RTC 32k
+(rtc_gpio_enable_32k & co), EMI MPU (emi_mpu_set_region_protection), CONN
+power domain (new mtk_wcn_mainline_conn_pwr_get/on/off, replacing the stock
+CCF clock "conn"), SPM resource request / sleep queries / PPM CPU boost,
+AEE reports, debug helpers (show_stack, dump_thread_state,
+tracing_record_cmdline, gpio dump, mt_irq_dump_status), mmc_io_rw_direct,
+the conn_md modem-coexistence bridge (with the ipc_ilm/local_para types and
+the module/msg ids taken from the stock wmt_drv.ko) and the wmt build-in
+adapter (platform bridge, external-combo SDIO EINT variables).
+
+Stub policy: hardware-affecting services are inert but loud: no hardware
+access, one pr_warn_once() naming the service, and the return value the
+vendor callers treat as success or "not supported" (documented per stub).
+The CONN power-on stub returns -EOPNOTSUPP so the domain is never reported
+as powered. Real implementations can be filled into mtk_wcn_mainline.c
+later without touching the vendor files.
+
+gConEmiPhyBase/gConEmiSize: the BSP set them from RESERVEDMEM_OF_DECLARE,
+which modules cannot use; the shim does the same lookup by compatible
+("mediatek,consys-reserve-memory") with of_reserved_mem_lookup() at module
+init (device-tree read only). Without that node both stay 0 and wmt_drv
+refuses to power CONSYS, as on the BSP.
+
+Header-only BSP register helpers (sync_write.h mt_reg_sync_write*,
+mtk_lpae.h enable_4G) are provided in the same header with identical
+semantics.
+
+connectivity/common/: connectivity_build_in_adapter.c and
+wmt_build_in_adapter.c are removed (in-kernel wrappers around kernel
+internals for the benefit of out-of-tree modules); their two headers stay as
+thin compatibility headers that keep the KERNEL_*/connectivity_export_*
+names used by wmt_drv and wlan_drv_gen2. Not carried over: MT6306 GPIO
+expander and MT8167 VCN35 wrappers (not configured on MT6739), the
+mt_sdio_ops[] table for the BSP MSDC host driver (no mainline caller), and
+the runqueue walk in dump_thread_state (scheduler internals are private;
+sched_show_task() is used instead).
+
+include/mtk_wcn_cmb_stub.h is the BSP mt-plat header, imported verbatim
+from the Motorola MT6739 4.4.146 kernel (android-9-release-poa, 04062a2f);
+wmt_exp.h and wmt_plat.h include it.
+
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+index fbbdfcd45da33eef775e935d9a91856d69fbf156..e7c4ef0e4f62b660ac5519f1d92bce619de6821f 100644
+--- a/drivers/misc/mediatek/Kconfig
++++ b/drivers/misc/mediatek/Kconfig
+@@ -8,8 +8,18 @@
+ menu "MediaTek connectivity (BTIF, WMT, CONSYS Wi-Fi)"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+ 
++config MTK_WCN_MAINLINE
++	tristate
++	help
++	  Mainline replacements (currently inert stubs) for the MediaTek-only
++	  kernel services used by the BTIF, WMT and CONSYS Wi-Fi vendor
++	  drivers: PMIC register API, clock buffer, RTC 32k, EMI MPU and the
++	  CONSYS reserved memory, CONN power domain, SPM/PPM, AEE, conn_md.
++	  Selected by the drivers that need it.
++
+ config MTK_BTIF
+ 	tristate "MediaTek BTIF serial transport"
++	select MTK_WCN_MAINLINE
+ 	help
+ 	  Driver for the BTIF (Bluetooth interface) UART block and its DMA
+ 	  engine found in MediaTek SoCs such as the MT6739. BTIF is the
+@@ -23,6 +33,12 @@ config MTK_BTIF
+ config MTK_COMBO
+ 	tristate "MediaTek WMT/STP common driver (wmt_drv)"
+ 	depends on MTK_BTIF
++	# wmt_drv also carries the vendor SDIO (hif_sdio/stp_sdio), UART line
++	# discipline (stp_uart) and netlink debug paths, as the stock module
++	depends on MMC && TTY && NET
++	select MTK_WCN_MAINLINE
++	select ZLIB_DEFLATE
++	select CRC32
+ 	help
+ 	  The MediaTek connectivity "common" driver (wmt_drv): the Wireless
+ 	  Management Task (WMT) and Serial Transport Protocol (STP) layers
+diff --git a/drivers/misc/mediatek/Makefile b/drivers/misc/mediatek/Makefile
+index f227543965718c52887c6b5a5e9da90ce7d8657f..169e34584d424a07126b9908807fdb08e3517394 100644
+--- a/drivers/misc/mediatek/Makefile
++++ b/drivers/misc/mediatek/Makefile
+@@ -2,5 +2,7 @@
+ #
+ # MediaTek connectivity drivers (imported from the MT6739 BSP).
+ #
++obj-$(CONFIG_MTK_WCN_MAINLINE)	+= mtk_wcn_mainline.o
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
+ obj-$(CONFIG_MTK_BTIF)	+= btif/
+ obj-$(CONFIG_MTK_COMBO)	+= connectivity/
+diff --git a/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.c b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.c
+deleted file mode 100644
+index 0371a0b9c9b3790b73b41589265a0a2190a036de..0000000000000000000000000000000000000000
+--- a/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.c
++++ /dev/null
+@@ -1,302 +0,0 @@
+-/*
+- * Copyright (C) 2016 MediaTek Inc.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 as
+- * published by the Free Software Foundation.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+- * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
+- */
+-
+-#ifdef DFT_TAG
+-#undef DFT_TAG
+-#endif
+-#define DFT_TAG "[CONNADP]"
+-
+-#include "connectivity_build_in_adapter.h"
+-
+-#include <kernel/sched/sched.h>
+-
+-/*device tree mode*/
+-#ifdef CONFIG_OF
+-#include <linux/of.h>
+-#include <linux/of_irq.h>
+-#include <linux/irqreturn.h>
+-#include <linux/of_address.h>
+-#endif
+-
+-#include <linux/platform_device.h>
+-#include <linux/pm_runtime.h>
+-#include <linux/of_reserved_mem.h>
+-
+-#include <linux/interrupt.h>
+-
+-#ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
+-#include <mach/mtk_6306_gpio.h>
+-#endif
+-
+-#ifdef CONNADP_HAS_CLOCK_BUF_CTRL
+-#include <mtk_clkbuf_ctl.h>
+-#endif
+-
+-/* PMIC */
+-#if defined(CONNADP_HAS_PMIC_API) || defined(CONNADP_HAS_UPMU_VCN_CTRL)
+-#include <upmu_common.h>
+-#endif
+-
+-/* MMC */
+-#include <linux/mmc/card.h>
+-#include <linux/mmc/host.h>
+-#include <sdio_ops.h>
+-
+-#include "mtk_spm_resource_req.h"
+-#include <mtk_sleep.h>
+-
+-#ifdef CONFIG_ARCH_MT6570
+-#define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_ARCH_MT6755
+-#define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_MACH_MT6757
+-#define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_MACH_MT6763
+-#define CPU_BOOST y
+-#endif
+-
+-#ifdef CPU_BOOST
+-#include "mach/mtk_ppm_api.h"
+-#endif
+-
+-
+-phys_addr_t gConEmiPhyBase;
+-EXPORT_SYMBOL(gConEmiPhyBase);
+-
+-unsigned long long gConEmiSize;
+-EXPORT_SYMBOL(gConEmiSize);
+-
+-/*Reserved memory by device tree!*/
+-int reserve_memory_consys_fn(struct reserved_mem *rmem)
+-{
+-	pr_info(DFT_TAG "%s: name: %s, base: 0x%llx, size: 0x%llx\n",
+-		__func__, rmem->name, (unsigned long long)rmem->base,
+-		(unsigned long long)rmem->size);
+-	gConEmiPhyBase = rmem->base;
+-	gConEmiSize = rmem->size;
+-	return 0;
+-}
+-
+-RESERVEDMEM_OF_DECLARE(reserve_memory_test, "mediatek,consys-reserve-memory", reserve_memory_consys_fn);
+-
+-
+-void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp)
+-{
+-	show_stack(tsk, sp);
+-}
+-EXPORT_SYMBOL(connectivity_export_show_stack);
+-
+-void connectivity_export_tracing_record_cmdline(struct task_struct *tsk)
+-{
+-	tracing_record_cmdline(tsk);
+-}
+-EXPORT_SYMBOL(connectivity_export_tracing_record_cmdline);
+-
+-unsigned int connectivity_export_slp_get_wake_reason(void)
+-{
+-	return slp_get_wake_reason();
+-}
+-EXPORT_SYMBOL(connectivity_export_slp_get_wake_reason);
+-
+-unsigned int connectivity_export_spm_get_last_wakeup_src(void)
+-{
+-	return spm_get_last_wakeup_src();
+-}
+-EXPORT_SYMBOL(connectivity_export_spm_get_last_wakeup_src);
+-
+-#ifdef CPU_BOOST
+-bool connectivity_export_spm_resource_req(unsigned int user, unsigned int req_mask)
+-{
+-	return spm_resource_req(user, req_mask);
+-}
+-EXPORT_SYMBOL(connectivity_export_spm_resource_req);
+-
+-void connectivity_export_mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq)
+-{
+-	mt_ppm_sysboost_freq(user, freq);
+-}
+-EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_freq);
+-
+-void connectivity_export_mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num)
+-{
+-	mt_ppm_sysboost_core(user, core_num);
+-}
+-EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_core);
+-
+-void connectivity_export_mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
+-							int min_core, int max_core)
+-{
+-	mt_ppm_sysboost_set_core_limit(user, cluster, min_core, max_core);
+-}
+-EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_set_core_limit);
+-
+-void connectivity_export_mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
+-							int min_freq, int max_freq)
+-{
+-	mt_ppm_sysboost_set_freq_limit(user, cluster, min_freq, max_freq);
+-}
+-EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_set_freq_limit);
+-#endif
+-
+-/*******************************************************************************
+- * Clock Buffer Control
+- ******************************************************************************/
+-#ifdef CONNADP_HAS_CLOCK_BUF_CTRL
+-void connectivity_export_clk_buf_ctrl(/*enum clk_buf_id*/ int id, bool onoff)
+-{
+-	clk_buf_ctrl(id, onoff);
+-}
+-EXPORT_SYMBOL(connectivity_export_clk_buf_ctrl);
+-
+-bool connectivity_export_is_clk_buf_from_pmic(void)
+-{
+-	return is_clk_buf_from_pmic();
+-}
+-EXPORT_SYMBOL(connectivity_export_is_clk_buf_from_pmic);
+-#endif
+-
+-/*******************************************************************************
+- * MT6306 I2C-based GPIO Expander
+- ******************************************************************************/
+-#ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
+-void connectivity_export_mt6306_set_gpio_out(unsigned long pin, unsigned long output)
+-{
+-	mt6306_set_gpio_out(MT6306_GPIO_01, MT6306_GPIO_OUT_LOW);
+-}
+-EXPORT_SYMBOL(connectivity_export_mt6306_set_gpio_out);
+-
+-void connectivity_export_mt6306_set_gpio_dir(unsigned long pin, unsigned long dir)
+-{
+-	mt6306_set_gpio_dir(MT6306_GPIO_01, MT6306_GPIO_DIR_OUT);
+-}
+-EXPORT_SYMBOL(connectivity_export_mt6306_set_gpio_dir);
+-#endif
+-
+-/*******************************************************************************
+- * PMIC
+- ******************************************************************************/
+-#ifdef CONNADP_HAS_PMIC_API
+-void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
+-					unsigned int MASK, unsigned int SHIFT)
+-{
+-	pmic_config_interface(RegNum, val, MASK, SHIFT);
+-}
+-EXPORT_SYMBOL(connectivity_export_pmic_config_interface);
+-
+-void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
+-					unsigned int MASK, unsigned int SHIFT)
+-{
+-	pmic_read_interface(RegNum, val, MASK, SHIFT);
+-}
+-EXPORT_SYMBOL(connectivity_export_pmic_read_interface);
+-
+-void connectivity_export_pmic_set_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname, unsigned int val)
+-{
+-	pmic_set_register_value(flagname, val);
+-}
+-EXPORT_SYMBOL(connectivity_export_pmic_set_register_value);
+-
+-unsigned short connectivity_export_pmic_get_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname)
+-{
+-	return pmic_get_register_value(flagname);
+-}
+-EXPORT_SYMBOL(connectivity_export_pmic_get_register_value);
+-
+-void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val)
+-{
+-	upmu_set_reg_value(reg, reg_val);
+-}
+-EXPORT_SYMBOL(connectivity_export_upmu_set_reg_value);
+-#endif
+-#ifdef CONNADP_HAS_UPMU_VCN_CTRL
+-void connectivity_export_upmu_set_vcn35_on_ctrl_bt(unsigned int val)
+-{
+-	upmu_set_vcn35_on_ctrl_bt(val);
+-}
+-EXPORT_SYMBOL(connectivity_export_upmu_set_vcn35_on_ctrl_bt);
+-
+-void connectivity_export_upmu_set_vcn35_on_ctrl_wifi(unsigned int val)
+-{
+-	upmu_set_vcn35_on_ctrl_wifi(val);
+-}
+-EXPORT_SYMBOL(connectivity_export_upmu_set_vcn35_on_ctrl_wifi);
+-#endif
+-
+-/*******************************************************************************
+- * MMC
+- ******************************************************************************/
+-int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,
+-				unsigned addr, u8 in, u8 *out)
+-{
+-	return mmc_io_rw_direct(card, write, fn, addr, in, out);
+-}
+-EXPORT_SYMBOL(connectivity_export_mmc_io_rw_direct);
+-
+-void connectivity_export_dump_thread_state(const char *name)
+-{
+-	static const char stat_nam[] = TASK_STATE_TO_CHAR_STR;
+-	struct task_struct *p;
+-	int cpu;
+-	struct rq *rq;
+-	struct task_struct *curr;
+-	struct thread_info *ti;
+-
+-	if (name == NULL || strlen(name) > 255) {
+-		pr_info("invalid pointer:%p or thread name length too long\n", name);
+-		return;
+-	}
+-
+-	pr_info("start to show debug info of %s\n", name);
+-
+-	rcu_read_lock();
+-	for_each_process(p) {
+-		unsigned long state;
+-
+-		if (strncmp(p->comm, name, strlen(name)) != 0)
+-			continue;
+-		state = p->state;
+-		cpu = task_cpu(p);
+-		rq = cpu_rq(cpu);
+-		curr = rq->curr;
+-		ti = task_thread_info(curr);
+-		if (state)
+-			state = __ffs(state) + 1;
+-		pr_info("%d:%-15.15s %c", p->pid, p->comm,
+-			state < sizeof(stat_nam) - 1 ? stat_nam[state] : '?');
+-		pr_info("cpu=%d on_cpu=%d ", cpu, p->on_cpu);
+-		show_stack(p, NULL);
+-		pr_info("CPU%d curr=%d:%-15.15s preempt_count=0x%x", cpu,
+-			curr->pid, curr->comm, ti->preempt_count);
+-
+-		if (state == TASK_RUNNING && curr != p)
+-			show_stack(curr, NULL);
+-
+-		break;
+-	}
+-	rcu_read_unlock();
+-}
+-EXPORT_SYMBOL(connectivity_export_dump_thread_state);
+-
+-/******************************************************************************
+- * GPIO dump information
+- ******************************************************************************/
+-#ifndef CONFIG_MTK_GPIO
+-void connectivity_export_dump_gpio_info(int start, int end)
+-{
+-	gpio_dump_regs_range(start, end);
+-}
+-EXPORT_SYMBOL(connectivity_export_dump_gpio_info);
+-#endif
+diff --git a/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h
+index a410f0489dcb1009174e1b7e733477e8d94f1dc9..ed31217b36ee0f21fd05fab5c3e86294ec4b89e9 100644
+--- a/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h
++++ b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h
+@@ -11,121 +11,49 @@
+  * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
+  */
+ 
++
++/*
++ * Mainline port: compatibility header.
++ *
++ * In the BSP this header declared the connectivity_export_*() wrappers that
++ * the in-kernel "build-in adapter" (connectivity_build_in_adapter.c) exported
++ * for the out-of-tree connectivity modules, and mapped the KERNEL_*() names
++ * used by those modules onto them. On mainline the services live in the
++ * shim module mtk_wcn_mainline.ko (drivers/misc/mediatek/include/
++ * mtk_wcn_mainline.h); this header keeps the vendor names (KERNEL_*,
++ * connectivity_export_*, spm_resource_req, mt_ppm_sysboost_*,
++ * KERNEL_event_trace_printk) so that wmt_drv and wlan_drv_gen2 sources
++ * compile unchanged.
++ *
++ * Dropped (no user in this configuration): the MT6306 GPIO expander
++ * wrappers (CONFIG_MTK_MT6306_GPIO_SUPPORT not set on the stock MT6739) and
++ * the MT8167 upmu_set_vcn35_on_ctrl_* wrappers.
++ */
+ #ifndef CONNECTIVITY_BUILD_IN_ADAPTER_H
+ #define CONNECTIVITY_BUILD_IN_ADAPTER_H
+ 
+ #include <linux/kernel.h>
+ #include <linux/sched.h>
++#include <mtk_wcn_mainline.h>
+ 
+-/*******************************************************************************
+- * Clock Buffer Control
+- *
+- * The Connsys adaptation layer must provide Clock Buffer Control support
+- * should it be available from the platform.
+- * Therefore CONNADP_HAS_CLOCK_BUF_CTRL is defined based on platform chip, and
+- * is used to decide if adaptation has support on Clock Buffer Control.
+- *
+- * Each WMT platform file must still define its own CONSYS_CLOCK_BUF_CTRL to
+- * decide if it is a co-clock'd platform.
+- * It is possible that the Clock Buffer Control is available on the platform,
+- * but is not used by Connsys.
+- *
+- * For Kernel-4,4, definition of CONNADP_HAS_CLOCK_BUF_CTRL must align with:
+- *	drivers/misc/mediatek/base/power/include/mtk_clkbuf_ctl.h
+- *
+- * Platform that wishes to use Clock Buffer Control, please be sure to #include
+- * the header file above.
+- ******************************************************************************/
+-#if defined(CONFIG_MACH_MT6739) || \
+-	defined(CONFIG_MACH_MT6757) || \
+-	defined(CONFIG_MACH_MT6758) || \
+-	defined(CONFIG_MACH_MT6759) || \
+-	defined(CONFIG_MACH_MT6771) || \
+-	defined(CONFIG_MACH_MT6775) || \
+-	defined(CONFIG_MACH_MT6763)
++/* Clock Buffer Control (BSP: CONFIG_MACH_MT6739 sets CONNADP_HAS_CLOCK_BUF_CTRL) */
+ #define CONNADP_HAS_CLOCK_BUF_CTRL
+ #define KERNEL_clk_buf_ctrl connectivity_export_clk_buf_ctrl
+-void connectivity_export_clk_buf_ctrl(/*enum clk_buf_id*/ int id, bool onoff);
+ #define KERNEL_is_clk_buf_from_pmic connectivity_export_is_clk_buf_from_pmic
+-bool connectivity_export_is_clk_buf_from_pmic(void);
+-#endif
+ 
+-/*******************************************************************************
+- * PMIC
+- * Caller please be sure to #include:
+- *	drivers/misc/mediatek/include/mt-plat/upmu_common.h
+- ******************************************************************************/
+-#if defined(CONFIG_MACH_MT6739) || \
+-	defined(CONFIG_MACH_MT6757) || \
+-	defined(CONFIG_MACH_MT6758) || \
+-	defined(CONFIG_MACH_MT6759) || \
+-	defined(CONFIG_MACH_MT6771) || \
+-	defined(CONFIG_MACH_MT6775) || \
+-	defined(CONFIG_MACH_MT6763)
++/* PMIC (BSP: CONFIG_MACH_MT6739 sets CONNADP_HAS_PMIC_API) */
+ #define CONNADP_HAS_PMIC_API
+ #define KERNEL_pmic_config_interface connectivity_export_pmic_config_interface
+ #define KERNEL_pmic_read_interface connectivity_export_pmic_read_interface
+ #define KERNEL_pmic_set_register_value connectivity_export_pmic_set_register_value
+ #define KERNEL_pmic_get_register_value connectivity_export_pmic_get_register_value
+ #define KERNEL_upmu_set_reg_value connectivity_export_upmu_set_reg_value
+-void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
+-						unsigned int MASK, unsigned int SHIFT);
+-void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
+-						unsigned int MASK, unsigned int SHIFT);
+-void connectivity_export_pmic_set_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname, unsigned int val);
+-unsigned short connectivity_export_pmic_get_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname);
+-void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val);
+-#endif
+-#if defined(CONFIG_MACH_MT8167)
+-#define CONNADP_HAS_UPMU_VCN_CTRL
+-#define KERNEL_upmu_set_vcn35_on_ctrl_bt connectivity_export_upmu_set_vcn35_on_ctrl_bt
+-#define KERNEL_upmu_set_vcn35_on_ctrl_wifi connectivity_export_upmu_set_vcn35_on_ctrl_wifi
+-void connectivity_export_upmu_set_vcn35_on_ctrl_bt(unsigned int val);
+-void connectivity_export_upmu_set_vcn35_on_ctrl_wifi(unsigned int val);
+-#endif
+ 
+-/*******************************************************************************
+- * MMC
+- * Caller please be sure to #include:
+- *	<linux/mmc/host.h>
+- *	<linux/mmc/card.h>
+- *	drivers/mmc/core/sdio_ops.h
+- ******************************************************************************/
++/* MMC */
+ #define KERNEL_mmc_io_rw_direct connectivity_export_mmc_io_rw_direct
+-struct mmc_card;
+-int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,
+-						unsigned addr, u8 in, u8 *out);
+ 
+-/*******************************************************************************
+- * MT6306 I2C-based GPIO Expander
+- ******************************************************************************/
+-#ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
+-#define KERNEL_mt6306_set_gpio_out connectivity_export_mt6306_set_gpio_out
+-#define KERNEL_mt6306_set_gpio_dir connectivity_export_mt6306_set_gpio_dir
+-void connectivity_export_mt6306_set_gpio_out(unsigned long pin, unsigned long output);
+-void connectivity_export_mt6306_set_gpio_dir(unsigned long pin, unsigned long dir);
+-#endif
+-
+-
+-#ifdef CONFIG_MACH_MT6757
++/* CPU boost: BSP defines CPU_BOOST for CONFIG_MACH_MT6739 */
+ #define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_MACH_MT6758
+-#define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_MACH_MT6763
+-#define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_MACH_MT6799
+-#define CPU_BOOST y
+-#endif
+-#ifdef CONFIG_MACH_MT6739
+-#define CPU_BOOST y
+-#endif
+-#ifdef CPU_BOOST
+-#include "mach/mtk_ppm_api.h"
+-#include "mtk_spm_resource_req.h"
+-#endif
+ 
+ #define KERNEL_slp_get_wake_reason connectivity_export_slp_get_wake_reason
+ #define KERNEL_spm_get_last_wakeup_src connectivity_export_spm_get_last_wakeup_src
+@@ -133,46 +61,11 @@ void connectivity_export_mt6306_set_gpio_dir(unsigned long pin, unsigned long di
+ #define KERNEL_tracing_record_cmdline connectivity_export_tracing_record_cmdline
+ #define KERNEL_dump_thread_state connectivity_export_dump_thread_state
+ 
+-#ifdef CPU_BOOST
+ #define KERNEL_mt_ppm_sysboost_freq connectivity_export_mt_ppm_sysboost_freq
+ #define KERNEL_mt_ppm_sysboost_core connectivity_export_mt_ppm_sysboost_core
+ #define KERNEL_mt_ppm_sysboost_set_core_limit connectivity_export_mt_ppm_sysboost_set_core_limit
+ #define KERNEL_mt_ppm_sysboost_set_freq_limit connectivity_export_mt_ppm_sysboost_set_freq_limit
+ #define KERNEL_spm_resource_req  connectivity_export_spm_resource_req
+-#else
+-#define KERNEL_mt_ppm_sysboost_freq
+-#define KERNEL_mt_ppm_sysboost_core
+-#define KERNEL_mt_ppm_sysboost_set_core_limit
+-#define KERNEL_mt_ppm_sysboost_set_freq_limit
+-#define KERNEL_spm_resource_req
+-#endif
+-
+-unsigned int connectivity_export_slp_get_wake_reason(void);
+-unsigned int connectivity_export_spm_get_last_wakeup_src(void);
+-extern void tracing_record_cmdline(struct task_struct *tsk);
+-extern void show_stack(struct task_struct *tsk, unsigned long *sp);
+-#ifdef CPU_BOOST
+-extern void mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq);
+-extern void mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num);
+-extern void mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
+-					   int min_core, int max_core);
+-extern void mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
+-					   int min_freq, int max_freq);
+-extern bool spm_resource_req(unsigned int user, unsigned int req_mask);
+-#endif
+-
+-void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp);
+-void connectivity_export_dump_thread_state(const char *name);
+-void connectivity_export_tracing_record_cmdline(struct task_struct *tsk);
+-#ifdef CPU_BOOST
+-void connectivity_export_mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq);
+-void connectivity_export_mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num);
+-void connectivity_export_mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
+-							int min_core, int max_core);
+-void connectivity_export_mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
+-							int min_freq, int max_freq);
+-bool connectivity_export_spm_resource_req(unsigned int user, unsigned int req_mask);
+-#endif
+ 
+ /*********************************************
+  * copy from
+@@ -195,13 +88,7 @@ do {                                                              \
+ 		__trace_printk(ip, fmt, ##args);                  \
+ } while (0)
+ 
+-#endif /* CONNECTIVITY_BUILD_IN_ADAPTER_H */
+-
+-/******************************************************************************
+- * GPIO dump information
+- ******************************************************************************/
+-#ifndef CONFIG_MTK_GPIO
++/* GPIO dump information (BSP: !CONFIG_MTK_GPIO) */
+ #define KERNEL_gpio_dump_regs_range connectivity_export_dump_gpio_info
+-extern void gpio_dump_regs_range(int start, int end);
+-void connectivity_export_dump_gpio_info(int start, int end);
+-#endif
++
++#endif /* CONNECTIVITY_BUILD_IN_ADAPTER_H */
+diff --git a/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.c b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.c
+deleted file mode 100644
+index 4bc2b4105fcad681c23efb80faa91e8ef0c0019b..0000000000000000000000000000000000000000
+--- a/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.c
++++ /dev/null
+@@ -1,235 +0,0 @@
+-/*
+- * Copyright (C) 2016 MediaTek Inc.
+- *
+- * This program is free software; you can redistribute it and/or modify
+- * it under the terms of the GNU General Public License version 2 as
+- * published by the Free Software Foundation.
+- *
+- * This program is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+- * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
+- */
+-/*#define pr_fmt(fmt) KBUILD_MODNAME ": %s: " fmt, __func__*/
+-#include <linux/kernel.h>
+-
+-#include "wmt_build_in_adapter.h"
+-
+-/*device tree mode*/
+-#ifdef CONFIG_OF
+-#include <linux/of.h>
+-#include <linux/of_irq.h>
+-#include <linux/irqreturn.h>
+-#include <linux/of_address.h>
+-#endif
+-
+-#include <linux/interrupt.h>
+-
+-#define CONNADP_LOG_LOUD    4
+-#define CONNADP_LOG_DBG     3
+-#define CONNADP_LOG_INFO    2
+-#define CONNADP_LOG_WARN    1
+-#define CONNADP_LOG_ERR     0
+-
+-/*******************************************************************************
+- * Connsys adaptation layer logging utility
+- ******************************************************************************/
+-static unsigned int gConnAdpDbgLvl = CONNADP_LOG_INFO;
+-
+-#define CONNADP_LOUD_FUNC(fmt, arg...) \
+-do { \
+-	if (gConnAdpDbgLvl >= CONNADP_LOG_LOUD) \
+-		pr_info("[L]%s:"  fmt, __func__, ##arg); \
+-} while (0)
+-#define CONNADP_DBG_FUNC(fmt, arg...) \
+-do { \
+-	if (gConnAdpDbgLvl >= CONNADP_LOG_DBG) \
+-		pr_info("[D]%s:"  fmt, __func__, ##arg); \
+-} while (0)
+-#define CONNADP_INFO_FUNC(fmt, arg...)  \
+-do { \
+-	if (gConnAdpDbgLvl >= CONNADP_LOG_INFO) \
+-		pr_info("[I]%s:"  fmt, __func__, ##arg); \
+-} while (0)
+-#define CONNADP_WARN_FUNC(fmt, arg...) \
+-do { \
+-	if (gConnAdpDbgLvl >= CONNADP_LOG_WARN) \
+-		pr_info("[W]%s:"  fmt, __func__, ##arg); \
+-} while (0)
+-#define CONNADP_ERR_FUNC(fmt, arg...) \
+-do { \
+-	if (gConnAdpDbgLvl >= CONNADP_LOG_ERR) \
+-		pr_info("[E]%s(%d):"  fmt, __func__, __LINE__, ##arg); \
+-} while (0)
+-
+-
+-/*******************************************************************************
+- * Bridging from platform -> wmt_drv.ko
+- ******************************************************************************/
+-static struct wmt_platform_bridge bridge;
+-
+-void wmt_export_platform_bridge_register(struct wmt_platform_bridge *cb)
+-{
+-	if (unlikely(!cb))
+-		return;
+-	bridge.thermal_query_cb = cb->thermal_query_cb;
+-	bridge.clock_fail_dump_cb = cb->clock_fail_dump_cb;
+-	CONNADP_INFO_FUNC("\n");
+-}
+-EXPORT_SYMBOL(wmt_export_platform_bridge_register);
+-
+-void wmt_export_platform_bridge_unregister(void)
+-{
+-	memset(&bridge, 0, sizeof(struct wmt_platform_bridge));
+-	CONNADP_INFO_FUNC("\n");
+-}
+-EXPORT_SYMBOL(wmt_export_platform_bridge_unregister);
+-
+-int mtk_wcn_cmb_stub_query_ctrl(void)
+-{
+-	CONNADP_DBG_FUNC("\n");
+-	if (unlikely(!bridge.thermal_query_cb)) {
+-		CONNADP_WARN_FUNC("Thermal query not registered\n");
+-		return -1;
+-	} else
+-		return bridge.thermal_query_cb();
+-}
+-
+-void mtk_wcn_cmb_stub_clock_fail_dump(void)
+-{
+-	CONNADP_DBG_FUNC("\n");
+-	if (unlikely(!bridge.clock_fail_dump_cb))
+-		CONNADP_WARN_FUNC("Clock fail dump not registered\n");
+-	else
+-		bridge.clock_fail_dump_cb();
+-}
+-
+-/*******************************************************************************
+- * SDIO integration with platform MMC driver
+- ******************************************************************************/
+-static void mtk_wcn_cmb_sdio_request_eirq(msdc_sdio_irq_handler_t irq_handler, void *data);
+-static void mtk_wcn_cmb_sdio_enable_eirq(void);
+-static void mtk_wcn_cmb_sdio_disable_eirq(void);
+-static void mtk_wcn_cmb_sdio_register_pm(pm_callback_t pm_cb, void *data);
+-
+-struct sdio_ops mt_sdio_ops[4] = {
+-	{NULL, NULL, NULL, NULL},
+-	{NULL, NULL, NULL, NULL},
+-	{mtk_wcn_cmb_sdio_request_eirq, mtk_wcn_cmb_sdio_enable_eirq,
+-		mtk_wcn_cmb_sdio_disable_eirq, mtk_wcn_cmb_sdio_register_pm},
+-	{mtk_wcn_cmb_sdio_request_eirq, mtk_wcn_cmb_sdio_enable_eirq,
+-		mtk_wcn_cmb_sdio_disable_eirq, mtk_wcn_cmb_sdio_register_pm}
+-};
+-
+-static atomic_t sdio_claim_irq_enable_flag;
+-static atomic_t irq_enable_flag;
+-
+-static msdc_sdio_irq_handler_t mtk_wcn_cmb_sdio_eirq_handler;
+-static void *mtk_wcn_cmb_sdio_eirq_data;
+-
+-unsigned int wifi_irq = 0xffffffff;
+-EXPORT_SYMBOL(wifi_irq);
+-
+-pm_callback_t mtk_wcn_cmb_sdio_pm_cb;
+-EXPORT_SYMBOL(mtk_wcn_cmb_sdio_pm_cb);
+-
+-void *mtk_wcn_cmb_sdio_pm_data;
+-EXPORT_SYMBOL(mtk_wcn_cmb_sdio_pm_data);
+-
+-static int _mtk_wcn_sdio_irq_flag_set(int flag)
+-{
+-	if (flag != 0)
+-		atomic_set(&sdio_claim_irq_enable_flag, 1);
+-	else
+-		atomic_set(&sdio_claim_irq_enable_flag, 0);
+-
+-	CONNADP_DBG_FUNC("sdio_claim_irq_enable_flag:%d\n", atomic_read(&sdio_claim_irq_enable_flag));
+-
+-	return atomic_read(&sdio_claim_irq_enable_flag);
+-}
+-
+-int wmt_export_mtk_wcn_sdio_irq_flag_set(int flag)
+-{
+-	return _mtk_wcn_sdio_irq_flag_set(flag);
+-}
+-EXPORT_SYMBOL(wmt_export_mtk_wcn_sdio_irq_flag_set);
+-
+-static irqreturn_t mtk_wcn_cmb_sdio_eirq_handler_stub(int irq, void *data)
+-{
+-	if ((mtk_wcn_cmb_sdio_eirq_handler != NULL) && (atomic_read(&sdio_claim_irq_enable_flag) != 0))
+-		mtk_wcn_cmb_sdio_eirq_handler(mtk_wcn_cmb_sdio_eirq_data);
+-	return IRQ_HANDLED;
+-}
+-
+-static void mtk_wcn_cmb_sdio_request_eirq(msdc_sdio_irq_handler_t irq_handler, void *data)
+-{
+-#ifdef CONFIG_OF
+-	struct device_node *node;
+-	int ret = -EINVAL;
+-
+-	CONNADP_INFO_FUNC("enter\n");
+-	_mtk_wcn_sdio_irq_flag_set(0);
+-	atomic_set(&irq_enable_flag, 1);
+-	mtk_wcn_cmb_sdio_eirq_data = data;
+-	mtk_wcn_cmb_sdio_eirq_handler = irq_handler;
+-
+-	node = (struct device_node *)of_find_compatible_node(NULL, NULL, "mediatek,connectivity-combo");
+-	if (node) {
+-		wifi_irq = irq_of_parse_and_map(node, 0);/* get wifi eint num */
+-		ret = request_irq(wifi_irq, mtk_wcn_cmb_sdio_eirq_handler_stub, IRQF_TRIGGER_LOW,
+-				"WIFI-eint", NULL);
+-		CONNADP_DBG_FUNC("WIFI EINT irq %d !!\n", wifi_irq);
+-
+-		if (ret)
+-			CONNADP_WARN_FUNC("WIFI EINT IRQ LINE NOT AVAILABLE!!\n");
+-		else
+-			mtk_wcn_cmb_sdio_disable_eirq();/*not ,chip state is power off*/
+-	} else
+-		CONNADP_WARN_FUNC("can't find connectivity compatible node\n");
+-
+-	CONNADP_INFO_FUNC("exit\n");
+-#else
+-	CONNADP_ERR_FUNC("not implemented\n");
+-#endif
+-}
+-
+-static void mtk_wcn_cmb_sdio_register_pm(pm_callback_t pm_cb, void *data)
+-{
+-	CONNADP_DBG_FUNC("mtk_wcn_cmb_sdio_register_pm (0x%p, 0x%p)\n", pm_cb, data);
+-	/* register pm change callback */
+-	mtk_wcn_cmb_sdio_pm_cb = pm_cb;
+-	mtk_wcn_cmb_sdio_pm_data = data;
+-}
+-
+-static void mtk_wcn_cmb_sdio_enable_eirq(void)
+-{
+-	if (atomic_read(&irq_enable_flag))
+-		CONNADP_DBG_FUNC("wifi eint has been enabled\n");
+-	else {
+-		atomic_set(&irq_enable_flag, 1);
+-		if (wifi_irq != 0xfffffff) {
+-			enable_irq(wifi_irq);
+-			CONNADP_DBG_FUNC(" enable WIFI EINT irq %d !!\n", wifi_irq);
+-		}
+-	}
+-}
+-
+-static void mtk_wcn_cmb_sdio_disable_eirq(void)
+-{
+-	if (!atomic_read(&irq_enable_flag))
+-		CONNADP_DBG_FUNC("wifi eint has been disabled!\n");
+-	else {
+-		if (wifi_irq != 0xfffffff) {
+-			disable_irq_nosync(wifi_irq);
+-			CONNADP_DBG_FUNC("disable WIFI EINT irq %d !!\n", wifi_irq);
+-		}
+-		atomic_set(&irq_enable_flag, 0);
+-	}
+-}
+-
+-void wmt_export_mtk_wcn_cmb_sdio_disable_eirq(void)
+-{
+-	mtk_wcn_cmb_sdio_disable_eirq();
+-}
+-EXPORT_SYMBOL(wmt_export_mtk_wcn_cmb_sdio_disable_eirq);
+-
+diff --git a/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h
+index 326aa1f364b76eab180414a8e9142cca464713af..a5b58028d2c8e8918a90aa0894ce13e728d4e38b 100644
+--- a/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h
++++ b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h
+@@ -11,35 +11,20 @@
+  * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
+  */
+ 
++
++/*
++ * Mainline port: compatibility header.
++ *
++ * The BSP wmt_build_in_adapter.c (thermal/clock-fail bridge, external SDIO
++ * combo EINT glue) was built into the kernel. On mainline the parts that
++ * wmt_drv uses are provided by mtk_wcn_mainline.ko; their declarations are in
++ * <mtk_wcn_mainline.h> (section L). The mt_sdio_ops[] table that the BSP
++ * MSDC host driver called is not provided: no mainline driver calls it.
++ */
+ #ifndef WMT_BUILD_IN_ADAPTER_H
+ #define WMT_BUILD_IN_ADAPTER_H
+ 
+ #include <mtk_wcn_cmb_stub.h>
+-
+-
+-/*******************************************************************************
+- * Bridging from platform -> wmt_drv.ko
+- ******************************************************************************/
+-typedef int (*wmt_bridge_thermal_query_cb)(void);
+-typedef void (*wmt_bridge_connsys_clock_fail_dump_cb)(void);
+-
+-struct wmt_platform_bridge {
+-	wmt_bridge_thermal_query_cb thermal_query_cb;
+-	wmt_bridge_connsys_clock_fail_dump_cb clock_fail_dump_cb;
+-};
+-
+-void wmt_export_platform_bridge_register(struct wmt_platform_bridge *cb);
+-void wmt_export_platform_bridge_unregister(void);
+-
+-
+-/*******************************************************************************
+- * SDIO integration with platform MMC driver
+- ******************************************************************************/
+-extern unsigned int wifi_irq;
+-extern pm_callback_t mtk_wcn_cmb_sdio_pm_cb;
+-extern void *mtk_wcn_cmb_sdio_pm_data;
+-
+-void wmt_export_mtk_wcn_cmb_sdio_disable_eirq(void);
+-int wmt_export_mtk_wcn_sdio_irq_flag_set(int flag);
++#include <mtk_wcn_mainline.h>
+ 
+ #endif /* WMT_BUILD_IN_ADAPTER_H */
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h b/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7484df8a1bf9077d1630bab0c4f6704f5cc4b732
+--- /dev/null
++++ b/drivers/misc/mediatek/include/mtk_wcn_cmb_stub.h
+@@ -0,0 +1,176 @@
++/*
++ * Copyright (C) 2015 MediaTek Inc.
++ *
++ * This program is free software: you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++ * GNU General Public License for more details.
++ */
++
++/*! \file
++ *   \brief  Declaration of library functions
++ *
++ *   Any definitions in this file will be shared among GLUE Layer and internal Driver Stack.
++*/
++
++#ifndef _MTK_WCN_CMB_STUB_H_
++#define _MTK_WCN_CMB_STUB_H_
++
++#include <linux/pm.h>
++
++/*******************************************************************************
++*                         C O M P I L E R   F L A G S
++********************************************************************************
++*/
++
++/*******************************************************************************
++*                                 M A C R O S
++********************************************************************************
++*/
++/* Audio GPIO naming style for 73/75/77 */
++/* #define MTK_WCN_CMB_AUD_IO_NAMING_STYLE_0 1 */
++/* Audio GPIO naming style for 89/8135 */
++/* #define MTK_WCN_CMB_AUD_IO_NAMING_STYLE_1 1 */
++/* Audio GPIO naming style for 6592 */
++/* #define MTK_WCN_CMB_AUD_IO_NAMING_STYLE_2 1 */
++/* Audio GPIO naming style for 6595 */
++#define MTK_WCN_CMB_AUD_IO_NAMING_STYLE_3 1
++
++/*******************************************************************************
++*                    E X T E R N A L   R E F E R E N C E S
++********************************************************************************
++*/
++
++/*******************************************************************************
++*                              C O N S T A N T S
++********************************************************************************
++*/
++
++/*******************************************************************************
++*                             D A T A   T Y P E S
++********************************************************************************
++*/
++enum CMB_STUB_AIF_X {
++	CMB_STUB_AIF_0 = 0,	/* 0000: BT_PCM_OFF & FM analog (line in/out) */
++	CMB_STUB_AIF_1 = 1,	/* 0001: BT_PCM_ON & FM analog (in/out) */
++	CMB_STUB_AIF_2 = 2,	/* 0010: BT_PCM_OFF & FM digital (I2S) */
++	CMB_STUB_AIF_3 = 3,	/* 0011: BT_PCM_ON & FM digital (I2S) (invalid in 73evb & 1.2 phone configuration) */
++	CMB_STUB_AIF_4 = 4, /* 0100: BT_I2S & FM disable in special projects, e.g. protea*/
++	CMB_STUB_AIF_MAX = 5,
++};
++
++/*COMBO_CHIP_AUDIO_PIN_CTRL*/
++enum CMB_STUB_AIF_CTRL {
++	CMB_STUB_AIF_CTRL_DIS = 0,
++	CMB_STUB_AIF_CTRL_EN = 1,
++	CMB_STUB_AIF_CTRL_MAX = 2,
++};
++
++enum COMBO_FUNC_TYPE {
++	COMBO_FUNC_TYPE_BT = 0,
++	COMBO_FUNC_TYPE_FM = 1,
++	COMBO_FUNC_TYPE_GPS = 2,
++	COMBO_FUNC_TYPE_WIFI = 3,
++	COMBO_FUNC_TYPE_WMT = 4,
++	COMBO_FUNC_TYPE_STP = 5,
++	COMBO_FUNC_TYPE_NUM = 6
++};
++
++enum COMBO_IF {
++	COMBO_IF_UART = 0,
++	COMBO_IF_MSDC = 1,
++	COMBO_IF_BTIF = 2,
++	COMBO_IF_MAX,
++};
++
++typedef void (*wmt_bgf_eirq_cb) (void);
++typedef int (*wmt_aif_ctrl_cb) (enum CMB_STUB_AIF_X, enum CMB_STUB_AIF_CTRL);
++typedef void (*wmt_func_ctrl_cb) (unsigned int, unsigned int);
++typedef signed long (*wmt_thermal_query_cb) (void);
++typedef int (*wmt_deep_idle_ctrl_cb) (unsigned int);
++typedef int (*wmt_func_do_reset) (unsigned int);
++
++typedef void (*wmt_clock_fail_dump_cb) (void);
++
++typedef void (*msdc_sdio_irq_handler_t) (void *);	/* external irq handler */
++typedef void (*pm_callback_t) (pm_message_t state, void *data);
++
++struct sdio_ops {
++	void (*sdio_request_eirq)(msdc_sdio_irq_handler_t irq_handler, void *data);
++	void (*sdio_enable_eirq)(void);
++	void (*sdio_disable_eirq)(void);
++	void (*sdio_register_pm)(pm_callback_t pm_cb, void *data);
++};
++
++typedef struct _CMB_STUB_CB_ {
++	unsigned int size;	/* structure size */
++	/*wmt_bgf_eirq_cb bgf_eirq_cb; *//* remove bgf_eirq_cb from stub. handle it in platform */
++	wmt_aif_ctrl_cb aif_ctrl_cb;
++	wmt_func_ctrl_cb func_ctrl_cb;
++	wmt_thermal_query_cb thermal_query_cb;
++	wmt_deep_idle_ctrl_cb deep_idle_ctrl_cb;
++	wmt_func_do_reset wmt_do_reset_cb;
++	wmt_clock_fail_dump_cb clock_fail_dump_cb;
++} CMB_STUB_CB, *P_CMB_STUB_CB;
++
++/*******************************************************************************
++*                            P U B L I C   D A T A
++********************************************************************************
++*/
++
++/*******************************************************************************
++*                           P R I V A T E   D A T A
++********************************************************************************
++*/
++
++/*******************************************************************************
++*                  F U N C T I O N   D E C L A R A T I O N S
++********************************************************************************
++*/
++
++extern struct sdio_ops mt_sdio_ops[4];
++
++extern int mtk_wcn_cmb_stub_reg(P_CMB_STUB_CB p_stub_cb);
++extern int mtk_wcn_cmb_stub_unreg(void);
++
++extern int mtk_wcn_cmb_stub_aif_ctrl(enum CMB_STUB_AIF_X state, enum CMB_STUB_AIF_CTRL ctrl);
++
++static inline int mtk_wcn_cmb_stub_audio_ctrl(enum CMB_STUB_AIF_X state)
++{
++/* return mtk_wcn_cmb_stub_aif_ctrl(state, 1); */
++	return 0;
++}
++
++extern int mt_combo_plt_enter_deep_idle(enum COMBO_IF src);
++extern int mt_combo_plt_exit_deep_idle(enum COMBO_IF src);
++
++/* Use new mtk_wcn_stub APIs instead of old mt_combo ones for kernel to control
++ * function on/off.
++ */
++extern void mtk_wcn_cmb_stub_func_ctrl(unsigned int type, unsigned int on);
++extern int mtk_wcn_cmb_stub_query_ctrl(void);
++extern void mtk_wcn_cmb_stub_clock_fail_dump(void);
++extern int board_sdio_ctrl(unsigned int sdio_port_num, unsigned int on);
++extern int mtk_wcn_sdio_irq_flag_set(int falg);
++
++extern int mtk_wcn_wmt_chipid_query(void);
++extern void mtk_wcn_wmt_set_chipid(int chipid);
++
++/* mtk_uart_pdn_enable -- request uart port enter/exit deep idle mode, this API is defined in uart driver
++ *
++ * @ port - uart port name, Eg: "ttyMT0", "ttyMT1", "ttyMT2"
++ * @ enable - "1", enable deep idle; "0", disable deep idle
++ *
++ * Return 0 if success, else -1
++ */
++extern unsigned int mtk_uart_pdn_enable(char *port, int enable);
++/*******************************************************************************
++*                              F U N C T I O N S
++********************************************************************************
++*/
++
++#endif /* _MTK_WCN_CMB_STUB_H_ */
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..498b21424170bea6c150e39dc83fd4e4435a39ac
+--- /dev/null
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -0,0 +1,410 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/*
++ * mtk_wcn_mainline.h - the one shim between the MediaTek connectivity vendor
++ * drivers (BTIF, WMT common "wmt_drv", gen2 Wi-Fi) and mainline Linux.
++ *
++ * The vendor sources were written against a MediaTek 4.4 BSP kernel that
++ * provides a number of MediaTek-only kernel services (PMIC register API,
++ * clock buffer, RTC 32k, EMI MPU, SPM/PPM, AEE, conn_md, ...). Mainline has
++ * none of them. Every such service the vendor code calls is declared here,
++ * under its vendor name, and implemented in drivers/misc/mediatek/
++ * mtk_wcn_mainline.c (module mtk_wcn_mainline.ko). The vendor files include
++ * only this header (directly or via the two connectivity/common/ compat
++ * headers), so the real implementations can later be filled in by editing
++ * mtk_wcn_mainline.c alone.
++ *
++ * Stub policy in this version ("inert-but-loud"):
++ *  - a stub never touches hardware;
++ *  - the first call of each stub emits one pr_warn_once() naming the missing
++ *    service, so nothing silently pretends to have powered hardware;
++ *  - it returns the value its vendor callers treat as success or as "not
++ *    supported", as documented per stub below.
++ * Stubs marked [HW] stand for services that change hardware state on the
++ * stock system. Stubs marked [DBG] are debug/diagnostic only.
++ *
++ * Header-only helpers in section A are not services: they are mainline
++ * equivalents of BSP register-access macros with identical semantics.
++ */
++#ifndef _MTK_WCN_MAINLINE_H_
++#define _MTK_WCN_MAINLINE_H_
++
++#include <linux/types.h>
++#include <linux/io.h>
++#include <linux/pm.h>
++#include <linux/sched.h>
++#include <mtk_wcn_cmb_stub.h>
++
++struct device;
++struct platform_device;
++struct mmc_card;
++
++/* ---------------------------------------------------------------------------
++ * A. Register access helpers (BSP <sync_write.h>, <mtk_lpae.h>)
++ * ------------------------------------------------------------------------- */
++
++/* <sync_write.h>: raw write followed by a full memory barrier. */
++#define mt_reg_sync_writel(v, a) \
++	do { \
++		__raw_writel((v), (void __force __iomem *)((a))); \
++		mb(); \
++	} while (0)
++#define mt_reg_sync_writew(v, a) \
++	do { \
++		__raw_writew((v), (void __force __iomem *)((a))); \
++		mb(); \
++	} while (0)
++#define mt_reg_sync_writeb(v, a) \
++	do { \
++		__raw_writeb((v), (void __force __iomem *)((a))); \
++		mb(); \
++	} while (0)
++
++/*
++ * <mtk_lpae.h> without CONFIG_MTK_LM_MODE (not set on the stock MT6739):
++ * no 4 GB DRAM mode, so DMA addresses never need the 33rd bit.
++ */
++static inline unsigned int enable_4G(void)
++{
++	return 0;
++}
++
++/* ---------------------------------------------------------------------------
++ * B. PMIC register API (BSP <upmu_common.h>, connectivity_build_in_adapter)
++ *
++ * The stock kernel addressed MT6357 register fields by index into its
++ * pmu_flags_table (PMU_FLAGS_LIST_ENUM). Only the fields the vendor code
++ * uses are listed; the values are the stock indices (resolved from the
++ * stock kernel, see phase1/02-soc-dependencies.md section 4.2), the comment
++ * gives register/bit for the future regmap implementation.
++ * ------------------------------------------------------------------------- */
++typedef enum {
++	PMIC_RG_LDO_VCN18_EN		= 0xc2f, /* 0x1a58 bit 0 */
++	PMIC_RG_LDO_VCN18_SW_OP_EN	= 0xc31, /* 0x1a5a bit 0 */
++	PMIC_RG_LDO_VCN33_HW0_OP_EN	= 0xd03, /* 0x1b1e bit 1 */
++	PMIC_RG_LDO_VCN33_HW0_OP_CFG	= 0xd08, /* 0x1b24 bit 1 */
++	PMIC_RG_LDO_VCN28_HW0_OP_EN	= 0xd3b, /* 0x1b8a bit 1 */
++	PMIC_RG_LDO_VCN28_HW0_OP_CFG	= 0xd41, /* 0x1b90 bit 1 */
++} PMU_FLAGS_LIST_ENUM;
++
++/*
++ * [HW] pmic_config_interface(): read-modify-write of PMIC register RegNum,
++ * field (MASK << SHIFT) := val. Stub: no write.
++ */
++void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
++					       unsigned int MASK, unsigned int SHIFT);
++/*
++ * [HW] pmic_read_interface(): *val := (reg >> SHIFT) & MASK. Stub: *val := 0
++ * (the only caller, mt6739.c consys_co_clock_type(), then reports "no
++ * co-clock bits set", i.e. type 0; co_clock_flag from WMT_SOC.cfg overrides).
++ */
++void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
++					     unsigned int MASK, unsigned int SHIFT);
++/* [HW] pmic_set_register_value(): write field flagname := val. Stub: no write. */
++void connectivity_export_pmic_set_register_value(int flagname, unsigned int val);
++/* [HW] pmic_get_register_value(): read field flagname. Stub: returns 0. */
++unsigned short connectivity_export_pmic_get_register_value(int flagname);
++/* [HW] upmu_set_reg_value(): write whole PMIC register. Stub: no write. */
++void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val);
++
++/* ---------------------------------------------------------------------------
++ * C. Clock buffer (BSP <mtk_clkbuf_ctl.h>, clkbuf_v1/mt6739/mtk_clkbuf_hw.h)
++ * ------------------------------------------------------------------------- */
++enum clk_buf_id {
++	CLK_BUF_BB_MD = 0,
++	CLK_BUF_CONN,
++	CLK_BUF_NFC,
++	CLK_BUF_RF,
++	CLK_BUF_AUDIO,
++	CLK_BUF_CHG,
++	CLK_BUF_UFS,
++	CLK_BUF_INVALID
++};
++
++/*
++ * [HW] clk_buf_ctrl(): request/release the 26 MHz PMIC clock buffer of a
++ * consumer (CLK_BUF_CONN = XO_WCN for CONSYS). Callers ignore the result
++ * (the vendor wrapper returns void). Stub: no-op. On the stock system this
++ * call only recorded the request (XO_WCN is SW-controlled and left on by the
++ * preloader, see 02-soc-dependencies.md section 4.3).
++ */
++void connectivity_export_clk_buf_ctrl(int id, bool onoff);
++/* [HW] is_clk_buf_from_pmic(): true if the 26 MHz comes from the PMIC. Stub: true. */
++bool connectivity_export_is_clk_buf_from_pmic(void);
++
++/* ---------------------------------------------------------------------------
++ * D. RTC 32 kHz output (BSP <mtk_rtc.h>)
++ * ------------------------------------------------------------------------- */
++enum rtc_gpio_user_t {
++	RTC_GPIO_USER_WIFI = 8,
++	RTC_GPIO_USER_GPS = 9,
++	RTC_GPIO_USER_BT = 10,
++	RTC_GPIO_USER_FM = 11,
++	RTC_GPIO_USER_PMIC = 12,
++};
++
++/*
++ * [HW] rtc_gpio_enable_32k()/rtc_gpio_disable_32k(): ask the MT6357 RTC to
++ * output 32 kHz on RTC_GPIO for a user (external combo chips only; the SOC
++ * CONSYS path never calls it). void in the BSP. Stub: no-op.
++ */
++void rtc_gpio_enable_32k(enum rtc_gpio_user_t user);
++void rtc_gpio_disable_32k(enum rtc_gpio_user_t user);
++/* [HW] rtc_gpio_32k_status(): Stub: false (32k not known to be on). */
++bool rtc_gpio_32k_status(void);
++
++/* ---------------------------------------------------------------------------
++ * E. CONSYS EMI memory and EMI MPU (BSP connectivity_build_in_adapter.c,
++ *    <mach/emi_mpu.h>)
++ * ------------------------------------------------------------------------- */
++
++/*
++ * Base and size of the "mediatek,consys-reserve-memory" reserved-memory
++ * region. The BSP filled these from RESERVEDMEM_OF_DECLARE at early boot,
++ * which is not available to modules; mtk_wcn_mainline.ko fills them at
++ * module init from the reserved-memory node with that compatible
++ * (of_reserved_mem_lookup()). They stay 0 if the node is absent; wmt_drv
++ * then refuses to power CONSYS ("EMI base address is invalid").
++ */
++extern phys_addr_t gConEmiPhyBase;
++extern unsigned long long gConEmiSize;
++
++#define NO_PROTECTION	0
++#define SEC_RW		1
++#define SEC_RW_NSEC_R	2
++#define SEC_RW_NSEC_W	3
++#define SEC_R_NSEC_R	4
++#define FORBIDDEN	5
++#define SEC_R_NSEC_RW	6
++
++#define LOCK	1
++#define UNLOCK	0
++
++#define SET_ACCESS_PERMISSON(lock, d7, d6, d5, d4, d3, d2, d1, d0) \
++((((unsigned int) d7) << 21) | (((unsigned int) d6) << 18) | (((unsigned int) d5) << 15) | \
++(((unsigned int) d4)  << 12) | (((unsigned int) d3) <<  9) | (((unsigned int) d2) <<  6) | \
++(((unsigned int) d1)  <<  3) | ((unsigned int) d0) | ((unsigned long long) lock << 26))
++
++/*
++ * [HW] emi_mpu_set_region_protection(): program EMI MPU region "region"
++ * over [start_addr, end_addr] with the given per-domain permissions, via
++ * the ATF SMCs 0x82000208/0x82000209. Callers (wmt probe, wlan HifPdmaInit)
++ * ignore the result. Stub: no SMC, returns 0. Not needed for function
++ * (02-soc-dependencies.md section 3).
++ */
++int emi_mpu_set_region_protection(unsigned long long start_addr,
++				  unsigned long long end_addr, int region,
++				  unsigned int access_permission);
++
++/* ---------------------------------------------------------------------------
++ * F. CONN power domain (stock: CCF clock "conn" = scpsys pg_conn ->
++ *    spm_mtcmos_ctrl_conn() in the BSP kernel)
++ *
++ * Used by platform/mt6739.c when CONSYS_PWR_ON_OFF_API_AVAILABLE is 1 (the
++ * stock configuration). Mainline has no MT6739 scpsys clock or CONN power
++ * domain yet.
++ * ------------------------------------------------------------------------- */
++
++/*
++ * Look up the CONN power control for the consys device (stock:
++ * devm_clk_get(dev, "conn")). Stub: does nothing and returns 0 so that the
++ * vendor probe continues as on stock (the vendor caller fails probe on
++ * error).
++ */
++int mtk_wcn_mainline_conn_pwr_get(struct device *dev);
++/*
++ * [HW] Power the CONN subsystem on (stock: clk_prepare_enable(clk "conn"),
++ * i.e. SPM 0x1000632c sequence + bus-protect release). Stub: returns
++ * -EOPNOTSUPP; the vendor caller logs "...conn power on fail" and returns the
++ * error up. The CONN domain stays OFF.
++ */
++int mtk_wcn_mainline_conn_pwr_on(void);
++/* [HW] Power the CONN subsystem off (stock: clk_disable_unprepare). Stub: no-op. */
++void mtk_wcn_mainline_conn_pwr_off(void);
++
++/* ---------------------------------------------------------------------------
++ * G. SPM / sleep / CPU boost (BSP spm_v4/mtk_spm_resource_req.h,
++ *    <mtk_sleep.h>, mach/mtk_ppm_api.h)
++ * ------------------------------------------------------------------------- */
++#define SPM_RESOURCE_USER_CONN	5	/* stock wlan kalBoostCpu: r0 = 5 */
++#define SPM_RESOURCE_RELEASE	0
++#define SPM_RESOURCE_ALL	0x1f	/* stock wlan kalBoostCpu: r1 = 31 */
++
++enum ppm_sysboost_user {
++	BOOST_BY_UT = 0,
++	BOOST_BY_WIFI,
++	BOOST_BY_PERFSERV,
++	BOOST_BY_USB,
++	BOOST_BY_USB_PD,
++	NR_PPM_SYSBOOST_USER,
++};
++
++/*
++ * [HW] spm_resource_req(): keep SPM resources (26M, DRAM, bus, ...) on for a
++ * user, i.e. veto deep idle/SODI. Stub: returns true (granted); mainline has
++ * no SPM low-power modes on MT6739 that could remove those resources.
++ */
++bool spm_resource_req(unsigned int user, unsigned int req_mask);
++bool connectivity_export_spm_resource_req(unsigned int user, unsigned int req_mask);
++/* [DBG] slp_get_wake_reason()/spm_get_last_wakeup_src(): Stub: 0 (unknown). */
++unsigned int connectivity_export_slp_get_wake_reason(void);
++unsigned int connectivity_export_spm_get_last_wakeup_src(void);
++/* [HW] PPM CPU boost requests (void in the BSP). Stub: no-op. */
++void mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq);
++void mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num);
++void mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
++				    int min_core, int max_core);
++void mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
++				    int min_freq, int max_freq);
++void connectivity_export_mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq);
++void connectivity_export_mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num);
++void connectivity_export_mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user,
++							unsigned int cluster,
++							int min_core, int max_core);
++void connectivity_export_mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user,
++							unsigned int cluster,
++							int min_freq, int max_freq);
++
++/* ---------------------------------------------------------------------------
++ * H. AEE exception reporting (BSP <aee.h>)
++ * ------------------------------------------------------------------------- */
++#define DB_OPT_DEFAULT		(0)
++#define DB_OPT_FTRACE		(1<<0)
++#define DB_OPT_WCN_ISSUE_INFO	(1<<19)
++
++/*
++ * [DBG] AEE (Android Exception Engine) reports: on stock they raised a
++ * user-visible exception dialog / collected a debug database. Stubs print
++ * the report with pr_err() (no dialog, no database) and return.
++ */
++__printf(5, 6)
++void aee_kernel_warning_api(const char *file, const int line, const int db_opt,
++			    const char *module, const char *msg, ...);
++void aee_kernel_dal_api(const char *file, const int line, const char *msg);
++void aed_combo_exception_api(const int *log, int log_size, const int *phy, int phy_size,
++			     const char *detail, const int db_opt);
++
++#define aee_kernel_warning(module, msg...) \
++	aee_kernel_warning_api(__FILE__, __LINE__, DB_OPT_DEFAULT, module, msg)
++#define aee_kernel_dal_show(msg) \
++	aee_kernel_dal_api(__FILE__, __LINE__, msg)
++#define aed_combo_exception(log, log_size, phy, phy_size, detail) \
++	aed_combo_exception_api(log, log_size, phy, phy_size, detail, DB_OPT_DEFAULT)
++
++/* ---------------------------------------------------------------------------
++ * I. Debug helpers (BSP connectivity_build_in_adapter.c,
++ *    <linux/irqchip/mtk-gic-extend.h>, gpio dump)
++ * ------------------------------------------------------------------------- */
++/* [DBG] show_stack(tsk, sp): mapped to sched_show_task(tsk) (sp ignored). */
++void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp);
++/* [DBG] dump state + stack of the first task whose comm starts with name. */
++void connectivity_export_dump_thread_state(const char *name);
++/* [DBG] tracing_record_cmdline(): not exported by mainline. Stub: no-op. */
++void connectivity_export_tracing_record_cmdline(struct task_struct *tsk);
++/* [DBG] gpio_dump_regs_range(): BSP pinctrl register dump. Stub: no-op. */
++void connectivity_export_dump_gpio_info(int start, int end);
++/* [DBG] mt_irq_dump_status(): BSP GIC debug dump of one IRQ. Stub: no-op. */
++void mt_irq_dump_status(unsigned int irq);
++
++/* ---------------------------------------------------------------------------
++ * J. MMC (BSP connectivity_build_in_adapter.c)
++ * ------------------------------------------------------------------------- */
++/*
++ * [HW] mmc_io_rw_direct(): SDIO CMD52 from the MMC core internals (used by
++ * hif_sdio.c to write the CCCR abort register of an external SDIO combo
++ * chip). Not exported by mainline. Stub: returns -EOPNOTSUPP; the only
++ * caller logs the failure. Unused for the SOC CONSYS (no SDIO).
++ */
++int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned int fn,
++					 unsigned int addr, u8 in, u8 *out);
++
++/* ---------------------------------------------------------------------------
++ * K. conn_md: LTE/connectivity coexistence messaging with the modem (BSP
++ *    conn_md/include/conn_md_exp.h + eccci port_ipc.h / ccci_ipc_task_ID.h)
++ * ------------------------------------------------------------------------- */
++#define AP_MOD_WMT	0x80000003	/* stock wmt_idc_init: src_mod_id */
++#define MD_MOD_EL1	5		/* stock wmt_idc_init: dest_mod_id */
++/*
++ * IPC_EL1_MSG_ID_BEGIN: stock wmt_idc_msg_to_lte_handing computes msg_id as
++ * opcode + 0x80000011 = opcode + IPC_EL1_MSG_ID_BEGIN - 0x30 + 1.
++ * IPC_L4C_MSG_ID_BEGIN: inferred (start of the AP IPC msg id space).
++ */
++#define IPC_L4C_MSG_ID_BEGIN	0x80000000
++#define IPC_EL1_MSG_ID_BEGIN	0x80000040
++
++struct local_para {
++	u8 ref_count;
++	u8 _stub;	/* MD compiler aligns ref_count to 16 bit */
++	u16 msg_len;
++	u8 data[];
++} __packed;
++
++struct ipc_ilm {
++	u32 src_mod_id;
++	u32 dest_mod_id;
++	u32 sap_id;
++	u32 msg_id;
++	struct local_para *local_para_ptr;
++	void *peer_buff_ptr;
++};	/* 24 bytes on ARM32, as in the stock wmt_drv (ops at +24) */
++
++typedef struct ipc_ilm conn_md_ipc_ilm_t;
++
++enum CONN_MD_ERR_CODE {
++	CONN_MD_ERR_NO_ERR = 0,
++	CONN_MD_ERR_DEF_ERR = -1,
++	CONN_MD_ERR_INVALID_PARAM = -2,
++	CONN_MD_ERR_OTHERS = -4,
++};
++
++typedef int (*conn_md_msg_rx_cb) (struct ipc_ilm *ilm);
++struct conn_md_bridge_ops {
++	conn_md_msg_rx_cb rx_cb;
++};
++
++/*
++ * mtk_conn_md_bridge_*(): register with / send to the modem coexistence
++ * bridge. There is no modem stack on mainline. Stubs return
++ * CONN_MD_ERR_NO_ERR for reg/unreg (wmt_idc_init() treats anything else as
++ * fatal for the IDC feature only) and CONN_MD_ERR_OTHERS for send (callers
++ * log it); messages are dropped.
++ */
++int mtk_conn_md_bridge_reg(u32 u_id, struct conn_md_bridge_ops *p_ops);
++int mtk_conn_md_bridge_unreg(u32 u_id);
++int mtk_conn_md_bridge_send_msg(struct ipc_ilm *ilm);
++
++/* ---------------------------------------------------------------------------
++ * L. WMT build-in adapter (BSP connectivity/common/wmt_build_in_adapter.c)
++ *
++ * In the BSP these lived in the kernel so that kernel drivers (thermal,
++ * clock manager, MSDC SDIO host) could reach wmt_drv.ko. No mainline driver
++ * calls in; the pieces wmt_drv itself uses are kept with BSP semantics.
++ * ------------------------------------------------------------------------- */
++typedef int (*wmt_bridge_thermal_query_cb)(void);
++typedef void (*wmt_bridge_connsys_clock_fail_dump_cb)(void);
++
++struct wmt_platform_bridge {
++	wmt_bridge_thermal_query_cb thermal_query_cb;
++	wmt_bridge_connsys_clock_fail_dump_cb clock_fail_dump_cb;
++};
++
++/* Store/clear the callbacks (functional, as in the BSP). */
++void wmt_export_platform_bridge_register(struct wmt_platform_bridge *cb);
++void wmt_export_platform_bridge_unregister(void);
++/* Kernel-side callers of the bridge (none on mainline). */
++int mtk_wcn_cmb_stub_query_ctrl(void);
++void mtk_wcn_cmb_stub_clock_fail_dump(void);
++
++/*
++ * External SDIO combo chip EINT, set up in the BSP by the MSDC host driver
++ * through mt_sdio_ops[] (no such caller on mainline, so wifi_irq stays
++ * 0xffffffff and the pm callback stays NULL).
++ */
++extern unsigned int wifi_irq;
++extern pm_callback_t mtk_wcn_cmb_sdio_pm_cb;	/* type from <mtk_wcn_cmb_stub.h> */
++extern void *mtk_wcn_cmb_sdio_pm_data;
++/* [HW] disable the external combo Wi-Fi EINT (never requested here). Stub: no-op. */
++void wmt_export_mtk_wcn_cmb_sdio_disable_eirq(void);
++/* Set/clear the SDIO claim-irq flag; returns the new flag (functional). */
++int wmt_export_mtk_wcn_sdio_irq_flag_set(int flag);
++
++#endif /* _MTK_WCN_MAINLINE_H_ */
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..26dff8f8c3956b8e17f57d4c301a964e3dbdc022
+--- /dev/null
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -0,0 +1,487 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * mtk_wcn_mainline.c - mainline replacements for the MediaTek-only kernel
++ * services used by the connectivity vendor drivers (BTIF, wmt_drv, gen2).
++ *
++ * See include/mtk_wcn_mainline.h for the per-service contract. In this
++ * version every hardware-affecting service is an inert-but-loud stub: it
++ * never touches hardware, warns once, and returns the value documented in
++ * the header. Real implementations (regulators/PMIC regmap, CONN power
++ * domain, clock buffer, 32k, EMI MPU) replace the bodies below without any
++ * change to the vendor files.
++ *
++ * Partly derived from the MT6739 BSP connectivity/common/
++ * {connectivity_build_in_adapter,wmt_build_in_adapter}.c
++ * (Copyright (C) 2016 MediaTek Inc., GPL-2.0).
++ */
++#define pr_fmt(fmt) "mtk_wcn_mainline: " fmt
++
++#include <linux/atomic.h>
++#include <linux/errno.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/of.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/sched/signal.h>
++#include <linux/stdarg.h>
++#include <linux/string.h>
++
++#include <mtk_wcn_mainline.h>
++
++/* One warning per missing service, naming it. */
++#define MTK_WCN_MISSING(svc) \
++	pr_warn_once("%s: not implemented on mainline (stub, no hardware access)\n", svc)
++
++/* -------------------------------------------------------------------------
++ * B. PMIC
++ * ---------------------------------------------------------------------- */
++void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
++					       unsigned int MASK, unsigned int SHIFT)
++{
++	MTK_WCN_MISSING("pmic_config_interface");
++	pr_debug("pmic_config_interface(0x%x, 0x%x, 0x%x, %u) dropped\n",
++		 RegNum, val, MASK, SHIFT);
++}
++EXPORT_SYMBOL(connectivity_export_pmic_config_interface);
++
++void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
++					     unsigned int MASK, unsigned int SHIFT)
++{
++	MTK_WCN_MISSING("pmic_read_interface");
++	if (val)
++		*val = 0;
++}
++EXPORT_SYMBOL(connectivity_export_pmic_read_interface);
++
++void connectivity_export_pmic_set_register_value(int flagname, unsigned int val)
++{
++	MTK_WCN_MISSING("pmic_set_register_value");
++	pr_debug("pmic_set_register_value(field 0x%x, %u) dropped\n", flagname, val);
++}
++EXPORT_SYMBOL(connectivity_export_pmic_set_register_value);
++
++unsigned short connectivity_export_pmic_get_register_value(int flagname)
++{
++	MTK_WCN_MISSING("pmic_get_register_value");
++	return 0;
++}
++EXPORT_SYMBOL(connectivity_export_pmic_get_register_value);
++
++void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val)
++{
++	MTK_WCN_MISSING("upmu_set_reg_value");
++}
++EXPORT_SYMBOL(connectivity_export_upmu_set_reg_value);
++
++/* -------------------------------------------------------------------------
++ * C. Clock buffer
++ * ---------------------------------------------------------------------- */
++void connectivity_export_clk_buf_ctrl(int id, bool onoff)
++{
++	MTK_WCN_MISSING("clk_buf_ctrl");
++	pr_debug("clk_buf_ctrl(%d, %d) dropped\n", id, onoff);
++}
++EXPORT_SYMBOL(connectivity_export_clk_buf_ctrl);
++
++bool connectivity_export_is_clk_buf_from_pmic(void)
++{
++	MTK_WCN_MISSING("is_clk_buf_from_pmic");
++	return true;
++}
++EXPORT_SYMBOL(connectivity_export_is_clk_buf_from_pmic);
++
++/* -------------------------------------------------------------------------
++ * D. RTC 32k
++ * ---------------------------------------------------------------------- */
++void rtc_gpio_enable_32k(enum rtc_gpio_user_t user)
++{
++	MTK_WCN_MISSING("rtc_gpio_enable_32k");
++}
++EXPORT_SYMBOL(rtc_gpio_enable_32k);
++
++void rtc_gpio_disable_32k(enum rtc_gpio_user_t user)
++{
++	MTK_WCN_MISSING("rtc_gpio_disable_32k");
++}
++EXPORT_SYMBOL(rtc_gpio_disable_32k);
++
++bool rtc_gpio_32k_status(void)
++{
++	MTK_WCN_MISSING("rtc_gpio_32k_status");
++	return false;
++}
++EXPORT_SYMBOL(rtc_gpio_32k_status);
++
++/* -------------------------------------------------------------------------
++ * E. CONSYS EMI memory and EMI MPU
++ * ---------------------------------------------------------------------- */
++phys_addr_t gConEmiPhyBase;
++EXPORT_SYMBOL(gConEmiPhyBase);
++
++unsigned long long gConEmiSize;
++EXPORT_SYMBOL(gConEmiSize);
++
++/*
++ * BSP: RESERVEDMEM_OF_DECLARE(..., "mediatek,consys-reserve-memory",
++ * reserve_memory_consys_fn). Same lookup by compatible, done at module init
++ * because RESERVEDMEM_OF_DECLARE only works for built-in early code. Reads
++ * the device tree only; no hardware access.
++ */
++static void mtk_wcn_mainline_emi_rmem_init(void)
++{
++	struct device_node *np;
++	struct reserved_mem *rmem;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,consys-reserve-memory");
++	if (!np) {
++		pr_warn("no \"mediatek,consys-reserve-memory\" node: gConEmiPhyBase stays 0, CONSYS cannot be powered\n");
++		return;
++	}
++	rmem = of_reserved_mem_lookup(np);
++	of_node_put(np);
++	if (!rmem) {
++		pr_warn("\"mediatek,consys-reserve-memory\" is not a reserved-memory region: gConEmiPhyBase stays 0\n");
++		return;
++	}
++	gConEmiPhyBase = rmem->base;
++	gConEmiSize = rmem->size;
++	pr_info("[CONNADP]%s: name: %s, base: 0x%llx, size: 0x%llx\n", __func__,
++		rmem->name, (unsigned long long)rmem->base,
++		(unsigned long long)rmem->size);
++}
++
++int emi_mpu_set_region_protection(unsigned long long start_addr,
++				  unsigned long long end_addr, int region,
++				  unsigned int access_permission)
++{
++	MTK_WCN_MISSING("emi_mpu_set_region_protection");
++	pr_debug("emi_mpu region %d [0x%llx-0x%llx] apc 0x%08x not programmed\n",
++		 region, start_addr, end_addr, access_permission);
++	return 0;
++}
++EXPORT_SYMBOL(emi_mpu_set_region_protection);
++
++/* -------------------------------------------------------------------------
++ * F. CONN power domain
++ * ---------------------------------------------------------------------- */
++int mtk_wcn_mainline_conn_pwr_get(struct device *dev)
++{
++	MTK_WCN_MISSING("CONN power domain (clk \"conn\" lookup)");
++	return 0;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_get);
++
++int mtk_wcn_mainline_conn_pwr_on(void)
++{
++	pr_warn_once("CONN power domain on: not implemented on mainline, CONSYS stays unpowered\n");
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_on);
++
++void mtk_wcn_mainline_conn_pwr_off(void)
++{
++	MTK_WCN_MISSING("CONN power domain off");
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_conn_pwr_off);
++
++/* -------------------------------------------------------------------------
++ * G. SPM / sleep / CPU boost
++ * ---------------------------------------------------------------------- */
++bool spm_resource_req(unsigned int user, unsigned int req_mask)
++{
++	MTK_WCN_MISSING("spm_resource_req");
++	return true;
++}
++EXPORT_SYMBOL(spm_resource_req);
++
++bool connectivity_export_spm_resource_req(unsigned int user, unsigned int req_mask)
++{
++	return spm_resource_req(user, req_mask);
++}
++EXPORT_SYMBOL(connectivity_export_spm_resource_req);
++
++unsigned int connectivity_export_slp_get_wake_reason(void)
++{
++	MTK_WCN_MISSING("slp_get_wake_reason");
++	return 0;
++}
++EXPORT_SYMBOL(connectivity_export_slp_get_wake_reason);
++
++unsigned int connectivity_export_spm_get_last_wakeup_src(void)
++{
++	MTK_WCN_MISSING("spm_get_last_wakeup_src");
++	return 0;
++}
++EXPORT_SYMBOL(connectivity_export_spm_get_last_wakeup_src);
++
++void mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq)
++{
++	MTK_WCN_MISSING("mt_ppm_sysboost_freq");
++}
++EXPORT_SYMBOL(mt_ppm_sysboost_freq);
++
++void mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num)
++{
++	MTK_WCN_MISSING("mt_ppm_sysboost_core");
++}
++EXPORT_SYMBOL(mt_ppm_sysboost_core);
++
++void mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
++				    int min_core, int max_core)
++{
++	MTK_WCN_MISSING("mt_ppm_sysboost_set_core_limit");
++}
++EXPORT_SYMBOL(mt_ppm_sysboost_set_core_limit);
++
++void mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
++				    int min_freq, int max_freq)
++{
++	MTK_WCN_MISSING("mt_ppm_sysboost_set_freq_limit");
++}
++EXPORT_SYMBOL(mt_ppm_sysboost_set_freq_limit);
++
++void connectivity_export_mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq)
++{
++	mt_ppm_sysboost_freq(user, freq);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_freq);
++
++void connectivity_export_mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num)
++{
++	mt_ppm_sysboost_core(user, core_num);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_core);
++
++void connectivity_export_mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user,
++							unsigned int cluster,
++							int min_core, int max_core)
++{
++	mt_ppm_sysboost_set_core_limit(user, cluster, min_core, max_core);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_set_core_limit);
++
++void connectivity_export_mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user,
++							unsigned int cluster,
++							int min_freq, int max_freq)
++{
++	mt_ppm_sysboost_set_freq_limit(user, cluster, min_freq, max_freq);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_set_freq_limit);
++
++/* -------------------------------------------------------------------------
++ * H. AEE
++ * ---------------------------------------------------------------------- */
++void aee_kernel_warning_api(const char *file, const int line, const int db_opt,
++			    const char *module, const char *msg, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	va_start(args, msg);
++	vaf.fmt = msg;
++	vaf.va = &args;
++	pr_err("AEE warning (no AEE on mainline) %s:%d [%s] %pV\n",
++	       file, line, module ? module : "", &vaf);
++	va_end(args);
++}
++EXPORT_SYMBOL(aee_kernel_warning_api);
++
++void aee_kernel_dal_api(const char *file, const int line, const char *msg)
++{
++	pr_err("AEE DAL (no AEE on mainline) %s:%d %s\n", file, line, msg ? msg : "");
++}
++EXPORT_SYMBOL(aee_kernel_dal_api);
++
++void aed_combo_exception_api(const int *log, int log_size, const int *phy, int phy_size,
++			     const char *detail, const int db_opt)
++{
++	pr_err("AEE combo exception (no AEE on mainline): %s\n", detail ? detail : "");
++}
++EXPORT_SYMBOL(aed_combo_exception_api);
++
++/* -------------------------------------------------------------------------
++ * I. Debug helpers
++ * ---------------------------------------------------------------------- */
++void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp)
++{
++	/* BSP: show_stack(tsk, sp); mainline exports sched_show_task() only. */
++	if (tsk)
++		sched_show_task(tsk);
++	else
++		dump_stack();
++}
++EXPORT_SYMBOL(connectivity_export_show_stack);
++
++/*
++ * BSP version walked the scheduler runqueue (kernel/sched/sched.h internals)
++ * to also print the task currently running on that CPU. Mainline keeps
++ * those internals private; print the matching task with sched_show_task().
++ */
++void connectivity_export_dump_thread_state(const char *name)
++{
++	struct task_struct *p;
++
++	if (name == NULL || strlen(name) > 255) {
++		pr_info("invalid pointer:%p or thread name length too long\n", name);
++		return;
++	}
++
++	pr_info("start to show debug info of %s\n", name);
++
++	rcu_read_lock();
++	for_each_process(p) {
++		if (strncmp(p->comm, name, strlen(name)) != 0)
++			continue;
++		sched_show_task(p);
++		break;
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL(connectivity_export_dump_thread_state);
++
++void connectivity_export_tracing_record_cmdline(struct task_struct *tsk)
++{
++	/* tracing_record_cmdline() is not exported by mainline. */
++}
++EXPORT_SYMBOL(connectivity_export_tracing_record_cmdline);
++
++void connectivity_export_dump_gpio_info(int start, int end)
++{
++	MTK_WCN_MISSING("gpio_dump_regs_range");
++}
++EXPORT_SYMBOL(connectivity_export_dump_gpio_info);
++
++void mt_irq_dump_status(unsigned int irq)
++{
++	MTK_WCN_MISSING("mt_irq_dump_status");
++}
++EXPORT_SYMBOL(mt_irq_dump_status);
++
++/* -------------------------------------------------------------------------
++ * J. MMC
++ * ---------------------------------------------------------------------- */
++int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned int fn,
++					 unsigned int addr, u8 in, u8 *out)
++{
++	MTK_WCN_MISSING("mmc_io_rw_direct");
++	return -EOPNOTSUPP;
++}
++EXPORT_SYMBOL(connectivity_export_mmc_io_rw_direct);
++
++/* -------------------------------------------------------------------------
++ * K. conn_md
++ * ---------------------------------------------------------------------- */
++int mtk_conn_md_bridge_reg(u32 u_id, struct conn_md_bridge_ops *p_ops)
++{
++	MTK_WCN_MISSING("conn_md bridge (LTE coexistence)");
++	return CONN_MD_ERR_NO_ERR;
++}
++EXPORT_SYMBOL(mtk_conn_md_bridge_reg);
++
++int mtk_conn_md_bridge_unreg(u32 u_id)
++{
++	return CONN_MD_ERR_NO_ERR;
++}
++EXPORT_SYMBOL(mtk_conn_md_bridge_unreg);
++
++int mtk_conn_md_bridge_send_msg(struct ipc_ilm *ilm)
++{
++	MTK_WCN_MISSING("conn_md bridge send (LTE coexistence)");
++	return CONN_MD_ERR_OTHERS;
++}
++EXPORT_SYMBOL(mtk_conn_md_bridge_send_msg);
++
++/* -------------------------------------------------------------------------
++ * L. WMT build-in adapter
++ * ---------------------------------------------------------------------- */
++static struct wmt_platform_bridge bridge;
++
++void wmt_export_platform_bridge_register(struct wmt_platform_bridge *cb)
++{
++	if (unlikely(!cb))
++		return;
++	bridge.thermal_query_cb = cb->thermal_query_cb;
++	bridge.clock_fail_dump_cb = cb->clock_fail_dump_cb;
++	pr_info("[I]%s:\n", __func__);
++}
++EXPORT_SYMBOL(wmt_export_platform_bridge_register);
++
++void wmt_export_platform_bridge_unregister(void)
++{
++	memset(&bridge, 0, sizeof(struct wmt_platform_bridge));
++	pr_info("[I]%s:\n", __func__);
++}
++EXPORT_SYMBOL(wmt_export_platform_bridge_unregister);
++
++int mtk_wcn_cmb_stub_query_ctrl(void)
++{
++	if (unlikely(!bridge.thermal_query_cb)) {
++		pr_info("[W]%s:Thermal query not registered\n", __func__);
++		return -1;
++	}
++	return bridge.thermal_query_cb();
++}
++EXPORT_SYMBOL(mtk_wcn_cmb_stub_query_ctrl);
++
++void mtk_wcn_cmb_stub_clock_fail_dump(void)
++{
++	if (unlikely(!bridge.clock_fail_dump_cb))
++		pr_info("[W]%s:Clock fail dump not registered\n", __func__);
++	else
++		bridge.clock_fail_dump_cb();
++}
++EXPORT_SYMBOL(mtk_wcn_cmb_stub_clock_fail_dump);
++
++static atomic_t sdio_claim_irq_enable_flag;
++
++unsigned int wifi_irq = 0xffffffff;
++EXPORT_SYMBOL(wifi_irq);
++
++pm_callback_t mtk_wcn_cmb_sdio_pm_cb;
++EXPORT_SYMBOL(mtk_wcn_cmb_sdio_pm_cb);
++
++void *mtk_wcn_cmb_sdio_pm_data;
++EXPORT_SYMBOL(mtk_wcn_cmb_sdio_pm_data);
++
++int wmt_export_mtk_wcn_sdio_irq_flag_set(int flag)
++{
++	if (flag != 0)
++		atomic_set(&sdio_claim_irq_enable_flag, 1);
++	else
++		atomic_set(&sdio_claim_irq_enable_flag, 0);
++
++	pr_debug("[D]%s:sdio_claim_irq_enable_flag:%d\n", __func__,
++		 atomic_read(&sdio_claim_irq_enable_flag));
++
++	return atomic_read(&sdio_claim_irq_enable_flag);
++}
++EXPORT_SYMBOL(wmt_export_mtk_wcn_sdio_irq_flag_set);
++
++void wmt_export_mtk_wcn_cmb_sdio_disable_eirq(void)
++{
++	/*
++	 * BSP: disable_irq_nosync(wifi_irq) if it had been requested through
++	 * mt_sdio_ops[] by the MSDC host. Never requested on mainline.
++	 */
++	MTK_WCN_MISSING("external combo Wi-Fi EINT (mt_sdio_ops)");
++}
++EXPORT_SYMBOL(wmt_export_mtk_wcn_cmb_sdio_disable_eirq);
++
++/* ---------------------------------------------------------------------- */
++static int __init mtk_wcn_mainline_init(void)
++{
++	mtk_wcn_mainline_emi_rmem_init();
++	return 0;
++}
++
++static void __exit mtk_wcn_mainline_exit(void)
++{
++}
++
++module_init(mtk_wcn_mainline_init);
++module_exit(mtk_wcn_mainline_exit);
++
++MODULE_DESCRIPTION("MediaTek connectivity: mainline shim for BSP-only kernel services");
++MODULE_LICENSE("GPL");

@@ -1,0 +1,42 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:45:59 +0100
+Subject: [PATCH] wlan: build against the WMT port's shared headers
+
+The WMT port moved mtk_wcn_cmb_stub.h (and its shim header
+mtk_wcn_mainline.h) to drivers/misc/mediatek/include and keeps the
+connectivity build-in adapter compat headers in
+drivers/misc/mediatek/connectivity/common. Both wlan Makefiles add these
+include paths; this replaces the two TEMP(wmt-header) commits that were
+dropped in the rebase onto wifi-wmt.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile b/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile
+index 86e8dc5b76a693b7ea515ce1107b92b291c3ca02..92686df95ed73e87c098bc258f0a6c26d4ad81eb 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile
+@@ -13,6 +13,10 @@ WMT_SRC := $(srctree)/drivers/misc/mediatek/connectivity/wmt/common_main
+ 
+ ccflags-y += -I$(WMT_SRC)/include
+ ccflags-y += -I$(WMT_SRC)/linux/include
++# shared headers of the WMT port: mtk_wcn_cmb_stub.h, mtk_wcn_mainline.h and
++# the connectivity build-in adapter compat headers
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/connectivity/common
+ 
+ ccflags-y += -DWMT_IDC_SUPPORT=1
+ ccflags-y += -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+index 2c48bedfa0ceba8f891ee95fd7e9a0c8b7988ec2..46c5114048636509389c1546bd5ed46453e8de7d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+@@ -19,6 +19,10 @@ WMT_SRC := $(srctree)/drivers/misc/mediatek/connectivity/wmt/common_main
+ ccflags-y += -I$(src)/os -I$(src)/os/linux/include -I$(src)/os/linux/hif/ahb/include
+ ccflags-y += -I$(src)/include -I$(src)/include/nic -I$(src)/include/mgmt
+ ccflags-y += -I$(WMT_SRC)/include -I$(WMT_SRC)/linux/include
++# shared headers of the WMT port (mtk_wcn_cmb_stub.h, mtk_wcn_mainline.h,
++# connectivity build-in adapter compat headers)
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/connectivity/common
+ 
+ # --- constant part of the vendor Makefile ----------------------------------
+ ccflags-y += -DLINUX -DMT6628

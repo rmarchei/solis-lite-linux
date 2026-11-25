@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:05:01 +0100
+Subject: [PATCH] misc: mediatek: wmt: fix four obvious one-line bounds bugs
+
+Found during the interface review of the port (all present in the vendor
+code; each fix is a single bounds check or size change):
+
+ - WMT_IOCTL_SET_PATCH_NUM allocated pPatchInfo only once, sized by the
+   first argument; a second, larger SET_PATCH_NUM followed by
+   SET_PATCH_INFO wrote up to 9 x 264 user-controlled bytes past the
+   allocation (/dev/stpwmt). Allocate MAX_PATCH_NUM entries, the limit the
+   ioctl already enforces.
+ - WMT_IOCTL_SET_PATCH_INFO: patchName[256] from userspace was used as a C
+   string (printed, copied to gFullPatchName, passed to request_firmware())
+   without a terminator; terminate it.
+ - WMT_IOCTL_DYNAMIC_DUMP_CTRL: each 11-byte row could be filled completely
+   ("k <= 10"), leaving no NUL for kstrtou32(); stop at 10 characters.
+ - stp_parser_dmp_num(): the length of a firmware-supplied ("Dump=") digit
+   run was copied unchecked into a 64-byte stack buffer; clamp it. The STP
+   parser is also fed by the n_mtkstp line discipline, which any local
+   user can attach to a pty.
+
+Other findings (heap/bss overflows needing redesign, races, info leaks)
+are only reported, see wifi7/phase2/wmt-port-notes.md section (h).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 0d01b12601dfde4c39565c1e583d663272f3e052..a989011766be52df92eb02bb90fd59e1c83ce699 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -368,6 +368,9 @@ static LONG stp_parser_dmp_num(PUINT8 str)
+ 		return -2;
+ 	}
+ 	len = pTemp - pDtr;
++	/* Mainline port (bounds fix): firmware-supplied digit run vs 64-byte stack buffer */
++	if (len >= sizeof(tempBuf))
++		len = sizeof(tempBuf) - 1;
+ 	osal_memcpy(&tempBuf[0], pDtr, len);
+ 	tempBuf[len] = '\0';
+ 	ret = osal_strtol(tempBuf, 10, &res);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 8d0dd3ce6b799f4b210b5569ce208c53dde3d582..54d069ea368acb17a23d959f77d61ce00e8f552e 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -1078,8 +1078,13 @@ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ 		}
+ 		pAtchNum = arg;
+ 
++		/*
++		 * Mainline port (bounds fix): allocate for MAX_PATCH_NUM. The buffer is
++		 * allocated only once, so sizing it with the first arg let a later,
++		 * larger SET_PATCH_NUM make SET_PATCH_INFO write past its end.
++		 */
+ 		if (pPatchInfo == NULL)
+-			pPatchInfo = kcalloc(pAtchNum, sizeof(WMT_PATCH_INFO), GFP_ATOMIC);
++			pPatchInfo = kcalloc(MAX_PATCH_NUM, sizeof(WMT_PATCH_INFO), GFP_ATOMIC);
+ 		if (!pPatchInfo) {
+ 			WMT_ERR_FUNC("allocate memory fail!\n");
+ 			iRet = -EFAULT;
+@@ -1113,6 +1118,8 @@ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ 				break;
+ 			}
+ 
++			/* Mainline port (bounds fix): patchName is used as a C string */
++			wMtPatchInfo.patchName[sizeof(wMtPatchInfo.patchName) - 1] = '\0';
+ 			dWloadSeq = wMtPatchInfo.dowloadSeq;
+ 			WMT_DBG_FUNC(
+ 				"patch dl seq %d,name %s,address info 0x%02x,0x%02x,0x%02x,0x%02x\n",
+@@ -1234,7 +1241,8 @@ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ 				if (pBuf[i] == '/') {
+ 					k = 0;
+ 					j++;
+-				} else if (isascii(pBuf[i]) && k <= 10) {
++				/* Mainline port (bounds fix): k < 10 keeps each row NUL-terminated */
++				} else if (isascii(pBuf[i]) && k < 10) {
+ 					Buffer[j][k] = pBuf[i];
+ 					k++;
+ 				}

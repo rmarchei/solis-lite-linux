@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:05:48 +0100
+Subject: [PATCH] wmt: stp_core: do not use firmware assert text as a format
+ string
+
+On a firmware assert the STP core passed the received packet text
+(stp_core_ctx.rx_buf, written by the CONSYS firmware) to
+osal_dbg_assert_aee() as its format argument; a '%' sequence in it made
+vsnprintf() read and print arbitrary stack words (and "%n" would have
+been honoured by older kernels). Pass it as "%s" data. rx_buf is
+NUL-terminated at the 12-bit STP length by the parser, well inside the
+16 KiB buffer. Reachable by default (any firmware assert in normal mode).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index a989011766be52df92eb02bb90fd59e1c83ce699..6daf289a45212c622763fc71738effa6f0e3c7b3 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -329,7 +329,7 @@ static VOID stp_trace32_dump(VOID)
+ 		/* (*sys_dbg_assert_aee)("[MT662x]f/w Assert", stp_core_ctx.rx_buf); */
+ 		mtk_wcn_stp_dbg_dump_package();
+ 
+-		osal_dbg_assert_aee(stp_core_ctx.rx_buf, stp_core_ctx.rx_buf);
++		osal_dbg_assert_aee(stp_core_ctx.rx_buf, "%s", stp_core_ctx.rx_buf);	/* mainline port: FW text is not a format */
+ 		/*Whole Chip Reset Procedure Invoke */
+ 		if (STP_IS_ENABLE_RST(stp_core_ctx)) {
+ 			STP_SET_READY(stp_core_ctx, 0);
+@@ -437,7 +437,7 @@ static VOID stp_sdio_trace32_dump(VOID)
+ 					stp_core_ctx.parser.type, stp_core_ctx.rx_buf);
+ 			STP_ERR_FUNC("fw error happened but coredump disabled\n");
+ 		} else
+-			osal_dbg_assert_aee(stp_core_ctx.rx_buf, stp_core_ctx.rx_buf);
++			osal_dbg_assert_aee(stp_core_ctx.rx_buf, "%s", stp_core_ctx.rx_buf);	/* mainline port: FW text is not a format */
+ 		/*Whole Chip Reset Procedure Invoke */
+ 		if (STP_IS_ENABLE_RST(stp_core_ctx)) {
+ 			STP_SET_READY(stp_core_ctx, 0);

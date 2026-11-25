@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:55:58 +0100
+Subject: [PATCH] wmt: correct the documented whole-chip reset bound (comments
+ only)
+
+The callback contract (wmt_exp.h point 5) said RESET_END_FAIL comes "at
+the latest about 90 s" after RESET_START. That holds only when an attempt
+is abandoned (op timeout ends the reset at once). Attempts that complete
+with an error are retried up to 10 times, each bounded by its op waits
+(GPIO_STATE 2 s + HW_RST 90 s + SW_RST 18.5 s): the hard bound is about
+10 x 110.5 s (~18 min) plus the RESET_START dispatch time; a failing
+attempt normally returns within seconds. The 90 s HW_RST figure is marked
+as derived from estimates, not measured (wmt_lib.h). The Wi-Fi adaptor
+does not depend on the figure (its writers time out after 30 s).
+
+No code line changes.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h
+index 83fd96ae718f4d0025b88a3a688cecb174853927..be45a1ec3154d22f8021802e5b3cce51dc1885c2 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/wmt_lib.h
+@@ -104,8 +104,12 @@ typedef enum _ENUM_WMTRSTRET_TYPE_T {
+  *    (power-on of an off WMT first: retry-off 4 s + genpd on 2 s + both acks
+  *    1 s + chip ID 0.2 s; mtk_wcn_consys_hw_rst(): off 2 s + retry-off 4 s,
+  *    on 3.3 s; plus the vendor msleep/udelay steps).
+- * 35 + 35 + 16 = 86 s; 90 s. A reset that is still running after that is
+- * stuck: the op is abandoned (wmt_lib_put_act_op()) and the reset ends.
++ * 35 + 35 + 16 = 86 s; 90 s. Derived from those estimates, not measured.
++ * A reset that is still running after that is stuck: the op is abandoned
++ * (wmt_lib_put_act_op()) and the reset ends. This bounds one attempt only:
++ * wmt_lib_cmb_rst() retries attempts that complete with an error up to 10
++ * times, each bounded by GPIO_STATE (2 s) + HW_RST (90 s) + SW_RST (18.5 s),
++ * i.e. about 10 x 110.5 s in the worst case (see wmt_exp.h, point 5).
+  */
+ #define MAX_HW_RST_TIME (90000)
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
+index eeecf7fcefea0cc290cc43b8451fb650ab696da6..b26e1baeb77b6c877d40057fd2cbc19842ee8130 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
+@@ -353,8 +353,14 @@ typedef enum _ENUM_WMT_ANT_RAM_STATUS_T {
+  *    reset, unconfirmed CONSYS power-off: END_FAIL), unless that
+  *    registration is removed in between: after _unreg() has returned no END
+  *    is delivered. A callback registered during a reset gets no END for it.
+- *    RESET_END_FAIL comes at the latest about 90 s (HW_RST bound) plus the
+- *    RESET_START dispatch time after RESET_START.
++ *    Timing (derived from the op bounds, not measured): an attempt whose op
++ *    is abandoned ends the reset at once (END_FAIL about 90 s, the HW_RST
++ *    bound, after the attempt started); attempts that complete with an
++ *    error are retried up to 10 times, each bounded by its op waits
++ *    (GPIO_STATE 2 s + HW_RST 90 s + SW_RST 18.5 s), so the hard bound is
++ *    about 10 x 110.5 s (~18 min) plus the RESET_START dispatch time; in
++ *    practice a failing attempt returns within seconds. The Wi-Fi adaptor
++ *    does not depend on this figure (its writers time out after 30 s).
+  * Mechanism: one rw_semaphore per kind, read-held across each invocation,
+  * write-held by _reg()/_unreg(). _unreg() therefore waits as long as an
+  * invocation runs (e.g. a RESET_START callback blocked on the adaptor's

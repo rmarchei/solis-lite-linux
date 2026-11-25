@@ -1,0 +1,419 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 20:35:32 +0100
+Subject: [PATCH] wlan-gen2: fix kalSnprintf underflow, procUninitProcFs vfree,
+ and 5 GHz reg subband coalescing
+
+Fixes three defects caught on physical MT6739 + MT6625LN silicon during Live
+Step 2 Boot #2:
+
+1. kalSnprintf() wrapped snprintf(), whose return value is the untruncated
+   length. In dumpMemory8IEOneLine() (992-byte NVRAM dump during wlanProbe),
+   offsetMsg grew past BUF_MSG_LENGTH (1024), underflowing the remaining-size
+   argument past INT_MAX and tripping WARN_ON_ONCE(size > INT_MAX) in
+   vsnprintf(). Switch kalSnprintf() to scnprintf(), bound dumpMemory8IEOneLine
+   so every formatted byte and closing ']' fit cleanly, pass remaining capacity
+   in common/debug.c, and subtract per-call bytes written in wmmDumpActiveTspecs.
+
+2. procUninitProcFs() called kalMemFree(gprProcCfgEntry, sizeof(PROC_CFG_ENTRY),
+   PHY_MEM_TYPE) with eMemType and u4Size swapped, invoking vfree() on a
+   kmalloc() buffer during modprobe -r wlan_drv_gen2. Fix the argument order,
+   remove PROC_NEED_TX_DONE, check allocation/unwind partial procInitFs()
+   failures cleanly, guard gprProcRoot/gprProcCfgEntry across procfs helpers,
+   and clear global pointers after teardown.
+
+3. glRegAddRuns() tracked only a single active run pointer, so the interleaved
+   5 GHz channel table (34/36/38/40/42/44/46/48) opened a new subband on every
+   channel under DE/US and exhausted MAX_SUBBAND_NUM (6), dropping channels
+   44+. Track open runs per subband slot so interleaved grids coalesce into
+   two runs and all 2.4 + 5 GHz subbands fit within 6 slots with zero warnings.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+index 5266d61a679d70ea578c98fb2ee8c11cde2d6d21..69feb9472b22ca9c51441f35c6e602f7a23261ac 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+@@ -477,23 +477,25 @@ VOID wlanPktStatusDebugDumpInfo(P_ADAPTER_T prAdapter)
+ 					, u4TxTimeOffset);
+ 
+ 
+-					offsetMsg += kalSnprintf(pucMsg + offsetMsg
+-					, PKT_STATUS_MSG_LENGTH
+-					, "%d,%02x,%x,%d,%d "
+-					, prPktInfo->u1Type
+-					, prPktInfo->u2IpId
+-					, prPktInfo->status
+-					, u4TxTimeOffset	/*ms*/
+-					, prPktInfo->u4ProcessTimeDiff	/*ms*/
+-					);
++					if (offsetMsg < PKT_STATUS_MSG_LENGTH)
++						offsetMsg += kalSnprintf(pucMsg + offsetMsg
++						, PKT_STATUS_MSG_LENGTH - offsetMsg
++						, "%d,%02x,%x,%d,%d "
++						, prPktInfo->u1Type
++						, prPktInfo->u2IpId
++						, prPktInfo->status
++						, u4TxTimeOffset	/*ms*/
++						, prPktInfo->u4ProcessTimeDiff	/*ms*/
++						);
+ 				} else {
+ 					/*rx format*/
+-					offsetMsg += kalSnprintf(pucMsg + offsetMsg
+-					, PKT_STATUS_MSG_LENGTH
+-					, "%d,%02x,%x "
+-					, prPktInfo->u1Type
+-					, prPktInfo->u2IpId
+-					, prPktInfo->status);
++					if (offsetMsg < PKT_STATUS_MSG_LENGTH)
++						offsetMsg += kalSnprintf(pucMsg + offsetMsg
++						, PKT_STATUS_MSG_LENGTH - offsetMsg
++						, "%d,%02x,%x "
++						, prPktInfo->u1Type
++						, prPktInfo->u2IpId
++						, prPktInfo->status);
+ 				}
+ 
+ 				if (((index + 1) % uMsgGroupRange == 0) || (index == (u4PktCnt - 1))) {
+@@ -514,7 +516,7 @@ VOID wlanPktStatusDebugDumpInfo(P_ADAPTER_T prAdapter)
+ 		offsetMsg += kalSnprintf(pucMsg + offsetMsg, (PKT_STATUS_MSG_LENGTH - offsetMsg)
+ 			, "RX Seq count: %d [", u4PktSeqCount);
+ 
+-		for (index = 0; index < u4PktSeqCount; index++)
++		for (index = 0; index < u4PktSeqCount && offsetMsg < PKT_STATUS_MSG_LENGTH; index++)
+ 			offsetMsg += kalSnprintf(pucMsg + offsetMsg, (PKT_STATUS_MSG_LENGTH - offsetMsg)
+ 			, "%x,", gau2PktSeq[index]);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/dump.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/dump.c
+index a72aecac502ff4a8c3cfa0f1f308573d8b2f97fc..bcc6c30c3788582852114f9c53e465bcbf470e80 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/dump.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/dump.c
+@@ -82,10 +82,12 @@ VOID dumpMemory8IEOneLine(IN PUINT_8 aucBSSID, IN PUINT_8 pucStartAddr, IN UINT_
+ 	if (u4Length > CFG_IE_BUFFER_SIZE)
+ 		u4Length = CFG_IE_BUFFER_SIZE;
+ 
+-	for (i = 0 ; i < u4Length ; i++)
+-		offsetMsg += kalSnprintf(pucMsg + offsetMsg, BUF_MSG_LENGTH - offsetMsg, "%02x,", pucStartAddr[i]);
++	/* Reserve room for each "%02x," (3), closing ']' (1), and NUL (1). */
++	for (i = 0 ; i < u4Length && offsetMsg + 5 <= BUF_MSG_LENGTH ; i++)
++		offsetMsg += kalSnprintf(pucMsg + offsetMsg, BUF_MSG_LENGTH - offsetMsg - 1, "%02x,", pucStartAddr[i]);
+ 
+-	offsetMsg += kalSnprintf(pucMsg + offsetMsg, BUF_MSG_LENGTH - offsetMsg, "%s", "]");
++	if (offsetMsg < BUF_MSG_LENGTH)
++		offsetMsg += kalSnprintf(pucMsg + offsetMsg, BUF_MSG_LENGTH - offsetMsg, "%s", "]");
+ 
+ 	LOG_FUNC("%s\n", pucMsg);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c
+index 20d87cc7ee5e53da6ae7352b864789413465a98c..59ff3142be29224134229bf12307ce88f4ae2c51 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/wmm.c
+@@ -1200,14 +1200,17 @@ UINT_32 wmmDumpActiveTspecs(P_ADAPTER_T prAdapter, PUINT_8 pucBuffer, UINT_16 u2
+ 		if (prTspec->eState != QOS_TS_ACTIVE)
+ 			continue;
+ 		if (u2BufferLen > 0 && pucBuffer) {
+-			i4BytesWritten += kalSnprintf(pucBuffer+i4BytesWritten, u2BufferLen,
++			INT_32 i4Written = kalSnprintf(pucBuffer + i4BytesWritten, u2BufferLen,
+ 						"Tid %d, AC %d, Dir %d, Uapsd %d, MediumTime %d, PhyRate %u\n",
+ 						ucTid, prTspec->eAC, prTspec->eDir, prTspec->fgUapsd,
+ 						prTspec->u2MediumTime, prTspec->u4PhyRate);
+-			if (i4BytesWritten <= 0)
++			if (i4Written <= 0)
+ 				break;
+-			u2BufferLen -= (UINT_16)i4BytesWritten;
+-		} else
++			i4BytesWritten += i4Written;
++			if (i4Written >= u2BufferLen)
++				break;
++			u2BufferLen -= (UINT_16)i4Written;
++		} else if (!pucBuffer)
+ 			DBGLOG(WMM, INFO, "Tid %d, AC %d, Dir %d, Uapsd %d, MediumTime %d, PhyRate %u\n",
+ 				   ucTid, prTspec->eAC, prTspec->eDir, prTspec->fgUapsd,
+ 				   prTspec->u2MediumTime, prTspec->u4PhyRate);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index d383286bec05c9b938ab423dc6d8430eaa6cfb0b..1b73b04a486cd56ee0e6faa7eebaf2bb3ef25f01 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1926,42 +1926,68 @@ static UINT_8 glRegAddRuns(const struct ieee80211_channel *prChs, UINT_32 u4Num,
+ 			   BOOLEAN fgPassiveOnly, P_DOMAIN_INFO_ENTRY prDomain, UINT_8 ucUsed)
+ {
+ 	const UINT_8 ucStep = (eBand == BAND_2G4) ? 1 : 4;
+-	P_DOMAIN_SUBBAND_INFO prRun = NULL;
++	BOOLEAN fgOpen[MAX_SUBBAND_NUM];
+ 	UINT_32 i;
++	UINT_8 j;
++
++	kalMemZero(fgOpen, sizeof(fgOpen));
+ 
+ 	for (i = 0; i < u4Num; i++) {
+ 		const struct ieee80211_channel *prCh = &prChs[i];
+ 		UINT_8 ucCh = (UINT_8) prCh->hw_value;
+ 		BOOLEAN fgRadar = (prCh->flags & IEEE80211_CHAN_RADAR) ? TRUE : FALSE;
+ 		BOOLEAN fgUse = (prCh->flags & IEEE80211_CHAN_DISABLED) ? FALSE : TRUE;
+-		BOOLEAN fgOnGrid = prRun && ((ucCh - prRun->ucFirstChannelNum) % ucStep) == 0;
++		BOOLEAN fgMerged = FALSE;
+ 
+ 		if (fgPassiveOnly && !(prCh->flags & (IEEE80211_CHAN_NO_IR | IEEE80211_CHAN_RADAR)))
+ 			fgUse = FALSE;
+-		if (!fgUse) {
+-			/* a gap on the run's grid ends it; off-grid channels (5 GHz 34..46) do not */
+-			if (fgOnGrid)
+-				prRun = NULL;
+-			continue;
++
++		/*
++		 * Track open runs per subband slot so interleaved 5 GHz grids
++		 * (34/38/42/46 vs 36/40/44/48) coalesce into two runs instead
++		 * of spending one slot per channel and exhausting MAX_SUBBAND_NUM.
++		 */
++		for (j = 0; j < ucUsed; j++) {
++			P_DOMAIN_SUBBAND_INFO prRun = &prDomain->rSubBand[j];
++			UINT_32 u4Next;
++
++			if (!fgOpen[j])
++				continue;
++			if (ucCh < prRun->ucFirstChannelNum ||
++			    ((ucCh - prRun->ucFirstChannelNum) % ucStep) != 0)
++				continue;
++
++			u4Next = (UINT_32) prRun->ucFirstChannelNum +
++				 (UINT_32) prRun->ucNumChannels * ucStep;
++			if (fgUse && prRun->fgDfs == fgRadar && ucCh == u4Next &&
++			    !(eBand == BAND_2G4 && ucCh == 14)) {
++				prRun->ucNumChannels++;
++				fgMerged = TRUE;
++				break;
++			}
++			fgOpen[j] = FALSE;
+ 		}
+-		if (prRun && fgOnGrid && prRun->fgDfs == fgRadar &&
+-		    ucCh == prRun->ucFirstChannelNum + prRun->ucNumChannels * ucStep &&
+-		    !(eBand == BAND_2G4 && ucCh == 14)) {
+-			prRun->ucNumChannels++;
++
++		if (!fgUse || fgMerged)
+ 			continue;
+-		}
++
+ 		if (ucUsed >= MAX_SUBBAND_NUM) {
+ 			pr_warn_once("wlan_gen2: regulatory domain needs more than %d channel ranges; channels from %u up are not used\n",
+ 				     MAX_SUBBAND_NUM, ucCh);
+ 			return ucUsed;
+ 		}
+-		prRun = &prDomain->rSubBand[ucUsed++];
+-		prRun->ucRegClass = glRegClassOf(eBand, ucCh);
+-		prRun->ucBand = (UINT_8) eBand;
+-		prRun->ucChannelSpan = (eBand == BAND_2G4) ? CHNL_SPAN_5 : CHNL_SPAN_20;
+-		prRun->ucFirstChannelNum = ucCh;
+-		prRun->ucNumChannels = 1;
+-		prRun->fgDfs = fgRadar;
++
++		{
++			P_DOMAIN_SUBBAND_INFO prRun = &prDomain->rSubBand[ucUsed];
++
++			prRun->ucRegClass = glRegClassOf(eBand, ucCh);
++			prRun->ucBand = (UINT_8) eBand;
++			prRun->ucChannelSpan = (eBand == BAND_2G4) ? CHNL_SPAN_5 : CHNL_SPAN_20;
++			prRun->ucFirstChannelNum = ucCh;
++			prRun->ucNumChannels = 1;
++			prRun->fgDfs = fgRadar;
++			fgOpen[ucUsed++] = TRUE;
++		}
+ 	}
+ 	return ucUsed;
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+index 352e993bfc06b734ef1779123481336db8a33daf..b4c6c7631e9818002003cd0c0787faab209cfcd5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+@@ -1053,30 +1053,39 @@ INT_32 procInitFs(VOID)
+ 	}
+ 
+ 	gprProcCfgEntry = kalMemAlloc(sizeof(PROC_CFG_ENTRY), PHY_MEM_TYPE);
++	if (!gprProcCfgEntry) {
++		DBGLOG(INIT, ERROR, "Unable to allocate PROC_CFG_ENTRY\n");
++		procUninitProcFs();
++		return -ENOMEM;
++	}
+ 	kalMemZero(gprProcCfgEntry, sizeof(PROC_CFG_ENTRY));
+ 
+ 	gprProcCfgEntry->prEntryDbgLevel = proc_create(PROC_DBG_LEVEL_NAME, 0600, gprProcRoot, &dbglevel_ops);
+ 
+ 	if (gprProcCfgEntry->prEntryDbgLevel == NULL) {
+-		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_DBG_LEVEL_NAME);
++		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s\n", PROC_DBG_LEVEL_NAME);
++		procUninitProcFs();
+ 		return -1;
+ 	}
+ 
+ 	gprProcCfgEntry->prEntryTxDoneCfg = proc_create(PROC_NEED_TX_DONE, 0600, gprProcRoot, &proc_txdone_ops);
+ 	if (gprProcCfgEntry->prEntryTxDoneCfg == NULL) {
+-		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_NEED_TX_DONE);
++		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s\n", PROC_NEED_TX_DONE);
++		procUninitProcFs();
+ 		return -1;
+ 	}
+ 
+ 	gprProcCfgEntry->prEntryAutoPerCfg = proc_create(PROC_AUTO_PERF_CFG, 0600, gprProcRoot, &auto_perf_ops);
+ 	if (gprProcCfgEntry->prEntryAutoPerCfg == NULL) {
+-		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_AUTO_PERF_CFG);
++		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s\n", PROC_AUTO_PERF_CFG);
++		procUninitProcFs();
+ 		return -1;
+ 	}
+ 
+ 	gprProcCfgEntry->prEntryCountry = proc_create(PROC_COUNTRY, 0600, gprProcRoot, &country_ops);
+ 	if (gprProcCfgEntry->prEntryCountry == NULL) {
+-		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s/n", PROC_COUNTRY);
++		DBGLOG(INIT, ERROR, "Unable to create /proc entry %s\n", PROC_COUNTRY);
++		procUninitProcFs();
+ 		return -1;
+ 	}
+ 
+@@ -1086,28 +1095,37 @@ INT_32 procInitFs(VOID)
+ INT_32 procUninitProcFs(VOID)
+ {
+ 	if (gprProcRoot) {
+-		if (gprProcCfgEntry->prEntryDbgLevel)
+-			remove_proc_entry(PROC_DBG_LEVEL_NAME, gprProcRoot);
+-		else
+-			DBGLOG(INIT, ERROR, "%s PROC_DBG_LEVEL_NAME is null/n", __func__);
++		if (gprProcCfgEntry) {
++			if (gprProcCfgEntry->prEntryDbgLevel)
++				remove_proc_entry(PROC_DBG_LEVEL_NAME, gprProcRoot);
++			else
++				DBGLOG(INIT, ERROR, "%s PROC_DBG_LEVEL_NAME is null\n", __func__);
+ 
+-		if (gprProcCfgEntry->prEntryAutoPerCfg)
+-			remove_proc_entry(PROC_AUTO_PERF_CFG, gprProcRoot);
+-		else
+-			DBGLOG(INIT, ERROR, "%s PROC_AUTO_PERF_CFG is null/n", __func__);
++			if (gprProcCfgEntry->prEntryTxDoneCfg)
++				remove_proc_entry(PROC_NEED_TX_DONE, gprProcRoot);
++			else
++				DBGLOG(INIT, ERROR, "%s PROC_NEED_TX_DONE is null\n", __func__);
+ 
+-		if (gprProcCfgEntry->prEntryCountry)
+-			remove_proc_entry(PROC_COUNTRY, gprProcRoot);
+-		else
+-			DBGLOG(INIT, ERROR, "%s PROC_COUNTRY is null/n", __func__);
++			if (gprProcCfgEntry->prEntryAutoPerCfg)
++				remove_proc_entry(PROC_AUTO_PERF_CFG, gprProcRoot);
++			else
++				DBGLOG(INIT, ERROR, "%s PROC_AUTO_PERF_CFG is null\n", __func__);
++
++			if (gprProcCfgEntry->prEntryCountry)
++				remove_proc_entry(PROC_COUNTRY, gprProcRoot);
++			else
++				DBGLOG(INIT, ERROR, "%s PROC_COUNTRY is null\n", __func__);
++		}
+ 
+ 		remove_proc_subtree(PROC_ROOT_NAME, init_net.proc_net);
+-
+-		if (gprProcCfgEntry)
+-			kalMemFree(gprProcCfgEntry, sizeof(PROC_CFG_ENTRY), PHY_MEM_TYPE);
+-
++		gprProcRoot = NULL;
+ 	} else {
+-		DBGLOG(INIT, ERROR, "%s gprProcRoot ist null/n", __func__);
++		DBGLOG(INIT, ERROR, "%s gprProcRoot is null\n", __func__);
++	}
++
++	if (gprProcCfgEntry) {
++		kalMemFree(gprProcCfgEntry, PHY_MEM_TYPE, sizeof(PROC_CFG_ENTRY));
++		gprProcCfgEntry = NULL;
+ 	}
+ 	return 0;
+ }
+@@ -1126,25 +1144,27 @@ INT_32 procRemoveProcfs(VOID)
+ {
+ 	/* remove root directory (proc/net/wlan0) */
+ 	/* remove_proc_entry(pucDevName, init_net.proc_net); */
+-	if (gprProcCfgEntry->prEntryWlanThermo) {
+-		remove_proc_entry(PROC_WLAN_THERMO, gprProcRoot);
+-		gprProcCfgEntry->prEntryWlanThermo = NULL;
+-	} else
+-		DBGLOG(INIT, ERROR, "%s PROC_WLAN_THERMO is null\n", __func__);
++	if (gprProcRoot && gprProcCfgEntry) {
++		if (gprProcCfgEntry->prEntryWlanThermo) {
++			remove_proc_entry(PROC_WLAN_THERMO, gprProcRoot);
++			gprProcCfgEntry->prEntryWlanThermo = NULL;
++		} else
++			DBGLOG(INIT, ERROR, "%s PROC_WLAN_THERMO is null\n", __func__);
+ 
+-	if (gprProcCfgEntry->prEntryCmdDbg) {
+-		remove_proc_entry(PROC_CMD_DEBUG_NAME, gprProcRoot);
+-		gprProcCfgEntry->prEntryCmdDbg = NULL;
+-	} else
+-		DBGLOG(INIT, ERROR, "%s PROC_CMD_DEBUG_NAME is null\n", __func__);
++		if (gprProcCfgEntry->prEntryCmdDbg) {
++			remove_proc_entry(PROC_CMD_DEBUG_NAME, gprProcRoot);
++			gprProcCfgEntry->prEntryCmdDbg = NULL;
++		} else
++			DBGLOG(INIT, ERROR, "%s PROC_CMD_DEBUG_NAME is null\n", __func__);
+ 
+ #if CFG_SUPPORT_SET_CAM_BY_PROC
+-	if (gprProcCfgEntry->prEntrySetCAM) {
+-		remove_proc_entry(PROC_SET_CAM, gprProcRoot);
+-		gprProcCfgEntry->prEntrySetCAM = NULL;
+-	} else
+-		DBGLOG(INIT, ERROR, "%s PROC_SET_CAM is null\n", __func__);
++		if (gprProcCfgEntry->prEntrySetCAM) {
++			remove_proc_entry(PROC_SET_CAM, gprProcRoot);
++			gprProcCfgEntry->prEntrySetCAM = NULL;
++		} else
++			DBGLOG(INIT, ERROR, "%s PROC_SET_CAM is null\n", __func__);
+ #endif
++	}
+ 
+ #if CFG_SUPPORT_THERMO_THROTTLING
+ 	g_prGlueInfo_proc = NULL;
+@@ -1157,6 +1177,9 @@ INT_32 procCreateFsEntry(P_GLUE_INFO_T prGlueInfo)
+ 
+ 	DBGLOG(INIT, TRACE, "[%s]\n", __func__);
+ 
++	if (!gprProcRoot || !gprProcCfgEntry)
++		return -ENOENT;
++
+ #if CFG_SUPPORT_THERMO_THROTTLING
+ 	g_prGlueInfo_proc = prGlueInfo;
+ #endif
+@@ -1311,16 +1334,22 @@ static const struct proc_ops cfg_ops = {
+ 
+ INT_32 cfgRemoveProcEntry(void)
+ {
+-	if (gprProcCfgEntry->prEntryCfg) {
+-		remove_proc_entry(PROC_CFG_NAME, gprProcRoot);
+-		gprProcCfgEntry->prEntryCfg = NULL;
+-	} else
+-		DBGLOG(INIT, ERROR, "%s PROC_CFG_NAME is null\n", __func__);
++	if (gprProcRoot && gprProcCfgEntry) {
++		if (gprProcCfgEntry->prEntryCfg) {
++			remove_proc_entry(PROC_CFG_NAME, gprProcRoot);
++			gprProcCfgEntry->prEntryCfg = NULL;
++		} else
++			DBGLOG(INIT, ERROR, "%s PROC_CFG_NAME is null\n", __func__);
++	}
++	gprGlueInfo = NULL;
+ 	return 0;
+ }
+ 
+ INT_32 cfgCreateProcEntry(P_GLUE_INFO_T prGlueInfo)
+ {
++	if (!gprProcRoot || !gprProcCfgEntry)
++		return -ENOENT;
++
+ 	prGlueInfo->pProcRoot = gprProcRoot;
+ 	gprGlueInfo = prGlueInfo;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 0abafea1c295553fc6619fb8206691806058966e..50d183c07ccfd5cdac81c0d6cbad0a2b0e051534 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -404,7 +404,7 @@ typedef UINT_32 KAL_WAKE_LOCK_T, *P_KAL_WAKE_LOCK_T;
+  */
+ #define kalkStrtou32(cp, base, resp)                   kstrtou32(cp, base, resp)
+ #define kalkStrtos32(cp, base, resp)                    kstrtos32(cp, base, resp)
+-#define kalSnprintf(buf, size, fmt, ...)              snprintf(buf, size, fmt, __VA_ARGS__)
++#define kalSnprintf(buf, size, fmt, ...)              scnprintf(buf, size, fmt, __VA_ARGS__)
+ #define kalSprintf(buf, fmt, ...)                     sprintf(buf, fmt, __VA_ARGS__)
+ /* remove for AOSP */
+ /* #define kalSScanf(buf, fmt, ...)                      sscanf(buf, fmt, __VA_ARGS__) */

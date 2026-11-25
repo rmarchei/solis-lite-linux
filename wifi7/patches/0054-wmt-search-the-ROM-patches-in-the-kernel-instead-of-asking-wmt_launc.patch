@@ -1,0 +1,241 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:53:32 +0100
+Subject: [PATCH] wmt: search the ROM patches in the kernel instead of asking
+ wmt_launcher
+
+On this SoC the launcher's only runtime duty was answering "srh_patch",
+which mtk_wcn_soc_sw_init() sends (wmt_ctrl_patch_search() ->
+wmt_ctrl_ul_cmd()) when the patch number is still 0, i.e. at the first
+power-on (phase1/01-stock-stack.md B.2 step 10). wmt_ctrl_patch_search()
+now calls wmt_dev_patch_search(), re-implemented from the launcher
+algorithm (cmd_hdr_sch_patch; cross-checked with the BPI-R2
+stp_uart_launcher.c and the audit):
+
+ - candidates from one table keyed by the WMT chip id, next to
+   WMT_FW_PREFIX: 0x6739 -> ROMv2_lm_patch_1_0_hdr.bin,
+   ROMv2_lm_patch_1_1_hdr.bin (the files the launcher's "ROMv2_lm_patch"
+   prefix matched in /vendor/firmware);
+ - accept a file if header byte 23 == low byte of the chip FW version
+   (WMTCHIN_FWVER = launcher GET_CHIP_INFO(2)), else skip it;
+ - count = byte24 >> 4, seq = byte24 & 0xf, address = {0, b25, b26, b27};
+ - fill pAtchNum / pPatchInfo[seq - 1] (bare file name) and call
+   wmt_lib_set_patch_num()/wmt_lib_set_patch_info(), as SET_PATCH_NUM /
+   SET_PATCH_INFO did.
+
+Added validation (the ioctl pair accepted a partial set and then indexed a
+NULL patch info): same count in every accepted file and within
+1..MAX_PATCH_NUM, each sequence 1..count exactly once, each file longer
+than the 28-byte header; otherwise nothing is stored and the function-on
+fails with the offending file named. Candidates are requested with
+firmware_request_nowarn() for the consys device, below WMT_FW_PREFIX.
+
+Differences to the launcher: the table is keyed by the loader chip id
+(0x6739) instead of GET_CHIP_INFO(0) (hw code or chip id, both mapped to
+"ROMv2_lm" there); the 16-byte build time is logged instead of being
+stored in persist.mtk.wcn.patch.version; the BPI-R2 launcher stored the
+full path in patchName, the stock one (and this port) the bare name.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+index 8b4a1a434c8bca55d7e28a2822728cc2d7b7c7b3..2c334615786efeeef77f29bf50436bd8a45c237a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+@@ -530,14 +530,16 @@ INT32 wmt_ctrl_stp_open(P_WMT_CTRL_DATA pWmtCtrlData)
+ 
+ INT32 wmt_ctrl_patch_search(P_WMT_CTRL_DATA pWmtCtrlData)
+ {
+-	P_DEV_WMT pDev = &gDevWmt;	/* single instance */
+ 	INT32 iRet;
+-	UINT8 cmdStr[NAME_MAX + 1] = { 0 };
+ 
+-	osal_snprintf(cmdStr, NAME_MAX, "srh_patch");
+-	iRet = wmt_ctrl_ul_cmd(pDev, cmdStr);
++	/*
++	 * Mainline port: the vendor sent "srh_patch" to wmt_launcher through
++	 * wmt_ctrl_ul_cmd() and waited for it to fill the patch info with
++	 * SET_PATCH_NUM / SET_PATCH_INFO; the search is done in the kernel now.
++	 */
++	iRet = wmt_dev_patch_search();
+ 	if (iRet) {
+-		WMT_WARN_FUNC("wmt_ctrl_ul_cmd fail(%d)\n", iRet);
++		WMT_WARN_FUNC("wmt_dev_patch_search fail(%d)\n", iRet);
+ 		return -1;
+ 	}
+ 	return 0;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
+index 7a7bf8dde0b43c0cbb611d51ec9855724f7cc2a1..27e83ebe054b0f5f406bb77885a3ffee06c4e0ab 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
+@@ -41,6 +41,7 @@ VOID mtk_wcn_common_drv_exit(VOID);
+ INT32 wmt_dev_set_stp_mode(ULONG arg);
+ INT32 wmt_dev_launcher_init(VOID);
+ VOID wmt_dev_set_fw_device(struct device *dev);
++INT32 wmt_dev_patch_search(VOID);
+ 
+ int mtk_wcn_hif_sdio_drv_init(VOID);
+ int mtk_wcn_stp_uart_drv_init(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 59f0cdbbf82aa02dd355412ba5f51f6d55541a9c..b1d548870ce51cccd18a7048c2fd98310ece731b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -431,6 +431,26 @@ INT32 wmt_dev_rx_timeout(P_OSAL_EVENT pEvent)
+ #define WMT_FW_PREFIX "mediatek/mt6739/"
+ #define WMT_FW_EAGAIN_RETRIES 10
+ 
++/*
++ * Mainline port: ROM patch candidates per WMT chip id, for the in-kernel
++ * replacement of the wmt_launcher "srh_patch" handler (wmt_dev_patch_search()).
++ * The launcher listed /vendor/firmware and took every file starting with the
++ * chip's prefix ("ROMv2_lm_patch" for 0x6739 and for hw code 0x0699); these are
++ * the two such files the stock image ships (phase1/01-stock-stack.md C.2).
++ */
++static const char * const wmt_patch_names_6739[] = {
++	"ROMv2_lm_patch_1_0_hdr.bin",
++	"ROMv2_lm_patch_1_1_hdr.bin",
++};
++
++static const struct {
++	UINT32 chip_id;
++	const char * const *names;
++	UINT32 count;
++} wmt_patch_table[] = {
++	{ 0x6739, wmt_patch_names_6739, ARRAY_SIZE(wmt_patch_names_6739) },
++};
++
+ static struct device *wmt_fw_dev;
+ 
+ VOID wmt_dev_set_fw_device(struct device *dev)
+@@ -484,6 +504,133 @@ INT32 wmt_dev_patch_get(PUINT8 pPatchName, osal_firmware **ppPatch)
+ }
+ EXPORT_SYMBOL(wmt_dev_patch_get);
+ 
++/*
++ * Mainline port: in-kernel replacement of the wmt_launcher "srh_patch" handler
++ * (cmd_hdr_sch_patch, phase1/01-stock-stack.md B.2 step 10), re-implemented
++ * from the algorithm. For each candidate of the chip:
++ *  - header byte 23 must equal the low byte of the chip FW version
++ *    (wmt_lib_get_icinfo(WMTCHIN_FWVER), what GET_CHIP_INFO(2) returned to
++ *    the launcher), otherwise the file is skipped as by the launcher;
++ *  - byte 24: patch count (high nibble) and download sequence (low nibble);
++ *    bytes 25-27: address bytes 1-3 (byte 0 is 0).
++ * The result is stored exactly where SET_PATCH_NUM / SET_PATCH_INFO put it
++ * (pAtchNum, pPatchInfo[seq - 1] with the bare file name,
++ * wmt_lib_set_patch_num() / wmt_lib_set_patch_info()).
++ * Unlike the launcher/ioctl pair, the set is validated before anything is
++ * stored: the same count in every accepted file (1..MAX_PATCH_NUM), each
++ * sequence 1..count exactly once, every file longer than the 28-byte header.
++ * Any violation fails the search with the offending file named, which fails
++ * the function-on (mtk_wcn_soc_sw_init(): "patch info perpare fail").
++ */
++INT32 wmt_dev_patch_search(VOID)
++{
++	UINT32 chip_id = mtk_wcn_wmt_chipid_query();
++	UINT32 fw_ver = wmt_lib_get_icinfo(WMTCHIN_FWVER);
++	const struct firmware *fw;
++	P_WMT_PATCH_INFO info;
++	const UINT8 *hdr;
++	UINT32 i, t, num = 0, found = 0, seen = 0, n, seq;
++	INT32 iRet = 0;
++
++	for (t = 0; t < ARRAY_SIZE(wmt_patch_table); t++)
++		if (wmt_patch_table[t].chip_id == chip_id)
++			break;
++	if (t == ARRAY_SIZE(wmt_patch_table)) {
++		WMT_ERR_FUNC("patch search: no ROM patch list for chip 0x%x\n", chip_id);
++		return -ENOENT;
++	}
++
++	info = kcalloc(MAX_PATCH_NUM, sizeof(*info), GFP_KERNEL);
++	if (!info)
++		return -ENOMEM;
++
++	WMT_INFO_FUNC("patch search: chip 0x%x, fw version 0x%04x\n", chip_id, fw_ver);
++	for (i = 0; i < wmt_patch_table[t].count; i++) {
++		const char *name = wmt_patch_table[t].names[i];
++
++		iRet = wmt_dev_fw_request(name, &fw, MTK_WCN_BOOL_TRUE);
++		if (iRet == -ENOENT) {
++			iRet = 0;
++			continue;
++		}
++		if (iRet)
++			goto out;
++		if (fw->size <= sizeof(WMT_PATCH)) {
++			WMT_ERR_FUNC("patch search: %s too short (%zu bytes)\n", name, fw->size);
++			iRet = -EINVAL;
++			goto out_fw;
++		}
++		hdr = fw->data;
++		if (hdr[23] != (fw_ver & 0xff)) {
++			WMT_INFO_FUNC("patch search: %s is for fw version 0x%02x, skipped\n",
++				      name, hdr[23]);
++			release_firmware(fw);
++			continue;
++		}
++		n = hdr[24] >> 4;
++		seq = hdr[24] & 0x0f;
++		if (!num) {
++			if (n == 0 || n > MAX_PATCH_NUM) {
++				WMT_ERR_FUNC("patch search: %s: invalid patch count %u\n", name, n);
++				iRet = -EINVAL;
++				goto out_fw;
++			}
++			num = n;
++		} else if (n != num) {
++			WMT_ERR_FUNC("patch search: %s: patch count %u, others %u\n", name, n, num);
++			iRet = -EINVAL;
++			goto out_fw;
++		}
++		if (seq == 0 || seq > num || (seen & BIT(seq))) {
++			WMT_ERR_FUNC("patch search: %s: invalid or repeated sequence %u of %u\n",
++				     name, seq, num);
++			iRet = -EINVAL;
++			goto out_fw;
++		}
++		seen |= BIT(seq);
++		found++;
++		info[seq - 1].dowloadSeq = seq;
++		info[seq - 1].addRess[0] = 0x00;
++		info[seq - 1].addRess[1] = hdr[25];
++		info[seq - 1].addRess[2] = hdr[26];
++		info[seq - 1].addRess[3] = hdr[27];
++		strscpy(info[seq - 1].patchName, name, sizeof(info[seq - 1].patchName));
++		WMT_INFO_FUNC("patch search: %s: seq %u/%u, address 0x00%02x%02x%02x, built %.15s\n",
++			      name, seq, num, hdr[25], hdr[26], hdr[27], hdr);
++		release_firmware(fw);
++	}
++
++	if (!num) {
++		WMT_ERR_FUNC("patch search: no ROM patch for fw version 0x%02x in %s\n",
++			     fw_ver & 0xff, WMT_FW_PREFIX);
++		iRet = -ENOENT;
++		goto out;
++	}
++	if (found != num) {
++		WMT_ERR_FUNC("patch search: %u of %u patches found in %s\n", found, num, WMT_FW_PREFIX);
++		iRet = -ENOENT;
++		goto out;
++	}
++
++	if (!pPatchInfo)
++		pPatchInfo = kcalloc(MAX_PATCH_NUM, sizeof(WMT_PATCH_INFO), GFP_KERNEL);
++	if (!pPatchInfo) {
++		iRet = -ENOMEM;
++		goto out;
++	}
++	osal_memcpy(pPatchInfo, info, MAX_PATCH_NUM * sizeof(WMT_PATCH_INFO));
++	pAtchNum = num;
++	wmt_lib_set_patch_num(pAtchNum);
++	wmt_lib_set_patch_info(pPatchInfo);
++	goto out;
++
++out_fw:
++	release_firmware(fw);
++out:
++	kfree(info);
++	return iRet;
++}
++
+ INT32 wmt_dev_patch_put(osal_firmware **ppPatch)
+ {
+ 	if (*ppPatch != NULL) {

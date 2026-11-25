@@ -1,0 +1,258 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 14:31:13 +0100
+Subject: [PATCH] wmt: close PSM reset/coredump FIFO drain, block recovery, and
+ op-pool races
+
+Address the four remaining PSM/STP concurrency edge cases:
+1. Re-validate expected PSM state and !STP_PSM_RESET_EN inside wq_spinlock in
+   _stp_psm_notify_wmt() for SLEEP, WAKEUP, and HOST_AWAKE before allocating
+   pending_seq or transitioning to ACT_INACT/INACT_ACT.
+2. Serialize _stp_psm_release_data() dequeue and stp_send_data_no_ps() against
+   stp_psm_coredump_notify() via dpidle_lock (checking sleepable-lock return),
+   retaining queued packets when coredump/fault is active, and also block
+   stp_send_data_no_ps() under stp_ctx_lock when STP_FW_COREDUMP_FLAG is set.
+3. Track dump-owned traffic blocking via coredump_block_owned so recovery
+   (coredump start -> PSM reset -> coredump end) clears STP_PSM_BLOCK_DATA_EN
+   once ACT and transport is healthy, while preserving independent INACT or
+   transport-fault blocks.
+4. Drain only queue-owned rActiveOpQ entries in _stp_psm_reset() (signaling
+   synchronous waiters with STP_PSM_OPERATION_FAIL and returning async ops to
+   rFreeOpQ) instead of re-initializing rFreeOpQ over an in-flight worker slot.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+index 947cccbd492d1c3f6c1fb895846efd2bd4f4120d..4a785ad852a724a1dd651cb1f3754e2ad3640dc2 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+@@ -182,6 +182,7 @@ typedef struct mtk_stp_psm {
+ 	struct mutex dpidle_lock;
+ 	MTK_WCN_BOOL host_in_dpidle;
+ 	MTK_WCN_BOOL coredump_wake_held;
++	MTK_WCN_BOOL coredump_block_owned;
+ 	INT32 (*wmt_notify)(MTKSTP_PSM_ACTION_T action);
+ 	INT32 (*stp_tx_cb)(PUINT8 buffer, UINT32 length, UINT8 type);
+ 	MTK_WCN_BOOL (*is_wmt_quick_ps_support)(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index c08303a0daebde7f7959a81fd32406736cbb6d26..5d5ece0641c5d7addd8e1f43c9079b24fa769965 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -718,24 +718,34 @@ INT32 _stp_psm_release_data(MTKSTP_PSM_T *stp_psm)
+ 	INT32 winspace_flag = 0;
+ 
+ 	/* STP_PSM_ERR_FUNC("++++++++++release data++len=%d\n", osal_fifo_len(&stp_psm->hold_fifo)); */
+-	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_TRUE ||
+-	    mtk_wcn_stp_coredump_start_get() != 0 ||
+-	    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
+-		STP_PSM_WARN_FUNC("deferring FIFO release while coredump or transport fault is active\n");
+-		return STP_PSM_OPERATION_FAIL;
+-	}
+ 	while ((osal_fifo_len(&stp_psm->hold_fifo) && i > 0) || winspace_flag > 0) {
++		/*
++		 * mainline port: serialize FIFO dequeue and packet submission
++		 * against stp_psm_coredump_notify() via dpidle_lock so a dump
++		 * announced before dequeue retains the queued packet and never
++		 * submits traffic to the transport after coredump start.
++		 */
++		mutex_lock(&stp_psm->dpidle_lock);
++		if (osal_lock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global)) {
++			mutex_unlock(&stp_psm->dpidle_lock);
++			return STP_PSM_OPERATION_FAIL;
++		}
++		smp_mb();
+ 		if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_TRUE ||
+ 		    mtk_wcn_stp_coredump_start_get() != 0 ||
+ 		    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
+-			STP_PSM_WARN_FUNC("stopping FIFO release: coredump or transport fault became active\n");
++			STP_PSM_WARN_FUNC("deferring FIFO release while coredump or transport fault is active\n");
++			osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++			mutex_unlock(&stp_psm->dpidle_lock);
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+-		/* acquire spinlock */
+-		/* psm_fifo_lock(stp_psm); */
+-		osal_lock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
+ 
+ 		if (winspace_flag == 0) {
++			if (osal_fifo_len(&stp_psm->hold_fifo) == 0) {
++				osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++				mutex_unlock(&stp_psm->dpidle_lock);
++				break;
++			}
+ 			ret = osal_fifo_out(&stp_psm->hold_fifo, (PUINT8)&type, sizeof(UINT8));
+ 			ret = osal_fifo_out(&stp_psm->hold_fifo, (PUINT8)&len, sizeof(UINT32));
+ 
+@@ -768,6 +778,7 @@ INT32 _stp_psm_release_data(MTKSTP_PSM_T *stp_psm)
+ 			i--;
+ 		/* psm_fifo_unlock(stp_psm); */
+ 		osal_unlock_sleepable_lock(&stp_psm->hold_fifo_spinlock_global);
++		mutex_unlock(&stp_psm->dpidle_lock);
+ 
+ 		if (winspace_flag > 0 && winspace_flag < 10)
+ 			osal_sleep_ms(2);
+@@ -924,8 +935,11 @@ INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
+ 
+ 	mutex_lock(&stp_psm->dpidle_lock);
+ 	if (mtk_wcn_stp_coredump_start_get() != 0) {
++		osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 		osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
++		stp_psm->coredump_block_owned = MTK_WCN_BOOL_TRUE;
++		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 		osal_wake_lock(&stp_psm->wake_lock);
+ 		stp_psm->coredump_wake_held = MTK_WCN_BOOL_TRUE;
+ 		if (stp_psm->host_in_dpidle == MTK_WCN_BOOL_TRUE) {
+@@ -940,10 +954,29 @@ INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
+ 		_stp_psm_stop_monitor(stp_psm);
+ 		return exit_ret;
+ 	}
+-	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_TRUE) {
++	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_TRUE ||
++	    stp_psm->coredump_block_owned == MTK_WCN_BOOL_TRUE) {
++		MTK_WCN_BOOL should_relax = MTK_WCN_BOOL_FALSE;
++
+ 		stp_psm->coredump_wake_held = MTK_WCN_BOOL_FALSE;
++		osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++		if (stp_psm->coredump_block_owned == MTK_WCN_BOOL_TRUE) {
++			stp_psm->coredump_block_owned = MTK_WCN_BOOL_FALSE;
++			/*
++			 * mainline port: clear dump-owned traffic block once
++			 * recovery restored an active, healthy transport;
++			 * preserve independent sleep or fault blocks.
++			 */
++			if (_stp_psm_get_state(stp_psm) == ACT &&
++			    stp_psm->host_in_dpidle == MTK_WCN_BOOL_FALSE &&
++			    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
++				osal_clear_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++		}
+ 		if (_stp_psm_get_state(stp_psm) == INACT &&
+ 		    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
++			should_relax = MTK_WCN_BOOL_TRUE;
++		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++		if (should_relax == MTK_WCN_BOOL_TRUE)
+ 			osal_wake_unlock(&stp_psm->wake_lock);
+ 	}
+ 	mutex_unlock(&stp_psm->dpidle_lock);
+@@ -952,7 +985,6 @@ INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
+ 
+ static inline INT32 _stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ {
+-	INT32 i = 0;
+ 	P_OSAL_OP_Q pOpQ;
+ 	P_OSAL_OP pOp;
+ 	INT32 ret = 0;
+@@ -979,29 +1011,36 @@ static inline INT32 _stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ 		else
+ 			wmt_plat_latch_transport_fault("BTIF deep-idle exit failed on PSM reset");
+ 	}
+-	/* --> disable psm & prepare the op list <--// */
++	/* --> disable psm & drain only queue-owned active ops (never recycle worker-owned slot) <--// */
+ 	osal_lock_unsleepable_lock(&(stp_psm->wq_spinlock));
+ 	stp_psm->reset_gen++;
+ 	stp_psm->flag.data = 0;
+ 	osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+ 	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_TRUE ||
+-	    mtk_wcn_stp_coredump_start_get() != 0 ||
+-	    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE)
++	    mtk_wcn_stp_coredump_start_get() != 0) {
+ 		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+-	RB_INIT(&stp_psm->rFreeOpQ, STP_OP_BUF_SIZE);
+-	RB_INIT(&stp_psm->rActiveOpQ, STP_OP_BUF_SIZE);
+-	/* stp_psm->current_active_op = NULL; */
++		stp_psm->coredump_block_owned = MTK_WCN_BOOL_TRUE;
++	} else {
++		stp_psm->coredump_block_owned = MTK_WCN_BOOL_FALSE;
++	}
++	if (wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE)
++		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++	pOpQ = &stp_psm->rFreeOpQ;
++	while (!RB_EMPTY(&stp_psm->rActiveOpQ)) {
++		RB_GET(&stp_psm->rActiveOpQ, pOp);
++		if (pOp == NULL)
++			continue;
++		if (osal_op_is_wait_for_signal(pOp))
++			osal_op_raise_signal(pOp, STP_PSM_OPERATION_FAIL);
++		else if (!RB_FULL(pOpQ))
++			RB_PUT(pOpQ, pOp);
++		else
++			STP_PSM_ERR_FUNC("reset active queue drain: freeQ full\n");
++	}
+ 	stp_psm->last_active_opId = STP_OPID_PSM_INALID;
+ 	stp_psm->pending_seq = 0;
+ 	if (!++stp_psm->wait_seq)
+ 		stp_psm->wait_seq = 1;
+-	pOpQ = &stp_psm->rFreeOpQ;
+-	for (i = 0; i < STP_OP_BUF_SIZE; i++) {
+-		if (!RB_FULL(pOpQ)) {
+-			pOp = &stp_psm->arQue[i];
+-			RB_PUT(pOpQ, pOp);
+-		}
+-	}
+ 	_stp_psm_set_state(stp_psm, ACT);
+ 	osal_set_bit(STP_PSM_RESET_EN, &stp_psm->flag);
+ 	osal_unlock_unsleepable_lock(&(stp_psm->wq_spinlock));
+@@ -1500,6 +1539,12 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			}
+ 
+ 			osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++			if (_stp_psm_get_state(stp_psm) != ACT ||
++			    osal_test_bit(STP_PSM_RESET_EN, &stp_psm->flag)) {
++				osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++				osal_unlock_sleepable_lock(&stp_psm->user_lock);
++				return STP_PSM_OPERATION_FAIL;
++			}
+ 			req_reset_gen = stp_psm->reset_gen;
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+@@ -1600,6 +1645,11 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			UINT32 req_reset_gen;
+ 
+ 			osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++			if (_stp_psm_get_state(stp_psm) != INACT ||
++			    osal_test_bit(STP_PSM_RESET_EN, &stp_psm->flag)) {
++				osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++				return STP_PSM_OPERATION_FAIL;
++			}
+ 			req_reset_gen = stp_psm->reset_gen;
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+@@ -1685,6 +1735,11 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			UINT32 req_reset_gen;
+ 
+ 			osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++			if (_stp_psm_get_state(stp_psm) != INACT ||
++			    osal_test_bit(STP_PSM_RESET_EN, &stp_psm->flag)) {
++				osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++				return STP_PSM_OPERATION_FAIL;
++			}
+ 			req_reset_gen = stp_psm->reset_gen;
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+@@ -2495,6 +2550,7 @@ MTKSTP_PSM_T *stp_psm_init(VOID)
+ 	mutex_init(&stp_psm->dpidle_lock);
+ 	stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
+ 	stp_psm->coredump_wake_held = MTK_WCN_BOOL_FALSE;
++	stp_psm->coredump_block_owned = MTK_WCN_BOOL_FALSE;
+ 
+ /* osal_unsleepable_lock_init(&stp_psm->flagSpinlock); */
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index b3783fb5132be1872e1a7116fa566dde623320a0..66fd53bc6bd945ce2f3e24baa7872f8f2ea4c541 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -1142,6 +1142,16 @@ INT32 stp_send_data_no_ps(PUINT8 buffer, UINT32 length, UINT8 type)
+ 
+ 	stp_ctx_lock(&stp_core_ctx);
+ 
++	/*
++	 * mainline port: never submit queued non-PS packets after firmware
++	 * coredump start has been published.
++	 */
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0) {
++		STP_WARN_FUNC("stp_send_data_no_ps blocked while coredump active\n");
++		stp_ctx_unlock(&stp_core_ctx);
++		return 0;
++	}
++
+ 	/*Only WMT can set raw data */
+ 	if (STP_NOT_ENABLE(stp_core_ctx) && WMT_TASK_INDX != type) {
+ 		/* no op */

@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:31:16 +0100
+Subject: [PATCH] [ALPS03861606] wmt: update power on sequence (sw_init part)
+
+Partial cherry-pick of upstream vendor commit
+416970f41454159e1478b3f47c16c27156a835c3 from
+https://github.com/MotorolaMobilityLLC/vendor-mediatek-kernel_modules-connectivity-common.git
+Original author: Xiufeng Wu <xiufeng.wu@mediatek.com>
+Original date:   Sun Jun 3 00:43:00 2018 +0800
+Original MTK-Commit-Id: dac92bb1657fb1473bd4a28beaec5845a8adc993
+Original Change-Id: I400d3254832f688d43320f0a276dc96fa132e7c0
+Original CR-Id: ALPS03861606, Feature: [Module]WMT Driver
+
+  [Detail]
+  Enable VCN28 before release HW RST bit to guarantee f/w ROM code
+  can access eFuse
+
+Only the wmt_ic_soc.c hunk is applied: it removes the EFUSE_PALDO ON from
+mtk_wcn_soc_sw_init(). The VCN28-on before the reset release already is in
+mtk_wcn_consys_hw_reg_ctrl() through the later cde9bd75 cherry-pick (whose
+version of that function supersedes the 416970f4 one).
+
+Why: the O1 snapshot (25bdf47d) predates 416970f4 by one day, so it turned
+VCN28 on twice per power-on (reg_ctrl and sw_init) and off once, leaving the
+rail enabled. The stock wmt_drv.ko has no EFUSE ON in mtk_wcn_soc_sw_init:
+its WMT_CTRL_SOC_PALDO_CTRL (27) calls are BT on, Wi-Fi on, BT off, Wi-Fi
+off, EFUSE off (phase1/analysis-stack/dis/wmt_drv.mtk_wcn_soc_sw_init.dis,
+0x1b490-0x1b5a4), which matches the live "vcn28 use 0" with Wi-Fi up.
+Found while checking regulator balance for the mainline glue.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ic_soc.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ic_soc.c
+index 8a129fc4aa59c24df695c3eeac0e5b90baebd04c..092856644f7e95c95be6f89d01166d695782566c 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ic_soc.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ic_soc.c
+@@ -1113,11 +1113,6 @@ static INT32 mtk_wcn_soc_sw_init(P_WMT_HIF_CONF pWmtHifConf)
+ 	WMT_DBG_FUNC("wmt_power_on_dlm_table ok\n");
+ #endif
+ 
+-	/* turn on VCN28 for reading efuse */
+-	ctrlPa1 = EFUSE_PALDO;
+-	ctrlPa2 = PALDO_ON;
+-	iRet = wmt_core_ctrl(WMT_CTRL_SOC_PALDO_CTRL, &ctrlPa1, &ctrlPa2);
+-
+ 	/* 6. download patch */
+ #if CFG_WMT_MULTI_PATCH
+ 	/* 6.1 Let launcher to search patch info */

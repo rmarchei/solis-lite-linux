@@ -1,0 +1,464 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:18:32 +0100
+Subject: [PATCH] misc: mediatek: btif, wmt: convert vendor Makefiles to
+ in-tree Kbuild
+
+btif/: build btif.ko from common/{mtk_btif,mtk_btif_exp,btif_dma_plat,
+btif_plat}.c (module name from the vendor "btif-y :=" line; the stock MT6739
+kernel had BTIF built in). BTIF_DBG_SUPPORT=0 as in the stock build
+(CONFIG_MTK_ENG_BUILD not set).
+
+connectivity/wmt/: build wmt_drv.ko with the vendor object list evaluated for
+CONFIG_MTK_COMBO_CHIP="CONSYS_6739" (common_detect + common_main incl. the
+MT66xx combo/SDIO/UART files that the stock module also contains, plus
+platform/mt6739.o selected by CONFIG_MTK_COMBO_CHIP_CONSYS_6739). stp_btif.o
+is built whenever MTK_BTIF is enabled (vendor tested for =y only).
+
+Feature macros follow the stock build (user variant, LTE IDC on):
+WMT_IDC_SUPPORT=1, MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT, WMT_PLAT_ALPS=1,
+MTK_WCN_SOC_CHIP_SUPPORT, MTK_WCN_WLAN_GEN2, WMT_UART_RX_MODE_WORK=0,
+WMT_SDIO_MODE=1, WMT_CREATE_NODE_DYNAMIC=1, WMT_DBG_SUPPORT=0.
+
+BSP Kconfig symbols that the vendor code tests and that do not exist in
+mainline are emulated with their stock values in one marked block:
+MTK_PMIC_CHIP_MT6357, MTK_GMO_RAM_OPTIMIZE, MTK_FMRADIO, MTK_COMBO_GPS,
+MTK_COMBO_BT.
+
+Dropped: out-of-tree glue (KERNELDIR/M=, AUTOCONF_H checks, -imacros),
+vendor -Werror, KBUILD_MODPOST_FAIL_ON_WARNINGS and include paths into BSP
+directories that mainline lacks. Not expected to compile yet.
+
+diff --git a/drivers/misc/mediatek/btif/Makefile b/drivers/misc/mediatek/btif/Makefile
+index 1871b16dd757f5c0b4192adef116a7c140ba14e1..9cc9ea0e07f5ac91cdd7d391f20679b3734cffbf 100644
+--- a/drivers/misc/mediatek/btif/Makefile
++++ b/drivers/misc/mediatek/btif/Makefile
+@@ -1,38 +1,17 @@
++# SPDX-License-Identifier: GPL-2.0-only
+ #
+-# Copyright (C) 2015 MediaTek Inc.
++# MediaTek BTIF driver (in-tree Kbuild).
+ #
+-# This program is free software: you can redistribute it and/or modify
+-# it under the terms of the GNU General Public License version 2 as
+-# published by the Free Software Foundation.
+-#
+-# This program is distributed in the hope that it will be useful,
+-# but WITHOUT ANY WARRANTY; without even the implied warranty of
+-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+-# GNU General Public License for more details.
++# Replaces the vendor Makefile, which was written for both in-kernel and
++# out-of-tree (KERNELDIR/M=) builds and pointed at BSP include directories
++# (mt-plat/$(MTK_PLATFORM), arch/arm/mach-$(MTK_PLATFORM)) that mainline does
++# not have. Vendor-only kernel services are reached through the shim header
++# in drivers/misc/mediatek/include/mtk_wcn_mainline.h.
+ #
++subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
+ 
+-# BTIF driver for AD DIE
+-# If KERNELRELEASE is defined, we've been invoked from the
+-# kernel build system and can use its language.
+-ifneq ($(KERNELRELEASE),)
+-	#subdir-ccflags-y can be used in 2.6.34 in the future
+-	MTK_PLATFORM := $(subst ",,$(CONFIG_MTK_PLATFORM))
+-	subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include
+-	subdir-ccflags-y += -I$(srctree)/arch/arm/mach-$(MTK_PLATFORM)/include/mach
+-	subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include/mt-plat
++# Vendor: BTIF_DBG_SUPPORT=1 only for CONFIG_MTK_ENG_BUILD=y. The stock MT6739
++# kernel had "# CONFIG_MTK_ENG_BUILD is not set", so the debug support is off.
++subdir-ccflags-y += -DBTIF_DBG_SUPPORT=0
+ 
+-    obj-y += common/
+-ifeq ($(CONFIG_MTK_ENG_BUILD), y)
+-	subdir-ccflags-y += -D BTIF_DBG_SUPPORT=1
+-else
+-	subdir-ccflags-y += -D BTIF_DBG_SUPPORT=0
+-endif
+-
+-# Otherwise we were called directly from the command
+-# line; invoke the kernel build system.
+-else
+-    KERNELDIR ?= /lib/modules/$(shell uname -r)/build
+-    PWD  := $(shell pwd)
+-default:
+-	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
+-endif
++obj-$(CONFIG_MTK_BTIF) += common/
+diff --git a/drivers/misc/mediatek/btif/common/Makefile b/drivers/misc/mediatek/btif/common/Makefile
+index 61e9d4ea9e890ac92ba20075fd16971dde7d4062..b9cf7b73bd60ae5756957c7958857ecca952a4d8 100644
+--- a/drivers/misc/mediatek/btif/common/Makefile
++++ b/drivers/misc/mediatek/btif/common/Makefile
+@@ -1,31 +1,10 @@
++# SPDX-License-Identifier: GPL-2.0-only
+ #
+-# Copyright (C) 2015 MediaTek Inc.
+-#
+-# This program is free software: you can redistribute it and/or modify
+-# it under the terms of the GNU General Public License version 2 as
+-# published by the Free Software Foundation.
+-#
+-# This program is distributed in the hope that it will be useful,
+-# but WITHOUT ANY WARRANTY; without even the implied warranty of
+-# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+-# GNU General Public License for more details.
++# MediaTek BTIF driver: builds btif.ko (module name taken from the vendor
++# Makefile, "btif-y := ..."; the stock MT6739 kernel had it built in).
+ #
++ccflags-y += -I$(src)/inc
++ccflags-y += -I$(src)/plat_inc
+ 
+-# BTIF driver for AD DIE
+-# If KERNELRELEASE is defined, we've been invoked from the
+-# kernel build system and can use its language.
+-ifneq ($(KERNELRELEASE),)
+-	ccflags-y += -I$(src)/inc
+-	ccflags-y += -I$(src)/plat_inc
+-
+-	obj-y += btif.o
+-	btif-y	:= mtk_btif.o mtk_btif_exp.o btif_dma_plat.o btif_plat.o
+-
+-# Otherwise we were called directly from the command
+-# line; invoke the kernel build system.
+-else
+-    KERNELDIR ?= /lib/modules/$(shell uname -r)/build
+-    PWD  := $(shell pwd)
+-default:
+-	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
+-endif
++obj-$(CONFIG_MTK_BTIF) += btif.o
++btif-y := mtk_btif.o mtk_btif_exp.o btif_dma_plat.o btif_plat.o
+diff --git a/drivers/misc/mediatek/connectivity/wmt/Makefile b/drivers/misc/mediatek/connectivity/wmt/Makefile
+index 947604174cc4064df8bb5738c6daaec932cf371c..a12300f3f8200cf5b7a4f82911dc668610361e02 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/Makefile
++++ b/drivers/misc/mediatek/connectivity/wmt/Makefile
+@@ -1,214 +1,134 @@
+-###############################################################################
+-# Necessary Check
+-
+-ifeq ($(AUTOCONF_H),)
+-    $(error AUTOCONF_H is not defined)
+-endif
+-
+-ifneq ($(CONFIG_MTK_COMBO),)
+-
+-ccflags-y += -imacros $(AUTOCONF_H)
+-
+-ifeq ($(CONFIG_MTK_COMBO_CHIP),)
+-    $(error CONFIG_MTK_COMBO_CHIP not defined)
+-endif
+-
+-ifeq ($(TARGET_BUILD_VARIANT),$(filter $(TARGET_BUILD_VARIANT),userdebug user))
+-    #ldflags-y += -s
+-endif
+-
+-# Force build fail on modpost warning
+-KBUILD_MODPOST_FAIL_ON_WARNINGS := y
+-###############################################################################
+-
+-#ccflags-y += -D MTK_WCN_REMOVE_KERNEL_MODULE
+-ifeq ($(CONFIG_ARM64), y)
+-    ccflags-y += -D CONFIG_MTK_WCN_ARM64
+-endif
+-
+-ifeq ($(CONFIG_MTK_CONN_LTE_IDC_SUPPORT),y)
+-    ccflags-y += -D WMT_IDC_SUPPORT=1
+-else
+-    ccflags-y += -D WMT_IDC_SUPPORT=0
+-endif
+-ccflags-y += -D MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+-
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include/mach
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/$(MTK_PLATFORM)
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/include
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/include/clkbuf_v1
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/include/clkbuf_v1/$(MTK_PLATFORM)
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/btif/common/inc
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/eccci
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/eccci/$(MTK_PLATFORM)
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/eemcs
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/conn_md/include
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/mach/$(MTK_PLATFORM)/include/mach
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/emi/submodule
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/emi/$(MTK_PLATFORM)
+-ccflags-y += -I$(KERNEL_DIR)/drivers/mmc/core
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/connectivity/common
+-###############################################################################
+-
+-
+-ccflags-y += -Werror
+-
+-ifneq ($(filter "MT6628",$(CONFIG_MTK_COMBO_CHIP)),)
+-    ccflags-y += -D MT6628
+-    ccflags-y += -D MERGE_INTERFACE_SUPPORT
+-endif
+-ifneq ($(filter "MT6630",$(CONFIG_MTK_COMBO_CHIP)),)
+-    ccflags-y += -D MT6630
+-ifneq ($(CONFIG_ARCH_MT2601),y)
+-    ccflags-y += -D MERGE_INTERFACE_SUPPORT
+-endif
+-endif
+-
+-ifneq ($(filter "MT6632",$(CONFIG_MTK_COMBO_CHIP)),)
+-    ccflags-y += -D MT6632
+-    ccflags-y += -D MERGE_INTERFACE_SUPPORT
+-endif
+-
+-#obj-y   +=  common_main/
+-#obj-y   +=  common_detect/
+-
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# MediaTek WMT/STP common driver: wmt_drv.ko (in-tree Kbuild).
++#
++# This replaces the vendor out-of-tree Makefile (connectivity-common,
++# alps-mp-o1.mp1). The object list and the feature macros below are that
++# Makefile evaluated for the stock Skyroam Solis Lite build:
++#   CONFIG_MTK_COMBO_CHIP="CONSYS_6739", CONFIG_MTK_BTIF=y,
++#   CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y, TARGET_BUILD_VARIANT=user,
++#   CONFIG_EXTREME_LOW_RAM not set, CONFIG_ARM64 not set
++# (kernel7/phase1/stock_kernel.config, ro.build.type=user). The result was
++# cross-checked against the function list of the stock wmt_drv.ko.
++#
++# Dropped from the vendor Makefile:
++#  - the AUTOCONF_H / CONFIG_MTK_COMBO_CHIP checks and "-imacros $(AUTOCONF_H)"
++#    (only needed for out-of-tree builds; in-tree Kbuild already includes
++#    autoconf.h);
++#  - "-Werror" (warnings are reported in the port notes; tree-wide
++#    CONFIG_WERROR decides whether they are fatal);
++#  - KBUILD_MODPOST_FAIL_ON_WARNINGS (modpost errors on unresolved symbols by
++#    default);
++#  - the include paths into BSP-only directories (mt-plat, base/power, eccci,
++#    eemcs, conn_md, emi, mach, mmc/core, connectivity/common). Vendor-only
++#    kernel services are reached through drivers/misc/mediatek/include/
++#    mtk_wcn_mainline.h instead.
++#
+ 
++MTK_WCN_INC := $(srctree)/drivers/misc/mediatek/include
+ 
+ ###############################################################################
+-MODULE_NAME := wmt_drv
+-obj-m += $(MODULE_NAME).o
++# Vendor Kconfig emulation
++#
++# The vendor sources test BSP Kconfig symbols that do not exist in mainline.
++# These are their values in the stock kernel (stock_kernel.config); none of
++# them is a mainline Kconfig symbol, so defining them here cannot clash.
++###############################################################################
++# PMIC field names in platform/mt6739.c (MT6357 instead of MT6351 variants)
++ccflags-y += -DCONFIG_MTK_PMIC_CHIP_MT6357=1
++# smaller OSAL op data (osal.h OSAL_OP_DATA_SIZE 8) and wmt_dbg buffer sizes
++ccflags-y += -DCONFIG_MTK_GMO_RAM_OPTIMIZE=1
++# FM/GPS/BT function support (wmt_func.h CFG_FUNC_*_SUPPORT, drv_init/*.c)
++ccflags-y += -DCONFIG_MTK_FMRADIO=1
++ccflags-y += -DCONFIG_MTK_COMBO_GPS=1
++ccflags-y += -DCONFIG_MTK_COMBO_BT=1
+ 
+ ###############################################################################
+-# common_detect
++# Feature macros (vendor Makefile, CONSYS_6739 / user build)
+ ###############################################################################
+-ccflags-y += -I$(srctree)/arch/arm/mach-$(MTK_PLATFORM)/$(ARCH_MTK_PROJECT)/dct/dct
++# CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y in the stock kernel: LTE/Wi-Fi coexistence
++# messaging with the modem (wmt_idc.c, conn_md bridge -> mainline shim stub).
++ccflags-y += -DWMT_IDC_SUPPORT=1
++ccflags-y += -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+ ccflags-y += -DWMT_PLAT_ALPS=1
++# "CONSYS_%" chip: SOC (integrated CONSYS) support, gen2 Wi-Fi
++ccflags-y += -DMTK_WCN_SOC_CHIP_SUPPORT
++ccflags-y += -DMTK_WCN_WLAN_GEN2
++ccflags-y += -DWMT_UART_RX_MODE_WORK=0	# 1. work thread 0. tasklet
++ccflags-y += -DWMT_SDIO_MODE=1
++ccflags-y += -DWMT_CREATE_NODE_DYNAMIC=1
++# TARGET_BUILD_VARIANT=user in the stock build
++ccflags-y += -DWMT_DBG_SUPPORT=0
+ 
+-COMBO_CHIP_SUPPORT := false
+-ifneq ($(filter "MT6620E3",$(CONFIG_MTK_COMBO_CHIP)),)
+-    COMBO_CHIP_SUPPORT := true
+-endif
+-ifneq ($(filter "MT6628",$(CONFIG_MTK_COMBO_CHIP)),)
+-    COMBO_CHIP_SUPPORT := true
+-endif
+-ifneq ($(filter "MT6630",$(CONFIG_MTK_COMBO_CHIP)),)
+-    COMBO_CHIP_SUPPORT := true
+-endif
+-ifneq ($(filter "MT6632",$(CONFIG_MTK_COMBO_CHIP)),)
+-    COMBO_CHIP_SUPPORT := true
+-endif
+-ifeq ($(COMBO_CHIP_SUPPORT), true)
+-    ccflags-y += -D MTK_WCN_COMBO_CHIP_SUPPORT
+-endif
+-
+-ifneq ($(filter "CONSYS_%",$(CONFIG_MTK_COMBO_CHIP)),)
+-    ccflags-y += -D MTK_WCN_SOC_CHIP_SUPPORT
+-endif
+-
++###############################################################################
++# Include paths
++###############################################################################
++ccflags-y += -I$(MTK_WCN_INC)
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/btif/common/inc
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/connectivity/common
+ ccflags-y += -I$(src)/common_main/linux/include
+ ccflags-y += -I$(src)/common_detect/drv_init/inc
+ ccflags-y += -I$(src)/common_detect
+-
+-$(MODULE_NAME)-objs += common_detect/wmt_detect_pwr.o
+-$(MODULE_NAME)-objs += common_detect/wmt_detect.o
+-$(MODULE_NAME)-objs += common_detect/sdio_detect.o
+-$(MODULE_NAME)-objs += common_detect/mtk_wcn_stub_alps.o
+-$(MODULE_NAME)-objs += common_detect/wmt_gpio.o
+-
+-
+-ifneq ($(filter "MT6630",$(CONFIG_MTK_COMBO_CHIP)),)
+-	ccflags-y += -D MTK_WCN_WLAN_GEN3
+-endif
+-
+-ifneq ($(filter "MT6632",$(CONFIG_MTK_COMBO_CHIP)),)
+-        ccflags-y += -D MTK_WCN_WLAN_GEN4
+-endif
+-
+-ifneq ($(filter "CONSYS_6797" "CONSYS_6759" "CONSYS_6758" "CONSYS_6771" "CONSYS_6775",$(CONFIG_MTK_COMBO_CHIP)),)
+-	ccflags-y += -D MTK_WCN_WLAN_GEN3
+-else ifneq ($(filter "CONSYS_%",$(CONFIG_MTK_COMBO_CHIP)),)
+-	ccflags-y += -D MTK_WCN_WLAN_GEN2
+-endif
+-
+-$(MODULE_NAME)-objs += common_detect/drv_init/fm_drv_init.o
+-$(MODULE_NAME)-objs += common_detect/drv_init/conn_drv_init.o
+-$(MODULE_NAME)-objs += common_detect/drv_init/bluetooth_drv_init.o
+-$(MODULE_NAME)-objs += common_detect/drv_init/wlan_drv_init.o
+-$(MODULE_NAME)-objs += common_detect/drv_init/common_drv_init.o
+-$(MODULE_NAME)-objs += common_detect/drv_init/gps_drv_init.o
+-
+-
+-###############################################################################
+-# common_main
+-###############################################################################
+-ccflags-y += -I$(src)/common_main/linux/include
+ ccflags-y += -I$(src)/common_main/linux/pri/include
+ ccflags-y += -I$(src)/common_main/platform/include
+ ccflags-y += -I$(src)/common_main/core/include
+ ccflags-y += -I$(src)/common_main/include
+ 
+-ccflags-y += -D WMT_PLAT_ALPS=1
+-ccflags-y += -D WMT_UART_RX_MODE_WORK=0 # 1. work thread 0. tasklet
+-ccflags-y += -D WMT_SDIO_MODE=1
+-ccflags-y += -D WMT_CREATE_NODE_DYNAMIC=1
+-
+-ifneq ($(TARGET_BUILD_VARIANT),eng)
+-ifeq ($(CONFIG_EXTREME_LOW_RAM), y)
+-ccflags-y += -DLOG_STP_DEBUG_DISABLE
+-endif
+-endif
+-
+-ifneq ($(TARGET_BUILD_VARIANT), user)
+-    ccflags-y += -D WMT_DBG_SUPPORT=1
+-else
+-    ccflags-y += -D WMT_DBG_SUPPORT=0
+-endif
+-
+-ifeq ($(CONFIG_ARCH_MT6580), y)
+-ccflags-y += -D CFG_WMT_READ_EFUSE_VCN33
+-endif
+-
+-ifneq ($(filter "CONSYS_%",$(CONFIG_MTK_COMBO_CHIP)),)
+-$(MODULE_NAME)-objs += common_main/platform/$(MTK_PLATFORM).o
+-endif
+-
+-#$(MODULE_NAME)-objs += common_main/platform/wmt_plat_stub.o
+-$(MODULE_NAME)-objs += common_main/platform/wmt_plat_alps.o
+-$(MODULE_NAME)-objs += common_main/platform/mtk_wcn_consys_hw.o
+-$(MODULE_NAME)-objs += common_main/platform/mtk_wcn_cmb_hw.o
+-
+-$(MODULE_NAME)-objs += common_main/core/wmt_ic_6628.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_conf.o
+-$(MODULE_NAME)-objs += common_main/core/stp_core.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_ctrl.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_func.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_core.o
+-$(MODULE_NAME)-objs += common_main/core/psm_core.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_ic_soc.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_lib.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_ic_6620.o
+-$(MODULE_NAME)-objs += common_main/core/stp_exp.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_ic_6632.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_exp.o
+-$(MODULE_NAME)-objs += common_main/core/btm_core.o
+-$(MODULE_NAME)-objs += common_main/core/wmt_ic_6630.o
+-
+-$(MODULE_NAME)-objs += common_main/linux/hif_sdio.o
+-$(MODULE_NAME)-objs += common_main/linux/stp_dbg_soc.o
+-$(MODULE_NAME)-objs += common_main/linux/stp_dbg_combo.o
+-$(MODULE_NAME)-objs += common_main/linux/osal.o
+-$(MODULE_NAME)-objs += common_main/linux/wmt_dev.o
+-$(MODULE_NAME)-objs += common_main/linux/stp_sdio.o
+-$(MODULE_NAME)-objs += common_main/linux/bgw_desense.o
+-$(MODULE_NAME)-objs += common_main/linux/wmt_idc.o
+-$(MODULE_NAME)-objs += common_main/linux/stp_uart.o
+-$(MODULE_NAME)-objs += common_main/linux/wmt_dbg.o
+-$(MODULE_NAME)-objs += common_main/linux/stp_dbg.o
+-ifeq ($(CONFIG_MTK_BTIF), y)
+-$(MODULE_NAME)-objs += common_main/linux/stp_btif.o
+-endif
++###############################################################################
++# wmt_drv.ko
++###############################################################################
++obj-$(CONFIG_MTK_COMBO) += wmt_drv.o
+ 
++# common_detect
++wmt_drv-y += common_detect/wmt_detect_pwr.o
++wmt_drv-y += common_detect/wmt_detect.o
++wmt_drv-y += common_detect/sdio_detect.o
++wmt_drv-y += common_detect/mtk_wcn_stub_alps.o
++wmt_drv-y += common_detect/wmt_gpio.o
++
++wmt_drv-y += common_detect/drv_init/fm_drv_init.o
++wmt_drv-y += common_detect/drv_init/conn_drv_init.o
++wmt_drv-y += common_detect/drv_init/bluetooth_drv_init.o
++wmt_drv-y += common_detect/drv_init/wlan_drv_init.o
++wmt_drv-y += common_detect/drv_init/common_drv_init.o
++wmt_drv-y += common_detect/drv_init/gps_drv_init.o
++
++# common_main: platform ("CONSYS_%" chips add common_main/platform/$(MTK_PLATFORM).o)
++wmt_drv-$(CONFIG_MTK_COMBO_CHIP_CONSYS_6739) += common_main/platform/mt6739.o
++wmt_drv-y += common_main/platform/wmt_plat_alps.o
++wmt_drv-y += common_main/platform/mtk_wcn_consys_hw.o
++wmt_drv-y += common_main/platform/mtk_wcn_cmb_hw.o
++
++# common_main: core
++wmt_drv-y += common_main/core/wmt_ic_6628.o
++wmt_drv-y += common_main/core/wmt_conf.o
++wmt_drv-y += common_main/core/stp_core.o
++wmt_drv-y += common_main/core/wmt_ctrl.o
++wmt_drv-y += common_main/core/wmt_func.o
++wmt_drv-y += common_main/core/wmt_core.o
++wmt_drv-y += common_main/core/psm_core.o
++wmt_drv-y += common_main/core/wmt_ic_soc.o
++wmt_drv-y += common_main/core/wmt_lib.o
++wmt_drv-y += common_main/core/wmt_ic_6620.o
++wmt_drv-y += common_main/core/stp_exp.o
++wmt_drv-y += common_main/core/wmt_ic_6632.o
++wmt_drv-y += common_main/core/wmt_exp.o
++wmt_drv-y += common_main/core/btm_core.o
++wmt_drv-y += common_main/core/wmt_ic_6630.o
++
++# common_main: linux
++wmt_drv-y += common_main/linux/hif_sdio.o
++wmt_drv-y += common_main/linux/stp_dbg_soc.o
++wmt_drv-y += common_main/linux/stp_dbg_combo.o
++wmt_drv-y += common_main/linux/osal.o
++wmt_drv-y += common_main/linux/wmt_dev.o
++wmt_drv-y += common_main/linux/stp_sdio.o
++wmt_drv-y += common_main/linux/bgw_desense.o
++wmt_drv-y += common_main/linux/wmt_idc.o
++wmt_drv-y += common_main/linux/stp_uart.o
++wmt_drv-y += common_main/linux/wmt_dbg.o
++wmt_drv-y += common_main/linux/stp_dbg.o
++# vendor: "ifeq ($(CONFIG_MTK_BTIF), y)"; BTIF may be a module here
++ifneq ($(CONFIG_MTK_BTIF),)
++wmt_drv-y += common_main/linux/stp_btif.o
+ endif

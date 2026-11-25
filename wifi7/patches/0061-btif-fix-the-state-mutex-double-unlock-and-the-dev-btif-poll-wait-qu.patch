@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:06:49 +0100
+Subject: [PATCH] btif: fix the state-mutex double unlock and the /dev/btif
+ poll wait queue
+
+_btif_init() released the state mutex on its error paths, but all its
+callers (btif_open(), the suspend and deep-idle exit paths) hold it and
+release it themselves: a failed controller/Tx/Rx setup unlocked the mutex
+twice. The release is removed from _btif_init(); the deep-idle re-enable
+stays.
+
+btif_read_inq, used by poll() and the rx notify of /dev/btif, was only
+initialised by the ioctl "open" (_btif_file_open()): poll() before it slept
+on an uninitialised wait queue, and each further "open" re-initialised the
+queue under possible waiters. It is now statically initialised.
+
+The first path is reachable from the exported BTIF API (wmt_drv opens BTIF
+at every function-on); the second only with MTK_COMBO_LEGACY_UAPI.
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 032c703b464c9298de81ce922a7daea7f516d374..9b9584da9d98c777b9c9af1a907db06ce5f667a4 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -503,7 +503,12 @@ static long btif_unlocked_ioctl(struct file *filp, unsigned int cmd,
+ static long btif_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg);
+ #endif
+ static struct cdev btif_dev_c;
+-static wait_queue_head_t btif_read_inq;	/* read queues */
++/*
++ * mainline port: statically initialised. The vendor initialised it in
++ * _btif_file_open() (the ioctl "open"), so poll() before that slept on an
++ * uninitialised queue, and every re-"open" re-initialised it under waiters.
++ */
++static DECLARE_WAIT_QUEUE_HEAD(btif_read_inq);	/* read queues */
+ 
+ const struct file_operations mtk_btif_fops = {
+ 	.owner = THIS_MODULE,
+@@ -643,7 +648,6 @@ static int _btif_file_open(void)
+ /*buffer for read and write init*/
+ 	memset(wr_buf, 0, sizeof(wr_buf));
+ 	memset(rd_buf, 0, sizeof(rd_buf));
+-	init_waitqueue_head(&(btif_read_inq));
+ 	btif_rx_notify_reg(p_btif, btif_rx_notify_cb);
+ 	BTIF_INFO_FUNC("--\n");
+ 	return i_ret;
+@@ -1560,12 +1564,16 @@ int _btif_init(p_mtk_btif p_btif)
+ {
+ 	int i_ret = 0;
+ 
++	/*
++	 * mainline port: every caller (btif_open(), the suspend and dpidle exit
++	 * paths) holds the state mutex and releases it itself; the vendor error
++	 * paths here released it too, i.e. unlocked it twice.
++	 */
+ 	i_ret = _btif_controller_setup(p_btif);
+ 	if (i_ret) {
+ 		BTIF_ERR_FUNC("_btif_controller_init failed, i_ret(%d)\n",
+ 			      i_ret);
+ 		_btif_dpidle_notify_ctrl(p_btif, BTIF_DPIDLE_ENABLE);
+-		BTIF_STATE_RELEASE(p_btif);
+ 		return i_ret;
+ 	}
+ 
+@@ -1575,7 +1583,6 @@ int _btif_init(p_mtk_btif p_btif)
+ 			      i_ret);
+ 		_btif_controller_free(p_btif);
+ 		_btif_dpidle_notify_ctrl(p_btif, BTIF_DPIDLE_ENABLE);
+-		BTIF_STATE_RELEASE(p_btif);
+ 		return i_ret;
+ 	}
+ 
+@@ -1586,7 +1593,6 @@ int _btif_init(p_mtk_btif p_btif)
+ 		_btif_controller_tx_free(p_btif);
+ 		_btif_controller_free(p_btif);
+ 		_btif_dpidle_notify_ctrl(p_btif, BTIF_DPIDLE_ENABLE);
+-		BTIF_STATE_RELEASE(p_btif);
+ 		return i_ret;
+ 	}
+ 	return i_ret;

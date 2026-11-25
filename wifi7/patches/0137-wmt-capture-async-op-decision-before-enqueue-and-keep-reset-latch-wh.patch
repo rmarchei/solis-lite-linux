@@ -1,0 +1,227 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 23:26:44 +0100
+Subject: [PATCH] wmt: capture async op decision before enqueue and keep reset
+ latch while worker runs
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 5727065d6fe8c1eaa96927c99a50f65afd665b70..78f9a2492e53b9020e072deab0358e6c9a5d0a11 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -954,6 +954,26 @@ UINT32 wmt_lib_wait_event_checker(P_OSAL_THREAD pThread)
+ #define WMT_OP_OWN_DONE		3
+ #define WMT_OP_OWN_ABANDONED	4
+ static DEFINE_SPINLOCK(wmt_op_own_lock);
++static DEFINE_MUTEX(wmt_rst_lock);
++/*
++ * mainline port: set under wmt_op_own_lock when wmt_lib_cmb_rst() abandons a
++ * timed-out HW_RST/SW_RST op still owned by mtk_wmtd. Recovery stays latched
++ * (WMT_STAT_RST_ON set) until mtk_wmtd drops or finishes that op and invokes
++ * wmt_lib_finish_abandoned_rst().
++ */
++static bool wmt_rst_abandoned;
++MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg);
++
++static VOID wmt_lib_finish_abandoned_rst(P_DEV_WMT pWmtDev)
++{
++	mutex_lock(&wmt_rst_lock);
++	WMT_ERR_FUNC("[whole chip reset] abandoned reset op finished in mtk_wmtd: releasing recovery latch and emitting RESET_END_FAIL\n");
++	osal_clear_bit(WMT_STAT_RST_ON, &pWmtDev->state);
++	wmt_cdev_rstmsg_snd(WMTRSTMSG_RESET_END_FAIL);
++	mtk_wcn_stp_coredump_start_ctrl(0);
++	mtk_wcn_stp_set_wmt_trg_assert(0);
++	mutex_unlock(&wmt_rst_lock);
++}
+ 
+ /*
+  * ops whose parameters point into memory of the waiter (often its stack):
+@@ -984,14 +1004,23 @@ static MTK_WCN_BOOL wmt_lib_op_refs_caller_mem(P_OSAL_OP pOp)
+ static MTK_WCN_BOOL wmt_lib_op_start(P_DEV_WMT pWmtDev, P_OSAL_OP pOp)
+ {
+ 	MTK_WCN_BOOL abandoned;
++	bool finish_rst = false;
++	UINT32 opId = pOp->op.opId;
+ 
+ 	spin_lock(&wmt_op_own_lock);
+ 	abandoned = (pOp->owner == WMT_OP_OWN_ABANDONED) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
+ 	pOp->owner = abandoned ? WMT_OP_OWN_FREE : WMT_OP_OWN_RUNNING;
++	if (abandoned && wmt_rst_abandoned &&
++	    (opId == WMT_OPID_HW_RST || opId == WMT_OPID_SW_RST)) {
++		wmt_rst_abandoned = false;
++		finish_rst = true;
++	}
+ 	spin_unlock(&wmt_op_own_lock);
+ 	if (abandoned) {
+-		WMT_WARN_FUNC("opId(%d) abandoned by its waiter before it ran: dropped\n", pOp->op.opId);
++		WMT_WARN_FUNC("opId(%d) abandoned by its waiter before it ran: dropped\n", opId);
+ 		wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
++		if (finish_rst)
++			wmt_lib_finish_abandoned_rst(pWmtDev);
+ 		return MTK_WCN_BOOL_FALSE;
+ 	}
+ 	return MTK_WCN_BOOL_TRUE;
+@@ -1010,6 +1039,7 @@ static VOID wmt_lib_op_finish(P_DEV_WMT pWmtDev, P_OSAL_OP pOp, INT32 iResult)
+ {
+ 	UINT32 opId;
+ 	SIZE_T type;
++	bool finish_rst = false;
+ 
+ 	spin_lock(&wmt_op_own_lock);
+ 	if (pOp->owner != WMT_OP_OWN_ABANDONED) {
+@@ -1019,15 +1049,25 @@ static VOID wmt_lib_op_finish(P_DEV_WMT pWmtDev, P_OSAL_OP pOp, INT32 iResult)
+ 		spin_unlock(&wmt_op_own_lock);
+ 		return;
+ 	}
+-	pOp->owner = WMT_OP_OWN_FREE;
+-	spin_unlock(&wmt_op_own_lock);
+-
+ 	opId = pOp->op.opId;
+ 	type = pOp->op.au4OpData[0];
++	pOp->owner = WMT_OP_OWN_FREE;
++	if (wmt_rst_abandoned &&
++	    (opId == WMT_OPID_HW_RST || opId == WMT_OPID_SW_RST)) {
++		wmt_rst_abandoned = false;
++		finish_rst = true;
++	}
++	spin_unlock(&wmt_op_own_lock);
++
+ 	WMT_ERR_FUNC("opId(%u) type(%zu) finished after its waiter gave up, result %d: discarded\n",
+ 		     opId, type, iResult);
+ 	wmt_lib_put_op(&pWmtDev->rFreeOpQ, pOp);
+ 
++	if (finish_rst) {
++		wmt_lib_finish_abandoned_rst(pWmtDev);
++		return;
++	}
++
+ 	if (opId == WMT_OPID_FUNC_ON && iResult == 0) {
+ 		P_OSAL_OP pOff = wmt_lib_get_free_op();
+ 
+@@ -1277,6 +1317,7 @@ static INT32 wmt_lib_put_act_op_wait(P_OSAL_OP pOp)
+ 	INT32 waitRet = -1;
+ 	UINT32 own;
+ 	UINT32 opId;
++	MTK_WCN_BOOL bSync;
+ 
+ 	osal_assert(pWmtDev);
+ 	osal_assert(pOp);
+@@ -1295,8 +1336,14 @@ static INT32 wmt_lib_put_act_op_wait(P_OSAL_OP pOp)
+ 			break;
+ 		}
+ 		pSignal = &pOp->signal;
+-/* pOp->u4WaitMs = u4WaitMs; */
+-		if (pSignal->timeoutValue) {
++		/*
++		 * mainline port: capture sync/async BEFORE enqueueing pOp; once
++		 * an async op is on rActiveOpQ, mtk_wmtd may finish and recycle
++		 * it immediately, so the submitter must not dereference pOp or
++		 * pSignal again after wmt_lib_put_op() succeeds.
++		 */
++		bSync = (pSignal->timeoutValue != 0) ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++		if (bSync) {
+ 			pOp->result = -9;
+ 			osal_signal_init(pSignal);
+ 			pOp->owner = WMT_OP_OWN_QUEUED;	/* not visible to mtk_wmtd yet */
+@@ -1315,9 +1362,9 @@ static INT32 wmt_lib_put_act_op_wait(P_OSAL_OP pOp)
+ 		/* wake_up_interruptible(&pWmtDev->rWmtdWq); */
+ 		osal_trigger_event(&pWmtDev->rWmtdWq);
+ 
+-		if (pSignal->timeoutValue == 0) {
++		if (!bSync) {
+ 			iRet = 0;
+-			/* clean it in wmtd */
++			/* clean it in wmtd; pOp may already be recycled */
+ 			break;
+ 		}
+ 
+@@ -1340,6 +1387,9 @@ static INT32 wmt_lib_put_act_op_wait(P_OSAL_OP pOp)
+ 				continue;
+ 			}
+ 			pOp->owner = WMT_OP_OWN_ABANDONED;
++			if ((opId == WMT_OPID_HW_RST || opId == WMT_OPID_SW_RST) &&
++			    osal_test_bit(WMT_STAT_RST_ON, &pWmtDev->state))
++				wmt_rst_abandoned = true;
+ 			spin_unlock(&wmt_op_own_lock);
+ 			/* from here on the op belongs to mtk_wmtd: do not touch it */
+ 			WMT_ERR_FUNC("opId(%d) %s while %s: abandoned to mtk_wmtd, reported as failed\n",
+@@ -1759,7 +1809,6 @@ static DECLARE_RWSEM(wmt_msgcb_rwsem);
+  * wmt_rst_lock keeps one whole-chip reset (START ... END) at a time.
+  */
+ static unsigned long wmt_rst_started;
+-static DEFINE_MUTEX(wmt_rst_lock);
+ 
+ MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg)
+ {
+@@ -2064,33 +2113,47 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ 	 * <4> retry until reset flow successful. Mainline port: an attempt
+ 	 * whose op completed with an error is retried as before; an attempt
+ 	 * whose op had to be abandoned (still queued or running in mtk_wmtd
+-	 * after its bound, see MAX_HW_RST_TIME) ends the reset: a new HW_RST
+-	 * would only queue behind it, and the vendor's retries then ran one
+-	 * reset after the other once mtk_wmtd got free, after RESET_END_FAIL.
++	 * after its bound, see MAX_HW_RST_TIME) ends the retry loop and keeps
++	 * WMT_STAT_RST_ON latched until mtk_wmtd drops or finishes that op
++	 * (wmt_lib_finish_abandoned_rst() then clears WMT_STAT_RST_ON and
++	 * emits RESET_END_FAIL).
+ 	 */
+-	while (retries > 0) {
+-		/* <4.1> reset combo hw */
+-		iRet = wmt_lib_hw_rst_op();
+-		if (iRet) {
+-			bRet = MTK_WCN_BOOL_FALSE;
+-			WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_hw_rst(%d)!\n", iRet);
+-			if (iRet == -ETIMEDOUT)
+-				break;
+-			retries--;
+-			continue;
++	{
++		MTK_WCN_BOOL bTimedOut = MTK_WCN_BOOL_FALSE;
++
++		while (retries > 0) {
++			/* <4.1> reset combo hw */
++			iRet = wmt_lib_hw_rst_op();
++			if (iRet) {
++				bRet = MTK_WCN_BOOL_FALSE;
++				WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_hw_rst(%d)!\n", iRet);
++				if (iRet == -ETIMEDOUT) {
++					bTimedOut = MTK_WCN_BOOL_TRUE;
++					break;
++				}
++				retries--;
++				continue;
++			}
++			/* <4.2> reset driver/combo sw */
++			iRet = wmt_lib_sw_rst_op(1);
++			if (iRet) {
++				bRet = MTK_WCN_BOOL_FALSE;
++				WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_sw_rst(%d)!\n", iRet);
++				if (iRet == -ETIMEDOUT) {
++					bTimedOut = MTK_WCN_BOOL_TRUE;
++					break;
++				}
++				retries--;
++				continue;
++			}
++			bRet = MTK_WCN_BOOL_TRUE;
++			break;
+ 		}
+-		/* <4.2> reset driver/combo sw */
+-		iRet = wmt_lib_sw_rst_op(1);
+-		if (iRet) {
+-			bRet = MTK_WCN_BOOL_FALSE;
+-			WMT_ERR_FUNC("[whole chip reset] fail at wmt_lib_sw_rst(%d)!\n", iRet);
+-			if (iRet == -ETIMEDOUT)
+-				break;
+-			retries--;
+-			continue;
++		if (bTimedOut) {
++			WMT_ERR_FUNC("[whole chip reset] timed out while mtk_wmtd still owns op: keeping recovery latched until worker finishes\n");
++			mutex_unlock(&wmt_rst_lock);
++			return WMTRSTRET_FAIL;
+ 		}
+-		bRet = MTK_WCN_BOOL_TRUE;
+-		break;
+ 	}
+ 	osal_clear_bit(WMT_STAT_RST_ON, &pDevWmt->state);
+ 	if (bRet == MTK_WCN_BOOL_FALSE) {

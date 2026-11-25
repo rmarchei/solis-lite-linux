@@ -1,0 +1,452 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:28:13 +0100
+Subject: [PATCH] wlan: gen2: remove legacy file-access code that cannot be
+ built on 7.3
+
+Two blocks used kernel interfaces that no longer exist and therefore
+could not be compiled under any setting:
+- gl_kal.c, the !OPEN_FIRMWARE_BY_REQUEST branch: kalFirmwareOpen/Close/
+  Load/Size and a second kalFirmwareImageMapping/Unmapping that read
+  /vendor/firmware/WIFI_RAM_CODE* with filp_open() under
+  set_fs(get_ds()) and __vfs_read(). OPEN_FIRMWARE_BY_REQUEST is
+  hard-wired to 1; the request_firmware() path is unchanged.
+- gl_init.c, CFG_TC10_FEATURE: readMac(), hasFile(), khex2num(),
+  khwaddr_aton() (MAC address from /efs/wifi/.mac.info via filp_open()
+  and __vfs_read()) and their two callers in wlanProbe().
+
+The remaining filp_open()/kernel_read()/kernel_write() users
+(kalFileOpen/Read/Write, kalWriteToFile/kalReadToFile in gl_kal.c and
+nvram_write() in platform.c) compile on 7.3 and stay behind
+CFG_WLAN_ANDROID_DEBUG_IO (default 0).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 220e3ae82b79211db219309307ba49ee9f58fca5..38ab6cd47e1bb1e37920d3269cf4dc0522c21ce4 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2690,91 +2690,13 @@ int set_p2p_mode_handler(struct net_device *netdev, PARAM_CUSTOM_P2P_SET_STRUCT_
+ #endif
+ }
+ 
+-#if CFG_TC10_FEATURE
+-static int readMac(char *file, char *buf, unsigned int bsize)
+-{
+-	struct file *mfilp;
+-	unsigned int size;
+-	loff_t pos;
+-	char __user *p;
+-
+-	if (!file)
+-		return -1;
+-
+-	mfilp = filp_open(file, O_RDONLY, 0);
+-
+-	if (IS_ERR(mfilp)) {
+-		DBGLOG(INIT, ERROR, "read MAC failed from %s failed\n",
+-				file);
+-		return -1;
+-	}
+-
+-	size = mfilp->f_path.dentry->d_inode->i_size;
+-
+-	if (size > bsize) {
+-		DBGLOG(INIT, ERROR, "file size: %d > %d\n", size, bsize);
+-		return -1;
+-	}
+-
+-	p = (__force char __user *)buf;
+-	pos = (loff_t)mfilp->f_pos;
+-	__vfs_read(mfilp, p, bsize, &pos);
+-
+-	filp_close(mfilp, NULL);
+-	DBGLOG(INIT, INFO, "MAC ASCII: %s\n", buf);
+-	return 0;
+-}
+-
+-static int hasFile(char *file)
+-{
+-	struct file *pf;
+-
+-	if (!file)
+-		return 0;
+-
+-	pf = filp_open(file, O_RDONLY, 0);
+-
+-	if (IS_ERR(pf)) {
+-		DBGLOG(INIT, ERROR, "file %s open failed\n",
+-				file);
+-		return 0;
+-	}
+-	filp_close(pf, NULL);
+-	return 1;
+-}
+-
+-static int khex2num(char c)
+-{
+-	if (c >= '0' && c <= '9')
+-		return c - '0';
+-	if (c >= 'a' && c <= 'f')
+-		return c - 'a' + 10;
+-	if (c >= 'A' && c <= 'F')
+-		return c - 'A' + 10;
+-	return -1;
+-}
+-
+-int khwaddr_aton(const char *txt, u8 *addr)
+-{
+-	int i;
+-
+-	for (i = 0; i < 6; i++) {
+-		int a, b;
+-
+-		a = khex2num(*txt++);
+-		if (a < 0)
+-			return -1;
+-		b = khex2num(*txt++);
+-		if (b < 0)
+-			return -1;
+-		*addr++ = (a << 4) | b;
+-		if (i < 5 && *txt++ != ':')
+-			return -1;
+-	}
+-
+-	return 0;
+-}
+-#endif
++/*
++ * port: the CFG_TC10_FEATURE helpers readMac()/hasFile()/khwaddr_aton()
++ * (MAC address from /efs/wifi/.mac.info via filp_open() + __vfs_read())
++ * are removed together with their two callers in wlanProbe(): __vfs_read()
++ * does not exist in 7.3, so they could never be built. The MAC address
++ * comes from the device tree, NVRAM or efuse (kalRetrieveNetworkAddress()).
++ */
+ #if CFG_TC10_FEATURE
+ #define MTK_INFO_MAX_SIZE 128
+ VOID wlanProcessInfoFile(IN P_ADAPTER_T prAdapter)
+@@ -2906,14 +2828,6 @@ static INT_32 wlanProbe(PVOID pvData)
+ 		 *      initialized by glBusInit().
+ 		 * _HIF_SDIO: bus driver handle
+ 		 */
+-#if CFG_TC10_FEATURE
+-		if (!hasFile(WIFI_MAC_ADDRESS_FILE)) {
+-			DBGLOG(INIT, ERROR, "efs mac file not exist\n");
+-#ifndef CFG_SKIP_MAC_INFO_CHECK
+-			return WLAN_STATUS_FAILURE;
+-#endif
+-		}
+-#endif
+ 		bRet = glBusInit(pvData);
+ 		wlanDebugInit();
+ 		/* Cannot get IO address from interface */
+@@ -3009,26 +2923,11 @@ static INT_32 wlanProbe(PVOID pvData)
+ 			UINT_32 u4FwSize = 0;
+ 			PVOID prFwBuffer = NULL;
+ 			P_REG_INFO_T prRegInfo = &prGlueInfo->rRegInfo;
+-#if CFG_TC10_FEATURE
+-			CHAR aucMacAddr[19] = {0};
+-#endif
+ 
+ 			/* P_REG_INFO_T prRegInfo = (P_REG_INFO_T) kmalloc(sizeof(REG_INFO_T), GFP_KERNEL); */
+ 			kalMemSet(prRegInfo, 0, sizeof(REG_INFO_T));
+ 			prRegInfo->u4StartAddress = CFG_FW_START_ADDRESS;
+ 			prRegInfo->u4LoadAddress = CFG_FW_LOAD_ADDRESS;
+-#if CFG_TC10_FEATURE
+-			if (readMac(WIFI_MAC_ADDRESS_FILE, aucMacAddr, 19) ||
+-				khwaddr_aton(aucMacAddr, prGlueInfo->rRegInfo.aucMacAddr)) {
+-				DBGLOG(INIT, ERROR, "Read MAC addr failed from /efs/\n");
+-#ifndef CFG_SKIP_MAC_INFO_CHECK
+-				eFailReason = BUS_SET_IRQ_FAIL;
+-				break;
+-#endif
+-			}
+-			DBGLOG(INIT, INFO, "%s %d, MAC addr %pM\n", __func__, __LINE__,
+-					prGlueInfo->rRegInfo.aucMacAddr);
+-#endif
+ 			/* Load NVRAM content to REG_INFO_T */
+ 			glLoadNvram(prGlueInfo, prRegInfo);
+ 			/* port: no start without a valid NVRAM record, see platform.c */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 9dca5bbbb8b3e2094ddde32ea46c0827d0975888..e4dd59a25d0d0d34b4a166c8ff5a9844f7c4b354 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -216,274 +216,12 @@ VOID kalFirmwareImageUnmapping(IN P_GLUE_INFO_T prGlueInfo, IN PVOID prFwHandle,
+ 
+ }
+ 
+-#else
+-
+-static struct file *filp;
+-static uid_t orgfsuid;
+-static gid_t orgfsgid;
+-static mm_segment_t orgfs;
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief This function is provided by GLUE Layer for internal driver stack to
+-*        open firmware image in kernel space
+-*
+-* \param[in] prGlueInfo     Pointer of GLUE Data Structure
+-*
+-* \retval WLAN_STATUS_SUCCESS.
+-* \retval WLAN_STATUS_FAILURE.
+-*
+-*/
+-/*----------------------------------------------------------------------------*/
+-WLAN_STATUS kalFirmwareOpen(IN P_GLUE_INFO_T prGlueInfo)
+-{
+-	UINT_8 aucFilePath[50];
+-
+-	/* FIX ME: since we don't have hotplug script in the filesystem,
+-	 * so the request_firmware() KAPI can not work properly
+-	 */
+-
+-	/*
+-	 * save uid and gid used for filesystem access.
+-	 * set user and group to 0(root)
+-	 */
+-	struct cred *cred = (struct cred *)get_current_cred();
+-
+-	orgfsuid = cred->fsuid.val;
+-	orgfsgid = cred->fsgid.val;
+-	cred->fsuid.val = cred->fsgid.val = 0;
+-
+-	ASSERT(prGlueInfo);
+-
+-	orgfs = get_fs();
+-	set_fs(get_ds());
+-
+-	/* open the fw file */
+-#if defined(MT6620) & CFG_MULTI_ECOVER_SUPPORT
+-	switch (mtk_wcn_wmt_hwver_get()) {
+-	case WMTHWVER_MT6620_E1:
+-	case WMTHWVER_MT6620_E2:
+-	case WMTHWVER_MT6620_E3:
+-	case WMTHWVER_MT6620_E4:
+-	case WMTHWVER_MT6620_E5:
+-		filp = filp_open("/vendor/firmware/" CFG_FW_FILENAME, O_RDONLY, 0);
+-		break;
+-
+-	case WMTHWVER_MT6620_E6:
+-	default:
+-		filp = filp_open("/vendor/firmware/" CFG_FW_FILENAME "_E6", O_RDONLY, 0);
+-		break;
+-	}
+-#elif defined(MT6628)
+-/* filp = filp_open("/vendor/firmware/"CFG_FW_FILENAME"_MT6628", O_RDONLY, 0); */
+-/* filp = filp_open("/vendor/firmware/"CFG_FW_FILENAME"_MT6582", O_RDONLY, 0); */
+-#if 0				/* new wifi ram code mechanism, waiting firmware ready, then we can enable these code */
+-	kalMemZero(aucFilePath, sizeof(aucFilePath));
+-	kalMemCopy(aucFilePath, "/vendor/firmware/" CFG_FW_FILENAME "_AD",
+-		sizeof("/vendor/firmware/" CFG_FW_FILENAME "_AD"));
+-	filp = filp_open(aucFilePath, O_RDONLY, 0);
+-	if (!IS_ERR(filp))
+-		goto open_success;
+-#endif
+-	kalMemZero(aucFilePath, sizeof(aucFilePath));
+-	kalMemCopy(aucFilePath, "/vendor/firmware/" CFG_FW_FILENAME "_",
+-		strlen("/vendor/firmware/" CFG_FW_FILENAME "_"));
+-	glGetChipInfo(prGlueInfo, &aucFilePath[strlen("/vendor/firmware/" CFG_FW_FILENAME "_")]);
+-
+-	DBGLOG(INIT, INFO, "open file: %s\n", aucFilePath);
+-
+-	filp = filp_open(aucFilePath, O_RDONLY, 0);
+-#else
+-	filp = filp_open("/vendor/firmware/" CFG_FW_FILENAME, O_RDONLY, 0);
+-#endif
+-	if (IS_ERR(filp)) {
+-		DBGLOG(INIT, ERROR, "Open FW image: %s failed\n", CFG_FW_FILENAME);
+-		goto error_open;
+-	}
+-#if 0
+-open_success:
+-#endif
+-	DBGLOG(INIT, TRACE, "Open FW image: %s done\n", CFG_FW_FILENAME);
+-	return WLAN_STATUS_SUCCESS;
+-
+-error_open:
+-	/* restore */
+-	set_fs(orgfs);
+-	cred->fsuid.val = orgfsuid;
+-	cred->fsgid.val = orgfsgid;
+-	put_cred(cred);
+-	return WLAN_STATUS_FAILURE;
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief This function is provided by GLUE Layer for internal driver stack to
+-*        release firmware image in kernel space
+-*
+-* \param[in] prGlueInfo     Pointer of GLUE Data Structure
+-*
+-* \retval WLAN_STATUS_SUCCESS.
+-* \retval WLAN_STATUS_FAILURE.
+-*
+-*/
+-/*----------------------------------------------------------------------------*/
+-WLAN_STATUS kalFirmwareClose(IN P_GLUE_INFO_T prGlueInfo)
+-{
+-	ASSERT(prGlueInfo);
+-
+-	if ((filp != NULL) && !IS_ERR(filp)) {
+-		/* close firmware file */
+-		filp_close(filp, NULL);
+-
+-		/* restore */
+-		set_fs(orgfs);
+-		{
+-			struct cred *cred = (struct cred *)get_current_cred();
+-
+-			cred->fsuid.val = orgfsuid;
+-			cred->fsgid.val = orgfsgid;
+-			put_cred(cred);
+-		}
+-		filp = NULL;
+-	}
+-
+-	return WLAN_STATUS_SUCCESS;
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief This function is provided by GLUE Layer for internal driver stack to
+-*        load firmware image in kernel space
+-*
+-* \param[in] prGlueInfo     Pointer of GLUE Data Structure
+-*
+-* \retval WLAN_STATUS_SUCCESS.
+-* \retval WLAN_STATUS_FAILURE.
+-*
+-*/
+-/*----------------------------------------------------------------------------*/
+-WLAN_STATUS kalFirmwareLoad(IN P_GLUE_INFO_T prGlueInfo, OUT PVOID prBuf, IN UINT_32 u4Offset, OUT PUINT_32 pu4Size)
+-{
+-	ASSERT(prGlueInfo);
+-	ASSERT(pu4Size);
+-	ASSERT(prBuf);
+-
+-	/* l = filp->f_path.dentry->d_inode->i_size; */
+-
+-	/* the object must have a read method */
+-	if ((filp == NULL) || IS_ERR(filp) || (filp->f_op == NULL)) {
+-		goto error_read;
+-	} else {
+-		filp->f_pos = u4Offset;
+-		DBGLOG(INIT, INFO, "kalFirmwareLoad read start!\n");
+-		*pu4Size = __vfs_read(filp, (__force void __user *)prBuf, *pu4Size, &filp->f_pos);
+-	}
+-
+-	return WLAN_STATUS_SUCCESS;
+-
+-error_read:
+-	return WLAN_STATUS_FAILURE;
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief This function is provided by GLUE Layer for internal driver stack to
+-*        query firmware image size in kernel space
+-*
+-* \param[in] prGlueInfo     Pointer of GLUE Data Structure
+-*
+-* \retval WLAN_STATUS_SUCCESS.
+-* \retval WLAN_STATUS_FAILURE.
+-*
+-*/
+-/*----------------------------------------------------------------------------*/
+-
+-WLAN_STATUS kalFirmwareSize(IN P_GLUE_INFO_T prGlueInfo, OUT PUINT_32 pu4Size)
+-{
+-	ASSERT(prGlueInfo);
+-	ASSERT(pu4Size);
+-
+-	*pu4Size = filp->f_path.dentry->d_inode->i_size;
+-
+-	return WLAN_STATUS_SUCCESS;
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief This routine is used to load firmware image
+-*
+-* \param pvGlueInfo     Pointer of GLUE Data Structure
+-* \param ppvMapFileBuf  Pointer of pointer to memory-mapped firmware image
+-* \param pu4FileLength  File length and memory mapped length as well
+-
+-* \retval Map File Handle, used for unammping
+-*/
+-/*----------------------------------------------------------------------------*/
+-
+-PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFileBuf, OUT PUINT_32 pu4FileLength)
+-{
+-	UINT_32 u4FwSize = 0;
+-	PVOID prFwBuffer = NULL;
+-
+-	DEBUGFUNC("kalFirmwareImageMapping");
+-
+-	ASSERT(prGlueInfo);
+-	ASSERT(ppvMapFileBuf);
+-	ASSERT(pu4FileLength);
+-
+-	do {
+-		/* <1> Open firmware */
+-		if (kalFirmwareOpen(prGlueInfo) != WLAN_STATUS_SUCCESS) {
+-			DBGLOG(INIT, TRACE, "kalFirmwareOpen fail!\n");
+-			break;
+-		}
+-
+-		/* <2> Query firmare size */
+-		kalFirmwareSize(prGlueInfo, &u4FwSize);
+-		/* <3> Use vmalloc for allocating large memory trunk */
+-		prFwBuffer = vmalloc(ALIGN_4(u4FwSize));
+-		/* <4> Load image binary into buffer */
+-		if (kalFirmwareLoad(prGlueInfo, prFwBuffer, 0, &u4FwSize) != WLAN_STATUS_SUCCESS) {
+-			vfree(prFwBuffer);
+-			kalFirmwareClose(prGlueInfo);
+-			DBGLOG(INIT, TRACE, "kalFirmwareLoad fail!\n");
+-			break;
+-		}
+-		/* <5> write back info */
+-		*pu4FileLength = u4FwSize;
+-		*ppvMapFileBuf = prFwBuffer;
+-
+-		return prFwBuffer;
+-
+-	} while (FALSE);
+-
+-	return NULL;
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief This routine is used to unload firmware image mapped memory
+-*
+-* \param pvGlueInfo     Pointer of GLUE Data Structure
+-* \param pvFwHandle     Pointer to mapping handle
+-* \param pvMapFileBuf   Pointer to memory-mapped firmware image
+-*
+-* \retval none
+-*/
+-/*----------------------------------------------------------------------------*/
+-
+-VOID kalFirmwareImageUnmapping(IN P_GLUE_INFO_T prGlueInfo, IN PVOID prFwHandle, IN PVOID pvMapFileBuf)
+-{
+-	DEBUGFUNC("kalFirmwareImageUnmapping");
+-
+-	ASSERT(prGlueInfo);
+-
+-	/* pvMapFileBuf might be NULL when file doesn't exist */
+-	if (pvMapFileBuf)
+-		vfree(pvMapFileBuf);
+-
+-	kalFirmwareClose(prGlueInfo);
+-}
++/*
++ * port: the stock #else branch (!OPEN_FIRMWARE_BY_REQUEST) opened
++ * /vendor/firmware/WIFI_RAM_CODE* with filp_open() under set_fs(get_ds());
++ * set_fs()/get_ds() do not exist in 7.3, so it could never be built and is
++ * removed. OPEN_FIRMWARE_BY_REQUEST is always 1 (defined above).
++ */
+ 
+ #endif /* OPEN_FIRMWARE_BY_REQUEST */
+ 

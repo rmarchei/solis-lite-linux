@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:46:47 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: use the BSP prototype of
+ mt_irq_dump_status()
+
+The BSP <linux/irqchip/mtk-gic-extend.h> declares mt_irq_dump_status(int irq),
+and mtk_wcn_consys_hw.h re-declares it that way under CFG_WMT_DUMP_INT_STATUS;
+use the same signature so the two declarations cannot conflict.
+
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index ef434c35c005b03390e50c587df4e243fd0682ac..053c7d7e76182368be6be27064a1405ca02b6c32 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -316,7 +316,7 @@ void connectivity_export_tracing_record_cmdline(struct task_struct *tsk);
+ /* [DBG] gpio_dump_regs_range(): BSP pinctrl register dump. Stub: no-op. */
+ void connectivity_export_dump_gpio_info(int start, int end);
+ /* [DBG] mt_irq_dump_status(): BSP GIC debug dump of one IRQ. Stub: no-op. */
+-void mt_irq_dump_status(unsigned int irq);
++void mt_irq_dump_status(int irq);	/* BSP prototype: int irq */
+ 
+ /* ---------------------------------------------------------------------------
+  * J. MMC (BSP connectivity_build_in_adapter.c)
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 26dff8f8c3956b8e17f57d4c301a964e3dbdc022..bd83409a31a01e43ff6a933c076d9e1a38506f5b 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -353,7 +353,7 @@ void connectivity_export_dump_gpio_info(int start, int end)
+ }
+ EXPORT_SYMBOL(connectivity_export_dump_gpio_info);
+ 
+-void mt_irq_dump_status(unsigned int irq)
++void mt_irq_dump_status(int irq)
+ {
+ 	MTK_WCN_MISSING("mt_irq_dump_status");
+ }

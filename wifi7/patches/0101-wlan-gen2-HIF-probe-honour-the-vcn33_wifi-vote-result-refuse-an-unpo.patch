@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:46:00 +0100
+Subject: [PATCH] wlan: gen2: HIF probe: honour the vcn33_wifi vote result,
+ refuse an unpowered chip
+
+With the WMT port, mtk_wcn_consys_hw_wifi_paldo_ctrl() is a vote on the
+vcn33_wifi regulator (CONSYS_VOTE_WIFI_WLAN) and returns an error when
+the regulator or PMIC write fails.
+- HifAhbProbe() fails the Wi-Fi start (WMT function-on) with that error
+  instead of continuing without the PA supply.
+- After a failed wlanProbe() the vote is released again: WMT does not
+  call HifAhbRemove() after a failed probe, and its CONSYS power-off
+  releases only its own votes, so vcn33_wifi stayed enabled.
+- HifAhbRemove() logs a failed release.
+- HifAhbProbe() refuses (-ENODEV) unless STP is up
+  (mtk_wcn_stp_is_ready()). WMT calls the probe from its function-on
+  after power-on and STP start, but mtk_wcn_wmt_wlan_reg() also calls it
+  directly when an earlier function-on found no wlan driver loaded; WMT
+  has powered CONSYS off again by then, and wlanProbe() would access the
+  registers of a power-gated block. HifAhbPltmProbe() logs that case.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index b897bd104382b4cda7483108348d4afae6c8ae51..b2c7f0eaedf99371a8cdb0da483be7a2d17785b7 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -1314,6 +1314,18 @@ static int HifAhbProbe(VOID)
+ 
+ 	DBGLOG(INIT, INFO, "HifAhbProbe()\n");
+ 
++	/*
++	 * port: WMT calls this from its Wi-Fi function-on, after CONSYS power-on
++	 * and STP start. mtk_wcn_wmt_wlan_reg() also calls it directly when an
++	 * earlier function-on found no wlan driver; WMT has powered CONSYS off
++	 * again by then, and the register accesses below would hit a
++	 * power-gated block. Refuse unless STP (and therefore CONSYS) is up.
++	 */
++	if (!mtk_wcn_stp_is_ready()) {
++		DBGLOG(INIT, ERROR, "HifAhbProbe: CONSYS/STP not ready, Wi-Fi not started\n");
++		return -ENODEV;
++	}
++
+ 	/* power on WiFi TX PA 3.3V and HIF GDMA clock */
+ 	{
+ #ifdef CONFIG_MTK_PMIC_MT6397
+@@ -1336,7 +1348,15 @@ static int HifAhbProbe(VOID)
+ #endif
+ #else
+ #ifdef CONFIG_OF		/*for MT6752 */
+-		mtk_wcn_consys_hw_wifi_paldo_ctrl(1);	/* switch to HW mode */
++		/*
++		 * port: this is now a vote on the vcn33_wifi regulator and can
++		 * fail (regulator/PMIC error); do not start Wi-Fi without it.
++		 */
++		Ret = mtk_wcn_consys_hw_wifi_paldo_ctrl(1);	/* switch to HW mode */
++		if (Ret) {
++			DBGLOG(INIT, ERROR, "WIFI PALDO (vcn33_wifi) enable failed: %d\n", Ret);
++			return Ret;
++		}
+ #else				/*for MT6572/82/92 */
+ 		hwPowerOn(MT6323_POWER_LDO_VCN33_WIFI, VOL_3300, "WLAN");
+ 		upmu_set_vcn33_on_ctrl_wifi(1);	/* switch to HW mode */
+@@ -1352,6 +1372,13 @@ static int HifAhbProbe(VOID)
+ #endif /* CONF_HIF_DEV_MISC */
+ 
+ 		pfWlanRemove();
++#if defined(CONFIG_OF) && !defined(CONFIG_MTK_PMIC_MT6397)
++		/*
++		 * port: WMT does not call HifAhbRemove() after a failed probe, and
++		 * its power-off releases only its own votes: drop vcn33_wifi here.
++		 */
++		mtk_wcn_consys_hw_wifi_paldo_ctrl(0);
++#endif
+ 		Ret = -1;
+ 	}
+ 
+@@ -1395,7 +1422,8 @@ static int HifAhbRemove(VOID)
+ #endif
+ #else
+ #ifdef CONFIG_OF		/*for MT6752 */
+-		mtk_wcn_consys_hw_wifi_paldo_ctrl(0);	/* switch to SW mode */
++		if (mtk_wcn_consys_hw_wifi_paldo_ctrl(0))	/* switch to SW mode */
++			DBGLOG(INIT, ERROR, "WIFI PALDO (vcn33_wifi) disable failed\n");
+ #else				/*for MT6572/82/92 */
+ 		upmu_set_vcn33_on_ctrl_wifi(0);	/* switch to SW mode */
+ 		hwPowerDown(MT6323_POWER_LDO_VCN33_WIFI, "WLAN");
+@@ -1537,7 +1565,9 @@ static int HifAhbPltmProbe(IN struct platform_device *PDev)
+ 		WmtCb.wlan_remove_cb = HifAhbRemove;
+ 		WmtCb.wlan_bus_cnt_get_cb = HifAhbBusCntGet;
+ 		WmtCb.wlan_bus_cnt_clr_cb = HifAhbBusCntClr;
+-		mtk_wcn_wmt_wlan_reg(&WmtCb);
++		/* port: report the late-probe failure (see HifAhbProbe()) */
++		if (mtk_wcn_wmt_wlan_reg(&WmtCb))
++			DBGLOG(INIT, WARN, "mtk_wcn_wmt_wlan_reg: deferred Wi-Fi probe failed, write 1 to /dev/wmtWifi again\n");
+ 	}
+ #endif /* MTK_WCN_SINGLE_MODULE */
+ 	return 0;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h
+index d3be4caa30b29745c1894ba0ffea557b33cabaf0..126b99112e12ce9caf6f9e7f9d190693e9d32148 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h
+@@ -42,6 +42,8 @@ extern int kalDevLoopbkThread(IN void *data);
+ #else
+ #ifdef CONFIG_OF		/*for MT6752 */
+ extern INT_32 mtk_wcn_consys_hw_wifi_paldo_ctrl(UINT_32 enable);
++/* wmt_drv (stp_exp.h, not included here): TRUE once CONSYS is powered and STP is up */
++extern MTK_WCN_BOOL mtk_wcn_stp_is_ready(VOID);
+ #else				/*for MT6572/82/92 */
+ extern void upmu_set_vcn33_on_ctrl_wifi(UINT_32 val);
+ #endif

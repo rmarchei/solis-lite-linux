@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 01:33:48 +0100
+Subject: [PATCH] wlan: ahb: latch CONSYS transport fault when PDMA cannot be
+ proven idle
+
+When HifAhbDmaXfer() fails to prove the PDMA engine idle after DmaReset()
+and quarantines the channel, latch mtk_wcn_mainline_latch_transport_fault()
+and suppress GL_RESET_TRIGGER() so WMT/CONSYS power-off and whole-chip reset
+never power-cycle CONSYS while PDMA could still be active.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index a52ba937c667a0df7100d0f743880955efa67a9a..116a10ab0dc3625bf50e9bab236ffce899d1e550 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -946,8 +946,11 @@ static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR D
+ 	if (prDmaOps->DmaPollStart(HifInfo)) {
+ 		DBGLOG(HAL, ERROR, "PDMA %s: channel still active, resetting\n", (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX");
+ 		if (!prDmaOps->DmaReset(HifInfo)) {
+-			/* not proven idle: clock stays on, coherent buffer stays allocated */
++			/* not proven idle: clock stays on, coherent buffer stays allocated,
++			 * and latch CONSYS transport fault so reset/power-off never cuts
++			 * remote power while PDMA could still be active. */
+ 			HifPdmaQuarantine(HifInfo);
++			mtk_wcn_mainline_latch_transport_fault("WLAN PDMA engine not proven idle");
+ 			WlanDmaFatalErr = 1;
+ 			return FALSE;
+ 		}
+@@ -1039,7 +1042,7 @@ kalDevPortRead(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT
+ 			HIF_REG_WRITEL(HifInfo, MCR_WHLPCR, WHLPCR_INT_EN_SET);
+ 
+ 		if (!fgOk) {
+-			if (WlanDmaFatalErr && !fgIsResetting)
++			if (WlanDmaFatalErr && !fgIsResetting && !mtk_wcn_mainline_transport_fault())
+ 				fgTriggerReset = TRUE;
+ 			fgRet = FALSE;
+ 		} else {
+@@ -1146,7 +1149,7 @@ kalDevPortWrite(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN
+ 			HIF_REG_WRITEL(HifInfo, MCR_WHLPCR, WHLPCR_INT_EN_SET);
+ 
+ 		if (!fgOk) {
+-			if (WlanDmaFatalErr && !fgIsResetting)
++			if (WlanDmaFatalErr && !fgIsResetting && !mtk_wcn_mainline_transport_fault())
+ 				fgTriggerReset = TRUE;
+ 			fgRet = FALSE;
+ 		} else {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index f49123d07d4e85ddb3b1516efbc838153da6b11d..ebfe32dc4ef6726e7bca5f65385170bfd47058b0 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -273,6 +273,14 @@ static inline int emi_mpu_set_region_protection(unsigned long long start_addr,
+  */
+ extern phys_addr_t gConEmiPhyBase;
+ 
++/*
++ * CONSYS transport-fault quarantine (exported by mtk_wcn_mainline.ko): latched
++ * when WLAN PDMA cannot be proven idle so WMT/CONSYS power-off and whole-chip
++ * reset never cut remote power while DMA could still be outstanding.
++ */
++extern void mtk_wcn_mainline_latch_transport_fault(const char *reason);
++extern bool mtk_wcn_mainline_transport_fault(void);
++
+ /* ------------------------------------------------------------------------ */
+ /* fb notifier blank events (linux/fb.h fb_register_client, FB_EVENT_BLANK)   */
+ /* ------------------------------------------------------------------------ */

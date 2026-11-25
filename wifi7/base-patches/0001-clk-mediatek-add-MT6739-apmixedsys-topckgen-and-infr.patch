@@ -1,0 +1,863 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 13:14:21 +0100
+Subject: [PATCH] clk: mediatek: add MT6739 apmixedsys, topckgen and
+ infracfg_ao clocks
+
+Tables generated from the clock tables of a vendor Linux 4.4.95 MT6739
+kernel (see kernel7/tools/stock_clk_dump.py and gen_clk_mt6739.py).
+---
+ drivers/clk/mediatek/Kconfig                  |   9 +
+ drivers/clk/mediatek/Makefile                 |   1 +
+ drivers/clk/mediatek/clk-mt6739.c             | 630 ++++++++++++++++++
+ .../dt-bindings/clock/mediatek,mt6739-clk.h   | 169 +++++
+ 4 files changed, 809 insertions(+)
+ create mode 100644 drivers/clk/mediatek/clk-mt6739.c
+ create mode 100644 include/dt-bindings/clock/mediatek,mt6739-clk.h
+
+diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
+index ba1ca9c90..3da457e9f 100644
+--- a/drivers/clk/mediatek/Kconfig
++++ b/drivers/clk/mediatek/Kconfig
+@@ -161,6 +161,15 @@ config COMMON_CLK_MT6735_VENCSYS
+ 	  This enables a driver for clocks provided by vencsys
+ 	  on the MediaTek MT6735 SoC.
+ 
++config COMMON_CLK_MT6739
++	bool "Main clock drivers for MediaTek MT6739"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	select COMMON_CLK_MEDIATEK
++	default ARCH_MEDIATEK
++	help
++	  This enables drivers for the clocks provided by apmixedsys,
++	  topckgen and infracfg_ao on the MediaTek MT6739 SoC.
++
+ config COMMON_CLK_MT6765
+        bool "Clock driver for MediaTek MT6765"
+        depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
+diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
+index 892a54eeb..93609e521 100644
+--- a/drivers/clk/mediatek/Makefile
++++ b/drivers/clk/mediatek/Makefile
+@@ -7,6 +7,7 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
+ obj-$(CONFIG_COMMON_CLK_MT6735_MFGCFG) += clk-mt6735-mfgcfg.o
+ obj-$(CONFIG_COMMON_CLK_MT6735_VDECSYS) += clk-mt6735-vdecsys.o
+ obj-$(CONFIG_COMMON_CLK_MT6735_VENCSYS) += clk-mt6735-vencsys.o
++obj-$(CONFIG_COMMON_CLK_MT6739) += clk-mt6739.o
+ obj-$(CONFIG_COMMON_CLK_MT6765) += clk-mt6765.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_AUDIOSYS) += clk-mt6765-audio.o
+ obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+new file mode 100644
+index 000000000..60d5950a0
+--- /dev/null
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -0,0 +1,630 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * MediaTek MT6739 clock driver: apmixedsys PLLs, topckgen and infracfg_ao.
++ *
++ * All register offsets, bit positions, parent lists and PLL parameters were
++ * extracted from the clock tables of a vendor Linux 4.4.95 MT6739 kernel
++ * (mtk_apmixed_init / mtk_top_init / mtk_infra_init); this file is generated
++ * from those tables, do not edit the tables by hand.
++ *
++ * Not covered (no user on headless boards): mmsys, imgsys, vencsys, audio and
++ * the scpsys power domains.
++ */
++
++#include <linux/clk-provider.h>
++#include <linux/io.h>
++#include <linux/mod_devicetable.h>
++#include <linux/module.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++
++#include "clk-gate.h"
++#include "clk-mtk.h"
++#include "clk-mux.h"
++#include "clk-pll.h"
++
++#include <dt-bindings/clock/mediatek,mt6739-clk.h>
++
++static DEFINE_SPINLOCK(mt6739_clk_lock);
++
++/* topckgen */
++static const struct mtk_fixed_clk top_fixed_clks[] = {
++	FIXED_CLK(CLK_TOP_F_F26M_CK, "f_f26m_ck", "clk26m", 26000000),
++};
++
++/*
++ * syspll_d3/d5/d7 have active-high output enables in MAINPLL_CON0[30:28],
++ * which the vendor driver models as gated factors.  Here the apmixedsys probe
++ * switches all three on once and they are plain factors.
++ */
++static const struct mtk_fixed_factor top_divs[] = {
++	FACTOR(CLK_TOP_SYSPLL_CK, "syspll_ck", "mainpll", 1, 1),
++	FACTOR(CLK_TOP_SYSPLL_D2, "syspll_d2", "syspll_ck", 1, 2),
++	FACTOR(CLK_TOP_SYSPLL1_D2, "syspll1_d2", "syspll_d2", 1, 2),
++	FACTOR(CLK_TOP_SYSPLL1_D4, "syspll1_d4", "syspll_d2", 1, 4),
++	FACTOR(CLK_TOP_SYSPLL1_D8, "syspll1_d8", "syspll_d2", 1, 8),
++	FACTOR(CLK_TOP_SYSPLL1_D16, "syspll1_d16", "syspll_d2", 1, 16),
++	FACTOR(CLK_TOP_SYSPLL_D3, "syspll_d3", "mainpll", 1, 3),
++	FACTOR(CLK_TOP_SYSPLL2_D2, "syspll2_d2", "syspll_d3", 1, 2),
++	FACTOR(CLK_TOP_SYSPLL2_D4, "syspll2_d4", "syspll_d3", 1, 4),
++	FACTOR(CLK_TOP_SYSPLL_D5, "syspll_d5", "mainpll", 1, 5),
++	FACTOR(CLK_TOP_SYSPLL3_D2, "syspll3_d2", "syspll_d5", 1, 2),
++	FACTOR(CLK_TOP_SYSPLL3_D4, "syspll3_d4", "syspll_d5", 1, 4),
++	FACTOR(CLK_TOP_SYSPLL_D7, "syspll_d7", "mainpll", 1, 7),
++	FACTOR(CLK_TOP_SYSPLL4_D2, "syspll4_d2", "syspll_d7", 1, 2),
++	FACTOR(CLK_TOP_SYSPLL4_D4, "syspll4_d4", "syspll_d7", 1, 4),
++	FACTOR(CLK_TOP_UNIVPLL_CK, "univpll_ck", "univpll", 1, 1),
++	FACTOR(CLK_TOP_UNIVPLL_D26, "univpll_d26", "univpll_ck", 1, 26),
++	FACTOR(CLK_TOP_UNIVPLL_48M_D2, "univpll_48m_d2", "univpll_d26", 1, 2),
++	FACTOR(CLK_TOP_UNIVPLL_48M_D4, "univpll_48m_d4", "univpll_d26", 1, 4),
++	FACTOR(CLK_TOP_UNIVPLL_48M_D8, "univpll_48m_d8", "univpll_d26", 1, 8),
++	FACTOR(CLK_TOP_UNIVPLL_D2, "univpll_d2", "univpll", 1, 2),
++	FACTOR(CLK_TOP_UNIVPLL1_D2, "univpll1_d2", "univpll_d2", 1, 2),
++	FACTOR(CLK_TOP_UNIVPLL1_D4, "univpll1_d4", "univpll_d2", 1, 4),
++	FACTOR(CLK_TOP_UNIVPLL_D3, "univpll_d3", "univpll", 1, 3),
++	FACTOR(CLK_TOP_UNIVPLL2_D2, "univpll2_d2", "univpll_d3", 1, 2),
++	FACTOR(CLK_TOP_UNIVPLL2_D4, "univpll2_d4", "univpll_d3", 1, 4),
++	FACTOR(CLK_TOP_UNIVPLL2_D8, "univpll2_d8", "univpll_d3", 1, 8),
++	FACTOR(CLK_TOP_UNIVPLL2_D32, "univpll2_d32", "univpll_d3", 1, 32),
++	FACTOR(CLK_TOP_UNIVPLL_D5, "univpll_d5", "univpll", 1, 5),
++	FACTOR(CLK_TOP_UNIVPLL3_D2, "univpll3_d2", "univpll_d5", 1, 2),
++	FACTOR(CLK_TOP_UNIVPLL3_D4, "univpll3_d4", "univpll_d5", 1, 4),
++	FACTOR(CLK_TOP_UNIVPLL3_D8, "univpll3_d8", "univpll_d5", 1, 8),
++	FACTOR(CLK_TOP_MMPLL_CK, "mmpll_ck", "mfgpll", 1, 1),
++	FACTOR(CLK_TOP_VENCPLL_CK, "vencpll_ck", "mmpll", 1, 1),
++	FACTOR(CLK_TOP_MSDCPLL_CK, "msdcpll_ck", "msdcpll", 1, 1),
++	FACTOR(CLK_TOP_MSDCPLL_D2, "msdcpll_d2", "msdcpll", 1, 2),
++	FACTOR(CLK_TOP_APLL1_CK, "apll1_ck", "apll1", 1, 1),
++	FACTOR(CLK_TOP_APLL1_D2, "apll1_d2", "apll1", 1, 2),
++	FACTOR(CLK_TOP_APLL1_D4, "apll1_d4", "apll1", 1, 4),
++	FACTOR(CLK_TOP_APLL1_D8, "apll1_d8", "apll1", 1, 8),
++};
++
++static const char * const axi_sel_parents[] = {
++	"clk26m", "syspll_d7", "syspll1_d4", "syspll3_d2"
++};
++
++static const char * const mm_sel_parents[] = {
++	"clk26m", "vencpll_ck", "syspll1_d2", "syspll_d5", "syspll1_d4",
++	"univpll_d5", "syspll2_d2", "univpll2_d2"
++};
++
++static const char * const mfg_sel_parents[] = {
++	"clk26m", "mmpll_ck", "syspll_d3", "syspll_d5"
++};
++
++static const char * const camtg_sel_parents[] = {
++	"clk26m", "univpll_48m_d2", "univpll2_d8", "univpll_d26", "univpll2_d32",
++	"univpll_48m_d4", "univpll_48m_d8"
++};
++
++static const char * const uart_sel_parents[] = {
++	"clk26m", "univpll2_d8"
++};
++
++static const char * const spi_sel_parents[] = {
++	"clk26m", "syspll3_d2", "syspll4_d2", "syspll2_d4"
++};
++
++static const char * const msdc5hclk_parents[] = {
++	"clk26m", "syspll1_d2", "syspll2_d2"
++};
++
++static const char * const msdc50_0_sel_parents[] = {
++	"clk26m", "msdcpll_ck", "syspll2_d2", "syspll4_d2", "univpll1_d2",
++	"syspll1_d2", "univpll_d5", "univpll1_d4"
++};
++
++static const char * const msdc30_1_sel_parents[] = {
++	"clk26m", "msdcpll_d2", "univpll2_d2", "syspll2_d2", "syspll1_d4",
++	"univpll1_d4", "univpll_d26", "syspll2_d4"
++};
++
++static const char * const audio_sel_parents[] = {
++	"clk26m", "syspll3_d4", "syspll4_d4", "syspll1_d16"
++};
++
++static const char * const aud_intbus_sel_parents[] = {
++	"clk26m", "syspll1_d4", "syspll4_d2"
++};
++
++static const char * const dbi0_sel_parents[] = {
++	"clk26m", "univpll3_d2", "univpll2_d4", "syspll4_d2", "univpll2_d8"
++};
++
++static const char * const scam_sel_parents[] = {
++	"clk26m", "syspll3_d2", "univpll2_d4"
++};
++
++static const char * const aud_1_sel_parents[] = {
++	"clk26m", "apll1_ck"
++};
++
++static const char * const disp_pwm_sel_parents[] = {
++	"clk26m", "univpll2_d4", "univpll2_d8", "univpll3_d8"
++};
++
++static const char * const nfi2x_sel_parents[] = {
++	"clk26m", "syspll2_d2", "syspll_d7", "syspll_d3", "syspll2_d4",
++	"msdcpll_d2", "univpll1_d2", "univpll_d5"
++};
++
++static const char * const nfiecc_sel_parents[] = {
++	"clk26m", "syspll4_d2", "univpll2_d4", "syspll_d7", "univpll1_d2",
++	"syspll1_d2", "univpll2_d2", "syspll_d5"
++};
++
++static const char * const usb_top_sel_parents[] = {
++	"clk26m", "univpll3_d4"
++};
++
++static const char * const spm_sel_parents[] = {
++	"clk26m", "syspll1_d8"
++};
++
++static const char * const i2c_sel_parents[] = {
++	"clk26m", "univpll_d26", "univpll3_d4"
++};
++
++static const char * const senif_sel_parents[] = {
++	"clk26m", "univpll1_d4", "univpll2_d2"
++};
++
++static const char * const dxcc_sel_parents[] = {
++	"clk26m", "syspll1_d2", "syspll1_d4", "syspll1_d8"
++};
++
++static const char * const camtg2_sel_parents[] = {
++	"clk26m", "univpll_48m_d2", "univpll2_d8", "univpll_d26", "univpll2_d32",
++	"univpll_48m_d4", "univpll_48m_d8"
++};
++
++static const char * const aud_engen1_sel_parents[] = {
++	"clk26m", "apll1_d2", "apll1_d4", "apll1_d8"
++};
++
++static const struct mtk_mux top_muxes[] = {
++	GATE_CLR_SET_UPD_FLAGS(CLK_TOP_AXI_SEL, "axi_sel", axi_sel_parents,
++			       0x040, 0x044, 0x048, 0, 2, 0,
++			       0x000, -1, CLK_IS_CRITICAL | CLK_SET_RATE_PARENT,
++			       mtk_mux_clr_set_upd_ops),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MM_SEL, "mm_sel", mm_sel_parents,
++			     0x040, 0x044, 0x048, 24, 3, 31,
++			     0x004, 3),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MFG_SEL, "mfg_sel", mfg_sel_parents,
++			     0x050, 0x054, 0x058, 24, 2, 31,
++			     0x004, 7),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG_SEL, "camtg_sel", camtg_sel_parents,
++			     0x060, 0x064, 0x068, 0, 3, 7,
++			     0x004, 8),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_UART_SEL, "uart_sel", uart_sel_parents,
++			     0x060, 0x064, 0x068, 8, 1, 15,
++			     0x004, 9),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_SPI_SEL, "spi_sel", spi_sel_parents,
++			     0x060, 0x064, 0x068, 16, 2, 23,
++			     0x004, 10),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MSDC5HCLK, "msdc5hclk", msdc5hclk_parents,
++			     0x070, 0x074, 0x078, 8, 2, 15,
++			     0x004, 12),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MSDC50_0_SEL, "msdc50_0_sel", msdc50_0_sel_parents,
++			     0x070, 0x074, 0x078, 16, 3, 23,
++			     0x004, 13),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_MSDC30_1_SEL, "msdc30_1_sel", msdc30_1_sel_parents,
++			     0x070, 0x074, 0x078, 24, 3, 31,
++			     0x004, 14),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUDIO_SEL, "audio_sel", audio_sel_parents,
++			     0x080, 0x084, 0x088, 16, 2, 23,
++			     0x004, 17),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUD_INTBUS_SEL, "aud_intbus_sel", aud_intbus_sel_parents,
++			     0x080, 0x084, 0x088, 24, 2, 31,
++			     0x004, 18),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_DBI0_SEL, "dbi0_sel", dbi0_sel_parents,
++			     0x0a0, 0x0a4, 0x0a8, 0, 3, 7,
++			     0x004, 23),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_SCAM_SEL, "scam_sel", scam_sel_parents,
++			     0x0a0, 0x0a4, 0x0a8, 8, 2, 15,
++			     0x004, 24),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUD_1_SEL, "aud_1_sel", aud_1_sel_parents,
++			     0x0a0, 0x0a4, 0x0a8, 16, 1, 23,
++			     0x004, 25),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_DISP_PWM_SEL, "disp_pwm_sel", disp_pwm_sel_parents,
++			     0x0b0, 0x0b4, 0x0b8, 0, 2, 7,
++			     0x004, 27),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_NFI2X_SEL, "nfi2x_sel", nfi2x_sel_parents,
++			     0x0b0, 0x0b4, 0x0b8, 8, 3, 15,
++			     0x004, 28),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_NFIECC_SEL, "nfiecc_sel", nfiecc_sel_parents,
++			     0x0b0, 0x0b4, 0x0b8, 16, 3, 23,
++			     0x004, 29),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_USB_TOP_SEL, "usb_top_sel", usb_top_sel_parents,
++			     0x0b0, 0x0b4, 0x0b8, 24, 1, 31,
++			     0x004, 30),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_SPM_SEL, "spm_sel", spm_sel_parents,
++			     0x0c0, 0x0c4, 0x0c8, 0, 1, 7,
++			     0x004, 31),
++	GATE_CLR_SET_UPD_FLAGS(CLK_TOP_I2C_SEL, "i2c_sel", i2c_sel_parents,
++			       0x0c0, 0x0c4, 0x0c8, 16, 2, 0,
++			       0x008, 1, CLK_SET_RATE_PARENT,
++			       mtk_mux_clr_set_upd_ops),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_SENIF_SEL, "senif_sel", senif_sel_parents,
++			     0x0d0, 0x0d4, 0x0d8, 8, 2, 15,
++			     0x008, 3),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_DXCC_SEL, "dxcc_sel", dxcc_sel_parents,
++			     0x0d0, 0x0d4, 0x0d8, 16, 2, 23,
++			     0x008, 4),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_CAMTG2_SEL, "camtg2_sel", camtg2_sel_parents,
++			     0x0d0, 0x0d4, 0x0d8, 24, 3, 31,
++			     0x008, 9),
++	MUX_GATE_CLR_SET_UPD(CLK_TOP_AUD_ENGEN1_SEL, "aud_engen1_sel", aud_engen1_sel_parents,
++			     0x0e0, 0x0e4, 0x0e8, 0, 2, 7,
++			     0x008, 5),
++};
++
++static const struct mtk_clk_desc topckgen_desc = {
++	.fixed_clks = top_fixed_clks,
++	.num_fixed_clks = ARRAY_SIZE(top_fixed_clks),
++	.factor_clks = top_divs,
++	.num_factor_clks = ARRAY_SIZE(top_divs),
++	.mux_clks = top_muxes,
++	.num_mux_clks = ARRAY_SIZE(top_muxes),
++	.clk_lock = &mt6739_clk_lock,
++};
++
++/* infracfg_ao */
++static const struct mtk_gate_regs infra0_cg_regs = {
++	.set_ofs = 0x80,
++	.clr_ofs = 0x84,
++	.sta_ofs = 0x90,
++};
++
++static const struct mtk_gate_regs infra1_cg_regs = {
++	.set_ofs = 0x88,
++	.clr_ofs = 0x8c,
++	.sta_ofs = 0x94,
++};
++
++static const struct mtk_gate_regs infra2_cg_regs = {
++	.set_ofs = 0xa4,
++	.clr_ofs = 0xa8,
++	.sta_ofs = 0xac,
++};
++
++static const struct mtk_gate_regs infra3_cg_regs = {
++	.set_ofs = 0xc0,
++	.clr_ofs = 0xc4,
++	.sta_ofs = 0xc8,
++};
++
++#define GATE_INFRA0_FLAGS(_id, _name, _parent, _shift, _flags)	\
++	GATE_MTK_FLAGS(_id, _name, _parent, &infra0_cg_regs, _shift,	\
++		       &mtk_clk_gate_ops_setclr, _flags)
++
++#define GATE_INFRA0(_id, _name, _parent, _shift)			\
++	GATE_INFRA0_FLAGS(_id, _name, _parent, _shift, 0)
++
++#define GATE_INFRA1_FLAGS(_id, _name, _parent, _shift, _flags)	\
++	GATE_MTK_FLAGS(_id, _name, _parent, &infra1_cg_regs, _shift,	\
++		       &mtk_clk_gate_ops_setclr, _flags)
++
++#define GATE_INFRA1(_id, _name, _parent, _shift)			\
++	GATE_INFRA1_FLAGS(_id, _name, _parent, _shift, 0)
++
++#define GATE_INFRA2_FLAGS(_id, _name, _parent, _shift, _flags)	\
++	GATE_MTK_FLAGS(_id, _name, _parent, &infra2_cg_regs, _shift,	\
++		       &mtk_clk_gate_ops_setclr, _flags)
++
++#define GATE_INFRA2(_id, _name, _parent, _shift)			\
++	GATE_INFRA2_FLAGS(_id, _name, _parent, _shift, 0)
++
++#define GATE_INFRA3_FLAGS(_id, _name, _parent, _shift, _flags)	\
++	GATE_MTK_FLAGS(_id, _name, _parent, &infra3_cg_regs, _shift,	\
++		       &mtk_clk_gate_ops_setclr, _flags)
++
++#define GATE_INFRA3(_id, _name, _parent, _shift)			\
++	GATE_INFRA3_FLAGS(_id, _name, _parent, _shift, 0)
++
++static const struct mtk_gate infra_clks[] = {
++	/* PMIC wrapper timer: never gated by the vendor kernel */
++	GATE_INFRA0_FLAGS(CLK_INFRA_PMIC_TMR, "infra_pmic_tmr", "clk26m", 0,
++			  CLK_IS_CRITICAL),
++	/* PMIC wrapper (AP channel): never gated by the vendor kernel */
++	GATE_INFRA0_FLAGS(CLK_INFRA_PMIC_AP, "infra_pmic_ap", "clk26m", 1,
++			  CLK_IS_CRITICAL),
++	/* PMIC wrapper (modem channel, shared SPI master): never gated by the vendor kernel */
++	GATE_INFRA0_FLAGS(CLK_INFRA_PMIC_MD, "infra_pmic_md", "clk26m", 2,
++			  CLK_IS_CRITICAL),
++	/* PMIC wrapper (connsys channel, shared SPI master): never gated by the vendor kernel */
++	GATE_INFRA0_FLAGS(CLK_INFRA_PMIC_CONN, "infra_pmic_conn", "clk26m", 3,
++			  CLK_IS_CRITICAL),
++	GATE_INFRA0(CLK_INFRA_SEJ, "infra_sej", "clk26m", 5),
++	/* APXGPT system timer block: never gated by the vendor kernel */
++	GATE_INFRA0_FLAGS(CLK_INFRA_APXGPT, "infra_apxgpt", "axi_sel", 6,
++			  CLK_IS_CRITICAL),
++	GATE_INFRA0(CLK_INFRA_ICUSB, "infra_icusb", "axi_sel", 8),
++	GATE_INFRA0(CLK_INFRA_GCE, "infra_gce", "axi_sel", 9),
++	GATE_INFRA0(CLK_INFRA_THERM, "infra_therm", "axi_sel", 10),
++	GATE_INFRA0(CLK_INFRA_I2C0, "infra_i2c0", "i2c_sel", 11),
++	GATE_INFRA0(CLK_INFRA_I2C1, "infra_i2c1", "i2c_sel", 12),
++	GATE_INFRA0(CLK_INFRA_I2C2, "infra_i2c2", "i2c_sel", 13),
++	GATE_INFRA0(CLK_INFRA_I2C3, "infra_i2c3", "i2c_sel", 14),
++	GATE_INFRA0(CLK_INFRA_PWM_HCLK, "infra_pwm_hclk", "axi_sel", 15),
++	GATE_INFRA0(CLK_INFRA_PWM1, "infra_pwm1", "i2c_sel", 16),
++	GATE_INFRA0(CLK_INFRA_PWM2, "infra_pwm2", "i2c_sel", 17),
++	GATE_INFRA0(CLK_INFRA_PWM3, "infra_pwm3", "i2c_sel", 18),
++	GATE_INFRA0(CLK_INFRA_PWM4, "infra_pwm4", "i2c_sel", 19),
++	GATE_INFRA0(CLK_INFRA_PWM5, "infra_pwm5", "i2c_sel", 20),
++	GATE_INFRA0(CLK_INFRA_PWM, "infra_pwm", "i2c_sel", 21),
++	GATE_INFRA0(CLK_INFRA_UART0, "infra_uart0", "uart_sel", 22),
++	GATE_INFRA0(CLK_INFRA_UART1, "infra_uart1", "uart_sel", 23),
++	GATE_INFRA0(CLK_INFRA_UART2, "infra_uart2", "uart_sel", 24),
++	GATE_INFRA0(CLK_INFRA_UART3, "infra_uart3", "uart_sel", 25),
++	GATE_INFRA0(CLK_INFRA_GCE_26M, "infra_gce_26m", "axi_sel", 27),
++	GATE_INFRA0(CLK_INFRA_DMA, "infra_dma", "axi_sel", 28),
++	GATE_INFRA0(CLK_INFRA_BTIF, "infra_btif", "axi_sel", 31),
++	GATE_INFRA1(CLK_INFRA_SPI0, "infra_spi0", "spi_sel", 1),
++	GATE_INFRA1(CLK_INFRA_MSDC0, "infra_msdc0", "axi_sel", 2),
++	GATE_INFRA1(CLK_INFRA_MSDC1, "infra_msdc1", "axi_sel", 4),
++	GATE_INFRA1(CLK_INFRA_NFIECC, "infra_nfiecc", "nfiecc_sel", 6),
++	/* DVFSRC (vcore arbitration, owned by firmware): never gated by the vendor kernel */
++	GATE_INFRA1_FLAGS(CLK_INFRA_DVFSRC, "infra_dvfsrc", "clk26m", 7,
++			  CLK_IS_CRITICAL),
++	GATE_INFRA1(CLK_INFRA_GCPU, "infra_gcpu", "axi_sel", 8),
++	GATE_INFRA1(CLK_INFRA_TRNG, "infra_trng", "axi_sel", 9),
++	GATE_INFRA1(CLK_INFRA_AUXADC, "infra_auxadc", "clk26m", 10),
++	GATE_INFRA1(CLK_INFRA_CPUM, "infra_cpum", "axi_sel", 11),
++	GATE_INFRA1(CLK_INFRA_CCIF1_AP, "infra_ccif1_ap", "axi_sel", 12),
++	GATE_INFRA1(CLK_INFRA_CCIF1_MD, "infra_ccif1_md", "axi_sel", 13),
++	GATE_INFRA1(CLK_INFRA_AUXADC_MD, "infra_auxadc_md", "clk26m", 14),
++	GATE_INFRA1(CLK_INFRA_NFI, "infra_nfi", "nfi2x_sel", 16),
++	GATE_INFRA1(CLK_INFRA_NFI_1X, "infra_nfi_1x", "nfi2x_sel", 17),
++	GATE_INFRA1(CLK_INFRA_AP_DMA, "infra_ap_dma", "axi_sel", 18),
++	GATE_INFRA1(CLK_INFRA_XIU, "infra_xiu", "axi_sel", 19),
++	/* device APC (bus access permission controller): never gated by the vendor kernel */
++	GATE_INFRA1_FLAGS(CLK_INFRA_DAPC, "infra_dapc", "axi_sel", 20,
++			  CLK_IS_CRITICAL),
++	GATE_INFRA1(CLK_INFRA_CCIF_AP, "infra_ccif_ap", "axi_sel", 23),
++	GATE_INFRA1(CLK_INFRA_DEBUGSYS, "infra_debugsys", "axi_sel", 24),
++	GATE_INFRA1(CLK_INFRA_AUDIO, "infra_audio", "axi_sel", 25),
++	GATE_INFRA1(CLK_INFRA_CCIF_MD, "infra_ccif_md", "axi_sel", 26),
++	GATE_INFRA1(CLK_INFRA_SECORE, "infra_secore", "dxcc_sel", 27),
++	GATE_INFRA1(CLK_INFRA_DXCC_AO, "infra_dxcc_ao", "dxcc_sel", 28),
++	/* DRAM controller 26 MHz: never gated by the vendor kernel */
++	GATE_INFRA1_FLAGS(CLK_INFRA_DRAMC26, "infra_dramc26", "clk26m", 31,
++			  CLK_IS_CRITICAL),
++	GATE_INFRA2(CLK_INFRA_PWMFB, "infra_pwmfb", "clk26m", 0),
++	GATE_INFRA2(CLK_INFRA_DISP_PWM, "infra_disp_pwm", "disp_pwm_sel", 2),
++	GATE_INFRA2(CLK_INFRA_CLDMABCLK, "infra_cldmabclk", "axi_sel", 3),
++	GATE_INFRA2(CLK_INFRA_AUDIO26M, "infra_audio26m", "clk26m", 4),
++	GATE_INFRA2(CLK_INFRA_SPI1, "infra_spi1", "spi_sel", 6),
++	GATE_INFRA2(CLK_INFRA_I2C4, "infra_i2c4", "i2c_sel", 7),
++	GATE_INFRA2(CLK_INFRA_MDTEMP, "infra_mdtemp", "clk26m", 8),
++	GATE_INFRA2(CLK_INFRA_SPI2, "infra_spi2", "spi_sel", 9),
++	GATE_INFRA2(CLK_INFRA_SPI3, "infra_spi3", "spi_sel", 10),
++	GATE_INFRA2(CLK_INFRA_I2C5, "infra_i2c5", "i2c_sel", 18),
++	GATE_INFRA2(CLK_INFRA_I2C5A, "infra_i2c5a", "i2c_sel", 19),
++	GATE_INFRA2(CLK_INFRA_I2C5_IMM, "infra_i2c5_imm", "i2c_sel", 20),
++	GATE_INFRA2(CLK_INFRA_I2C1A, "infra_i2c1a", "i2c_sel", 21),
++	GATE_INFRA2(CLK_INFRA_I2C1_IMM, "infra_i2c1_imm", "i2c_sel", 22),
++	GATE_INFRA2(CLK_INFRA_I2C2A, "infra_i2c2a", "i2c_sel", 23),
++	GATE_INFRA2(CLK_INFRA_I2C2_IMM, "infra_i2c2_imm", "i2c_sel", 24),
++	GATE_INFRA2(CLK_INFRA_SPI4, "infra_spi4", "spi_sel", 25),
++	GATE_INFRA2(CLK_INFRA_SPI5, "infra_spi5", "spi_sel", 26),
++	GATE_INFRA2(CLK_INFRA_CQ_DMA, "infra_cq_dma", "axi_sel", 27),
++	GATE_INFRA3(CLK_INFRA_MSDC0SF, "infra_msdc0sf", "msdc50_0_sel", 0),
++	GATE_INFRA3(CLK_INFRA_MSDC1SF, "infra_msdc1sf", "msdc50_0_sel", 1),
++	GATE_INFRA3(CLK_INFRA_MSDC2SF, "infra_msdc2sf", "msdc50_0_sel", 2),
++	GATE_INFRA3(CLK_INFRA_I2C6, "infra_i2c6", "i2c_sel", 6),
++	GATE_INFRA3(CLK_INFRA_AP_MSDC0, "infra_ap_msdc0", "msdc50_0_sel", 7),
++	GATE_INFRA3(CLK_INFRA_MD_MSDC0, "infra_md_msdc0", "msdc50_0_sel", 8),
++	GATE_INFRA3(CLK_INFRA_MSDC0_CLK, "infra_msdc0_clk", "msdc50_0_sel", 31),
++	GATE_INFRA3(CLK_INFRA_MSDC1_CLK, "infra_msdc1_clk", "msdc30_1_sel", 10),
++	GATE_INFRA3(CLK_INFRA_MSDC2_CLK, "infra_msdc2_clk", "msdc50_0_sel", 11),
++};
++
++static const struct mtk_clk_desc infra_desc = {
++	.clks = infra_clks,
++	.num_clks = ARRAY_SIZE(infra_clks),
++};
++
++/* apmixedsys */
++#define MT6739_PLL_FMAX		(3000UL * MHZ)
++#define MT6739_PLL_FMIN		(1000UL * MHZ)
++#define MT6739_CON0_RST_BAR	BIT(24)
++
++#define MT6739_MAINPLL_CON0	0x220
++#define MT6739_MAINPLL_DIV_EN	GENMASK(30, 28)	/* syspll_d7, _d5, _d3 */
++
++#define MT6739_PLL_PWR_ON	BIT(0)	/* xPLL_PWR_CON0 */
++#define MT6739_PLL_EN		BIT(0)	/* xPLL_CON0 */
++
++/*
++ * PLL handover from the boot chain.
++ *
++ * The vendor driver's prepare returns at once when xPLL_PWR_CON0 bit 0
++ * (PWR_ON) is set and otherwise runs the power-up sequence; it never looks
++ * at the enable bit.  The generic mtk_pll_prepare() always runs the sequence,
++ * which on a running PLL means ORing the enable mask into the control
++ * register of a PLL the system is being clocked from right now.
++ *
++ *   PWR_ON  EN   vendor          here
++ *     1     1   leave alone     leave alone  (running: mainpll, univpll...)
++ *     0     1   power up        leave alone  (should not exist; it outputs)
++ *     1     0   leave alone     leave alone and warn: the clock stays off,
++ *                               exactly as it would under the vendor kernel
++ *     0     0   power up        power up     (vendor sequence and mask)
++ *
++ * So a PLL is only ever programmed when it is neither powered nor enabled.
++ */
++static int mt6739_pll_prepare(struct clk_hw *hw)
++{
++	struct mtk_clk_pll *pll = to_mtk_clk_pll(hw);
++	bool pwr_on = readl(pll->pwr_addr) & MT6739_PLL_PWR_ON;
++	bool enabled = readl(pll->base_addr) & MT6739_PLL_EN;
++
++	if (!pwr_on && !enabled)
++		return mtk_pll_prepare(hw);
++
++	if (!enabled)
++		pr_warn("%s: powered but not enabled at handover, left as is\n",
++			clk_hw_get_name(hw));
++
++	return 0;
++}
++
++static const struct clk_ops mt6739_pll_ops = {
++	.is_prepared = mtk_pll_is_prepared,
++	.prepare = mt6739_pll_prepare,
++	.unprepare = mtk_pll_unprepare,
++	.recalc_rate = mtk_pll_recalc_rate,
++	.determine_rate = mtk_pll_determine_rate,
++	.set_rate = mtk_pll_set_rate,
++};
++
++#define PLL(_id, _name, _reg, _pwr_reg, _en_mask, _flags, _pcwbits,	\
++	    _pcwibits, _pd_reg, _pd_shift, _pcw_reg, _pcw_shift) {	\
++		.id = _id,						\
++		.name = _name,						\
++		.parent_name = "clk26m",				\
++		.reg = _reg,						\
++		.pwr_reg = _pwr_reg,					\
++		.en_mask = _en_mask,					\
++		.flags = _flags,					\
++		.rst_bar_mask = MT6739_CON0_RST_BAR,			\
++		.fmax = MT6739_PLL_FMAX,				\
++		.fmin = MT6739_PLL_FMIN,				\
++		.pcwbits = _pcwbits,					\
++		.pcwibits = _pcwibits,					\
++		.pd_reg = _pd_reg,					\
++		.pd_shift = _pd_shift,					\
++		.pcw_reg = _pcw_reg,					\
++		.pcw_shift = _pcw_shift,				\
++		.ops = &mt6739_pll_ops,				\
++	}
++
++/* en_mask, flags and field layout are the vendor values */
++static const struct mtk_pll_data plls[] = {
++	PLL(CLK_APMIXED_MAINPLL, "mainpll", 0x0220, 0x022c,
++	    0x80000111, HAVE_RST_BAR | PLL_AO, 21, 7,
++	    0x0224, 24, 0x0224, 0),
++	PLL(CLK_APMIXED_MFGPLL, "mfgpll", 0x0240, 0x024c,
++	    0x40000111, 0, 21, 7,
++	    0x0244, 24, 0x0244, 0),
++	PLL(CLK_APMIXED_MMPLL, "mmpll", 0x0270, 0x027c,
++	    0x40000111, 0, 21, 7,
++	    0x0274, 24, 0x0274, 0),
++	PLL(CLK_APMIXED_UNIVPLL, "univpll", 0x0230, 0x023c,
++	    0xf0000111, HAVE_RST_BAR, 21, 7,
++	    0x0234, 24, 0x0234, 0),
++	PLL(CLK_APMIXED_MSDCPLL, "msdcpll", 0x0250, 0x025c,
++	    0x40000111, 0, 21, 7,
++	    0x0254, 24, 0x0254, 0),
++	PLL(CLK_APMIXED_APLL1, "apll1", 0x02a0, 0x02b0,
++	    0x40000111, 0, 32, 8,
++	    0x02a0, 1, 0x02a4, 0),
++};
++
++static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
++{
++	struct clk_hw_onecell_data *clk_data;
++	void __iomem *base;
++	int ret;
++
++	clk_data = mtk_devm_alloc_clk_data(&pdev->dev, ARRAY_SIZE(plls));
++	if (!clk_data)
++		return -ENOMEM;
++	platform_set_drvdata(pdev, clk_data);
++
++	/*
++	 * MAINPLL_CON0[30:28] gate the /7, /5 and /3 outputs of the main PLL
++	 * (1 = on).  The vendor driver flips each bit when its divider gains or
++	 * loses the last user; mainline's fixed-factor clocks cannot gate, and
++	 * a divider the bootloader happened to leave off would be a clock that
++	 * reports a rate but does not tick.  So all three are switched on once
++	 * here, with the same OR-in-a-bit write the vendor performs on the
++	 * running PLL at run time.  It is the only write this driver makes to a
++	 * live PLL; the cost is the idle power of three dividers.
++	 */
++	base = of_iomap(pdev->dev.of_node, 0);
++	if (!base)
++		return -ENOMEM;
++	writel(readl(base + MT6739_MAINPLL_CON0) | MT6739_MAINPLL_DIV_EN,
++	       base + MT6739_MAINPLL_CON0);
++	iounmap(base);
++
++	ret = mtk_clk_register_plls(&pdev->dev, plls, ARRAY_SIZE(plls),
++				    clk_data);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register PLLs\n");
++
++	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
++					  clk_data);
++	if (ret)
++		mtk_clk_unregister_plls(plls, ARRAY_SIZE(plls), clk_data);
++
++	return ret;
++}
++
++static void clk_mt6739_apmixed_remove(struct platform_device *pdev)
++{
++	struct clk_hw_onecell_data *clk_data = platform_get_drvdata(pdev);
++
++	mtk_clk_unregister_plls(plls, ARRAY_SIZE(plls), clk_data);
++}
++
++static const struct of_device_id of_match_clk_mt6739_apmixed[] = {
++	{ .compatible = "mediatek,mt6739-apmixedsys" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6739_apmixed);
++
++static struct platform_driver clk_mt6739_apmixed_drv = {
++	.probe = clk_mt6739_apmixed_probe,
++	.remove = clk_mt6739_apmixed_remove,
++	.driver = {
++		.name = "clk-mt6739-apmixed",
++		.of_match_table = of_match_clk_mt6739_apmixed,
++	},
++};
++
++static const struct of_device_id of_match_clk_mt6739[] = {
++	{ .compatible = "mediatek,mt6739-topckgen", .data = &topckgen_desc },
++	{ .compatible = "mediatek,mt6739-infracfg-ao", .data = &infra_desc },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6739);
++
++static struct platform_driver clk_mt6739_drv = {
++	.probe = mtk_clk_simple_probe,
++	.remove = mtk_clk_simple_remove,
++	.driver = {
++		.name = "clk-mt6739",
++		.of_match_table = of_match_clk_mt6739,
++	},
++};
++
++static struct platform_driver * const clk_mt6739_drivers[] = {
++	&clk_mt6739_apmixed_drv,
++	&clk_mt6739_drv,
++};
++
++/*
++ * Registered early: the eMMC, I2C and PMIC wrapper all sit behind these clocks
++ * and there is no serial console to tell a deferred-probe stall apart.
++ */
++static int __init clk_mt6739_init(void)
++{
++	return platform_register_drivers(clk_mt6739_drivers,
++					 ARRAY_SIZE(clk_mt6739_drivers));
++}
++arch_initcall(clk_mt6739_init);
++
++static void __exit clk_mt6739_exit(void)
++{
++	platform_unregister_drivers(clk_mt6739_drivers,
++				    ARRAY_SIZE(clk_mt6739_drivers));
++}
++module_exit(clk_mt6739_exit);
++
++MODULE_DESCRIPTION("MediaTek MT6739 clock driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+new file mode 100644
+index 000000000..80fb91876
+--- /dev/null
++++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+@@ -0,0 +1,169 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++/*
++ * MediaTek MT6739 clock IDs.
++ *
++ * infracfg_ao and topckgen IDs 0..39 match the vendor 4.4 kernel numbering,
++ * apmixedsys IDs are vendor ID - 1 and the topckgen muxes are renumbered
++ * densely (vendor ID in the comment).
++ */
++
++#ifndef _DT_BINDINGS_CLK_MEDIATEK_MT6739_H
++#define _DT_BINDINGS_CLK_MEDIATEK_MT6739_H
++
++/* APMIXEDSYS */
++#define CLK_APMIXED_MAINPLL                0	/* vendor 1 */
++#define CLK_APMIXED_MFGPLL                 1	/* vendor 2 */
++#define CLK_APMIXED_MMPLL                  2	/* vendor 3 */
++#define CLK_APMIXED_UNIVPLL                3	/* vendor 4 */
++#define CLK_APMIXED_MSDCPLL                4	/* vendor 5 */
++#define CLK_APMIXED_APLL1                  5	/* vendor 6 */
++
++/* TOPCKGEN */
++#define CLK_TOP_SYSPLL_CK                  0
++#define CLK_TOP_SYSPLL_D2                  1
++#define CLK_TOP_SYSPLL1_D2                 2
++#define CLK_TOP_SYSPLL1_D4                 3
++#define CLK_TOP_SYSPLL1_D8                 4
++#define CLK_TOP_SYSPLL1_D16                5
++#define CLK_TOP_SYSPLL_D3                  6
++#define CLK_TOP_SYSPLL2_D2                 7
++#define CLK_TOP_SYSPLL2_D4                 8
++#define CLK_TOP_SYSPLL_D5                  9
++#define CLK_TOP_SYSPLL3_D2                 10
++#define CLK_TOP_SYSPLL3_D4                 11
++#define CLK_TOP_SYSPLL_D7                  12
++#define CLK_TOP_SYSPLL4_D2                 13
++#define CLK_TOP_SYSPLL4_D4                 14
++#define CLK_TOP_UNIVPLL_CK                 15
++#define CLK_TOP_UNIVPLL_D26                16
++#define CLK_TOP_UNIVPLL_48M_D2             17
++#define CLK_TOP_UNIVPLL_48M_D4             18
++#define CLK_TOP_UNIVPLL_48M_D8             19
++#define CLK_TOP_UNIVPLL_D2                 20
++#define CLK_TOP_UNIVPLL1_D2                21
++#define CLK_TOP_UNIVPLL1_D4                22
++#define CLK_TOP_UNIVPLL_D3                 23
++#define CLK_TOP_UNIVPLL2_D2                24
++#define CLK_TOP_UNIVPLL2_D4                25
++#define CLK_TOP_UNIVPLL2_D8                26
++#define CLK_TOP_UNIVPLL2_D32               27
++#define CLK_TOP_UNIVPLL_D5                 28
++#define CLK_TOP_UNIVPLL3_D2                29
++#define CLK_TOP_UNIVPLL3_D4                30
++#define CLK_TOP_UNIVPLL3_D8                31
++#define CLK_TOP_MMPLL_CK                   32
++#define CLK_TOP_VENCPLL_CK                 33
++#define CLK_TOP_MSDCPLL_CK                 34
++#define CLK_TOP_MSDCPLL_D2                 35
++#define CLK_TOP_APLL1_CK                   36
++#define CLK_TOP_APLL1_D2                   37
++#define CLK_TOP_APLL1_D4                   38
++#define CLK_TOP_APLL1_D8                   39
++#define CLK_TOP_F_F26M_CK                  40
++#define CLK_TOP_AXI_SEL                    41	/* vendor 41 */
++#define CLK_TOP_MM_SEL                     42	/* vendor 44 */
++#define CLK_TOP_MFG_SEL                    43	/* vendor 45 */
++#define CLK_TOP_CAMTG_SEL                  44	/* vendor 46 */
++#define CLK_TOP_UART_SEL                   45	/* vendor 47 */
++#define CLK_TOP_SPI_SEL                    46	/* vendor 48 */
++#define CLK_TOP_MSDC5HCLK                  47	/* vendor 49 */
++#define CLK_TOP_MSDC50_0_SEL               48	/* vendor 50 */
++#define CLK_TOP_MSDC30_1_SEL               49	/* vendor 51 */
++#define CLK_TOP_AUDIO_SEL                  50	/* vendor 52 */
++#define CLK_TOP_AUD_INTBUS_SEL             51	/* vendor 53 */
++#define CLK_TOP_DBI0_SEL                   52	/* vendor 54 */
++#define CLK_TOP_SCAM_SEL                   53	/* vendor 55 */
++#define CLK_TOP_AUD_1_SEL                  54	/* vendor 56 */
++#define CLK_TOP_DISP_PWM_SEL               55	/* vendor 57 */
++#define CLK_TOP_NFI2X_SEL                  56	/* vendor 58 */
++#define CLK_TOP_NFIECC_SEL                 57	/* vendor 59 */
++#define CLK_TOP_USB_TOP_SEL                58	/* vendor 60 */
++#define CLK_TOP_SPM_SEL                    59	/* vendor 61 */
++#define CLK_TOP_I2C_SEL                    60	/* vendor 62 */
++#define CLK_TOP_SENIF_SEL                  61	/* vendor 63 */
++#define CLK_TOP_DXCC_SEL                   62	/* vendor 64 */
++#define CLK_TOP_CAMTG2_SEL                 63	/* vendor 65 */
++#define CLK_TOP_AUD_ENGEN1_SEL             64	/* vendor 66 */
++
++/* INFRACFG_AO */
++#define CLK_INFRA_PMIC_TMR                 0
++#define CLK_INFRA_PMIC_AP                  1
++#define CLK_INFRA_PMIC_MD                  2
++#define CLK_INFRA_PMIC_CONN                3
++#define CLK_INFRA_SEJ                      4
++#define CLK_INFRA_APXGPT                   5
++#define CLK_INFRA_ICUSB                    6
++#define CLK_INFRA_GCE                      7
++#define CLK_INFRA_THERM                    8
++#define CLK_INFRA_I2C0                     9
++#define CLK_INFRA_I2C1                     10
++#define CLK_INFRA_I2C2                     11
++#define CLK_INFRA_I2C3                     12
++#define CLK_INFRA_PWM_HCLK                 13
++#define CLK_INFRA_PWM1                     14
++#define CLK_INFRA_PWM2                     15
++#define CLK_INFRA_PWM3                     16
++#define CLK_INFRA_PWM4                     17
++#define CLK_INFRA_PWM5                     18
++#define CLK_INFRA_PWM                      19
++#define CLK_INFRA_UART0                    20
++#define CLK_INFRA_UART1                    21
++#define CLK_INFRA_UART2                    22
++#define CLK_INFRA_UART3                    23
++#define CLK_INFRA_GCE_26M                  24
++#define CLK_INFRA_DMA                      25
++#define CLK_INFRA_BTIF                     26
++#define CLK_INFRA_SPI0                     27
++#define CLK_INFRA_MSDC0                    28
++#define CLK_INFRA_MSDC1                    29
++#define CLK_INFRA_NFIECC                   30
++#define CLK_INFRA_DVFSRC                   31
++#define CLK_INFRA_GCPU                     32
++#define CLK_INFRA_TRNG                     33
++#define CLK_INFRA_AUXADC                   34
++#define CLK_INFRA_CPUM                     35
++#define CLK_INFRA_CCIF1_AP                 36
++#define CLK_INFRA_CCIF1_MD                 37
++#define CLK_INFRA_AUXADC_MD                38
++#define CLK_INFRA_NFI                      39
++#define CLK_INFRA_AP_DMA                   40
++#define CLK_INFRA_XIU                      41
++#define CLK_INFRA_DAPC                     42
++#define CLK_INFRA_CCIF_AP                  43
++#define CLK_INFRA_DEBUGSYS                 44
++#define CLK_INFRA_AUDIO                    45
++#define CLK_INFRA_CCIF_MD                  46
++#define CLK_INFRA_SECORE                   47
++#define CLK_INFRA_DXCC_AO                  48
++#define CLK_INFRA_DRAMC26                  49
++#define CLK_INFRA_PWMFB                    50
++#define CLK_INFRA_DISP_PWM                 51
++#define CLK_INFRA_CLDMABCLK                52
++#define CLK_INFRA_AUDIO26M                 53
++#define CLK_INFRA_SPI1                     54
++#define CLK_INFRA_I2C4                     55
++#define CLK_INFRA_MDTEMP                   56
++#define CLK_INFRA_SPI2                     57
++#define CLK_INFRA_SPI3                     58
++#define CLK_INFRA_I2C5                     59
++#define CLK_INFRA_I2C5A                    60
++#define CLK_INFRA_I2C5_IMM                 61
++#define CLK_INFRA_I2C1A                    62
++#define CLK_INFRA_I2C1_IMM                 63
++#define CLK_INFRA_I2C2A                    64
++#define CLK_INFRA_I2C2_IMM                 65
++#define CLK_INFRA_SPI4                     66
++#define CLK_INFRA_SPI5                     67
++#define CLK_INFRA_CQ_DMA                   68
++#define CLK_INFRA_MSDC0SF                  69
++#define CLK_INFRA_MSDC1SF                  70
++#define CLK_INFRA_MSDC2SF                  71
++#define CLK_INFRA_I2C6                     72
++#define CLK_INFRA_AP_MSDC0                 73
++#define CLK_INFRA_MD_MSDC0                 74
++#define CLK_INFRA_MSDC0_CLK                75
++#define CLK_INFRA_MSDC1_CLK                76
++#define CLK_INFRA_MSDC2_CLK                77
++#define CLK_INFRA_NFI_1X                   79
++
++#endif /* _DT_BINDINGS_CLK_MEDIATEK_MT6739_H */
+-- 
+2.56.0
+

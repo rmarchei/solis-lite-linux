@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:06:22 +0100
+Subject: [PATCH] wmt: stp_dbg: admin-only STP_DBG genetlink commands, track
+ registration
+
+Both STP_DBG commands (BIND, RESET) get GENL_ADMIN_PERM; with .flags = 0
+any user could bind itself as receiver of the firmware coredump stream.
+
+stp_dbg_nl_deinit() runs at every coredump-mode change (0 -> 1 in every
+mtk_wcn_soc_sw_init()) and called genl_unregister_family() whether or not
+the family was registered. After one register/unregister cycle the stale
+family->id may belong to another family, which would then be torn down.
+Registration is now tracked; init/deinit only act on a state change.
+
+The family itself is only registered with MTK_COMBO_LEGACY_UAPI (earlier
+commit) and coredump mode 2.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index 606dfb614edb7e6a1cb0b830769570d7c5b0afc7..a0db8714f4a9b61c8d3939d8df7da1a2071da03b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -89,6 +89,7 @@ static const struct nla_policy stp_dbg_genl_policy[STP_DBG_ATTR_MAX + 1] = {
+ static UINT32 stp_dbg_seqnum;
+ static INT32 num_bind_process;
+ static pid_t bind_pid[MAX_BIND_PROCESS];
++static bool stp_dbg_gnl_registered;	/* mainline port */
+ static P_WCN_CORE_DUMP_T g_core_dump;
+ static P_STP_DBG_CPUPCR_T g_stp_dbg_cpupcr;
+ /* just show in log at present */
+@@ -143,17 +144,22 @@ INT32 __weak mtk_btif_rxd_be_blocked_flag_get(VOID)
+  * (below resv_start_op, GENL_DONT_VALIDATE_*): attributes are parsed as
+  * leniently as on the 4.4 kernel the vendor userspace was written for.
+  */
++/*
++ * Mainline port: both commands require CAP_NET_ADMIN (GENL_ADMIN_PERM; the
++ * vendor had .flags = 0, so any user could bind itself as the coredump
++ * receiver).
++ */
+ static const struct genl_ops stp_dbg_gnl_ops_array[] = {
+ 	{
+ 		.cmd = STP_DBG_COMMAND_BIND,
+-		.flags = 0,
++		.flags = GENL_ADMIN_PERM,
+ 		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = stp_dbg_nl_bind,
+ 		.dumpit = NULL,
+ 	},
+ 	{
+ 		.cmd = STP_DBG_COMMAND_RESET,
+-		.flags = 0,
++		.flags = GENL_ADMIN_PERM,
+ 		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = stp_dbg_nl_reset,
+ 		.dumpit = NULL,
+@@ -1497,8 +1503,12 @@ VOID stp_dbg_nl_init(VOID)
+ 		STP_DBG_INFO_FUNC("%s(): STP_DBG netlink family not built in\n", __func__);
+ 		return;
+ 	}
++	if (stp_dbg_gnl_registered)
++		return;
+ 	if (genl_register_family(&stp_dbg_gnl_family) != 0)
+ 		STP_DBG_ERR_FUNC("%s(): GE_NELINK family registration fail\n", __func__);
++	else
++		stp_dbg_gnl_registered = true;
+ }
+ 
+ VOID stp_dbg_nl_deinit(VOID)
+@@ -1508,7 +1518,16 @@ VOID stp_dbg_nl_deinit(VOID)
+ 	num_bind_process = 0;
+ 	for (i = 0; i < MAX_BIND_PROCESS; i++)
+ 		bind_pid[i] = 0;
+-	genl_unregister_family(&stp_dbg_gnl_family);
++	/*
++	 * Mainline port: only unregister what is registered. The vendor called
++	 * this at every coredump-mode change (e.g. 0 -> 1 in every sw_init); after
++	 * one register/unregister cycle the stale family->id could name another
++	 * family, which genl_unregister_family() would then remove.
++	 */
++	if (stp_dbg_gnl_registered) {
++		genl_unregister_family(&stp_dbg_gnl_family);
++		stp_dbg_gnl_registered = false;
++	}
+ }
+ 
+ static INT32 stp_dbg_nl_bind(struct sk_buff *skb, struct genl_info *info)

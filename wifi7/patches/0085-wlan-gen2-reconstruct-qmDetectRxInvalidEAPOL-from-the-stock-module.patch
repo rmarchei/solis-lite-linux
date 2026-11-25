@@ -1,0 +1,122 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:07:14 +0100
+Subject: [PATCH] wlan: gen2: reconstruct qmDetectRxInvalidEAPOL() from the
+ stock module
+
+The stock wlan_drv_gen2.ko contains qmDetectRxInvalidEAPOL(), which has
+no public source. Decoded from the stock disassembly (qmHandleRxPackets
+calls it at .text 0x30184; body at 0x2e23c):
+
+  if the frame is longer than an Ethernet header, its sender's STA
+  record belongs to an active BSS in OP_MODE_ACCESS_POINT (P2P GO /
+  hotspot), the ethertype is 0x888E (EAPOL) and the frame is about to
+  be relayed (eDst FORWARD or HOST_WITH_FORWARD), it is dropped unless
+  the sender's fgIsTxKeyReady == 1; the caller then frees the frame and
+  logs "(QM INFO) drop EAPOL packet not in sec mode".
+
+i.e. an AP/GO does not forward EAPOL frames of a client that has not
+completed its 4-way handshake to other clients - the mitigation for
+"AP forwards EAPOL frames from unauthenticated senders" (FragAttacks,
+CVE-2020-26139 class). Without it, an associated but unkeyed client
+could have EAPOL frames relayed to other clients by the hotspot.
+
+All field offsets the stock code uses (SW_RFB_T u2PacketLen 28,
+pvHeader 24, ucStaRecIdx 37, eDst 56; STA_RECORD_T ucNetTypeIndex 28,
+fgIsTxKeyReady 526; ADAPTER_T arBssInfo at 0x658b4, BSS_INFO_T
+eCurrentOPMode +8, fgIsNetActive +16, sizeof 472) were checked against
+this build. The call sits after the AP forwarding decision as in stock.
+The only deviation is a NULL check on the STA record, which the stock
+code dereferenced unconditionally.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/que_mgt.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/que_mgt.h
+index 051e9397d91ec3ba684979293012993b19a00ec7..80bd3fea9f279030f4b89f8abb4245eef3167b35 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/que_mgt.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/que_mgt.h
+@@ -774,6 +774,8 @@ P_SW_RFB_T qmFlushRxQueues(IN P_ADAPTER_T prAdapter);
+ 
+ P_SW_RFB_T qmHandleRxPackets(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfbListHead);
+ 
++BOOLEAN qmDetectRxInvalidEAPOL(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prCurrSwRfb);
++
+ VOID qmProcessPktWithReordering(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, OUT P_QUE_T prReturnedQue);
+ 
+ VOID qmProcessBarFrame(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, OUT P_QUE_T prReturnedQue);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+index ffd3164cca9c412384969d83cb7663c0f76c5867..1af2129e609065ef5f52eb394378b4b0d999d043 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+@@ -2259,6 +2259,59 @@ VOID qmInitRxQueues(IN P_ADAPTER_T prAdapter)
+ * \return The list of packets which are not buffered for reordering
+ */
+ /*----------------------------------------------------------------------------*/
++/*----------------------------------------------------------------------------*/
++/*!
++* \brief Reconstructed from the stock wlan_drv_gen2.ko (no public source):
++*        decide whether an EAPOL frame received on an AP/GO BSS must not be
++*        relayed because its sender has not finished the key handshake.
++*
++* Stock qmHandleRxPackets() calls this right after the AP intra-BSS
++* forwarding decision and drops the frame (eDst = NULL, "drop EAPOL packet
++* not in sec mode") when it returns TRUE. Decoded instruction by
++* instruction from the stock binary; the field offsets it uses (packet
++* length, header, STA index, eDst, STA net index, fgIsTxKeyReady,
++* arBssInfo[].fgIsNetActive / eCurrentOPMode) were checked against this
++* build's structure layout. Only deviation: a NULL STA record returns FALSE
++* (stock dereferenced it).
++*
++* \return TRUE if the frame must be dropped
++*/
++/*----------------------------------------------------------------------------*/
++BOOLEAN qmDetectRxInvalidEAPOL(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prCurrSwRfb)
++{
++	P_STA_RECORD_T prStaRec;
++	P_BSS_INFO_T prBssInfo;
++	PUINT_8 pucPkt;
++	BOOLEAN fgDrop = FALSE;
++
++	if (prCurrSwRfb->u2PacketLen <= ETHER_HEADER_LEN)
++		return FALSE;
++
++	pucPkt = (PUINT_8) prCurrSwRfb->pvHeader;
++	if (pucPkt == NULL)
++		return FALSE;
++
++	prStaRec = cnmGetStaRecByIndex(prAdapter, prCurrSwRfb->ucStaRecIdx);
++	if (prStaRec == NULL)
++		return FALSE;
++
++	prBssInfo = &(prAdapter->rWifiVar.arBssInfo[prStaRec->ucNetTypeIndex]);
++	if (!IS_BSS_ACTIVE(prBssInfo) || prBssInfo->eCurrentOPMode != OP_MODE_ACCESS_POINT)
++		return FALSE;
++
++	if (((pucPkt[ETH_TYPE_LEN_OFFSET] << 8) | pucPkt[ETH_TYPE_LEN_OFFSET + 1]) != 0x888E)	/* EAPOL */
++		return FALSE;
++
++	if (prCurrSwRfb->eDst == RX_PKT_DESTINATION_FORWARD ||
++	    prCurrSwRfb->eDst == RX_PKT_DESTINATION_HOST_WITH_FORWARD)
++		fgDrop = (prStaRec->fgIsTxKeyReady != 1);
++
++	DBGLOG(QM, TRACE, "QM: eDst:%d TxKeyReady:%d fgDrop:%d\n",
++	       prCurrSwRfb->eDst, prStaRec->fgIsTxKeyReady, fgDrop);
++
++	return fgDrop;
++}
++
+ P_SW_RFB_T qmHandleRxPackets(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfbListHead)
+ {
+ 
+@@ -2360,6 +2413,13 @@ P_SW_RFB_T qmHandleRxPackets(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfbList
+ 					continue;
+ 				}
+ #endif
++				/* reconstructed from stock: no relaying of EAPOL from unkeyed senders */
++				if (qmDetectRxInvalidEAPOL(prAdapter, prCurrSwRfb)) {
++					prCurrSwRfb->eDst = RX_PKT_DESTINATION_NULL;
++					QUEUE_INSERT_TAIL(&rReturnedQue, (P_QUE_ENTRY_T) prCurrSwRfb);
++					DBGLOG(QM, INFO, "drop EAPOL packet not in sec mode\n");
++					continue;
++				}
+ 			} else {
+ 				/* Dont not occupy other SW RFB */
+ 				DBGLOG(QM, WARN, "Mark NULL the Packet for less Free Sw Rfb\n");

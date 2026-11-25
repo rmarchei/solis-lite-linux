@@ -1,0 +1,176 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:30:25 +0100
+Subject: [PATCH] wlan: gen2: make nl80211 testmode support optional
+
+The vendor headers refuse to build without CONFIG_NL80211_TESTMODE
+(#error), and test it with "#if CONFIG_NL80211_TESTMODE". The stock
+kernel had NL80211_TESTMODE=y, but the mainline configuration this port
+is built with does not, and it is not this driver's to select.
+
+ - test the option with #ifdef (no -Wundef, works when it is unset);
+ - drop the two #error directives;
+ - kalIndicateAgpsNotify() sends its AGPS notifications (for the
+   Android wifi2agps daemon) as testmode events; without testmode it
+   returns FALSE, as if the event could not be allocated.
+
+With CONFIG_NL80211_TESTMODE=y the driver builds the stock testmode
+handlers (.testmode_cmd for wlan0 and p2p0) unchanged. Enabling it in
+the kernel config is the only way to get stock parity for the testmode
+commands (MTK SW-register access, statistics, poor-link, packet filter,
+hotspot/WFD/sigma helpers) and the AGPS events.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+index f39321c2bf5f5d623c568ea6b822fb305a70cd2f..b520028aaf262fea81ef61969bb3bb640143ad31 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+@@ -2219,7 +2219,7 @@ int mtk_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev, struct cfg8
+ 	return 0;
+ }
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ /*
+  * #define NLA_PUT(skb, attrtype, attrlen, data) \
+  * do { \
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 4df0458a6b6816e3c7b12b4b510f271fda635c44..f897e43b47b232af824a1912c5c443bee9866653 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -3972,6 +3972,7 @@ VOID kalIndicateRxMgmtFrame(IN P_GLUE_INFO_T prGlueInfo, IN P_SW_RFB_T prSwRfb)
+ #if CFG_SUPPORT_AGPS_ASSIST
+ BOOLEAN kalIndicateAgpsNotify(P_ADAPTER_T prAdapter, UINT_8 cmd, PUINT_8 data, UINT_16 dataLen)
+ {
++#ifdef CONFIG_NL80211_TESTMODE
+ 	P_GLUE_INFO_T prGlueInfo = prAdapter->prGlueInfo;
+ 
+ 	struct sk_buff *skb = cfg80211_testmode_alloc_event_skb(priv_to_wiphy(prGlueInfo),
+@@ -3997,6 +3998,14 @@ BOOLEAN kalIndicateAgpsNotify(P_ADAPTER_T prAdapter, UINT_8 cmd, PUINT_8 data, U
+ nla_put_failure:
+ 	kfree_skb(skb);
+ 	return FALSE;
++#else
++	/*
++	 * mainline: the AGPS notifications (for the Android wifi2agps daemon)
++	 * are nl80211 testmode events; without CONFIG_NL80211_TESTMODE there
++	 * is no channel to send them on.
++	 */
++	return FALSE;
++#endif
+ }
+ #endif
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+index d059b75e1f3cb87df01336170068bfee7e124c2c..114e69f980d9f29d960e29a6898eb98a7fb485e6 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+@@ -1478,7 +1478,7 @@ void mtk_p2p_cfg80211_mgmt_frame_register(IN struct wiphy *wiphy,
+ 
+ }				/* mtk_p2p_cfg80211_mgmt_frame_register */
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ int mtk_p2p_cfg80211_testmode_cmd(IN struct wiphy *wiphy, IN struct wireless_dev *wdev, IN void *data, IN int len)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_cfg80211.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_cfg80211.h
+index fa935a066a288482241e36221fdbf79b8bdf2874..c0e54977bb96973ad6c3a50fa6967a52e34c1391 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_cfg80211.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_cfg80211.h
+@@ -45,7 +45,7 @@ extern struct delayed_work sched_workq;
+ *                              C O N S T A N T S
+ ********************************************************************************
+ */
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ #define NL80211_DRIVER_TESTMODE_VERSION 2
+ #endif
+ 
+@@ -56,7 +56,7 @@ extern struct delayed_work sched_workq;
+ ********************************************************************************
+ */
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ 
+ typedef struct _NL80211_DRIVER_GET_STA_STATISTICS_PARAMS {
+ 	NL80211_DRIVER_TEST_MODE_PARAMS hdr;
+@@ -272,7 +272,7 @@ mtk_cfg80211_sched_scan_start(IN struct wiphy *wiphy,
+ 
+ int mtk_cfg80211_sched_scan_stop(IN struct wiphy *wiphy, IN struct net_device *ndev);
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ int
+ mtk_cfg80211_testmode_get_sta_statistics(IN struct wiphy *wiphy,
+ 					 IN void *data, IN int len, IN P_GLUE_INFO_T prGlueInfo);
+@@ -294,9 +294,7 @@ int mtk_cfg80211_testmode_hs20_cmd(IN struct wiphy *wiphy, IN void *data, IN int
+ #if CFG_ENABLE_WIFI_DIRECT && CFG_ENABLE_WIFI_DIRECT_CFG_80211
+ int mtk_p2p_cfg80211_testmode_sw_cmd(IN struct wiphy *wiphy, IN void *data, IN int len);
+ #endif
+-#else
+-#error "Please ENABLE kernel config (CONFIG_NL80211_TESTMODE)"
+-#endif
++#endif /* CONFIG_NL80211_TESTMODE (optional on mainline, see gl_init.c) */
+ 
+ int	mtk_cfg80211_suspend(struct wiphy *wiphy, struct cfg80211_wowlan *wow);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 574d5491f12e45fe5465a954361dec69da2a7b70..79537d6d9adabb1bd6bb2e29ad7607dadd06b408 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -658,7 +658,7 @@ typedef struct _SUB_MODULE_HANDLER {
+ 
+ #endif
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ enum TestModeCmdType {
+ 	/* old test mode command id, compatible with exist testmode command */
+ 	TESTMODE_CMD_ID_SW_CMD = 1,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h
+index f625f0be764f328bac77da2ddb8bd35227d23e68..c9d6ed5b16f13d4b76a21b465a41268a04bbdb77 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_ioctl.h
+@@ -253,7 +253,7 @@ typedef struct iw_p2p_version {
+ /*----------------------------------------------------------------------------*/
+ /* NL80211 TEST MODE                                                          */
+ /*----------------------------------------------------------------------------*/
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ 
+ #if CFG_AUTO_CHANNEL_SEL_SUPPORT
+ typedef enum _ENUM_TESTMODE_AVAILABLE_CHAN_ATTR {
+@@ -386,7 +386,7 @@ mtk_p2p_cfg80211_set_bitrate_mask(IN struct wiphy *wiphy,
+ 				  IN struct net_device *dev,
+ 				  IN const u8 *peer, IN const struct cfg80211_bitrate_mask *mask);
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ 
+ int mtk_p2p_cfg80211_testmode_cmd(IN struct wiphy *wiphy, IN struct wireless_dev *wdev, IN void *data, IN int len);
+ 
+@@ -408,9 +408,7 @@ int mtk_p2p_cfg80211_testmode_get_best_channel(IN struct wiphy *wiphy, IN void *
+ 
+ int mtk_p2p_cfg80211_testmode_hotspot_config_cmd(IN struct wiphy *wiphy, IN void *data, IN int len);
+ 
+-#else
+-#error "Please ENABLE kernel config (CONFIG_NL80211_TESTMODE)"
+-#endif
++#endif /* CONFIG_NL80211_TESTMODE (optional on mainline, see gl_init.c) */
+ 
+ #endif
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
+index 234e12fbaa4959fa02b8ec8ee8ccba7530a92941..86d4925ca19f3cae221ded475278caef5d4b373e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
+@@ -144,7 +144,7 @@ struct _GL_P2P_INFO_T {
+ #endif
+ };
+ 
+-#if CONFIG_NL80211_TESTMODE
++#ifdef CONFIG_NL80211_TESTMODE
+ typedef struct _NL80211_DRIVER_TEST_PRE_PARAMS {
+ 	UINT_16 idx_mode;
+ 	UINT_16 idx;

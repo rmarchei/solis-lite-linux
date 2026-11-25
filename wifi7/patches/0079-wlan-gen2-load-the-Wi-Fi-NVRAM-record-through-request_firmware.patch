@@ -1,0 +1,455 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:58:26 +0100
+Subject: [PATCH] wlan: gen2: load the Wi-Fi NVRAM record through
+ request_firmware()
+
+Stock read the NVRAM record from /vendor/nvdata/APCFG/APRDEB/WIFI with
+filp_open() + __vfs_read() under set_fs(KERNEL_DS), reopening the file
+for each 2-byte access (kalCfgDataRead16/kalCfgDataRead), and wrote it
+back the same way (kalCfgDataWrite16). None of that exists any more.
+
+Reads now go through one function, glNvramReadBlob() (platform.c),
+which serves the same bytes from the file image loaded once per adapter
+with request_firmware("WIFI") and cached in GLUE_INFO_T
+(prNvramBlob, released in wlanNetDestroy()):
+ - same binary layout as the vendor file (the raw 1024-byte
+   WIFI_CFG_PARAM_STRUCT of include/CFG_Wifi_File.h, optionally with
+   the 2 trailer bytes of the Android file), same offsets and lengths;
+   reading past the end is a short read, like reading past EOF;
+ - "WIFI" is the vendor base name (the vendor's TC10 variant read it as
+   /vendor/firmware/WIFI);
+ - a missing blob behaves exactly like a missing stock file (driver
+   starts without NVRAM: firmware/efuse TX power and band defaults, no
+   CMD 0xEF, default country, MAC from efuse or a generated
+   00:08:22:xx:xx:xx), but it is now announced with one pr_warn() at the
+   first read, and wlanUpdateNetworkAddress() warns when it falls back
+   to the generated MAC, which changes on every boot.
+kalCfgDataWrite16() is a kernel file write: it only exists with
+CFG_WLAN_ANDROID_DEBUG_IO=1 (then via filp_open() + kernel_write(), as
+stock); by default it fails with a one-time warning and leaves the
+cached image untouched.
+
+The pre-4.4 nvram_read/nvram_write variants are dropped with the
+LINUX_VERSION_CODE ladder.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index 643643af1972e87c680c97bec4853b8008c45d86..48cab77884156935e9a544d65c91c4c167413205 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -2648,6 +2648,8 @@ WLAN_STATUS wlanUpdateNetworkAddress(IN P_ADAPTER_T prAdapter)
+ #endif
+ 		/* dynamic generate */
+ 		u4SysTime = kalGetTimeTick();
++		/* mainline: make the stock fallback visible (it changes on every boot) */
++		pr_warn("wlan_gen2: no MAC address in NVRAM and no valid efuse MAC, using a generated one (changes on every boot)\n");
+ 
+ 		rMacAddr[0] = 0x00;
+ 		rMacAddr[1] = 0x08;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 26b44c43ded13d0f8403bc8617e3b027d6e00a0a..0fc4446bc2bb1beb8c653c705762546f8b5e9281 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2071,6 +2071,9 @@ static VOID wlanNetDestroy(struct wireless_dev *prWdev)
+ 	/* destroy kal OS timer */
+ 	kalCancelTimer(prGlueInfo);
+ 
++	/* mainline: drop the NVRAM image cached by glNvramReadBlob() */
++	glNvramRelease(prGlueInfo);
++
+ 	glClearHifInfo(prGlueInfo);
+ 
+ 	wlanAdapterDestroy(prGlueInfo->prAdapter);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index adddb96e57ec54f2d0d8b1e91e13affe4c115a7a..d2106c66c4d0d765d2923c92669355138f599a0b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -787,6 +787,11 @@ BOOLEAN kalCfgDataRead16(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset, OUT P
+ 
+ BOOLEAN kalCfgDataWrite16(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset, IN UINT_16 u2Data);
+ 
++VOID glNvramRelease(P_GLUE_INFO_T prGlueInfo);
++
++INT_32 kalRequestCfgFile(IN P_GLUE_INFO_T prGlueInfo, IN const char *pcName, OUT PUINT_8 pucData,
++			 IN UINT_32 u4Size, OUT PUINT_32 pu4ReadSize);
++
+ /*----------------------------------------------------------------------------*/
+ /* WSC Connection                                                     */
+ /*----------------------------------------------------------------------------*/
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 6e5e5932f08f05249a2c643bf0a44cfc81ad27a1..91dbc3b3d1745f0f06c7140a332004cf6eedadb7 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -525,6 +525,9 @@ struct _GLUE_INFO_T {
+ 
+ 	/* NVRAM availability */
+ 	BOOLEAN fgNvramAvailable;
++	/* mainline: NVRAM image from request_firmware(), see platform.c */
++	const struct firmware *prNvramBlob;
++	BOOLEAN fgNvramBlobRequested;
+ 
+ 	BOOLEAN fgMcrAccessAllowed;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c
+index 6c48a14a431840384976acad8b63fe3eee382a3f..e7ea377841637d3207c4af1966f549df6cdb6bd5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c
+@@ -297,241 +297,116 @@ void wlanUnregisterNotifier(void)
+ */
+ /*----------------------------------------------------------------------------*/
+ /* (Wayne) TODO: merge these two functions into one. */
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0))
+-static int nvram_read(char *filename, char *buf, ssize_t len, int offset)
++/*
++ * mainline: Wi-Fi NVRAM record access.
++ *
++ * Stock (4.4) read and wrote the NVRAM file WIFI_NVRAM_FILE_NAME
++ * (/vendor/nvdata/APCFG/APRDEB/WIFI, kept by Android's nvram_daemon) from
++ * kernel context with filp_open() + __vfs_read()/__vfs_write() under
++ * set_fs(KERNEL_DS), reopening it for every 2-byte access. set_fs() and
++ * __vfs_read() no longer exist, and kernel code should not open such
++ * paths. The read side is replaced by ONE function, glNvramReadBlob(), that
++ * serves the same file image, loaded once per adapter with
++ * request_firmware(WIFI_NVRAM_FW_NAME), from memory:
++ *
++ *  - layout: unchanged, it is the raw NVRAM file, i.e. the 1024-byte
++ *    WIFI_CFG_PARAM_STRUCT of include/CFG_Wifi_File.h (little endian;
++ *    u2Part1OwnVersion @0x00, u2Part1PeerVersion @0x02, MAC @0x04..0x09,
++ *    country code @0x0a, rTxPwr @0x0c.., aucEFUSE @0x34.., ucTxPwrValid
++ *    @0xc4, ..., u2Part2OwnVersion @0x100, ...). The Android file carries
++ *    2 trailing bytes (1026 bytes in all); a 1024- or 1026-byte copy works.
++ *    Offsets/lengths requested by the driver are honoured byte for byte;
++ *    a read past the end of the image is a short read, like a read past
++ *    EOF of the stock file.
++ *  - name: WIFI_NVRAM_FW_NAME = "WIFI", the vendor's own basename (its
++ *    TC10 variant read it as /vendor/firmware/WIFI), looked up on the
++ *    firmware search path (e.g. /lib/firmware/WIFI).
++ *  - missing blob: exactly the stock behaviour for a missing file, but
++ *    announced: the first read fails, so glLoadNvram() leaves the
++ *    REG_INFO_T empty (fgNvramAvailable = FALSE), no NVRAM record is sent
++ *    to the firmware (CMD 0xEF), firmware/efuse TX power and band defaults
++ *    apply, the driver's built-in country default is used, the "NVRAM
++ *    WARNING" pseudo-BSS is reported, and the MAC address comes from efuse
++ *    if valid, otherwise a 00:08:22:xx:xx:xx address derived from the
++ *    uptime (different on every boot). See also wlanUpdateNetworkAddress().
++ *  - writes (kalCfgDataWrite16, used by the "NVRAM write" OID) are kernel
++ *    file writes and are compiled out unless CFG_WLAN_ANDROID_DEBUG_IO=1:
++ *    by default they fail and leave the cached image untouched.
++ */
++#define WIFI_NVRAM_FW_NAME	"WIFI"
++
++static const struct firmware *glNvramGetBlob(P_GLUE_INFO_T prGlueInfo)
++{
++	if (!prGlueInfo->fgNvramBlobRequested) {
++		prGlueInfo->fgNvramBlobRequested = TRUE;
++		if (request_firmware(&prGlueInfo->prNvramBlob, WIFI_NVRAM_FW_NAME, prGlueInfo->rHifInfo.Dev)) {
++			prGlueInfo->prNvramBlob = NULL;
++			pr_warn("wlan_gen2: NVRAM blob \"%s\" not found: running without NVRAM (firmware/efuse TX power defaults, default country, MAC from efuse or a random 00:08:22:xx:xx:xx per boot)\n",
++				WIFI_NVRAM_FW_NAME);
++		} else {
++			DBGLOG(INIT, INFO, "NVRAM blob %s: %zu bytes\n", WIFI_NVRAM_FW_NAME,
++			       prGlueInfo->prNvramBlob->size);
++		}
++	}
++	return prGlueInfo->prNvramBlob;
++}
++
++/* drop the cached NVRAM image (adapter teardown) */
++VOID glNvramRelease(P_GLUE_INFO_T prGlueInfo)
++{
++	release_firmware(prGlueInfo->prNvramBlob);
++	prGlueInfo->prNvramBlob = NULL;
++	prGlueInfo->fgNvramBlobRequested = FALSE;
++}
++
++/* returns the number of bytes copied (short at the end of the image) or <0 */
++static int glNvramReadBlob(P_GLUE_INFO_T prGlueInfo, char *buf, ssize_t len, int offset)
+ {
+ #if CFG_SUPPORT_NVRAM
+-	struct file *fd;
+-	int retLen = -1;
+-	loff_t pos;
+-	char __user *p;
++	const struct firmware *prBlob = glNvramGetBlob(prGlueInfo);
++	size_t n;
+ 
+-	mm_segment_t old_fs = get_fs();
+-
+-	set_fs(KERNEL_DS);
+-
+-	fd = filp_open(filename, O_RDONLY, 0644);
+-
+-	if (IS_ERR(fd)) {
+-		DBGLOG(INIT, INFO, "[MT6620][nvram_read] : failed to open!!\n");
++	if (!prBlob)
+ 		return -1;
+-	}
+-
+-	do {
+-		if (fd->f_op == NULL) {
+-			DBGLOG(INIT, INFO, "[MT6620][nvram_read] : f_op is NULL!!\n");
+-			break;
+-		}
+-
+-		if (fd->f_pos != offset) {
+-			if (fd->f_op->llseek) {
+-				if (fd->f_op->llseek(fd, offset, 0) != offset) {
+-					DBGLOG(INIT, INFO, "[MT6620][nvram_read] : failed to seek!!\n");
+-					break;
+-				}
+-			} else {
+-				fd->f_pos = offset;
+-			}
+-		}
+-
+-		p = (__force char __user *)buf;
+-		pos = (loff_t)offset;
+-		retLen = __vfs_read(fd, p, len, &pos);
+-		if (retLen < 0)
+-			DBGLOG(INIT, ERROR, "[MT6620][nvram_read] : read failed!! Error code: %d\n", retLen);
+-
+-	} while (FALSE);
+-
+-	filp_close(fd, NULL);
+-
+-	set_fs(old_fs);
+-
+-	return retLen;
+-
++	if (offset < 0 || len < 0)
++		return -EINVAL;
++	if ((size_t)offset >= prBlob->size)
++		return 0;
++	n = min_t(size_t, len, prBlob->size - offset);
++	memcpy(buf, prBlob->data + offset, n);
++	return n;
+ #else /* !CFG_SUPPORT_NVRAM */
+-
+ 	return -EIO;
+-
+ #endif
+ }
+-#else
+-static int nvram_read(char *filename, char *buf, ssize_t len, int offset)
+-{
+-#if CFG_SUPPORT_NVRAM
+-	struct file *fd;
+-	int retLen = -1;
+ 
+-	mm_segment_t old_fs = get_fs();
+-
+-	set_fs(KERNEL_DS);
+-
+-	fd = filp_open(filename, O_RDONLY, 0644);
+-
+-	if (IS_ERR(fd)) {
+-		DBGLOG(INIT, INFO, "[MT6620][nvram_read] : failed to open!!\n");
+-		set_fs(old_fs);
+-		return -1;
+-	}
+-
+-	do {
+-		if ((fd->f_op == NULL) || (fd->f_op->read == NULL)) {
+-			DBGLOG(INIT, INFO, "[MT6620][nvram_read] : file can not be read!!\n");
+-			break;
+-		}
+-
+-		if (fd->f_pos != offset) {
+-			if (fd->f_op->llseek) {
+-				if (fd->f_op->llseek(fd, offset, 0) != offset) {
+-					DBGLOG(INIT, INFO, "[MT6620][nvram_read] : failed to seek!!\n");
+-					break;
+-				}
+-			} else {
+-				fd->f_pos = offset;
+-			}
+-		}
+-
+-		retLen = fd->f_op->read(fd, buf, len, &fd->f_pos);
+-
+-	} while (FALSE);
+-
+-	filp_close(fd, NULL);
+-
+-	set_fs(old_fs);
+-
+-	return retLen;
+-
+-#else /* !CFG_SUPPORT_NVRAM */
+-
+-	return -EIO;
+-
+-#endif
+-}
+-#endif
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Utility function for writing data to files on NVRAM-FS
+-*
+-* \param[in]
+-*           filename
+-*           buf
+-*           len
+-*           offset
+-* \return
+-*           actual length of data being written
+-*/
+-/*----------------------------------------------------------------------------*/
+-/* (Wayne) TODO: merge these two functions into one. */
+-#if (LINUX_VERSION_CODE >= KERNEL_VERSION(4, 4, 0))
++#if CFG_WLAN_ANDROID_DEBUG_IO
++/* stock write-back to the Android NVRAM file, only with the debug I/O switch */
+ static int nvram_write(char *filename, char *buf, ssize_t len, int offset)
+ {
+ #if CFG_SUPPORT_NVRAM
+ 	struct file *fd;
+ 	int retLen = -1;
+-	loff_t pos;
+-	char __user *p;
+-
+-	mm_segment_t old_fs = get_fs();
+-
+-	set_fs(KERNEL_DS);
++	loff_t pos = offset;
+ 
+ 	fd = filp_open(filename, O_WRONLY | O_CREAT, 0644);
+-
+ 	if (IS_ERR(fd)) {
+ 		DBGLOG(INIT, INFO, "[MT6620][nvram_write] : failed to open!!\n");
+ 		return -1;
+ 	}
+ 
+-	do {
+-		if (fd->f_op == NULL) {
+-			DBGLOG(INIT, INFO, "[MT6620][nvram_write] : f_op is NULL!!\n");
+-			break;
+-		}
+-		/* End of if */
+-		if (fd->f_pos != offset) {
+-			if (fd->f_op->llseek) {
+-				if (fd->f_op->llseek(fd, offset, 0) != offset) {
+-					DBGLOG(INIT, INFO, "[MT6620][nvram_write] : failed to seek!!\n");
+-					break;
+-				}
+-			} else {
+-				fd->f_pos = offset;
+-			}
+-		}
+-
+-		p = (__force char __user *)buf;
+-		pos = (loff_t)offset;
+-
+-		retLen = __vfs_write(fd, p, len, &pos);
+-		if (retLen < 0)
+-			DBGLOG(INIT, ERROR, "[MT6620][nvram_write] : write failed!! Error code: %d\n", retLen);
+-
+-	} while (FALSE);
++	retLen = kernel_write(fd, buf, len, &pos);
++	if (retLen < 0)
++		DBGLOG(INIT, ERROR, "[MT6620][nvram_write] : write failed!! Error code: %d\n", retLen);
+ 
+ 	filp_close(fd, NULL);
+-
+-	set_fs(old_fs);
+-
+ 	return retLen;
+-
+ #else /* !CFG_SUPPORT_NVRAMS */
+-
+ 	return -EIO;
+-
+ #endif
+ }
+-#else
+-static int nvram_write(char *filename, char *buf, ssize_t len, int offset)
+-{
+-#if CFG_SUPPORT_NVRAM
+-	struct file *fd;
+-	int retLen = -1;
++#endif /* CFG_WLAN_ANDROID_DEBUG_IO */
+ 
+-	mm_segment_t old_fs = get_fs();
+-
+-	set_fs(KERNEL_DS);
+-
+-	fd = filp_open(filename, O_WRONLY | O_CREAT, 0644);
+-
+-	if (IS_ERR(fd)) {
+-		DBGLOG(INIT, INFO, "[MT6620][nvram_write] : failed to open!!\n");
+-		set_fs(old_fs);
+-		return -1;
+-	}
+-
+-	do {
+-		if ((fd->f_op == NULL) || (fd->f_op->write == NULL)) {
+-			DBGLOG(INIT, INFO, "[MT6620][nvram_write] : file can not be write!!\n");
+-			break;
+-		}
+-		/* End of if */
+-		if (fd->f_pos != offset) {
+-			if (fd->f_op->llseek) {
+-				if (fd->f_op->llseek(fd, offset, 0) != offset) {
+-					DBGLOG(INIT, INFO, "[MT6620][nvram_write] : failed to seek!!\n");
+-					break;
+-				}
+-			} else {
+-				fd->f_pos = offset;
+-			}
+-		}
+-
+-		retLen = fd->f_op->write(fd, buf, len, &fd->f_pos);
+-
+-	} while (FALSE);
+-
+-	filp_close(fd, NULL);
+-
+-	set_fs(old_fs);
+-
+-	return retLen;
+-
+-#else /* !CFG_SUPPORT_NVRAMS */
+-
+-	return -EIO;
+-
+-#endif
+-}
+-#endif
+ /*----------------------------------------------------------------------------*/
+ /*!
+ * \brief API for reading data on NVRAM
+@@ -552,7 +427,7 @@ BOOLEAN kalCfgDataRead(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset,
+ 	if (pu2Data == NULL)
+ 		return FALSE;
+ 
+-	if (nvram_read(WIFI_NVRAM_FILE_NAME,
++	if (glNvramReadBlob(prGlueInfo,
+ 		(char *)pu2Data, u4Len, u4Offset) != u4Len) {
+ 		return FALSE;
+ 	} else {
+@@ -579,7 +454,7 @@ BOOLEAN kalCfgDataRead16(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset, OUT P
+ 	if (pu2Data == NULL)
+ 		return FALSE;
+ 
+-	if (nvram_read(WIFI_NVRAM_FILE_NAME,
++	if (glNvramReadBlob(prGlueInfo,
+ 		(char *)pu2Data, sizeof(unsigned short), u4Offset) != sizeof(unsigned short)) {
+ 		return FALSE;
+ 	} else {
+@@ -602,10 +477,17 @@ BOOLEAN kalCfgDataRead16(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset, OUT P
+ /*----------------------------------------------------------------------------*/
+ BOOLEAN kalCfgDataWrite16(IN P_GLUE_INFO_T prGlueInfo, UINT_32 u4Offset, UINT_16 u2Data)
+ {
++#if CFG_WLAN_ANDROID_DEBUG_IO
+ 	if (nvram_write(WIFI_NVRAM_FILE_NAME,
+ 			(char *)&u2Data, sizeof(unsigned short), u4Offset) != sizeof(unsigned short)) {
+ 		return FALSE;
+ 	} else {
+ 		return TRUE;
+ 	}
++#else
++	/* mainline: no kernel-side file writes by default (see glNvramReadBlob) */
++	pr_warn_once("wlan_gen2: NVRAM write (offset 0x%x) refused: kernel file writes are disabled (CFG_WLAN_ANDROID_DEBUG_IO=0)\n",
++		     u4Offset);
++	return FALSE;
++#endif
+ }

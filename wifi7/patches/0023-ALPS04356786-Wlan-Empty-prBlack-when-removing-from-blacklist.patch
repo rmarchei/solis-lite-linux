@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:05:38 +0100
+Subject: [PATCH] [ALPS04356786] Wlan: Empty prBlack when removing from
+ blacklist
+
+Cherry-pick (partly by hand, see below) of upstream vendor commit
+5cd63421d6fd21c5ca17f3c376beb18066cec7fc from
+https://github.com/MotorolaMobilityLLC/vendor-mediatek-kernel_modules-connectivity-wlan-core-gen2.git
+(branch android-9-release-poa lineage; this commit introduces wlanoidConfigRoaming)
+Original author: Wayne-TW <wayne-tw.chen@mediatek.com>
+Original date:   Sat Apr 13 16:22:42 2019 +0800
+Original MTK-Commit-Id: 0069be1016ff48952019a4917deb69e455a500f7
+Original Change-Id: Ic11343c961874aef611277c425669ebcb32c478e
+Original CR-Id: ALPS04356786, Feature: [Module]Wi-Fi Driver
+Original Signed-off-by: Wayne-TW Chen <wayne-tw.chen@mediatek.com>
+
+[Detail]
+If the 5s blacklist timer of an AP expires, driver merely moves
+the entry from blacklist.UsingLink back to blacklist.FreeLink.
+Without resetting the content and pointer, AP selection still
+skips it due to its blacklisted.
+
+[Solution]
+1. Make sure prBssDesc->prBlack will be set to NULL.
+2. Execute config_roaming in tx_thread.
+(#2 is cherry-picked from 21edd502)
+
+Applied under drivers/misc/mediatek/connectivity/wlan/gen2/. `git apply
+--reject` applied mgmt/ais_fsm.c (3 hunks) and os/linux/gl_vendor.c (hunks 1-2)
+cleanly with offsets. Adapted by hand:
+ - common/wlan_oid.c: wlanoidConfigRoaming() appended at the end of the file
+   (context after wlanoidGetWifiType() in the original does not exist in the
+   snapshot; the snapshot's file ends after wlanoidSetWifiLogLevel()).
+ - include/wlan_oid.h: prototype inserted after wlanoidPacketKeepAlive()
+   (context lines differed).
+ - os/linux/gl_vendor.c hunk 3 (NLA_PARSE -> nla_parse in
+   mtk_cfg80211_vendor_acs) NOT applied: the snapshot has no
+   mtk_cfg80211_vendor_acs and no NLA_PARSE macro; unrelated to roaming.
+All symbols the new function uses already exist in the snapshot.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index 206676bbebba303228177dc2f7b27e8a7292ca0b..c3372516c3e2dac4bff1a46f5eb5e500e8e1cca4 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -12436,3 +12436,55 @@ wlanoidSetWifiLogLevel(IN P_ADAPTER_T prAdapter,
+ 	return WLAN_STATUS_SUCCESS;
+ }
+ 
++WLAN_STATUS
++wlanoidConfigRoaming(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer,
++		     IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen)
++{
++	struct nlattr *attrlist;
++	struct AIS_BLACKLIST_ITEM *prBlackList;
++	P_BSS_DESC_T prBssDesc = NULL;
++	UINT_32 len_shift = 0;
++	UINT_32 numOfList[2] = { 0 };
++	int i;
++
++	attrlist = (struct nlattr *)pvSetBuffer;
++
++	/* get the number of blacklist and copy those mac addresses from HAL */
++	if (attrlist->nla_type == WIFI_ATTRIBUTE_ROAMING_BLACKLIST_NUM)
++		numOfList[0] = nla_get_u32(attrlist);
++
++	DBGLOG(REQ, INFO, "Get the number of blacklist=%d\n", numOfList[0]);
++	/*Refresh all the FWKBlacklist */
++	aisRefreshFWKBlacklist(prAdapter);
++
++	if (numOfList[0] < 0 || numOfList[0] > MAX_FW_ROAMING_BLACKLIST_SIZE)
++		return -EINVAL;
++
++	/* Start to receive blacklist mac addresses and set to FWK blacklist */
++	for (i = 0; i < numOfList[0] && len_shift < u4SetBufferLen; i++) {
++		len_shift += NLA_ALIGN(attrlist->nla_len);
++		attrlist = (struct nlattr *)((UINT_8 *) pvSetBuffer +
++								len_shift);
++		if (attrlist->nla_type ==
++		    WIFI_ATTRIBUTE_ROAMING_BLACKLIST_BSSID) {
++			prBssDesc = scanSearchBssDescByBssid(prAdapter,
++					  nla_data(attrlist));
++
++			if (prBssDesc == NULL) {
++				DBGLOG(REQ, ERROR,
++				       "Cannot find the blacklist BSS=%pM\n",
++				       nla_data(attrlist));
++				continue;
++			}
++
++			prBlackList = aisAddBlacklist(prAdapter, prBssDesc);
++			prBlackList->fgIsInFWKBlacklist = TRUE;
++			DBGLOG(REQ, INFO,
++			       "Receives roaming blacklist SSID=%s addr=%pM len=%d %d\n",
++			       prBlackList->aucSSID, prBlackList->aucBSSID,
++			       len_shift, u4SetBufferLen);
++		}
++	}
++
++	return WLAN_STATUS_SUCCESS;
++}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
+index 46cff2b25dd5a13668a066c646770649abfba770..a441e7f18c4decb30808eb9607f1e49214298d8d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
+@@ -1694,6 +1694,10 @@ WLAN_STATUS
+ wlanoidPacketKeepAlive(IN P_ADAPTER_T prAdapter,
+ 		       IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);
+ 
++WLAN_STATUS
++wlanoidConfigRoaming(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer,
++		     IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);
++
+ #if CFG_AUTO_CHANNEL_SEL_SUPPORT
+ WLAN_STATUS
+ wlanoidQueryLteSafeChannel(IN P_ADAPTER_T prAdapter,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+index 3ef7a5a37b33bf0dcec4033d8d645eb33630c020..30d854238dabaf3b255a4b78aaf218abe3f55348 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+@@ -5659,6 +5659,7 @@ VOID aisRemoveTimeoutBlacklist(P_ADAPTER_T prAdapter)
+ 	P_LINK_T prBlackList = &prConnSettings->rBlackList.rUsingLink;
+ 	P_LINK_T prFreeList = &prConnSettings->rBlackList.rFreeLink;
+ 	OS_SYSTIME rCurrent;
++	P_BSS_DESC_T prBssDesc = NULL;
+ 
+ 	GET_CURRENT_SYSTIME(&rCurrent);
+ 
+@@ -5667,6 +5668,14 @@ VOID aisRemoveTimeoutBlacklist(P_ADAPTER_T prAdapter)
+ 			continue;
+ 		if (!CHECK_FOR_TIMEOUT(rCurrent, prEntry->rAddTime, SEC_TO_MSEC(AIS_BLACKLIST_TIMEOUT)))
+ 			continue;
++
++		prBssDesc = scanSearchBssDescByBssid(prAdapter,
++						     prEntry->aucBSSID);
++		if (prBssDesc) {
++			prBssDesc->prBlack = NULL;
++			DBGLOG(AIS, INFO, "Remove Timeout %pM from blacklist\n",
++			       prBssDesc->aucBSSID);
++		}
+ 		LINK_REMOVE_KNOWN_ENTRY(prBlackList, &prEntry->rLinkEntry);
+ 		LINK_INSERT_HEAD(prFreeList, &prEntry->rLinkEntry);
+ 	}
+@@ -5696,8 +5705,15 @@ static VOID aisRemoveDisappearedBlacklist(P_ADAPTER_T prAdapter)
+ 		}
+ 		if (!fgDisappeared || (u4Current - prEntry->u4DisapperTime) < 600 * USEC_PER_SEC)
+ 			continue;
+-		DBGLOG(AIS, INFO, "Remove disappeared blacklist %s %pM\n",
+-			prEntry->aucSSID, prEntry->aucBSSID);
++
++		prBssDesc = scanSearchBssDescByBssid(prAdapter,
++						     prEntry->aucBSSID);
++		if (prBssDesc) {
++			prBssDesc->prBlack = NULL;
++			DBGLOG(AIS, INFO,
++			       "Remove disappeared blacklist %s %pM\n",
++			       prEntry->aucSSID, prEntry->aucBSSID);
++		}
+ 		LINK_REMOVE_KNOWN_ENTRY(prBlackList, &prEntry->rLinkEntry);
+ 		LINK_INSERT_HEAD(prFreeList, &prEntry->rLinkEntry);
+ 	}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+index aa843b66e8c812cb6586618f74f7c77667d86470..6f605a7fe7f9000dfb029c3b4f580cf727d713a2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+@@ -268,12 +268,8 @@ int mtk_cfg80211_vendor_config_roaming(struct wiphy *wiphy,
+ 				 struct wireless_dev *wdev, const void *data, int data_len)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+-	struct nlattr *attrlist;
+-	struct AIS_BLACKLIST_ITEM *prBlackList;
+-	P_BSS_DESC_T prBssDesc = NULL;
+-	UINT_32 len_shift = 0;
+-	UINT_32 numOfList[2] = { 0 };
+-	int i;
++	UINT_32 u4ResultLen = 0;
++	WLAN_STATUS rStatus;
+ 
+ 	DBGLOG(REQ, INFO, "Receives roaming blacklist & whitelist with data_len=%d\n", data_len);
+ 	ASSERT(wiphy);
+@@ -293,38 +289,12 @@ int mtk_cfg80211_vendor_config_roaming(struct wiphy *wiphy,
+ 		return WLAN_STATUS_SUCCESS;
+ 	}
+ 
+-	attrlist = (struct nlattr *)((UINT_8 *) data);
++	rStatus = kalIoctl(prGlueInfo, wlanoidConfigRoaming, (PVOID)data, data_len,
++			   FALSE, FALSE, FALSE, FALSE, &u4ResultLen);
+ 
+-	/* get the number of blacklist and copy those mac addresses from HAL */
+-	if (attrlist->nla_type == WIFI_ATTRIBUTE_ROAMING_BLACKLIST_NUM) {
+-		numOfList[0] = nla_get_u32(attrlist);
+-		len_shift += NLA_ALIGN(attrlist->nla_len);
+-	}
+-	DBGLOG(REQ, INFO, "Get the number of blacklist=%d\n", numOfList[0]);
+-
+-	if (numOfList[0] >= 0 && numOfList[0] <= MAX_FW_ROAMING_BLACKLIST_SIZE) {
+-		/*Refresh all the FWKBlacklist */
+-		aisRefreshFWKBlacklist(prGlueInfo->prAdapter);
+-
+-		/* Start to receive blacklist mac addresses and set to FWK blacklist */
+-		attrlist = (struct nlattr *)((UINT_8 *) data + len_shift);
+-		for (i = 0; i < numOfList[0]; i++) {
+-			if (attrlist->nla_type == WIFI_ATTRIBUTE_ROAMING_BLACKLIST_BSSID) {
+-				prBssDesc = scanSearchBssDescByBssid(prGlueInfo->prAdapter, nla_data(attrlist));
+-				len_shift += NLA_ALIGN(attrlist->nla_len);
+-				attrlist = (struct nlattr *)((UINT_8 *) data + len_shift);
+-
+-				if (prBssDesc == NULL) {
+-					DBGLOG(REQ, ERROR, "Cannot find the blacklist BSS=%pM\n", nla_data(attrlist));
+-					continue;
+-				}
+-
+-				prBlackList = aisAddBlacklist(prGlueInfo->prAdapter, prBssDesc);
+-				prBlackList->fgIsInFWKBlacklist = TRUE;
+-				DBGLOG(REQ, INFO, "Receives roaming blacklist SSID=%s addr=%pM\n",
+-							prBlackList->aucSSID, prBlackList->aucBSSID);
+-			}
+-		}
++	if (rStatus != WLAN_STATUS_SUCCESS) {
++		DBGLOG(REQ, ERROR, "%s config roaming error:%x\n", __func__, rStatus);
++		return -EINVAL;
+ 	}
+ 
+ 	return WLAN_STATUS_SUCCESS;

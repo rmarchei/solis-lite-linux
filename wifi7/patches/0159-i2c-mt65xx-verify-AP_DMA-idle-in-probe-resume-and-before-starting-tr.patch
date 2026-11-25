@@ -1,0 +1,117 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 16:25:11 +0100
+Subject: [PATCH] i2c: mt65xx: verify AP_DMA idle in probe, resume, and before
+ starting transfers
+
+
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 070bc7a71da6b53913ceb779969a31678d826045..7486a6123707df023c9e783f76e818ae2721bae7 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1055,6 +1055,18 @@ static void i2c_dump_register(struct mtk_i2c *i2c)
+ 		readl(i2c->pdmabase + OFFSET_RX_4G_MODE));
+ }
+ 
++static int mtk_i2c_wait_dma_idle(struct mtk_i2c *i2c, u32 *dma_en_out)
++{
++	u32 dma_en = 0;
++	int ret;
++
++	ret = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
++					dma_en, dma_en == 0, 10, 1000);
++	if (dma_en_out)
++		*dma_en_out = dma_en;
++	return ret;
++}
++
+ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 			       int num, int left_num)
+ {
+@@ -1074,6 +1086,18 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	int dma_busy;
+ 	int ret;
+ 
++	/* Confirm AP_DMA is idle before touching controller/DMA registers */
++	if (readl(i2c->pdmabase + OFFSET_EN) != 0) {
++		mtk_i2c_init_hw(i2c);
++		if (mtk_i2c_wait_dma_idle(i2c, &dma_en)) {
++			i2c->dma_fault = true;
++			dev_err(i2c->dev,
++				"addr: %x, AP_DMA still active (EN=0x%x) before transfer; latching adapter fault\n",
++				msgs->addr, dma_en);
++			return -EIO;
++		}
++	}
++
+ 	i2c->irq_stat = 0;
+ 
+ 	if (i2c->auto_restart)
+@@ -1304,26 +1328,18 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
+ 		i2c_dump_register(i2c);
+ 		mtk_i2c_init_hw(i2c);
+-		dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
+-						     dma_en, dma_en == 0,
+-						     10, 1000);
++		dma_busy = mtk_i2c_wait_dma_idle(i2c, &dma_en);
+ 	} else if (ack_err || arb_lost) {
+ 		dev_dbg(i2c->dev, "addr: %x, transfer %s\n", msgs->addr,
+ 			ack_err ? "ACK error" : "arbitration lost");
+ 		mtk_i2c_init_hw(i2c);
+-		dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
+-						     dma_en, dma_en == 0,
+-						     10, 1000);
++		dma_busy = mtk_i2c_wait_dma_idle(i2c, &dma_en);
+ 	} else {
+-		dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
+-						     dma_en, dma_en == 0,
+-						     10, 1000);
++		dma_busy = mtk_i2c_wait_dma_idle(i2c, &dma_en);
+ 		if (dma_busy) {
+ 			xferred = false;
+ 			mtk_i2c_init_hw(i2c);
+-			dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
+-							     dma_en, dma_en == 0,
+-							     10, 1000);
++			dma_busy = mtk_i2c_wait_dma_idle(i2c, &dma_en);
+ 		}
+ 	}
+ 
+@@ -1647,6 +1663,17 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 	mtk_i2c_init_hw(i2c);
++	{
++		u32 dma_en = 0;
++
++		if (mtk_i2c_wait_dma_idle(i2c, &dma_en)) {
++			i2c->dma_fault = true;
++			dev_err(&pdev->dev,
++				"AP_DMA still active (EN=0x%x) after probe reset; keeping clocks on and aborting probe\n",
++				dma_en);
++			return -EIO;
++		}
++	}
+ 
+ 	ret = devm_request_irq(&pdev->dev, irq, mtk_i2c_irq,
+ 			       IRQF_NO_SUSPEND | IRQF_NO_AUTOEN | IRQF_TRIGGER_NONE,
+@@ -1708,6 +1735,18 @@ static int mtk_i2c_resume_noirq(struct device *dev)
+ 	}
+ 
+ 	mtk_i2c_init_hw(i2c);
++	{
++		u32 dma_en = 0;
++
++		if (mtk_i2c_wait_dma_idle(i2c, &dma_en)) {
++			i2c->dma_fault = true;
++			dev_err(dev,
++				"AP_DMA still active (EN=0x%x) after resume reset; keeping clocks on and latching fault\n",
++				dma_en);
++			i2c_mark_adapter_resumed(&i2c->adap);
++			return -EIO;
++		}
++	}
+ 
+ 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 

@@ -1,0 +1,263 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:48:47 +0100
+Subject: [PATCH] wlan: gen2: netdev: adapt wlan0/p2p0/BoW net devices to the
+ 7.3 API
+
+ - ndo_select_queue: (dev, skb, accel_priv, fallback) ->
+   (dev, skb, sb_dev). Queue choice unchanged (802.1d priority from the
+   IP TOS, mapped to the 4 TX queues with the vendor table).
+ - ndo_start_xmit handlers return netdev_tx_t (always NETDEV_TX_OK, as
+   before; the driver frees what it drops).
+ - .ndo_do_ioctl is no longer called for device ioctls. wlan0 and p2p0
+   get .ndo_siocdevprivate wrappers that call the unchanged
+   wlanDoIOCTL()/p2pDoIOCTL(), which is where SIOCDEVPRIVATE + 1 (the
+   Android "driver command" ioctl) is handled; it is still called under
+   RTNL and still without a capability check (as in 4.4, see notes).
+   The wireless-extension branches of those functions are no longer
+   reachable through this path; wext is handled in a following commit.
+ - dev_addr is const: kalUpdateMACAddress(), the MAC set at probe and
+   the p2p0/BoW address setup use eth_hw_addr_set(). Like the old
+   memcpy, kalUpdateMACAddress() does not raise NETDEV_CHANGEADDR.
+ - net_device::last_rx is gone (it was only informational): dropped.
+ - netif_rx_ni() is gone; netif_rx() is valid in any context now and,
+   from process context, runs pending softirqs on local_bh_enable(),
+   which is what netif_rx_ni() did. The in_interrupt() split is
+   therefore removed (kalRxIndicatePkts, TDLS test RX path).
+
+Checksum offload flags (NETIF_F_HW_CSUM on wlan0, NETIF_F_IP_CSUM on
+p2p0) are still set in dev->features before registration; register_
+netdevice() keeps them as fixed features, as in 4.4.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+index 19a32016902a5548810420006024192cb36c259a..8c2129d069f947642c27a9a8fe2e2865b8c4fab3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+@@ -213,14 +213,11 @@ static VOID TdlsCmdTestRxIndicatePkts(GLUE_INFO_T *prGlueInfo, struct sk_buff *p
+ 	prGlueInfo->rNetDevStats.rx_packets++;
+ 
+ 	/* pass to upper layer */
+-	prNetDev->last_rx = jiffies;
+ 	prSkb->protocol = eth_type_trans(prSkb, prNetDev);
+ 	prSkb->dev = prNetDev;
+ 
+-	if (!in_interrupt())
+-		netif_rx_ni(prSkb);	/* only in non-interrupt context */
+-	else
+-		netif_rx(prSkb);
++	/* mainline: netif_rx() is valid in any context (netif_rx_ni is gone) */
++	netif_rx(prSkb);
+ }
+ 
+ #if TDLS_CFG_CMD_TEST
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
+index e43913ddfa6e2ad6c982d3e0ffe3c4096a0a63e3..9a08102f4e3449912c1dad04c4541b6c21d76088 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_bow.c
+@@ -806,7 +806,7 @@ static int bowStop(IN struct net_device *prDev)
+  * \retval NETDEV_TX_BUSY - on failure, packet will be discarded by upper layer.
+  */
+ /*----------------------------------------------------------------------------*/
+-static int bowHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prDev)
++static netdev_tx_t bowHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prDev)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 
+@@ -950,7 +950,7 @@ BOOLEAN kalInitBowDevice(IN P_GLUE_INFO_T prGlueInfo, IN const char *prDevName)
+ 		COPY_MAC_ADDR(rMacAddr, prAdapter->rMyMacAddr);
+ 		rMacAddr[0] |= 0x2;
+ 		/* change to local administrated address */
+-		ether_addr_copy(prGlueInfo->rBowInfo.prDevHandler->dev_addr, rMacAddr);
++		eth_hw_addr_set(prGlueInfo->rBowInfo.prDevHandler, rMacAddr);	/* mainline: dev_addr is const */
+ 		ether_addr_copy(prGlueInfo->rBowInfo.prDevHandler->perm_addr,
+ 			prGlueInfo->rBowInfo.prDevHandler->dev_addr);
+ 		/* 1.3 register callback functions */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 90681b08b2bfd2e4487299c1926485330168c179..26b44c43ded13d0f8403bc8617e3b027d6e00a0a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -598,8 +598,9 @@ unsigned int _cfg80211_classify8021d(struct sk_buff *skb)
+ 
+ static const UINT_16 au16Wlan1dToQueueIdx[8] = { 1, 0, 0, 1, 2, 2, 3, 3 };
+ 
++/* mainline: ndo_select_queue lost accel_priv/fallback and gained sb_dev (unused) */
+ static UINT_16 wlanSelectQueue(struct net_device *dev, struct sk_buff *skb,
+-				void *accel_priv, select_queue_fallback_t fallback)
++				struct net_device *sb_dev)
+ {
+ 	skb->priority = _cfg80211_classify8021d(skb);
+ 
+@@ -1078,6 +1079,22 @@ int wlanDoIOCTL(struct net_device *prDev, struct ifreq *prIfReq, int i4Cmd)
+ 	return ret;
+ }				/* end of wlanDoIOCTL() */
+ 
++/*
++ * mainline: the device ioctl handler no longer calls .ndo_do_ioctl.
++ * SIOCDEVPRIVATE..+15 are delivered through .ndo_siocdevprivate (with
++ * RTNL held, as before), and wireless-extension ioctls never reach the
++ * driver's ioctl hook any more (they did in 4.4 only as the fallback for
++ * commands without a handler table entry; see gl_wext.c). The only
++ * SIOCDEVPRIVATE command wlanDoIOCTL() handles is SIOCDEVPRIVATE + 1
++ * (Android "driver" commands, priv_support_driver_cmd()). On 32-bit ARM
++ * ifr->ifr_data and @data are the same user pointer.
++ */
++static int wlanDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
++				void __user *data, int i4Cmd)
++{
++	return wlanDoIOCTL(prDev, prIfReq, i4Cmd);
++}
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+ * \brief This function is to set multicast list and set rx mode.
+@@ -1390,7 +1407,7 @@ VOID wlanSchedScanStoppedWorkQueue(struct work_struct *work)
+ /*----------------------------------------------------------------------------*/
+ #define STATS_ENV_TX_DETECT_TIMEOUT_SEC 20
+ 
+-int wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev)
++netdev_tx_t wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev)
+ {
+ 	P_GLUE_INFO_T prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 
+@@ -1853,7 +1870,7 @@ static const struct net_device_ops wlan_netdev_ops = {
+ 	.ndo_stop = wlanStop,
+ 	.ndo_set_rx_mode = wlanSetMulticastList,
+ 	.ndo_get_stats = wlanGetStats,
+-	.ndo_do_ioctl = wlanDoIOCTL,
++	.ndo_siocdevprivate = wlanDoSiocDevPrivate,
+ 	.ndo_start_xmit = wlanHardStartXmit,
+ 	.ndo_init = wlanInit,
+ 	.ndo_uninit = wlanUninit,
+@@ -2886,7 +2903,8 @@ static INT_32 wlanProbe(PVOID pvData)
+ 				DBGLOG(INIT, WARN, "set MAC addr fail 0x%x\n", rStatus);
+ 				prGlueInfo->u4ReadyFlag = 0;
+ 			} else {
+-				ether_addr_copy(prGlueInfo->prDevHandler->dev_addr, (const u8 *)&(MacAddr.sa_data));
++				/* mainline: dev_addr is const, set through eth_hw_addr_set() */
++				eth_hw_addr_set(prGlueInfo->prDevHandler, (const u8 *)&(MacAddr.sa_data));
+ 				ether_addr_copy(prGlueInfo->prDevHandler->perm_addr,
+ 					prGlueInfo->prDevHandler->dev_addr);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index f9319566d1bc15446fa4d26f08620fba85196689..68cd114e60a4abffe5cf88ce6201a49d2b453ff5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -565,8 +565,9 @@ VOID kalUpdateMACAddress(IN P_GLUE_INFO_T prGlueInfo, IN PUINT_8 pucMacAddr)
+ 	ASSERT(prGlueInfo);
+ 	ASSERT(pucMacAddr);
+ 
++	/* mainline: dev_addr is const and shadowed; same silent update as before */
+ 	if (UNEQUAL_MAC_ADDR(prGlueInfo->prDevHandler->dev_addr, pucMacAddr))
+-		memcpy(prGlueInfo->prDevHandler->dev_addr, pucMacAddr, PARAM_MAC_ADDR_LEN);
++		eth_hw_addr_set(prGlueInfo->prDevHandler, pucMacAddr);
+ 
+ }
+ 
+@@ -974,7 +975,6 @@ WLAN_STATUS kalRxIndicatePkts(IN P_GLUE_INFO_T prGlueInfo, IN PVOID apvPkts[], I
+ 
+ 		STATS_RX_PKT_INFO_DISPLAY(prSkb->data);
+ 
+-		prNetDev->last_rx = jiffies;
+ 		prSkb->protocol = eth_type_trans(prSkb, prNetDev);
+ 		prSkb->dev = prNetDev;
+ 		/* DBGLOG_MEM32(RX, TRACE, (PUINT_32)prSkb->data, prSkb->len); */
+@@ -995,10 +995,8 @@ WLAN_STATUS kalRxIndicatePkts(IN P_GLUE_INFO_T prGlueInfo, IN PVOID apvPkts[], I
+ 		DBGLOG(BOW, TRACE, "\n");
+ #endif
+ 
+-		if (!in_interrupt())
+-			netif_rx_ni(prSkb);	/* only in non-interrupt context */
+-		else
+-			netif_rx(prSkb);
++		/* mainline: netif_rx() is valid in any context (netif_rx_ni is gone) */
++		netif_rx(prSkb);
+ 
+ 		wlanReturnPacket(prGlueInfo->prAdapter, NULL);
+ 	}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 0f69faa1d960d7c013e5d020ecc3204ab1b16f2a..224118144626dfe5cbc34e390e398a9beb1ca7f9 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -359,6 +359,19 @@ static void p2pSetMulticastList(IN struct net_device *prDev);
+ 
+ static int p2pDoIOCTL(struct net_device *prDev, struct ifreq *prIfReq, int i4Cmd);
+ 
++/*
++ * mainline: .ndo_do_ioctl is no longer called by the device ioctl handler.
++ * SIOCDEVPRIVATE + 1 (IOC_GET_PRIVATE_IOCTL_CMD, Android driver commands)
++ * now arrives through .ndo_siocdevprivate; the wireless-extension commands
++ * p2pDoIOCTL() also handles are reached through the handler table
++ * installed on the netdev instead (see glRegisterP2P()).
++ */
++static int p2pDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
++			       void __user *data, int i4Cmd)
++{
++	return p2pDoIOCTL(prDev, prIfReq, i4Cmd);
++}
++
+ static int p2pSetMACAddress(IN struct net_device *prDev, void *addr);
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -394,8 +407,9 @@ unsigned int _p2p_cfg80211_classify8021d(struct sk_buff *skb)
+ 
+ static const UINT_16 au16Wlan1dToQueueIdx[8] = { 1, 0, 0, 1, 2, 2, 3, 3 };
+ 
++/* mainline: ndo_select_queue lost accel_priv/fallback and gained sb_dev (unused) */
+ static UINT_16 p2pSelectQueue(struct net_device *dev, struct sk_buff *skb,
+-				void *accel_priv, select_queue_fallback_t fallback)
++				struct net_device *sb_dev)
+ {
+ 	skb->priority = _p2p_cfg80211_classify8021d(skb);
+ 
+@@ -445,7 +459,7 @@ static const struct net_device_ops p2p_netdev_ops = {
+ 	.ndo_set_mac_address = p2pSetMACAddress,
+ 	.ndo_set_rx_mode = p2pSetMulticastList,
+ 	.ndo_get_stats = p2pGetStats,
+-	.ndo_do_ioctl = p2pDoIOCTL,
++	.ndo_siocdevprivate = p2pDoSiocDevPrivate,
+ 	.ndo_start_xmit = p2pHardStartXmit,
+ 	.ndo_select_queue = p2pSelectQueue,
+ 	.ndo_init = p2pInit,
+@@ -900,7 +914,7 @@ BOOLEAN glRegisterP2P(P_GLUE_INFO_T prGlueInfo, const char *prDevName, BOOLEAN f
+ 	/* 4.2 fill hardware address */
+ 	COPY_MAC_ADDR(rMacAddr, prAdapter->rMyMacAddr);
+ 	rMacAddr[0] ^= 0x2;	/* change to local administrated address */
+-	ether_addr_copy(prDevHandler->dev_addr, rMacAddr);
++	eth_hw_addr_set(prDevHandler, rMacAddr);	/* mainline: dev_addr is const */
+ 	ether_addr_copy(prDevHandler->perm_addr, prDevHandler->dev_addr);
+ 
+ 	/* 4.3 register callback functions */
+@@ -1322,7 +1336,7 @@ void mtk_p2p_wext_set_Multicastlist(P_GLUE_INFO_T prGlueInfo)
+  * \retval NETDEV_TX_BUSY - on failure, packet will be discarded by upper layer.
+  */
+ /*----------------------------------------------------------------------------*/
+-int p2pHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prDev)
++netdev_tx_t p2pHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prDev)
+ {
+ 	P_QUE_ENTRY_T prQueueEntry = NULL;
+ 	P_QUE_T prTxQueue = NULL;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 52504c361c5a9f6f5e733df6c249d0162558c8e5..adddb96e57ec54f2d0d8b1e91e13affe4c115a7a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -52,7 +52,7 @@ extern int allocatedMemSize;
+ extern BOOLEAN fgIsUnderSuspend;
+ extern UINT_32 TaskIsrCnt;
+ extern BOOLEAN fgIsResetting;
+-extern int wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev);
++extern netdev_tx_t wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev);
+ extern UINT_32 u4MemAllocCnt, u4MemFreeCnt;
+ 
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
+index 86d4925ca19f3cae221ded475278caef5d4b373e..6595363075b82b75b4e1b2d36e83753c370d9eff 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_p2p_os.h
+@@ -256,6 +256,6 @@ VOID glP2pDestroyWirelessDevice(VOID);
+ VOID p2pSetMulticastListWorkQueueWrapper(P_GLUE_INFO_T prGlueInfo);
+ 
+ 
+-int p2pHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prDev);
++netdev_tx_t p2pHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prDev);
+ 
+ #endif

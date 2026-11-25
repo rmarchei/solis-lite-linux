@@ -1,0 +1,206 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:52:29 +0100
+Subject: [PATCH] wlan: gen2: wext: make the standard and private handler
+ tables reachable
+
+7.3's wireless-extension core no longer falls back to ndo_do_ioctl()
+when a command has no table entry; in 4.4 that fallback was how the
+driver's own wext implementation was reached:
+
+wlan0: wext_handler_def only had private handlers (num_standard = 0),
+standard commands went wlanDoIOCTL() -> wext_support_ioctl(). Add a
+standard table (rIwStdHandler) for exactly the commands
+wext_support_ioctl() implements:
+ - all except GET-with-pointer commands use wext_std_ioctl(), which
+   recovers the core's struct iwreq around wrqu and calls
+   wext_support_ioctl() as the fallback did (user pointers unchanged;
+   for SETs the core also validates/copies the data, unused);
+ - SIOCGIWRANGE/SCAN/ESSID/ENCODE/GENIE return their data through the
+   core's "extra" buffer (which the core copies back after the handler),
+   so they call the same internal functions with that buffer. GIWENCODE
+   and GIWGENIE return no data (the driver never returned key material
+   or a generic IE).
+ dev->wireless_handlers takes precedence over wiphy->wext in
+ get_handler() and is what the private-args lookup uses, so it stays
+ the table that matters; private handlers are unchanged.
+
+p2p0: had no table at all (the assignment is commented out in the
+vendor code), so every wext ioctl went to p2pDoIOCTL(). Install the
+driver's existing mtk_p2p_wext_handler_def instead. Its handlers were
+written for the core's copy-into-extra convention; p2pDoIOCTL() handed
+several of them the iwreq union or NULL as "extra" (IOC_P2P_* private
+commands, SIOCGIWSCAN), i.e. this path is the one they work on.
+
+Visible differences: the core emits its standard wireless events after
+successful SETs, runs its length checks before the driver's, and
+SIOCGIWPRIV on p2p0 is answered by the core from the same rP2PIwPrivTable.
+Permission checks are the core's, unchanged since 4.4 (SET = CAP_NET_ADMIN,
+GET = none).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 224118144626dfe5cbc34e390e398a9beb1ca7f9..681908f4e72759f4f03de41d2ff3406efc327ee0 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -920,6 +920,18 @@ BOOLEAN glRegisterP2P(P_GLUE_INFO_T prGlueInfo, const char *prDevName, BOOLEAN f
+ 	/* 4.3 register callback functions */
+ 	prDevHandler->netdev_ops = &p2p_netdev_ops;
+ 	/* prGlueInfo->prP2PInfo->prDevHandler->wireless_handlers = &mtk_p2p_wext_handler_def; */
++#ifdef CONFIG_WIRELESS_EXT
++	/*
++	 * mainline: in 4.4 p2p0 had no handler table and every wireless-
++	 * extension ioctl fell back to ndo_do_ioctl (p2pDoIOCTL). 7.3 removed
++	 * that fallback, so the driver's own p2p0 tables (which p2pDoIOCTL
++	 * dispatched to) are installed instead. The handlers expect the core
++	 * to copy their argument into "extra"; p2pDoIOCTL passed the iwreq
++	 * union or NULL there for several of them (IOC_P2P_* private
++	 * commands, SIOCGIWSCAN), so this is the path they were written for.
++	 */
++	prDevHandler->wireless_handlers = &mtk_p2p_wext_handler_def;
++#endif
+ 
+ #if (MTK_WCN_HIF_SDIO == 0)
+ 	SET_NETDEV_DEV(prDevHandler, prHif->Dev);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+index c4ddd957b1bb71e03dcd6144108de6ffe11aaa6d..1be3b37c0580eb3bc5020c68bd091fcdb080e2a8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+@@ -161,11 +161,81 @@ static const iw_handler rIwPrivHandler[] = {
+ 	[IOCTL_GET_STRING - SIOCIWFIRSTPRIV] = priv_get_string,
+ };
+ 
++/*
++ * mainline: standard wireless-extension ioctls.
++ *
++ * In 4.4 this table had no standard handlers (num_standard = 0): the wext
++ * core then fell back to ndo_do_ioctl(), i.e. wlanDoIOCTL() ->
++ * wext_support_ioctl(), handing it its kernel copy of the struct iwreq
++ * (data pointers still pointing to user memory). 7.3 removed that
++ * fallback, so the commands wext_support_ioctl() implements are now
++ * registered here:
++ *  - every command except the "GET with a data pointer" ones goes through
++ *    wext_std_ioctl(), which recovers the struct iwreq around wrqu and
++ *    calls wext_support_ioctl() exactly as the fallback did. For SET
++ *    commands with a data pointer the core additionally validates the
++ *    length against the standard limits and copies the data into a
++ *    buffer the driver does not use; the driver reads the user buffer
++ *    itself as before.
++ *  - GET commands with a data pointer (RANGE, SCAN, ESSID, ENCODE, GENIE)
++ *    must return their data in the core's "extra" buffer, which the core
++ *    copies back to userspace after the handler; they call the same
++ *    internal functions with that buffer (see wext_std_get_*()).
++ * SIOCGIWPRIV is answered by the core from rIwPrivTable, as in 4.4.
++ * Differences: the core now emits its standard wireless events after
++ * successful SETs, and its length checks run before the driver's.
++ */
++static int wext_std_ioctl(struct net_device *prDev, struct iw_request_info *prInfo,
++			  union iwreq_data *prWrqu, char *pcExtra);
++static int wext_std_get_range(struct net_device *prDev, struct iw_request_info *prInfo,
++			      union iwreq_data *prWrqu, char *pcExtra);
++static int wext_std_get_scan(struct net_device *prDev, struct iw_request_info *prInfo,
++			     union iwreq_data *prWrqu, char *pcExtra);
++static int wext_std_get_essid(struct net_device *prDev, struct iw_request_info *prInfo,
++			      union iwreq_data *prWrqu, char *pcExtra);
++static int wext_std_get_encode(struct net_device *prDev, struct iw_request_info *prInfo,
++			       union iwreq_data *prWrqu, char *pcExtra);
++static int wext_std_get_genie(struct net_device *prDev, struct iw_request_info *prInfo,
++			      union iwreq_data *prWrqu, char *pcExtra);
++
++static const iw_handler rIwStdHandler[] = {
++	[IW_IOCTL_IDX(SIOCGIWNAME)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWFREQ)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWFREQ)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWMODE)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWMODE)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWRANGE)] = wext_std_get_range,
++	[IW_IOCTL_IDX(SIOCSIWPRIV)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWAP)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWAP)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWMLME)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWSCAN)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWSCAN)] = wext_std_get_scan,
++	[IW_IOCTL_IDX(SIOCSIWESSID)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWESSID)] = wext_std_get_essid,
++	[IW_IOCTL_IDX(SIOCSIWRATE)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWRATE)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWRTS)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWRTS)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWFRAG)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWTXPOW)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWTXPOW)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWENCODE)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWENCODE)] = wext_std_get_encode,
++	[IW_IOCTL_IDX(SIOCSIWPOWER)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWPOWER)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWGENIE)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCGIWGENIE)] = wext_std_get_genie,
++	[IW_IOCTL_IDX(SIOCSIWAUTH)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWENCODEEXT)] = wext_std_ioctl,
++	[IW_IOCTL_IDX(SIOCSIWPMKSA)] = wext_std_ioctl,
++};
++
+ const struct iw_handler_def wext_handler_def = {
+-	.num_standard = 0,
++	.num_standard = ARRAY_SIZE(rIwStdHandler),
+ 	.num_private = (__u16) sizeof(rIwPrivHandler) / sizeof(iw_handler),
+ 	.num_private_args = (__u16) sizeof(rIwPrivTable) / sizeof(struct iw_priv_args),
+-	.standard = (iw_handler *) NULL,
++	.standard = rIwStdHandler,
+ 	.private = rIwPrivHandler,
+ 	.private_args = rIwPrivTable,
+ 	.get_wireless_stats = wext_get_wireless_stats,
+@@ -3778,6 +3848,54 @@ int wext_support_ioctl(IN struct net_device *prDev, IN struct ifreq *prIfReq, IN
+ 	return ret;
+ }				/* wext_support_ioctl */
+ 
++/* mainline: standard handler table entries, see rIwStdHandler above */
++static int wext_std_ioctl(struct net_device *prDev, struct iw_request_info *prInfo,
++			  union iwreq_data *prWrqu, char *pcExtra)
++{
++	/* the core passes &iwr->u (or &iwr->u.data, at the same offset) */
++	struct iwreq *prIwr = container_of(prWrqu, struct iwreq, u);
++
++	return wext_support_ioctl(prDev, (struct ifreq *)prIwr, prInfo->cmd);
++}
++
++static int wext_std_get_range(struct net_device *prDev, struct iw_request_info *prInfo,
++			      union iwreq_data *prWrqu, char *pcExtra)
++{
++	/* core: extra holds sizeof(struct iw_range) bytes, user size checked after */
++	memset(pcExtra, 0, sizeof(struct iw_range));
++	prWrqu->data.length = sizeof(struct iw_range);
++	return wext_get_range(prDev, NULL, &prWrqu->data, pcExtra);
++}
++
++static int wext_std_get_scan(struct net_device *prDev, struct iw_request_info *prInfo,
++			     union iwreq_data *prWrqu, char *pcExtra)
++{
++	/* NOMAX: data.length is the user buffer size, extra is at least as big */
++	return wext_get_scan(prDev, NULL, &prWrqu->data, pcExtra);
++}
++
++static int wext_std_get_essid(struct net_device *prDev, struct iw_request_info *prInfo,
++			      union iwreq_data *prWrqu, char *pcExtra)
++{
++	return wext_get_essid(prDev, NULL, &prWrqu->essid, pcExtra);
++}
++
++static int wext_std_get_encode(struct net_device *prDev, struct iw_request_info *prInfo,
++			       union iwreq_data *prWrqu, char *pcExtra)
++{
++	/* no key material is ever returned (IW_ENCODE_NOKEY); copy nothing back */
++	prWrqu->encoding.length = 0;
++	return wext_get_encode(prDev, NULL, &prWrqu->encoding, NULL);
++}
++
++static int wext_std_get_genie(struct net_device *prDev, struct iw_request_info *prInfo,
++			      union iwreq_data *prWrqu, char *pcExtra)
++{
++	/* vendor: SIOCGIWGENIE is a no-op returning 0; return no data */
++	prWrqu->data.length = 0;
++	return 0;
++}
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+ * \brief To send an event (RAW socket pacekt) to user process actively.

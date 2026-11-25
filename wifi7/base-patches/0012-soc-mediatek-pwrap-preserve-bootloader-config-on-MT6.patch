@@ -1,0 +1,158 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 16:29:13 +0100
+Subject: [PATCH] soc: mediatek: pwrap: preserve bootloader config on MT6739
+ warm handover
+
+---
+ drivers/soc/mediatek/mtk-pmic-wrap.c | 100 +++++++++++++++++++--------
+ 1 file changed, 71 insertions(+), 29 deletions(-)
+
+diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
+index d1c7f624f..60df135e4 100644
+--- a/drivers/soc/mediatek/mtk-pmic-wrap.c
++++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
+@@ -84,6 +84,7 @@
+ #define PWRAP_CAP_WDT_SRC1	BIT(4)
+ #define PWRAP_CAP_ARB		BIT(5)
+ #define PWRAP_CAP_ARB_MT8186	BIT(8)
++#define PWRAP_CAP_BOOTLOADER_INIT	BIT(9)
+ 
+ /* defines for slave device wrapper registers */
+ enum dew_regs {
+@@ -2411,19 +2412,21 @@ static const struct pmic_wrapper_type pwrap_mt8195 = {
+  * INT_FLG (0xbc), INT_CLR (0xc0), INT1_EN (0xc4), INT1_FLG (0xcc), INT1_CLR
+  * (0xd0), TIMER_EN (0xe8), WDT_UNIT (0xf0), WDT_SRC_EN (0xf4), WDT_SRC_EN_1
+  * (0xf8) and WACS2_{CMD,RDATA,VLDCLR} (0xc20/0xc24/0xc28) were checked against
+- * a vendor MT6739 kernel.  The wrapper is always initialised by the bootloader
+- * (LK talks to the MT6357 before Linux starts), so the init sequence itself
+- * has not been validated on this SoC.
++ * a vendor MT6739 kernel.  LK initializes the wrapper before Linux starts, and
++ * the cold-init sequence is not validated on MT6739, so PWRAP_CAP_BOOTLOADER_INIT
++ * requires a warm handover and preserves the bootloader's wrapper watchdog,
++ * timer and interrupt-enable registers (matching stock pwrap_hal_init).
+  */
+ static const struct pmic_wrapper_type pwrap_mt6739 = {
+ 	.regs = mt8365_regs,
+ 	.type = PWRAP_MT8365,
+ 	.arb_en_all = 0x3ffff,
+-	.int_en_all = 0x7f1fffff,
+-	.int1_en_all = 0x0,
++	.int_en_all = 0xffffffff,
++	.int1_en_all = 0xffffffff,
+ 	.spi_w = PWRAP_MAN_CMD_SPI_WRITE,
+ 	.wdt_src = PWRAP_WDT_SRC_MASK_ALL,
+-	.caps = PWRAP_CAP_INT1_EN | PWRAP_CAP_WDT_SRC1,
++	.caps = PWRAP_CAP_INT1_EN | PWRAP_CAP_WDT_SRC1 |
++		PWRAP_CAP_BOOTLOADER_INIT,
+ 	.init_reg_clock = pwrap_common_init_reg_clock,
+ 	.init_soc_specific = NULL,
+ };
+@@ -2556,7 +2559,16 @@ static int pwrap_probe(struct platform_device *pdev)
+ 	 * The PMIC could already be initialized by the bootloader.
+ 	 * Skip initialization here in this case.
+ 	 */
+-	if (!pwrap_readl(wrp, PWRAP_INIT_DONE2)) {
++	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_BOOTLOADER_INIT)) {
++		u32 init_done2 = pwrap_readl(wrp, PWRAP_INIT_DONE2);
++
++		if (!(init_done2 & BIT(0))) {
++			dev_err(wrp->dev,
++				"bootloader handover failed (INIT_DONE2=0x%x); refusing unvalidated cold init\n",
++				init_done2);
++			return -ENODEV;
++		}
++	} else if (!pwrap_readl(wrp, PWRAP_INIT_DONE2)) {
+ 		ret = pwrap_init(wrp);
+ 		if (ret) {
+ 			dev_dbg(wrp->dev, "init failed with %d\n", ret);
+@@ -2572,34 +2584,64 @@ static int pwrap_probe(struct platform_device *pdev)
+ 		mask_done = PWRAP_STATE_INIT_DONE0;
+ 
+ 	if (!(pwrap_readl(wrp, PWRAP_WACS2_RDATA) & mask_done)) {
+-		dev_dbg(wrp->dev, "initialization isn't finished\n");
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_BOOTLOADER_INIT))
++			dev_err(wrp->dev,
++				"WACS2 initialization isn't finished (WACS2_RDATA=0x%x, mask=0x%x)\n",
++				pwrap_readl(wrp, PWRAP_WACS2_RDATA), mask_done);
++		else
++			dev_dbg(wrp->dev, "initialization isn't finished\n");
+ 		return -ENODEV;
+ 	}
+ 
+-	/* Initialize watchdog, may not be done by the bootloader */
+-	if (!HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
+-		pwrap_writel(wrp, 0xf, PWRAP_WDT_UNIT);
++	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_BOOTLOADER_INIT)) {
++		bool fsm_idle;
+ 
+-	/*
+-	 * Since STAUPD was not used on mt8173 platform,
+-	 * so STAUPD of WDT_SRC which should be turned off
+-	 */
+-	pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN);
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_WDT_SRC1))
+-		pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN_1);
++		ret = readx_poll_timeout(pwrap_is_fsm_idle, wrp, fsm_idle,
++					 fsm_idle, PWRAP_POLL_DELAY_US,
++					 PWRAP_POLL_TIMEOUT_US);
++		if (ret) {
++			dev_err(wrp->dev,
++				"WACS2 FSM not idle on handover (WACS2_RDATA=0x%x)\n",
++				pwrap_readl(wrp, PWRAP_WACS2_RDATA));
++			return -ENODEV;
++		}
+ 
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
+-		pwrap_writel(wrp, 0x3, PWRAP_TIMER_EN);
+-	else
+-		pwrap_writel(wrp, 0x1, PWRAP_TIMER_EN);
++		dev_info(wrp->dev,
++			 "preserving bootloader pwrap config: INIT_DONE2=0x%x WACS2_RDATA=0x%x WDT_UNIT=0x%x WDT_SRC=0x%x/%x TIMER_EN=0x%x INT_EN=0x%x INT1_EN=0x%x\n",
++			 pwrap_readl(wrp, PWRAP_INIT_DONE2),
++			 pwrap_readl(wrp, PWRAP_WACS2_RDATA),
++			 pwrap_readl(wrp, PWRAP_WDT_UNIT),
++			 pwrap_readl(wrp, PWRAP_WDT_SRC_EN),
++			 pwrap_readl(wrp, PWRAP_WDT_SRC_EN_1),
++			 pwrap_readl(wrp, PWRAP_TIMER_EN),
++			 pwrap_readl(wrp, PWRAP_INT_EN),
++			 pwrap_readl(wrp, PWRAP_INT1_EN));
++	} else {
++		/* Initialize watchdog, may not be done by the bootloader */
++		if (!HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
++			pwrap_writel(wrp, 0xf, PWRAP_WDT_UNIT);
+ 
+-	pwrap_writel(wrp, wrp->master->int_en_all, PWRAP_INT_EN);
+-	/*
+-	 * We add INT1 interrupt to handle starvation and request exception
+-	 * If we support it, we should enable it here.
+-	 */
+-	if (HAS_CAP(wrp->master->caps, PWRAP_CAP_INT1_EN))
+-		pwrap_writel(wrp, wrp->master->int1_en_all, PWRAP_INT1_EN);
++		/*
++		 * Since STAUPD was not used on mt8173 platform,
++		 * so STAUPD of WDT_SRC which should be turned off
++		 */
++		pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN);
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_WDT_SRC1))
++			pwrap_writel(wrp, wrp->master->wdt_src, PWRAP_WDT_SRC_EN_1);
++
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_ARB))
++			pwrap_writel(wrp, 0x3, PWRAP_TIMER_EN);
++		else
++			pwrap_writel(wrp, 0x1, PWRAP_TIMER_EN);
++
++		pwrap_writel(wrp, wrp->master->int_en_all, PWRAP_INT_EN);
++		/*
++		 * We add INT1 interrupt to handle starvation and request exception
++		 * If we support it, we should enable it here.
++		 */
++		if (HAS_CAP(wrp->master->caps, PWRAP_CAP_INT1_EN))
++			pwrap_writel(wrp, wrp->master->int1_en_all, PWRAP_INT1_EN);
++	}
+ 
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+-- 
+2.56.0
+

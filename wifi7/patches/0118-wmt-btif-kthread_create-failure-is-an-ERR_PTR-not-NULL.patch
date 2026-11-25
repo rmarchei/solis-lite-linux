@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:41:43 +0100
+Subject: [PATCH] wmt, btif: kthread_create() failure is an ERR_PTR, not NULL
+
+Finding (audit, vendor extra): osal_thread_create() (osal.c) and
+_btif_rx_btm_init() (mtk_btif.c) tested kthread_create()'s result for
+NULL.  kthread_create() returns ERR_PTR(-ENOMEM/-EINTR) on failure, so
+the error was taken for a task: WMT's osal_thread_run()/_stop()/
+_destroy() and BTIF's wake_up_process()/sched_setscheduler()/
+kthread_stop() then dereferenced the ERR_PTR (e.g. if the creating
+thread got a fatal signal, which makes kthread_create() return
+-EINTR).
+
+Fix: test IS_ERR(); store NULL in the thread handle so the existing
+NULL guards in the run/stop/destroy helpers apply, and return -1 (osal,
+unchanged contract) or PTR_ERR() (BTIF, was -ENOMEM).
+
+Stock difference: none on success.
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index dd821aa185f956297628bdf70c4228495f6a7370..97fe08a80c72e66a2deb9c7282337d2ed1ea86c9 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -2680,9 +2680,11 @@ static int _btif_rx_btm_init(p_mtk_btif p_btif)
+ #endif
+ 		/*create kernel thread for later rx data handle*/
+ 		p_btif->p_task = kthread_create(btif_rx_thread, p_btif, "btif_rxd");
+-		if (p_btif->p_task == NULL) {
++		/* mainline port: kthread_create() returns an ERR_PTR, never NULL */
++		if (IS_ERR(p_btif->p_task)) {
+ 			BTIF_ERR_FUNC("kthread_create fail\n");
+-			i_ret = -ENOMEM;
++			i_ret = PTR_ERR(p_btif->p_task);
++			p_btif->p_task = NULL;
+ 			goto btm_init_err;
+ 		}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+index 38b9d22cb5673e744ed947bbd95a0158ec4ffc2f..246f98ae164f18e53b2a27fd840b6b1cc346df35 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+@@ -343,9 +343,19 @@ VOID osal_thread_show_stack(P_OSAL_THREAD pThread)
+ */
+ INT32 osal_thread_create(P_OSAL_THREAD pThread)
+ {
+-	pThread->pThread = kthread_create(pThread->pThreadFunc, pThread->pThreadData, pThread->threadName);
+-	if (pThread->pThread == NULL)
++	struct task_struct *task;
++
++	/*
++	 * mainline port: kthread_create() returns an ERR_PTR, never NULL; the
++	 * vendor test let the ERR_PTR through as a valid thread, which
++	 * osal_thread_run()/_stop()/_destroy() then dereferenced.
++	 */
++	task = kthread_create(pThread->pThreadFunc, pThread->pThreadData, pThread->threadName);
++	if (IS_ERR(task)) {
++		pThread->pThread = NULL;
+ 		return -1;
++	}
++	pThread->pThread = task;
+ 
+ 	return 0;
+ }

@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:46:00 +0100
+Subject: [PATCH] wlan: adaptor: no /dev/wmtWifi without an enabled CONSYS
+ node; init the lock first
+
+- wmt_drv initialises WMT only when the mediatek,mt6739-consys node is
+  present and enabled; otherwise its module init returns 0 with WMT
+  uninitialised, and a write to /dev/wmtWifi would run function-on on
+  uninitialised op queues. WIFI_init() now checks the same node and
+  fails with -ENODEV (no character device), so wlan_drv_gen2, which
+  imports from this module, does not load either.
+- sema_init(&wr_mtx) now runs before cdev_add()/device_create(); a write
+  arriving between them used an uninitialised semaphore.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index 56c31795a67cb4e21777192ae934e2cf475f010a..0cae7ac2409d8cb4cd7967ec19f6328f471e83ff 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -28,6 +28,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/inetdevice.h>
+ #include <linux/string.h>
++#include <linux/of.h>
+ 
+ #include "wmt_exp.h"
+ #include "stp_exp.h"
+@@ -413,6 +414,24 @@ static int WIFI_init(void)
+ 	dev_t dev = MKDEV(WIFI_major, 0);
+ 	INT32 alloc_ret = 0;
+ 	INT32 cdev_err = 0;
++	struct device_node *np;
++
++	/*
++	 * mainline port: wmt_drv only initialises WMT when the CONSYS node is
++	 * present and enabled (wmt_detect_driver_init()); without it a write
++	 * here would run WMT operations on uninitialised queues. Do not offer
++	 * /dev/wmtWifi at all in that case.
++	 */
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6739-consys");
++	if (!np || !of_device_is_available(np)) {
++		of_node_put(np);
++		WIFI_ERR_FUNC("no enabled mediatek,mt6739-consys node: /dev/wmtWifi not created\n");
++		return -ENODEV;
++	}
++	of_node_put(np);
++
++	/* mainline port: before the device becomes visible (was after device_create) */
++	sema_init(&wr_mtx, 1);
+ 
+ 	/* Allocate char device */
+ 	alloc_ret = register_chrdev_region(dev, WIFI_devs, WIFI_DRIVER_NAME);
+@@ -438,8 +457,6 @@ static int WIFI_init(void)
+ 		goto error;
+ #endif
+ 
+-	sema_init(&wr_mtx, 1);
+-
+ 	WIFI_INFO_FUNC("%s driver(major %d) installed\n", WIFI_DRIVER_NAME, WIFI_major);
+ 
+ 	return 0;

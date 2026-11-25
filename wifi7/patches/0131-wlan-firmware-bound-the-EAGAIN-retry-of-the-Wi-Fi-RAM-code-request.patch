@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:38:23 +0100
+Subject: [PATCH] wlan: firmware - bound the -EAGAIN retry of the Wi-Fi RAM
+ code request
+
+Follow-up to the audit fixes (documentation pass).
+
+Finding: kalFirmwareImageMapping() kept the vendor loop
+"do request_firmware() while (ret == -EAGAIN)" - unbounded and without a
+delay, inside the WMT worker's Wi-Fi function-on. A loader that keeps
+returning -EAGAIN would spin there forever, holding up every WMT
+operation and the /dev/wmtWifi writer waiting for it.
+
+Fix: at most WLAN_FW_EAGAIN_RETRIES (10) tries with WLAN_FW_EAGAIN_DELAY_MS
+(100 ms, the vendor's delay of the same loop in wmt_dev.c) between them, as
+wmt_drv bounds its firmware requests (WMT_FW_EAGAIN_RETRIES). Each retry is
+logged; the final failure fails the Wi-Fi start with "FW
+mediatek/mt6739/WIFI_RAM_CODE_6755: request failed [<err>] after <n>
+tries, missing Wi-Fi RAM code, Wi-Fi start refused".
+
+The other firmware-loader call sites have no retry loop: the NVRAM record
+(platform.c glNvramGetBlob(), one request_firmware()), wifi.cfg and
+wifi_fw.cfg (gl_kal.c kalRequestCfgFile(), one firmware_request_nowarn()).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 62cac2a3afe739f754c819bdffa226f4e511830e..e599c075a4b31c73b86ec06662e988eed866a85b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -130,10 +130,13 @@ VOID kalHifAhbKalWakeLockTimeout(IN P_GLUE_INFO_T prGlueInfo)
+ * \retval Map File Handle, used for unammping
+ */
+ /*----------------------------------------------------------------------------*/
++#define WLAN_FW_EAGAIN_RETRIES		10	/* port: total tries, as wmt_drv (WMT_FW_EAGAIN_RETRIES) */
++#define WLAN_FW_EAGAIN_DELAY_MS		100	/* vendor delay of the same loop in wmt_dev.c */
+ PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFileBuf, OUT PUINT_32 pu4FileLength)
+ {
+ 	GL_HIF_INFO_T *prHifInfo = &prGlueInfo->rHifInfo;
+ 	INT_32 i4Ret = 0;
++	UINT_32 u4Try;
+ 	UINT_8 aucFilePath[64];	/* port: 32 -> 64 for WLAN_FW_NAME_PREFIX */
+ 
+ 	DEBUGFUNC("kalFirmwareImageMapping");
+@@ -175,15 +178,28 @@ PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFile
+ 		strlen(CFG_FW_FILENAME));
+ #endif
+ 
+-	/* <1> Open firmware */
+-	do {
++	/*
++	 * <1> Open firmware
++	 * port: -EAGAIN is retried at most WLAN_FW_EAGAIN_RETRIES times with
++	 * WLAN_FW_EAGAIN_DELAY_MS between tries, like wmt_drv's firmware requests
++	 * (the vendor's delay there). Stock looped here forever, without a delay,
++	 * inside the WMT worker's function-on.
++	 */
++	for (u4Try = 1;; u4Try++) {
+ 		i4Ret = request_firmware(&prGlueInfo->prFw, aucFilePath, prHifInfo->Dev);
+-	} while (i4Ret == -EAGAIN); /* By programming guide */
++		if (i4Ret != -EAGAIN || u4Try >= WLAN_FW_EAGAIN_RETRIES)
++			break;
++		DBGLOG(INIT, WARN, "FW %s: request returned -EAGAIN, retry %u/%u\n", aucFilePath, u4Try,
++		       WLAN_FW_EAGAIN_RETRIES - 1);
++		msleep(WLAN_FW_EAGAIN_DELAY_MS);
++	}
+ 
+ 	if (i4Ret == WLAN_STATUS_SUCCESS) {
+ 		DBGLOG(INIT, INFO, "FW %s: request done [%d]\n", aucFilePath, i4Ret);
+ 	} else {
+-		DBGLOG(INIT, ERROR, "FW %s: request failed [%d]\n", aucFilePath, i4Ret);
++		prGlueInfo->prFw = NULL;
++		DBGLOG(INIT, ERROR, "FW %s: request failed [%d] after %u tr%s, missing Wi-Fi RAM code, Wi-Fi start refused\n",
++		       aucFilePath, i4Ret, u4Try, u4Try == 1 ? "y" : "ies");
+ 		return NULL;
+ 	}
+ 

@@ -1,0 +1,1251 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:03:21 +0100
+Subject: [PATCH] misc: mediatek: import connectivity build-in adapter from the
+ MT6739 4.4.146 BSP
+
+Origin repository: https://github.com/MotorolaMobilityLLC/kernel-mtk.git
+Branch: android-9-release-poa
+Commit: 04062a2f4f4d04132ffac7052c100a75fe23d8c8
+Path in repository: drivers/misc/mediatek/connectivity/ (whole directory:
+Kconfig, Makefile, common/{connectivity,wmt}_build_in_adapter.{c,h})
+Imported to: drivers/misc/mediatek/connectivity/
+License: GPLv2 (per-file headers in the vendor sources).
+Excluded: the sibling BSP directories conn_md/, emi_mpu/, include/ and base/
+were not imported; no SOURCE.txt, Android.mk, *.rc or .git in this tree.
+Line endings: CRLF->LF normalisation applied; files converted: none.
+The imported Kconfig/Makefile are the BSP versions, kept untouched as reference.
+No functional changes; not expected to build yet.
+
+diff --git a/drivers/misc/mediatek/connectivity/Kconfig b/drivers/misc/mediatek/connectivity/Kconfig
+new file mode 100644
+index 0000000000000000000000000000000000000000..15bf8b17b9826ee83f6444a07654574504f2f740
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/Kconfig
+@@ -0,0 +1,366 @@
++config MTK_COMBO
++	tristate "MediaTek Connectivity Combo Chip Support"
++	help
++	  MTK connectivity combo chip driver for MT66xx
++
++#
++# MTK Combo Chip Selection
++#
++
++choice
++	prompt "Select Chip"
++	depends on MTK_COMBO
++
++config MTK_COMBO_CHIP_MT6620
++	bool "MT6620"
++	help
++	  this config is used to decided combo chip version
++	  in current platform
++	  is
++	  MT6620
++
++config MTK_COMBO_CHIP_MT6628
++	bool "MT6628"
++	help
++	  this config is used to decided combo chip version
++	  in current platform
++	  is
++	  MT6628
++
++config MTK_COMBO_CHIP_MT6630
++	bool "MT6630"
++	help
++	  this config is used to decided combo chip version
++	  in current platform
++	  is
++	  MT6630
++
++config MTK_COMBO_CHIP_MT6632
++	bool "Mediatek MT6632 device driver support"
++	help
++	  This driver supports the built-in smart phone found in the Mediatek MT6632 chipset.
++	  If you want to use MT6632 driver support, say Y.
++	  If unsure, say N.
++	  Mediatek MT6632 module includes BT, FM, GPS, WIFI.
++
++config MTK_COMBO_CHIP_MT7668
++	bool "Mediatek MT7668 device driver support"
++	help
++	  This driver supports the built-in smart phone found in the Mediatek MT7668 chipset.
++	  If you want to use MT7668 driver support, say Y.
++	  If unsure, say N.
++	  Mediatek MT7668 module includes BT, WIFI.
++
++config MTK_COMBO_CHIP_CONSYS_6739
++	bool "MTK MT6739 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6739(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_6757
++	bool "MTK MT6757 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6757(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_6763
++	bool "MTK MT6763 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6763(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_6758
++	bool "MTK MT6758 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6758(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_6771
++	bool "MTK MT6771 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6771(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_6759
++	bool "MTK MT6759 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6759(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_6775
++	bool "MTK MT6775 combo chip support"
++	help
++	  this config is used to decided SOC consys version
++	  in current platform
++	  is
++	  MT6775(BT/WIFI/GPS/FM combo chip)
++
++config MTK_COMBO_CHIP_CONSYS_8167
++        bool "MTK MT8167 combo chip support"
++        help
++          this config is used to decided SOC consys version
++          in current platform
++          is
++          MT8167(BT/WIFI/GPS/FM combo chip)
++
++endchoice
++
++config MTK_COMBO_CHIP
++	string
++	default "MT6620" if MTK_COMBO_CHIP_MT6620
++	default "MT6628" if MTK_COMBO_CHIP_MT6628
++	default "MT6630" if MTK_COMBO_CHIP_MT6630
++	default "MT6632" if MTK_COMBO_CHIP_MT6632
++	default "MT7668" if MTK_COMBO_CHIP_MT7668
++	default "CONSYS_6739" if MTK_COMBO_CHIP_CONSYS_6739
++	default "CONSYS_6757" if MTK_COMBO_CHIP_CONSYS_6757
++	default "CONSYS_6763" if MTK_COMBO_CHIP_CONSYS_6763
++	default "CONSYS_6771" if MTK_COMBO_CHIP_CONSYS_6771
++	default "CONSYS_6758" if MTK_COMBO_CHIP_CONSYS_6758
++	default "CONSYS_6759" if MTK_COMBO_CHIP_CONSYS_6759
++	default "CONSYS_6775" if MTK_COMBO_CHIP_CONSYS_6775
++	default "CONSYS_8167" if MTK_COMBO_CHIP_CONSYS_8167
++	help
++	  this feature is used to identify combo chip version or SOC chip
++	  consys version.
++
++#
++# Target Platform Selection
++#
++config MTK_COMBO_PLAT_PATH
++	string "Platform folder name"
++	depends on MTK_COMBO
++	default "sample" if MTK_COMBO_PLAT_SAMPLE
++	help
++	  Specify platform folder under common driver platform folder:
++	  mtk_wcn_combo/common/platform/*
++
++#
++# MTK COMBO Chip Configuration
++#
++config MTK_COMBO_COMM
++	depends on MTK_COMBO
++	tristate "MediaTek Combo Chip Common part driver"
++	help
++	  MediaTek combo chip common part driver
++
++#config MTK_COMBO_COMM_PS
++#	depends on MTK_COMBO_COMM
++#	bool "Enable PS support"
++#	default n
++#	help
++#	  Enable PS support of common UART interface
++
++config MTK_COMBO_COMM_UART
++	depends on MTK_COMBO_COMM
++	tristate "Common interface UART"
++	help
++	  Use UART for common part interface type
++
++config MTK_COMBO_COMM_SDIO
++	depends on MTK_COMBO_COMM
++	tristate "Common interface SDIO"
++	help
++	  Use SDIO for common part interface type
++
++config MTK_COMBO_COMM_NPWR
++	depends on MTK_COMBO_COMM
++	bool "Enable NPWR support"
++	default n
++	help
++	  Enable NPWR support of new power on swquence
++
++config MTK_COMBO_COMM_APO
++	depends on MTK_COMBO_COMM
++	bool "Enable always power on support"
++	default n
++	help
++	  Enable chip will always power on
++
++config MTK_COMBO_BT
++	tristate "MediaTek Combo Chip BT driver"
++	depends on MTK_COMBO
++	help
++	  MTK BT /dev/stpbt driver for Bluedroid
++
++config MTK_COMBO_ANT
++	tristate "MediaTek Combo Chip ANT driver"
++	depends on MTK_COMBO
++	help
++	  MTK ANT /dev/stpant driver for ANT
++
++config MTK_COMBO_BT_HCI
++	tristate "MediaTek Combo Chip BlueZ driver"
++	depends on BT && MTK_COMBO
++	help
++	  MTK BT driver for BlueZ
++
++config MTK_COMBO_GPS
++	tristate "MediaTek Combo Chip GPS driver"
++	depends on MTK_COMBO
++	help
++	  MTK GPS /dev/stpgps driver
++
++config MTK_COMBO_WIFI
++	tristate "MediaTek combo chip Wi-Fi support"
++	depends on MTK_COMBO
++	select WIRELESS_EXT
++	select WEXT_PRIV
++
++config MTK_WAPI_SUPPORT
++	bool "MTK_WAPI_SUPPORT"
++	depends on MTK_COMBO_WIFI
++	default y
++	help
++	  if it is set to TRUE: Support WAPI (WLAN Authentication and
++	  Privacy Infrastructure)
++
++config WIFI_LATAM_HOTSPOT_FCC
++        bool "WIFI_LATAM_HOTSPOT_FCC"
++        depends on MTK_COMBO_WIFI
++        default n
++        help
++          if it is set to TRUE: Support wifi hotspot close 12-14 channels
++
++config WIFI_LATAM_CHANNELS_NEW
++        bool "WIFI_LATAM_CHANNELS_NEW"
++        depends on MTK_COMBO_WIFI
++        default n
++        help
++          if it is set to TRUE: Support wifi LATAM channels
++
++config MTK_PASSPOINT_R1_SUPPORT
++	bool "MTK_PASSPOINT_R1_SUPPORT"
++	depends on MTK_COMBO_WIFI
++	help
++	  Support Passpoint R1 (Hotspot 2.0 R1)
++
++config MTK_PASSPOINT_R2_SUPPORT
++	bool "MTK_PASSPOINT_R2_SUPPORT"
++	depends on MTK_COMBO_WIFI
++	help
++	   Support Passpoint R2
++
++config MTK_WIFI_MCC_SUPPORT
++	bool "MTK_WIFI_MCC_SUPPORT"
++	depends on MTK_COMBO_WIFI
++	default y
++	help
++	  if it is set to TRUE, wlan will support Multi-Channel Concurrency,
++	   otherwise, only support Single Channel Concurrency
++
++config MTK_DHCPV6C_WIFI
++	bool "MTK_DHCPV6C_WIFI"
++	help
++	  no: disable this feature
++
++config MTK_CONN_LTE_IDC_SUPPORT
++	bool "MediaTek CONN LTE IDC support"
++	select MTK_CONN_MD
++	default y if MTK_ECCCI_DRIVER
++	help
++	  This option enables CONN LTE IDC support
++
++menuconfig GPS
++	tristate "GPS drivers"
++	default y
++	---help---
++	  Say Y here for supporting GPS.
++
++if GPS
++config MTK_GPS
++	tristate "MediaTek GPS driver"
++	default y
++	---help---
++	  MTK GPS driver
++	  To switch gps nmea port driver.
++	  Set "yes" to turn on.
++	  Set "no" to turn off.
++endif # GPS
++
++config MTK_GPS_SUPPORT
++	tristate "MediaTek GPS driver"
++	select MTK_GPS
++	help
++	  to switch GPS feature on the platform.
++	  Set "yes" to turn on and set "no"
++	  (with MTK_AGPS_APP=no at the same time)
++	  to turn off.
++
++config MTK_GPS_REGISTER_SETTING
++	tristate "MediaTek GPS Register Setting"
++	depends on MTK_COMBO_GPS
++	help
++	   GPS register settings.
++
++config MTK_GPS_EMI
++	tristate "MediaTek GPS EMI Driver"
++	depends on MTK_COMBO_GPS
++	help
++	   GPS EMI driver is for MNL OFFLOAD feature.
++
++config MTK_FMRADIO
++	tristate "MediaTek FMRadio driver"
++	depends on MTK_COMBO
++	help
++	  This config is used to choose
++	  if need to compile fmradio folder.
++	  Will compile fmradio folder if set to 'y',
++	  otherwise will not compile fmradio folder.
++
++config MTK_FM_CHIP
++	string "MTK_FM_CHIP"
++	depends on MTK_FMRADIO
++	help
++	  This config is used to choose
++	  which FM radio chip to use:
++	  e.g. MT6627_FM, MT6580_FM, MT6630_FM,
++	  for control to use which platform code.
++
++config MTK_FM_50KHZ_SUPPORT
++	bool "MTK_FM_50KHZ_SUPPORT"
++	depends on MTK_FMRADIO
++	help
++	  This config is used to choose
++	  if need to support FM 50KHz step or not
++	  for tune/seek/scan functions.
++	  Will support 50KHz step if set to 'y',
++	  otherwise will not support 50KHz step.
++
++config MTK_MERGE_INTERFACE_SUPPORT
++	bool "MTK_MERGE_INTERFACE_SUPPORT"
++	help
++	  This config is used to control FM Audio
++	  path. FM audio path will use PCM/I2S merge
++	  interface is set to 'y',
++	  otherwise merge interface is not used.
++
++config MTK_COMBO_CHIP_DEEP_SLEEP_SUPPORT
++	depends on MTK_COMBO_CHIP_MT6632
++	default y
++	tristate "Mediatek combo chip deep sleep feature setting"
++	help
++	  this config is used to enable or disable chip deep sleep feature,
++	  if the project is no deep sleep design,
++	  host can`t wake up chip form deep sleep,
++	  we must close this config.
++
++config MTK_CONN_MT3337_CHIP_SUPPORT
++	bool "Mediatek MT3337 device driver support"
++	help
++	  This config is used to enable or disble chip 3337's gps driver.
++	  MT3337 is gps only chip without BT and wifi,
++	  it is powered on by new gps driver.
++	  Otherwise we must close this config.
+diff --git a/drivers/misc/mediatek/connectivity/Makefile b/drivers/misc/mediatek/connectivity/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..ba5e941971509a3c24e70559cdfd3243a5e9310e
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/Makefile
+@@ -0,0 +1,41 @@
++#
++# Copyright (C) 2015 MediaTek Inc.
++#
++# This program is free software: you can redistribute it and/or modify
++# it under the terms of the GNU General Public License version 2 as
++# published by the Free Software Foundation.
++#
++# This program is distributed in the hope that it will be useful,
++# but WITHOUT ANY WARRANTY; without even the implied warranty of
++# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
++# GNU General Public License for more details.
++#
++
++# Connectivity combo driver
++# If KERNELRELEASE is defined, we've been invoked from the
++# kernel build system and can use its language.
++ifneq ($(KERNELRELEASE),)
++    subdir-ccflags-y += -I$(srctree)
++    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include
++    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include/clkbuf_v1
++    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/base/power/include/clkbuf_v1/$(MTK_PLATFORM)
++    subdir-ccflags-y += -Werror -I$(srctree)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include
++    subdir-ccflags-y += -Werror -I$(srctree)/drivers/misc/mediatek/include/mt-plat
++    subdir-ccflags-y += -I$(srctree)/drivers/mmc/core
++    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/eccci/$(MTK_PLATFORM)
++    subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/eccci/
++
++    # Do Nothing, move to standalone repo
++    MODULE_NAME := connadp
++    obj-y += $(MODULE_NAME).o
++    $(MODULE_NAME)-objs += common/connectivity_build_in_adapter.o
++    $(MODULE_NAME)-objs += common/wmt_build_in_adapter.o
++
++# Otherwise we were called directly from the command line;
++# invoke the kernel build system.
++else
++    KERNELDIR ?= /lib/modules/$(shell uname -r)/build
++    PWD  := $(shell pwd)
++default:
++	$(MAKE) -C $(KERNELDIR) M=$(PWD) modules
++endif
+diff --git a/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.c b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..0371a0b9c9b3790b73b41589265a0a2190a036de
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.c
+@@ -0,0 +1,302 @@
++/*
++ * Copyright (C) 2016 MediaTek Inc.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
++ */
++
++#ifdef DFT_TAG
++#undef DFT_TAG
++#endif
++#define DFT_TAG "[CONNADP]"
++
++#include "connectivity_build_in_adapter.h"
++
++#include <kernel/sched/sched.h>
++
++/*device tree mode*/
++#ifdef CONFIG_OF
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/irqreturn.h>
++#include <linux/of_address.h>
++#endif
++
++#include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
++#include <linux/of_reserved_mem.h>
++
++#include <linux/interrupt.h>
++
++#ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
++#include <mach/mtk_6306_gpio.h>
++#endif
++
++#ifdef CONNADP_HAS_CLOCK_BUF_CTRL
++#include <mtk_clkbuf_ctl.h>
++#endif
++
++/* PMIC */
++#if defined(CONNADP_HAS_PMIC_API) || defined(CONNADP_HAS_UPMU_VCN_CTRL)
++#include <upmu_common.h>
++#endif
++
++/* MMC */
++#include <linux/mmc/card.h>
++#include <linux/mmc/host.h>
++#include <sdio_ops.h>
++
++#include "mtk_spm_resource_req.h"
++#include <mtk_sleep.h>
++
++#ifdef CONFIG_ARCH_MT6570
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_ARCH_MT6755
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_MACH_MT6757
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_MACH_MT6763
++#define CPU_BOOST y
++#endif
++
++#ifdef CPU_BOOST
++#include "mach/mtk_ppm_api.h"
++#endif
++
++
++phys_addr_t gConEmiPhyBase;
++EXPORT_SYMBOL(gConEmiPhyBase);
++
++unsigned long long gConEmiSize;
++EXPORT_SYMBOL(gConEmiSize);
++
++/*Reserved memory by device tree!*/
++int reserve_memory_consys_fn(struct reserved_mem *rmem)
++{
++	pr_info(DFT_TAG "%s: name: %s, base: 0x%llx, size: 0x%llx\n",
++		__func__, rmem->name, (unsigned long long)rmem->base,
++		(unsigned long long)rmem->size);
++	gConEmiPhyBase = rmem->base;
++	gConEmiSize = rmem->size;
++	return 0;
++}
++
++RESERVEDMEM_OF_DECLARE(reserve_memory_test, "mediatek,consys-reserve-memory", reserve_memory_consys_fn);
++
++
++void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp)
++{
++	show_stack(tsk, sp);
++}
++EXPORT_SYMBOL(connectivity_export_show_stack);
++
++void connectivity_export_tracing_record_cmdline(struct task_struct *tsk)
++{
++	tracing_record_cmdline(tsk);
++}
++EXPORT_SYMBOL(connectivity_export_tracing_record_cmdline);
++
++unsigned int connectivity_export_slp_get_wake_reason(void)
++{
++	return slp_get_wake_reason();
++}
++EXPORT_SYMBOL(connectivity_export_slp_get_wake_reason);
++
++unsigned int connectivity_export_spm_get_last_wakeup_src(void)
++{
++	return spm_get_last_wakeup_src();
++}
++EXPORT_SYMBOL(connectivity_export_spm_get_last_wakeup_src);
++
++#ifdef CPU_BOOST
++bool connectivity_export_spm_resource_req(unsigned int user, unsigned int req_mask)
++{
++	return spm_resource_req(user, req_mask);
++}
++EXPORT_SYMBOL(connectivity_export_spm_resource_req);
++
++void connectivity_export_mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq)
++{
++	mt_ppm_sysboost_freq(user, freq);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_freq);
++
++void connectivity_export_mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num)
++{
++	mt_ppm_sysboost_core(user, core_num);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_core);
++
++void connectivity_export_mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
++							int min_core, int max_core)
++{
++	mt_ppm_sysboost_set_core_limit(user, cluster, min_core, max_core);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_set_core_limit);
++
++void connectivity_export_mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
++							int min_freq, int max_freq)
++{
++	mt_ppm_sysboost_set_freq_limit(user, cluster, min_freq, max_freq);
++}
++EXPORT_SYMBOL(connectivity_export_mt_ppm_sysboost_set_freq_limit);
++#endif
++
++/*******************************************************************************
++ * Clock Buffer Control
++ ******************************************************************************/
++#ifdef CONNADP_HAS_CLOCK_BUF_CTRL
++void connectivity_export_clk_buf_ctrl(/*enum clk_buf_id*/ int id, bool onoff)
++{
++	clk_buf_ctrl(id, onoff);
++}
++EXPORT_SYMBOL(connectivity_export_clk_buf_ctrl);
++
++bool connectivity_export_is_clk_buf_from_pmic(void)
++{
++	return is_clk_buf_from_pmic();
++}
++EXPORT_SYMBOL(connectivity_export_is_clk_buf_from_pmic);
++#endif
++
++/*******************************************************************************
++ * MT6306 I2C-based GPIO Expander
++ ******************************************************************************/
++#ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
++void connectivity_export_mt6306_set_gpio_out(unsigned long pin, unsigned long output)
++{
++	mt6306_set_gpio_out(MT6306_GPIO_01, MT6306_GPIO_OUT_LOW);
++}
++EXPORT_SYMBOL(connectivity_export_mt6306_set_gpio_out);
++
++void connectivity_export_mt6306_set_gpio_dir(unsigned long pin, unsigned long dir)
++{
++	mt6306_set_gpio_dir(MT6306_GPIO_01, MT6306_GPIO_DIR_OUT);
++}
++EXPORT_SYMBOL(connectivity_export_mt6306_set_gpio_dir);
++#endif
++
++/*******************************************************************************
++ * PMIC
++ ******************************************************************************/
++#ifdef CONNADP_HAS_PMIC_API
++void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
++					unsigned int MASK, unsigned int SHIFT)
++{
++	pmic_config_interface(RegNum, val, MASK, SHIFT);
++}
++EXPORT_SYMBOL(connectivity_export_pmic_config_interface);
++
++void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
++					unsigned int MASK, unsigned int SHIFT)
++{
++	pmic_read_interface(RegNum, val, MASK, SHIFT);
++}
++EXPORT_SYMBOL(connectivity_export_pmic_read_interface);
++
++void connectivity_export_pmic_set_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname, unsigned int val)
++{
++	pmic_set_register_value(flagname, val);
++}
++EXPORT_SYMBOL(connectivity_export_pmic_set_register_value);
++
++unsigned short connectivity_export_pmic_get_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname)
++{
++	return pmic_get_register_value(flagname);
++}
++EXPORT_SYMBOL(connectivity_export_pmic_get_register_value);
++
++void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val)
++{
++	upmu_set_reg_value(reg, reg_val);
++}
++EXPORT_SYMBOL(connectivity_export_upmu_set_reg_value);
++#endif
++#ifdef CONNADP_HAS_UPMU_VCN_CTRL
++void connectivity_export_upmu_set_vcn35_on_ctrl_bt(unsigned int val)
++{
++	upmu_set_vcn35_on_ctrl_bt(val);
++}
++EXPORT_SYMBOL(connectivity_export_upmu_set_vcn35_on_ctrl_bt);
++
++void connectivity_export_upmu_set_vcn35_on_ctrl_wifi(unsigned int val)
++{
++	upmu_set_vcn35_on_ctrl_wifi(val);
++}
++EXPORT_SYMBOL(connectivity_export_upmu_set_vcn35_on_ctrl_wifi);
++#endif
++
++/*******************************************************************************
++ * MMC
++ ******************************************************************************/
++int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,
++				unsigned addr, u8 in, u8 *out)
++{
++	return mmc_io_rw_direct(card, write, fn, addr, in, out);
++}
++EXPORT_SYMBOL(connectivity_export_mmc_io_rw_direct);
++
++void connectivity_export_dump_thread_state(const char *name)
++{
++	static const char stat_nam[] = TASK_STATE_TO_CHAR_STR;
++	struct task_struct *p;
++	int cpu;
++	struct rq *rq;
++	struct task_struct *curr;
++	struct thread_info *ti;
++
++	if (name == NULL || strlen(name) > 255) {
++		pr_info("invalid pointer:%p or thread name length too long\n", name);
++		return;
++	}
++
++	pr_info("start to show debug info of %s\n", name);
++
++	rcu_read_lock();
++	for_each_process(p) {
++		unsigned long state;
++
++		if (strncmp(p->comm, name, strlen(name)) != 0)
++			continue;
++		state = p->state;
++		cpu = task_cpu(p);
++		rq = cpu_rq(cpu);
++		curr = rq->curr;
++		ti = task_thread_info(curr);
++		if (state)
++			state = __ffs(state) + 1;
++		pr_info("%d:%-15.15s %c", p->pid, p->comm,
++			state < sizeof(stat_nam) - 1 ? stat_nam[state] : '?');
++		pr_info("cpu=%d on_cpu=%d ", cpu, p->on_cpu);
++		show_stack(p, NULL);
++		pr_info("CPU%d curr=%d:%-15.15s preempt_count=0x%x", cpu,
++			curr->pid, curr->comm, ti->preempt_count);
++
++		if (state == TASK_RUNNING && curr != p)
++			show_stack(curr, NULL);
++
++		break;
++	}
++	rcu_read_unlock();
++}
++EXPORT_SYMBOL(connectivity_export_dump_thread_state);
++
++/******************************************************************************
++ * GPIO dump information
++ ******************************************************************************/
++#ifndef CONFIG_MTK_GPIO
++void connectivity_export_dump_gpio_info(int start, int end)
++{
++	gpio_dump_regs_range(start, end);
++}
++EXPORT_SYMBOL(connectivity_export_dump_gpio_info);
++#endif
+diff --git a/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..a410f0489dcb1009174e1b7e733477e8d94f1dc9
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/common/connectivity_build_in_adapter.h
+@@ -0,0 +1,207 @@
++/*
++ * Copyright (C) 2016 MediaTek Inc.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
++ */
++
++#ifndef CONNECTIVITY_BUILD_IN_ADAPTER_H
++#define CONNECTIVITY_BUILD_IN_ADAPTER_H
++
++#include <linux/kernel.h>
++#include <linux/sched.h>
++
++/*******************************************************************************
++ * Clock Buffer Control
++ *
++ * The Connsys adaptation layer must provide Clock Buffer Control support
++ * should it be available from the platform.
++ * Therefore CONNADP_HAS_CLOCK_BUF_CTRL is defined based on platform chip, and
++ * is used to decide if adaptation has support on Clock Buffer Control.
++ *
++ * Each WMT platform file must still define its own CONSYS_CLOCK_BUF_CTRL to
++ * decide if it is a co-clock'd platform.
++ * It is possible that the Clock Buffer Control is available on the platform,
++ * but is not used by Connsys.
++ *
++ * For Kernel-4,4, definition of CONNADP_HAS_CLOCK_BUF_CTRL must align with:
++ *	drivers/misc/mediatek/base/power/include/mtk_clkbuf_ctl.h
++ *
++ * Platform that wishes to use Clock Buffer Control, please be sure to #include
++ * the header file above.
++ ******************************************************************************/
++#if defined(CONFIG_MACH_MT6739) || \
++	defined(CONFIG_MACH_MT6757) || \
++	defined(CONFIG_MACH_MT6758) || \
++	defined(CONFIG_MACH_MT6759) || \
++	defined(CONFIG_MACH_MT6771) || \
++	defined(CONFIG_MACH_MT6775) || \
++	defined(CONFIG_MACH_MT6763)
++#define CONNADP_HAS_CLOCK_BUF_CTRL
++#define KERNEL_clk_buf_ctrl connectivity_export_clk_buf_ctrl
++void connectivity_export_clk_buf_ctrl(/*enum clk_buf_id*/ int id, bool onoff);
++#define KERNEL_is_clk_buf_from_pmic connectivity_export_is_clk_buf_from_pmic
++bool connectivity_export_is_clk_buf_from_pmic(void);
++#endif
++
++/*******************************************************************************
++ * PMIC
++ * Caller please be sure to #include:
++ *	drivers/misc/mediatek/include/mt-plat/upmu_common.h
++ ******************************************************************************/
++#if defined(CONFIG_MACH_MT6739) || \
++	defined(CONFIG_MACH_MT6757) || \
++	defined(CONFIG_MACH_MT6758) || \
++	defined(CONFIG_MACH_MT6759) || \
++	defined(CONFIG_MACH_MT6771) || \
++	defined(CONFIG_MACH_MT6775) || \
++	defined(CONFIG_MACH_MT6763)
++#define CONNADP_HAS_PMIC_API
++#define KERNEL_pmic_config_interface connectivity_export_pmic_config_interface
++#define KERNEL_pmic_read_interface connectivity_export_pmic_read_interface
++#define KERNEL_pmic_set_register_value connectivity_export_pmic_set_register_value
++#define KERNEL_pmic_get_register_value connectivity_export_pmic_get_register_value
++#define KERNEL_upmu_set_reg_value connectivity_export_upmu_set_reg_value
++void connectivity_export_pmic_config_interface(unsigned int RegNum, unsigned int val,
++						unsigned int MASK, unsigned int SHIFT);
++void connectivity_export_pmic_read_interface(unsigned int RegNum, unsigned int *val,
++						unsigned int MASK, unsigned int SHIFT);
++void connectivity_export_pmic_set_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname, unsigned int val);
++unsigned short connectivity_export_pmic_get_register_value(/*PMU_FLAGS_LIST_ENUM*/ int flagname);
++void connectivity_export_upmu_set_reg_value(unsigned int reg, unsigned int reg_val);
++#endif
++#if defined(CONFIG_MACH_MT8167)
++#define CONNADP_HAS_UPMU_VCN_CTRL
++#define KERNEL_upmu_set_vcn35_on_ctrl_bt connectivity_export_upmu_set_vcn35_on_ctrl_bt
++#define KERNEL_upmu_set_vcn35_on_ctrl_wifi connectivity_export_upmu_set_vcn35_on_ctrl_wifi
++void connectivity_export_upmu_set_vcn35_on_ctrl_bt(unsigned int val);
++void connectivity_export_upmu_set_vcn35_on_ctrl_wifi(unsigned int val);
++#endif
++
++/*******************************************************************************
++ * MMC
++ * Caller please be sure to #include:
++ *	<linux/mmc/host.h>
++ *	<linux/mmc/card.h>
++ *	drivers/mmc/core/sdio_ops.h
++ ******************************************************************************/
++#define KERNEL_mmc_io_rw_direct connectivity_export_mmc_io_rw_direct
++struct mmc_card;
++int connectivity_export_mmc_io_rw_direct(struct mmc_card *card, int write, unsigned fn,
++						unsigned addr, u8 in, u8 *out);
++
++/*******************************************************************************
++ * MT6306 I2C-based GPIO Expander
++ ******************************************************************************/
++#ifdef CONFIG_MTK_MT6306_GPIO_SUPPORT
++#define KERNEL_mt6306_set_gpio_out connectivity_export_mt6306_set_gpio_out
++#define KERNEL_mt6306_set_gpio_dir connectivity_export_mt6306_set_gpio_dir
++void connectivity_export_mt6306_set_gpio_out(unsigned long pin, unsigned long output);
++void connectivity_export_mt6306_set_gpio_dir(unsigned long pin, unsigned long dir);
++#endif
++
++
++#ifdef CONFIG_MACH_MT6757
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_MACH_MT6758
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_MACH_MT6763
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_MACH_MT6799
++#define CPU_BOOST y
++#endif
++#ifdef CONFIG_MACH_MT6739
++#define CPU_BOOST y
++#endif
++#ifdef CPU_BOOST
++#include "mach/mtk_ppm_api.h"
++#include "mtk_spm_resource_req.h"
++#endif
++
++#define KERNEL_slp_get_wake_reason connectivity_export_slp_get_wake_reason
++#define KERNEL_spm_get_last_wakeup_src connectivity_export_spm_get_last_wakeup_src
++#define KERNEL_show_stack connectivity_export_show_stack
++#define KERNEL_tracing_record_cmdline connectivity_export_tracing_record_cmdline
++#define KERNEL_dump_thread_state connectivity_export_dump_thread_state
++
++#ifdef CPU_BOOST
++#define KERNEL_mt_ppm_sysboost_freq connectivity_export_mt_ppm_sysboost_freq
++#define KERNEL_mt_ppm_sysboost_core connectivity_export_mt_ppm_sysboost_core
++#define KERNEL_mt_ppm_sysboost_set_core_limit connectivity_export_mt_ppm_sysboost_set_core_limit
++#define KERNEL_mt_ppm_sysboost_set_freq_limit connectivity_export_mt_ppm_sysboost_set_freq_limit
++#define KERNEL_spm_resource_req  connectivity_export_spm_resource_req
++#else
++#define KERNEL_mt_ppm_sysboost_freq
++#define KERNEL_mt_ppm_sysboost_core
++#define KERNEL_mt_ppm_sysboost_set_core_limit
++#define KERNEL_mt_ppm_sysboost_set_freq_limit
++#define KERNEL_spm_resource_req
++#endif
++
++unsigned int connectivity_export_slp_get_wake_reason(void);
++unsigned int connectivity_export_spm_get_last_wakeup_src(void);
++extern void tracing_record_cmdline(struct task_struct *tsk);
++extern void show_stack(struct task_struct *tsk, unsigned long *sp);
++#ifdef CPU_BOOST
++extern void mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq);
++extern void mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num);
++extern void mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
++					   int min_core, int max_core);
++extern void mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
++					   int min_freq, int max_freq);
++extern bool spm_resource_req(unsigned int user, unsigned int req_mask);
++#endif
++
++void connectivity_export_show_stack(struct task_struct *tsk, unsigned long *sp);
++void connectivity_export_dump_thread_state(const char *name);
++void connectivity_export_tracing_record_cmdline(struct task_struct *tsk);
++#ifdef CPU_BOOST
++void connectivity_export_mt_ppm_sysboost_freq(enum ppm_sysboost_user user, unsigned int freq);
++void connectivity_export_mt_ppm_sysboost_core(enum ppm_sysboost_user user, unsigned int core_num);
++void connectivity_export_mt_ppm_sysboost_set_core_limit(enum ppm_sysboost_user user, unsigned int cluster,
++							int min_core, int max_core);
++void connectivity_export_mt_ppm_sysboost_set_freq_limit(enum ppm_sysboost_user user, unsigned int cluster,
++							int min_freq, int max_freq);
++bool connectivity_export_spm_resource_req(unsigned int user, unsigned int req_mask);
++#endif
++
++/*********************************************
++ * copy from
++ * kernel-3.18/include/linux/ftrace_event.h
++ * kernel-4.4/include/linux/trace_events.h
++ *
++ * event_trace_printk()
++ *********************************************/
++
++#define KERNEL_event_trace_printk(ip, fmt, args...)               \
++do {                                                              \
++	__trace_printk_check_format(fmt, ##args);                 \
++	KERNEL_tracing_record_cmdline(current);                   \
++	if (__builtin_constant_p(fmt)) {                          \
++		static const char *trace_printk_fmt               \
++		__attribute__((section("__trace_printk_fmt"))) =  \
++		__builtin_constant_p(fmt) ? fmt : NULL;           \
++		__trace_bprintk(ip, trace_printk_fmt, ##args);    \
++	} else                                                    \
++		__trace_printk(ip, fmt, ##args);                  \
++} while (0)
++
++#endif /* CONNECTIVITY_BUILD_IN_ADAPTER_H */
++
++/******************************************************************************
++ * GPIO dump information
++ ******************************************************************************/
++#ifndef CONFIG_MTK_GPIO
++#define KERNEL_gpio_dump_regs_range connectivity_export_dump_gpio_info
++extern void gpio_dump_regs_range(int start, int end);
++void connectivity_export_dump_gpio_info(int start, int end);
++#endif
+diff --git a/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.c b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..4bc2b4105fcad681c23efb80faa91e8ef0c0019b
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.c
+@@ -0,0 +1,235 @@
++/*
++ * Copyright (C) 2016 MediaTek Inc.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
++ */
++/*#define pr_fmt(fmt) KBUILD_MODNAME ": %s: " fmt, __func__*/
++#include <linux/kernel.h>
++
++#include "wmt_build_in_adapter.h"
++
++/*device tree mode*/
++#ifdef CONFIG_OF
++#include <linux/of.h>
++#include <linux/of_irq.h>
++#include <linux/irqreturn.h>
++#include <linux/of_address.h>
++#endif
++
++#include <linux/interrupt.h>
++
++#define CONNADP_LOG_LOUD    4
++#define CONNADP_LOG_DBG     3
++#define CONNADP_LOG_INFO    2
++#define CONNADP_LOG_WARN    1
++#define CONNADP_LOG_ERR     0
++
++/*******************************************************************************
++ * Connsys adaptation layer logging utility
++ ******************************************************************************/
++static unsigned int gConnAdpDbgLvl = CONNADP_LOG_INFO;
++
++#define CONNADP_LOUD_FUNC(fmt, arg...) \
++do { \
++	if (gConnAdpDbgLvl >= CONNADP_LOG_LOUD) \
++		pr_info("[L]%s:"  fmt, __func__, ##arg); \
++} while (0)
++#define CONNADP_DBG_FUNC(fmt, arg...) \
++do { \
++	if (gConnAdpDbgLvl >= CONNADP_LOG_DBG) \
++		pr_info("[D]%s:"  fmt, __func__, ##arg); \
++} while (0)
++#define CONNADP_INFO_FUNC(fmt, arg...)  \
++do { \
++	if (gConnAdpDbgLvl >= CONNADP_LOG_INFO) \
++		pr_info("[I]%s:"  fmt, __func__, ##arg); \
++} while (0)
++#define CONNADP_WARN_FUNC(fmt, arg...) \
++do { \
++	if (gConnAdpDbgLvl >= CONNADP_LOG_WARN) \
++		pr_info("[W]%s:"  fmt, __func__, ##arg); \
++} while (0)
++#define CONNADP_ERR_FUNC(fmt, arg...) \
++do { \
++	if (gConnAdpDbgLvl >= CONNADP_LOG_ERR) \
++		pr_info("[E]%s(%d):"  fmt, __func__, __LINE__, ##arg); \
++} while (0)
++
++
++/*******************************************************************************
++ * Bridging from platform -> wmt_drv.ko
++ ******************************************************************************/
++static struct wmt_platform_bridge bridge;
++
++void wmt_export_platform_bridge_register(struct wmt_platform_bridge *cb)
++{
++	if (unlikely(!cb))
++		return;
++	bridge.thermal_query_cb = cb->thermal_query_cb;
++	bridge.clock_fail_dump_cb = cb->clock_fail_dump_cb;
++	CONNADP_INFO_FUNC("\n");
++}
++EXPORT_SYMBOL(wmt_export_platform_bridge_register);
++
++void wmt_export_platform_bridge_unregister(void)
++{
++	memset(&bridge, 0, sizeof(struct wmt_platform_bridge));
++	CONNADP_INFO_FUNC("\n");
++}
++EXPORT_SYMBOL(wmt_export_platform_bridge_unregister);
++
++int mtk_wcn_cmb_stub_query_ctrl(void)
++{
++	CONNADP_DBG_FUNC("\n");
++	if (unlikely(!bridge.thermal_query_cb)) {
++		CONNADP_WARN_FUNC("Thermal query not registered\n");
++		return -1;
++	} else
++		return bridge.thermal_query_cb();
++}
++
++void mtk_wcn_cmb_stub_clock_fail_dump(void)
++{
++	CONNADP_DBG_FUNC("\n");
++	if (unlikely(!bridge.clock_fail_dump_cb))
++		CONNADP_WARN_FUNC("Clock fail dump not registered\n");
++	else
++		bridge.clock_fail_dump_cb();
++}
++
++/*******************************************************************************
++ * SDIO integration with platform MMC driver
++ ******************************************************************************/
++static void mtk_wcn_cmb_sdio_request_eirq(msdc_sdio_irq_handler_t irq_handler, void *data);
++static void mtk_wcn_cmb_sdio_enable_eirq(void);
++static void mtk_wcn_cmb_sdio_disable_eirq(void);
++static void mtk_wcn_cmb_sdio_register_pm(pm_callback_t pm_cb, void *data);
++
++struct sdio_ops mt_sdio_ops[4] = {
++	{NULL, NULL, NULL, NULL},
++	{NULL, NULL, NULL, NULL},
++	{mtk_wcn_cmb_sdio_request_eirq, mtk_wcn_cmb_sdio_enable_eirq,
++		mtk_wcn_cmb_sdio_disable_eirq, mtk_wcn_cmb_sdio_register_pm},
++	{mtk_wcn_cmb_sdio_request_eirq, mtk_wcn_cmb_sdio_enable_eirq,
++		mtk_wcn_cmb_sdio_disable_eirq, mtk_wcn_cmb_sdio_register_pm}
++};
++
++static atomic_t sdio_claim_irq_enable_flag;
++static atomic_t irq_enable_flag;
++
++static msdc_sdio_irq_handler_t mtk_wcn_cmb_sdio_eirq_handler;
++static void *mtk_wcn_cmb_sdio_eirq_data;
++
++unsigned int wifi_irq = 0xffffffff;
++EXPORT_SYMBOL(wifi_irq);
++
++pm_callback_t mtk_wcn_cmb_sdio_pm_cb;
++EXPORT_SYMBOL(mtk_wcn_cmb_sdio_pm_cb);
++
++void *mtk_wcn_cmb_sdio_pm_data;
++EXPORT_SYMBOL(mtk_wcn_cmb_sdio_pm_data);
++
++static int _mtk_wcn_sdio_irq_flag_set(int flag)
++{
++	if (flag != 0)
++		atomic_set(&sdio_claim_irq_enable_flag, 1);
++	else
++		atomic_set(&sdio_claim_irq_enable_flag, 0);
++
++	CONNADP_DBG_FUNC("sdio_claim_irq_enable_flag:%d\n", atomic_read(&sdio_claim_irq_enable_flag));
++
++	return atomic_read(&sdio_claim_irq_enable_flag);
++}
++
++int wmt_export_mtk_wcn_sdio_irq_flag_set(int flag)
++{
++	return _mtk_wcn_sdio_irq_flag_set(flag);
++}
++EXPORT_SYMBOL(wmt_export_mtk_wcn_sdio_irq_flag_set);
++
++static irqreturn_t mtk_wcn_cmb_sdio_eirq_handler_stub(int irq, void *data)
++{
++	if ((mtk_wcn_cmb_sdio_eirq_handler != NULL) && (atomic_read(&sdio_claim_irq_enable_flag) != 0))
++		mtk_wcn_cmb_sdio_eirq_handler(mtk_wcn_cmb_sdio_eirq_data);
++	return IRQ_HANDLED;
++}
++
++static void mtk_wcn_cmb_sdio_request_eirq(msdc_sdio_irq_handler_t irq_handler, void *data)
++{
++#ifdef CONFIG_OF
++	struct device_node *node;
++	int ret = -EINVAL;
++
++	CONNADP_INFO_FUNC("enter\n");
++	_mtk_wcn_sdio_irq_flag_set(0);
++	atomic_set(&irq_enable_flag, 1);
++	mtk_wcn_cmb_sdio_eirq_data = data;
++	mtk_wcn_cmb_sdio_eirq_handler = irq_handler;
++
++	node = (struct device_node *)of_find_compatible_node(NULL, NULL, "mediatek,connectivity-combo");
++	if (node) {
++		wifi_irq = irq_of_parse_and_map(node, 0);/* get wifi eint num */
++		ret = request_irq(wifi_irq, mtk_wcn_cmb_sdio_eirq_handler_stub, IRQF_TRIGGER_LOW,
++				"WIFI-eint", NULL);
++		CONNADP_DBG_FUNC("WIFI EINT irq %d !!\n", wifi_irq);
++
++		if (ret)
++			CONNADP_WARN_FUNC("WIFI EINT IRQ LINE NOT AVAILABLE!!\n");
++		else
++			mtk_wcn_cmb_sdio_disable_eirq();/*not ,chip state is power off*/
++	} else
++		CONNADP_WARN_FUNC("can't find connectivity compatible node\n");
++
++	CONNADP_INFO_FUNC("exit\n");
++#else
++	CONNADP_ERR_FUNC("not implemented\n");
++#endif
++}
++
++static void mtk_wcn_cmb_sdio_register_pm(pm_callback_t pm_cb, void *data)
++{
++	CONNADP_DBG_FUNC("mtk_wcn_cmb_sdio_register_pm (0x%p, 0x%p)\n", pm_cb, data);
++	/* register pm change callback */
++	mtk_wcn_cmb_sdio_pm_cb = pm_cb;
++	mtk_wcn_cmb_sdio_pm_data = data;
++}
++
++static void mtk_wcn_cmb_sdio_enable_eirq(void)
++{
++	if (atomic_read(&irq_enable_flag))
++		CONNADP_DBG_FUNC("wifi eint has been enabled\n");
++	else {
++		atomic_set(&irq_enable_flag, 1);
++		if (wifi_irq != 0xfffffff) {
++			enable_irq(wifi_irq);
++			CONNADP_DBG_FUNC(" enable WIFI EINT irq %d !!\n", wifi_irq);
++		}
++	}
++}
++
++static void mtk_wcn_cmb_sdio_disable_eirq(void)
++{
++	if (!atomic_read(&irq_enable_flag))
++		CONNADP_DBG_FUNC("wifi eint has been disabled!\n");
++	else {
++		if (wifi_irq != 0xfffffff) {
++			disable_irq_nosync(wifi_irq);
++			CONNADP_DBG_FUNC("disable WIFI EINT irq %d !!\n", wifi_irq);
++		}
++		atomic_set(&irq_enable_flag, 0);
++	}
++}
++
++void wmt_export_mtk_wcn_cmb_sdio_disable_eirq(void)
++{
++	mtk_wcn_cmb_sdio_disable_eirq();
++}
++EXPORT_SYMBOL(wmt_export_mtk_wcn_cmb_sdio_disable_eirq);
++
+diff --git a/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..326aa1f364b76eab180414a8e9142cca464713af
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/common/wmt_build_in_adapter.h
+@@ -0,0 +1,45 @@
++/*
++ * Copyright (C) 2016 MediaTek Inc.
++ *
++ * This program is free software; you can redistribute it and/or modify
++ * it under the terms of the GNU General Public License version 2 as
++ * published by the Free Software Foundation.
++ *
++ * This program is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
++ * See http://www.gnu.org/licenses/gpl-2.0.html for more details.
++ */
++
++#ifndef WMT_BUILD_IN_ADAPTER_H
++#define WMT_BUILD_IN_ADAPTER_H
++
++#include <mtk_wcn_cmb_stub.h>
++
++
++/*******************************************************************************
++ * Bridging from platform -> wmt_drv.ko
++ ******************************************************************************/
++typedef int (*wmt_bridge_thermal_query_cb)(void);
++typedef void (*wmt_bridge_connsys_clock_fail_dump_cb)(void);
++
++struct wmt_platform_bridge {
++	wmt_bridge_thermal_query_cb thermal_query_cb;
++	wmt_bridge_connsys_clock_fail_dump_cb clock_fail_dump_cb;
++};
++
++void wmt_export_platform_bridge_register(struct wmt_platform_bridge *cb);
++void wmt_export_platform_bridge_unregister(void);
++
++
++/*******************************************************************************
++ * SDIO integration with platform MMC driver
++ ******************************************************************************/
++extern unsigned int wifi_irq;
++extern pm_callback_t mtk_wcn_cmb_sdio_pm_cb;
++extern void *mtk_wcn_cmb_sdio_pm_data;
++
++void wmt_export_mtk_wcn_cmb_sdio_disable_eirq(void);
++int wmt_export_mtk_wcn_sdio_irq_flag_set(int flag);
++
++#endif /* WMT_BUILD_IN_ADAPTER_H */

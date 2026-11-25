@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:45:08 +0100
+Subject: [PATCH] misc: mediatek: Kconfig: update the header comment
+
+The sub-directory Makefiles are in-tree Kbuild now; only btif/Kconfig and
+connectivity/Kconfig remain as unsourced vendor reference files.
+
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+index e7c4ef0e4f62b660ac5519f1d92bce619de6821f..002a9a56ea95f04dc585e9462256dc9949fa7477 100644
+--- a/drivers/misc/mediatek/Kconfig
++++ b/drivers/misc/mediatek/Kconfig
+@@ -1,8 +1,9 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ #
+ # MediaTek connectivity (BTIF / WMT / CONSYS Wi-Fi) drivers imported from the
+-# vendor BSP. Only the top-level switches live here; the sub-directories keep
+-# their imported (vendor) Kconfig/Makefile files for the porting work.
++# vendor BSP. Only the top-level switches live here. btif/Kconfig and
++# connectivity/Kconfig are the imported vendor files, kept as reference and
++# not sourced.
+ #
+ 
+ menu "MediaTek connectivity (BTIF, WMT, CONSYS Wi-Fi)"

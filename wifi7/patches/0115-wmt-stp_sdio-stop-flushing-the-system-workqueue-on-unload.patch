@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:36:58 +0100
+Subject: [PATCH] wmt: stp_sdio: stop flushing the system workqueue on unload
+
+Finding (internal review M3): stp_sdio_exit() called
+flush_scheduled_work().  Mainline turns that into a compile-time
+-Wattribute-warning and, at run time, __warn_flushing_systemwide_wq()
+prints "Flushing system-wide workqueues will be prohibited" with a
+stack dump on every wmt_drv unload.
+
+Analysis: with STP_SDIO_OWN_THREAD (1, stp_sdio.h) stp_sdio itself
+queues nothing on the system workqueue; its per-host thread is stopped
+in stp_sdio_remove().  The flush was nevertheless not a no-op: hif_sdio
+(same module) runs client .hif_clt_probe() calls - stp_sdio_probe() -
+from vmalloc'ed, self-freeing work items it queued with schedule_work()
+(mtk_wcn_hif_sdio_client_reg(), live path; two more under #if 1 ... #else).  The
+flush was the only barrier that kept such a worker from running module
+code after stp_sdio_exit() freed the host info or the module was gone.
+Simply dropping the flush would remove that barrier.
+
+Fix: hif_sdio queues its probe workers on a private unbound workqueue
+(allocated in hif_sdio_init() before the MMC registration - nothing can
+be probed, so nothing queued, without it - and destroyed, which drains
+it, in hif_sdio_exit()).  New mtk_wcn_hif_sdio_flush_probe_work()
+flushes that queue; stp_sdio_exit() calls it where it used to flush the
+system queue, so the ordering against stp_sdio_host_info_op(0) is
+unchanged.  If the queue cannot be allocated, hif_sdio_init() does not
+register with the MMC core and returns -ENOMEM; hif_sdio_exit() now
+unregisters the SDIO driver only if it was registered (driver_unregister()
+WARNs otherwise - also the stock behaviour when sdio_register_driver()
+failed).  The !OWN_THREAD branch of stp_sdio_remove() flushes the two
+host works by name.  The two dead-path vmalloc() calls get the NULL
+check the live one already had.
+
+Stock difference: no system-wide flush and no unload stack dump; the
+unload still waits for any pending client-probe worker.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/hif_sdio.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/hif_sdio.c
+index 3d897ef95344835dc274e2082463b59379caf27d..8d26a761a64fb260fdb9232127b44561da426e9e 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/hif_sdio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/hif_sdio.c
+@@ -92,6 +92,37 @@ static _osal_inline_ INT32 hif_sdio_clt_probe_func(MTK_WCN_HIF_SDIO_REGISTINFO *
+ 
+ static VOID hif_sdio_clt_probe_worker(struct work_struct *work);
+ 
++/*
++ * mainline port: the client-probe workers used to go to the system
++ * workqueue, and stp_sdio_exit() waited for them with
++ * flush_scheduled_work(), which mainline warns about (with a stack dump)
++ * on every unload.  They now run on this private queue, which
++ * mtk_wcn_hif_sdio_flush_probe_work() flushes and hif_sdio_exit()
++ * destroys, so the unload still waits for a probe worker that may run
++ * code of this module.
++ */
++static struct workqueue_struct *hif_sdio_probe_wq;
++static bool hif_sdio_drv_registered;
++
++static VOID hif_sdio_queue_probe_work(MTK_WCN_HIF_SDIO_CLT_PROBE_WORKERINFO *info)
++{
++	if (!info)
++		return;
++	if (!hif_sdio_probe_wq) {
++		/* only reachable if hif_sdio_init() failed before registering with the MMC core */
++		HIF_SDIO_ERR_FUNC("no probe workqueue, client probe dropped\n");
++		vfree(info);
++		return;
++	}
++	queue_work(hif_sdio_probe_wq, &info->probe_work);
++}
++
++VOID mtk_wcn_hif_sdio_flush_probe_work(VOID)
++{
++	if (hif_sdio_probe_wq)
++		flush_workqueue(hif_sdio_probe_wq);
++}
++
+ static _osal_inline_ INT32 hif_sdio_find_probed_list_index_by_func(struct sdio_func *func);
+ 
+ #if 0				/* TODO:[ChangeFeature][George] remove obsolete function? */
+@@ -703,7 +734,7 @@ INT32 mtk_wcn_hif_sdio_client_reg(const MTK_WCN_HIF_SDIO_CLTINFO *pinfo)
+ 						clt_probe_worker_info->registinfo_p =
+ 							&g_hif_sdio_clt_drv_list[clt_index];
+ 						clt_probe_worker_info->probe_idx = j;
+-						schedule_work(&clt_probe_worker_info->probe_work);
++						hif_sdio_queue_probe_work(clt_probe_worker_info);
+ 					}
+ 					/* 4 <5.1> remember to do claim_irq for the */
+ 					/* func if it's irq had been released. */
+@@ -2129,10 +2160,19 @@ static INT32 hif_sdio_init(VOID)
+ 		hif_sdio_init_clt_list(i);
+ 	}
+ 
+-	/* 4 <2> register to mmc driver */
+-	ret = sdio_register_driver(&mtk_sdio_client_drv);
+-	if (ret != 0)
+-		HIF_SDIO_INFO_FUNC("sdio_register_driver() fail, ret=%d\n", ret);
++	hif_sdio_probe_wq = alloc_workqueue("hif_sdio_probe", WQ_UNBOUND, 1);
++	if (!hif_sdio_probe_wq) {
++		/* nothing can be probed (so nothing queued) without the MMC registration below */
++		HIF_SDIO_ERR_FUNC("alloc_workqueue() failed, not registering with the MMC core\n");
++		ret = -ENOMEM;
++	} else {
++		/* 4 <2> register to mmc driver */
++		ret = sdio_register_driver(&mtk_sdio_client_drv);
++		if (ret != 0)
++			HIF_SDIO_INFO_FUNC("sdio_register_driver() fail, ret=%d\n", ret);
++		else
++			hif_sdio_drv_registered = true;
++	}
+ 
+ #if !(DELETE_HIF_SDIO_CHRDEV)
+ 	/* 4 <3> create thread for query chip id and device node for launcher to access */
+@@ -2170,8 +2210,17 @@ static VOID hif_sdio_exit(VOID)
+ 
+ 	/* 4 <3> Reregister with mmc driver. Our remove handler hif_sdio_remove() */
+ 	/* 4 will be called later by mmc_core. Clean up driver resources there. */
+-	sdio_unregister_driver(&mtk_sdio_client_drv);
++	/* mainline port: only if registered (driver_unregister() WARNs otherwise) */
++	if (hif_sdio_drv_registered) {
++		sdio_unregister_driver(&mtk_sdio_client_drv);
++		hif_sdio_drv_registered = false;
++	}
+ 	atomic_set(&hif_sdio_irq_enable_flag, 0);
++	if (hif_sdio_probe_wq) {
++		/* drains the probe workers still queued */
++		destroy_workqueue(hif_sdio_probe_wq);
++		hif_sdio_probe_wq = NULL;
++	}
+ 	HIF_SDIO_DBG_FUNC("end!\n");
+ }				/* end of exitWlan() */
+ 
+@@ -2307,10 +2356,12 @@ static _osal_inline_ INT32 hif_sdio_stp_on(VOID)
+ #else
+ 		/* use worker thread to perform the client's .hif_clt_probe() */
+ 		clt_probe_worker_info = vmalloc(sizeof(MTK_WCN_HIF_SDIO_CLT_PROBE_WORKERINFO));
+-		INIT_WORK(&clt_probe_worker_info->probe_work, hif_sdio_clt_probe_worker);
+-		clt_probe_worker_info->registinfo_p = &g_hif_sdio_clt_drv_list[clt_index];
+-		clt_probe_worker_info->probe_idx = probe_index;
+-		schedule_work(&clt_probe_worker_info->probe_work);
++		if (clt_probe_worker_info) {
++			INIT_WORK(&clt_probe_worker_info->probe_work, hif_sdio_clt_probe_worker);
++			clt_probe_worker_info->registinfo_p = &g_hif_sdio_clt_drv_list[clt_index];
++			clt_probe_worker_info->probe_idx = probe_index;
++			hif_sdio_queue_probe_work(clt_probe_worker_info);
++		}
+ #endif
+ 	} else {
+ 		/* TODO: [FixMe][George] check if clt_index is cleared in client's unregister function */
+@@ -2574,10 +2625,12 @@ static _osal_inline_ INT32 hif_sdio_wifi_on(VOID)
+ #else
+ 		/* use worker thread to perform the client's .hif_clt_probe() */
+ 		clt_probe_worker_info = vmalloc(sizeof(MTK_WCN_HIF_SDIO_CLT_PROBE_WORKERINFO));
+-		INIT_WORK(&clt_probe_worker_info->probe_work, hif_sdio_clt_probe_worker);
+-		clt_probe_worker_info->registinfo_p = &g_hif_sdio_clt_drv_list[clt_index];
+-		clt_probe_worker_info->probe_idx = probe_index;
+-		schedule_work(&clt_probe_worker_info->probe_work);
++		if (clt_probe_worker_info) {
++			INIT_WORK(&clt_probe_worker_info->probe_work, hif_sdio_clt_probe_worker);
++			clt_probe_worker_info->registinfo_p = &g_hif_sdio_clt_drv_list[clt_index];
++			clt_probe_worker_info->probe_idx = probe_index;
++			hif_sdio_queue_probe_work(clt_probe_worker_info);
++		}
+ #endif
+ 	} else {
+ 		/* TODO: [FixMe][George] check if clt_index is cleared in client's unregister function */
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h
+index 1edac2b194ec27eb2fcfd55a07e2a1f0e71badd8..f45b0f11db0e28ee6aef71e681bc9ec3c6021a59 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/hif_sdio.h
+@@ -308,6 +308,9 @@ extern INT32 mtk_wcn_hif_sdio_client_reg(const MTK_WCN_HIF_SDIO_CLTINFO *pinfo);
+ 
+ extern INT32 mtk_wcn_hif_sdio_client_unreg(const MTK_WCN_HIF_SDIO_CLTINFO *pinfo);
+ 
++/* waits for the client .hif_clt_probe() workers queued so far (mainline port) */
++extern VOID mtk_wcn_hif_sdio_flush_probe_work(VOID);
++
+ extern INT32 mtk_wcn_hif_sdio_readb(MTK_WCN_HIF_SDIO_CLTCTX ctx, UINT32 offset, PUINT8 pvb);
+ 
+ extern INT32 mtk_wcn_hif_sdio_writeb(MTK_WCN_HIF_SDIO_CLTCTX ctx, UINT32 offset, UINT8 vb);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+index 891f21cfea373534567c89c10aeb1b483c484905..c62db13c32ab2a1c4fd6f09d6b5d7e1e736391cc 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+@@ -2829,7 +2829,9 @@ static INT32 stp_sdio_remove(const MTK_WCN_HIF_SDIO_CLTCTX clt_ctx)
+ 	osal_signal_deinit(&g_stp_sdio_host_info.isr_check_complete);
+ 	STPSDIO_DBG_FUNC("destroy STP-SDIO tx_rx_thread\n");
+ #else
+-	flush_scheduled_work();
++	/* mainline port: wait for this host's own works, not the whole system workqueue */
++	flush_work(&g_stp_sdio_host_info.tx_work);
++	flush_work(&g_stp_sdio_host_info.rx_work);
+ 	STPSDIO_INFO_FUNC("flush scheduled work end\n");
+ #endif
+ 
+@@ -3608,7 +3610,15 @@ static VOID stp_sdio_exit(VOID)
+ 	mtk_wcn_hif_sdio_client_unreg(&g_stp_sdio_cltinfo);
+ 
+ 	/* 4 <1.2> stop Tx tasklet/Rx work queue of the host */
+-	flush_scheduled_work();
++	/*
++	 * mainline port: was flush_scheduled_work().  With STP_SDIO_OWN_THREAD
++	 * this file queues nothing on the system workqueue (the per-host
++	 * thread is stopped in stp_sdio_remove(), the !OWN_THREAD works are
++	 * flushed there too); the only work that can still run our code is a
++	 * pending hif_sdio client-probe worker calling stp_sdio_probe(), and
++	 * that one now lives on hif_sdio's own queue.
++	 */
++	mtk_wcn_hif_sdio_flush_probe_work();
+ 	STPSDIO_DBG_FUNC("flush scheduled work end\n");
+ 
+ 	/* 4 <1.3> return ownership to firmware of the host */

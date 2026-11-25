@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:29:46 +0100
+Subject: [PATCH] wmt: unregistering a callback waits for its in-flight
+ invocations
+
+Finding (Codex audit IMPORTANT, wmt_lib.c:1568/:1863 at 0edc2e997): the
+reset/message callback was dispatched by reading fDrvRst[i] and calling
+it, while mtk_wcn_wmt_msgcb_unreg() only cleared the pointer; the Wi-Fi
+probe/remove/bus-counter callbacks (mtk_wcn_wmt_wlan_reg/_unreg) the same.
+Failing scenario: a whole-chip reset dispatches RESET_START to the Wi-Fi
+driver's glResetCallback while `rmmod wlan_drv_gen2` (Wi-Fi off) runs
+exitWlan(): glResetUninit() clears the pointer and flushes the reset work,
+returns, the module text is freed, and the in-flight callback is still
+running (or schedules new work into the freed module). Likewise the tail of
+HifAhbRemove() after its module_put().
+
+Contract, documented in wmt_exp.h, for every callback another module
+registers with WMT (msgcb; wlan probe, remove, bus counter get/clear; the
+wmt_chrdev_wifi adaptor registers none, its reset hooks are called by the
+Wi-Fi driver directly):
+ 1. _unreg() returns only after no invocation of the unregistered callback
+    is in progress, and none can start after it returned;
+ 2. callbacks run in process context (STP BTM thread, mtk_wmtd, or the
+    registering thread for the deferred probe) with no WMT spinlock held;
+ 3. registering while a dispatch of the previous callback is in flight is
+    safe (_reg() waits for it);
+ 4. a callback must not call the _reg()/_unreg() of its own kind.
+Mechanism: one rw_semaphore per kind, read-held across each invocation,
+write-held by _reg()/_unreg(); the deferred probe in mtk_wcn_wmt_wlan_reg()
+runs under downgrade_write(). gWifiProbed is now set under the same lock,
+so a registration racing with a function-on cannot miss the deferred probe.
+
+Deadlock analysis (wlan-port-notes (w) lock order): _unreg() is called from
+exitWlan() (glResetUninit, no lock held) and from the wlan platform
+driver's removal (device lock of the wlan platform device); it waits only
+for a running invocation. A RESET_START invocation can block on the
+adaptor's wr_mtx, whose holder waits for a WMT op that is bounded by its
+timeout (~18.5 s) and does not need anything the unregistering thread
+holds; a probe/remove invocation (mtk_wmtd) takes RTNL/wiphy locks, never
+the wlan platform device lock or the semaphores' write side. No cycle.
+Also: mtk_wcn_wmt_msgcb_unreg() accepted only types up to WIFI while
+registration accepts up to ANT; aligned.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
+index 9766e3f8039e16b640f8c4aaf3e91b68d885eae5..d8c0b216f3baa7a285b9b5b2ce2ef40f51d52011 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
+@@ -31,6 +31,7 @@
+ *                    E X T E R N A L   R E F E R E N C E S
+ ********************************************************************************
+ */
++#include <linux/rwsem.h>
+ #include "osal_typedef.h"
+ 
+ #include <wmt_exp.h>
+@@ -498,6 +499,65 @@ INT32 mtk_wcn_wmt_system_state_reset(void)
+ 	return 0;
+ }
+ 
++/*
++ * Mainline port: lifetime of the Wi-Fi driver's callbacks (probe, remove,
++ * bus counter get/clear). Every invocation runs with wmt_wlan_cb_rwsem held
++ * for reading (process context, no WMT spinlock held); registration and
++ * unregistration take it for writing. So mtk_wcn_wmt_wlan_unreg() returns
++ * only after no invocation of the old callbacks is in progress, and none can
++ * start afterwards; a registration waits for a dispatch of the previous set
++ * to finish. The callbacks must not call mtk_wcn_wmt_wlan_reg()/_unreg().
++ */
++static DECLARE_RWSEM(wmt_wlan_cb_rwsem);
++
++/* FALSE: no probe callback registered (then gWifiProbed is set) */
++MTK_WCN_BOOL wmt_exp_wlan_probe_call(PINT32 pRet)
++{
++	MTK_WCN_BOOL called = MTK_WCN_BOOL_FALSE;
++
++	down_read(&wmt_wlan_cb_rwsem);
++	if (mtk_wcn_wlan_probe) {
++		*pRet = (*mtk_wcn_wlan_probe) ();
++		called = MTK_WCN_BOOL_TRUE;
++	} else {
++		/* under the lock, so a concurrent registration cannot miss it */
++		gWifiProbed = 1;
++	}
++	up_read(&wmt_wlan_cb_rwsem);
++	return called;
++}
++
++/* FALSE: no remove callback registered */
++MTK_WCN_BOOL wmt_exp_wlan_remove_call(PINT32 pRet)
++{
++	MTK_WCN_BOOL called = MTK_WCN_BOOL_FALSE;
++
++	down_read(&wmt_wlan_cb_rwsem);
++	if (mtk_wcn_wlan_remove) {
++		*pRet = (*mtk_wcn_wlan_remove) ();
++		called = MTK_WCN_BOOL_TRUE;
++	}
++	up_read(&wmt_wlan_cb_rwsem);
++	return called;
++}
++
++/* FALSE: no bus counter callbacks registered; clear: also reset the counter */
++MTK_WCN_BOOL wmt_exp_wlan_bus_cnt_call(PINT32 pCnt, MTK_WCN_BOOL clear)
++{
++	MTK_WCN_BOOL called = MTK_WCN_BOOL_FALSE;
++
++	down_read(&wmt_wlan_cb_rwsem);
++	if (mtk_wcn_wlan_bus_tx_cnt && mtk_wcn_wlan_bus_tx_cnt_clr) {
++		if (clear)
++			*pCnt = (*mtk_wcn_wlan_bus_tx_cnt_clr) ();
++		else
++			*pCnt = (*mtk_wcn_wlan_bus_tx_cnt) ();
++		called = MTK_WCN_BOOL_TRUE;
++	}
++	up_read(&wmt_wlan_cb_rwsem);
++	return called;
++}
++
+ INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo)
+ {
+ 	INT32 iRet = -1;
+@@ -508,22 +568,29 @@ INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo)
+ 	}
+ 
+ 	WMT_INFO_FUNC("wmt wlan cb register\n");
++	down_write(&wmt_wlan_cb_rwsem);
+ 	mtk_wcn_wlan_probe = pWmtWlanCbInfo->wlan_probe_cb;
+ 	mtk_wcn_wlan_remove = pWmtWlanCbInfo->wlan_remove_cb;
+ 	mtk_wcn_wlan_bus_tx_cnt = pWmtWlanCbInfo->wlan_bus_cnt_get_cb;
+ 	mtk_wcn_wlan_bus_tx_cnt_clr = pWmtWlanCbInfo->wlan_bus_cnt_clr_cb;
+ 
+-	if (gWifiProbed) {
++	if (gWifiProbed && mtk_wcn_wlan_probe) {
++		/* keep out unregistration, let other invocations run */
++		downgrade_write(&wmt_wlan_cb_rwsem);
+ 		WMT_INFO_FUNC("wlan has been done power on,call probe directly\n");
+ 		iRet = (*mtk_wcn_wlan_probe) ();
+ 		if (!iRet) {
+ 			WMT_INFO_FUNC("call wlan probe OK when do wlan register to wmt\n");
+ 			gWifiProbed = 0;
+-		} else {
++		}
++		up_read(&wmt_wlan_cb_rwsem);
++		if (iRet) {
+ 			WMT_ERR_FUNC("call wlan probe fail(%d) when do wlan register to wmt\n", iRet);
+ 			return -2;
+ 		}
++		return 0;
+ 	}
++	up_write(&wmt_wlan_cb_rwsem);
+ 	return 0;
+ }
+ EXPORT_SYMBOL(mtk_wcn_wmt_wlan_reg);
+@@ -531,10 +598,13 @@ EXPORT_SYMBOL(mtk_wcn_wmt_wlan_reg);
+ INT32 mtk_wcn_wmt_wlan_unreg(void)
+ {
+ 	WMT_INFO_FUNC("wmt wlan cb unregister\n");
++	/* waits for every in-flight invocation of the callbacks (see above) */
++	down_write(&wmt_wlan_cb_rwsem);
+ 	mtk_wcn_wlan_probe = NULL;
+ 	mtk_wcn_wlan_remove = NULL;
+ 	mtk_wcn_wlan_bus_tx_cnt = NULL;
+ 	mtk_wcn_wlan_bus_tx_cnt_clr = NULL;
++	up_write(&wmt_wlan_cb_rwsem);
+ 
+ 	return 0;
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_func.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_func.c
+index 463cf0b11dcff8284a5287c84ecfb8e0cdab7068..9e1e4d2db4e9ed9791d3f80056bec0a31521a74b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_func.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_func.c
+@@ -683,9 +683,9 @@ INT32 wmt_func_wifi_on(P_WMT_IC_OPS pOps, P_WMT_GEN_CONF pConf)
+ 	if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_COMBO)
+ 		return wmt_func_wifi_ctrl(FUNC_ON);
+ 
+-	if (mtk_wcn_wlan_probe != NULL) {
+-		WMT_WARN_FUNC("WMT-FUNC: wmt wlan func on before wlan probe\n");
+-		iRet = (*mtk_wcn_wlan_probe) ();
++	/* mainline port: invoked under the callback lifetime lock (wmt_exp.c) */
++	WMT_WARN_FUNC("WMT-FUNC: wmt wlan func on before wlan probe\n");
++	if (wmt_exp_wlan_probe_call(&iRet) == MTK_WCN_BOOL_TRUE) {
+ 		if (iRet) {
+ 			WMT_ERR_FUNC("WMT-FUNC: wmt call wlan probe fail(%d)\n", iRet);
+ 			iRet = -1;
+@@ -693,8 +693,8 @@ INT32 wmt_func_wifi_on(P_WMT_IC_OPS pOps, P_WMT_GEN_CONF pConf)
+ 			WMT_WARN_FUNC("WMT-FUNC: wmt call wlan probe ok\n");
+ 		}
+ 	} else {
++		/* gWifiProbed was set under the lock */
+ 		WMT_ERR_FUNC("WMT-FUNC: null pointer mtk_wcn_wlan_probe\n");
+-		gWifiProbed = 1;
+ 		iRet = -2;
+ 	}
+ 	if (!iRet) {
+@@ -718,9 +718,9 @@ INT32 wmt_func_wifi_off(P_WMT_IC_OPS pOps, P_WMT_GEN_CONF pConf)
+ 	if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_COMBO)
+ 		return wmt_func_wifi_ctrl(FUNC_OFF);
+ 
+-	if (mtk_wcn_wlan_remove != NULL) {
++	/* mainline port: invoked under the callback lifetime lock (wmt_exp.c) */
++	if (wmt_exp_wlan_remove_call(&iRet) == MTK_WCN_BOOL_TRUE) {
+ 		WMT_WARN_FUNC("WMT-FUNC: wmt wlan func on before wlan remove\n");
+-		iRet = (*mtk_wcn_wlan_remove) ();
+ 		if (iRet) {
+ 			WMT_ERR_FUNC("WMT-FUNC: wmt call wlan remove fail(%d)\n", iRet);
+ 			iRet = -1;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 95d3c0ca5d4cf38ed6ca5309291927bd8a9e53f3..9dabbba674ae50f5edae09db1fad227d836812a6 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -31,6 +31,7 @@
+ *                    E X T E R N A L   R E F E R E N C E S
+ ********************************************************************************
+ */
++#include <linux/rwsem.h>
+ #include "osal_typedef.h"
+ #include "wmt_dbg.h"
+ 
+@@ -1549,6 +1550,17 @@ MTK_WCN_BOOL wmt_lib_btm_cb(MTKSTP_BTM_WMT_OP_T op)
+ 	return bRet;
+ }
+ 
++/*
++ * Mainline port: lifetime of the message/reset callbacks (fDrvRst[],
++ * mtk_wcn_wmt_msgcb_reg()). Each invocation runs with wmt_msgcb_rwsem held
++ * for reading, from process context (the STP BTM thread) without any WMT
++ * spinlock; reg/unreg take it for writing, so mtk_wcn_wmt_msgcb_unreg()
++ * returns only after no invocation of the removed callback is in progress
++ * and none can start, and a registration waits for an in-flight dispatch.
++ * The callbacks must not call mtk_wcn_wmt_msgcb_reg()/_unreg() themselves.
++ */
++static DECLARE_RWSEM(wmt_msgcb_rwsem);
++
+ MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg)
+ {
+ 
+@@ -1564,6 +1576,7 @@ MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg)
+ 	};
+ 
+ 	for (i = 0; i <= WMTDRV_TYPE_ANT; i++) {
++		down_read(&wmt_msgcb_rwsem);
+ 		/* <1> check if reset callback is registered */
+ 		if (pDevWmt->rFdrvCb.fDrvRst[i]) {
+ 			/* <2> send the msg to this subfucntion */
+@@ -1574,6 +1587,7 @@ MTK_WCN_BOOL wmt_cdev_rstmsg_snd(ENUM_WMTRSTMSG_TYPE_T msg)
+ 		} else {
+ 			WMT_DBG_FUNC("type = %s, unregistered\n", drv_name[i]);
+ 		}
++		up_read(&wmt_msgcb_rwsem);
+ 	}
+ 
+ 	return MTK_WCN_BOOL_TRUE;
+@@ -1851,7 +1865,9 @@ MTK_WCN_BOOL wmt_lib_msgcb_reg(ENUM_WMTDRV_TYPE_T eType, PF_WMT_CB pCb)
+ 
+ 	if (eType >= 0 && eType <= WMTDRV_TYPE_ANT) {
+ 		WMT_DBG_FUNC("reg ok!\n");
++		down_write(&wmt_msgcb_rwsem);	/* mainline port: see wmt_cdev_rstmsg_snd() */
+ 		pWmtDev->rFdrvCb.fDrvRst[eType] = pCb;
++		up_write(&wmt_msgcb_rwsem);
+ 		bRet = MTK_WCN_BOOL_TRUE;
+ 	} else {
+ 		WMT_WARN_FUNC("reg fail!\n");
+@@ -1865,9 +1881,13 @@ MTK_WCN_BOOL wmt_lib_msgcb_unreg(ENUM_WMTDRV_TYPE_T eType)
+ 	MTK_WCN_BOOL bRet = MTK_WCN_BOOL_FALSE;
+ 	P_DEV_WMT pWmtDev = &gDevWmt;
+ 
+-	if (eType >= 0 && eType <= WMTDRV_TYPE_WIFI) {
++	/* mainline port: same range as registration (the vendor stopped at WIFI) */
++	if (eType >= 0 && eType <= WMTDRV_TYPE_ANT) {
+ 		WMT_DBG_FUNC("unreg ok!\n");
++		/* waits for an in-flight invocation (see wmt_cdev_rstmsg_snd()) */
++		down_write(&wmt_msgcb_rwsem);
+ 		pWmtDev->rFdrvCb.fDrvRst[eType] = NULL;
++		up_write(&wmt_msgcb_rwsem);
+ 		bRet = MTK_WCN_BOOL_TRUE;
+ 	} else {
+ 		WMT_WARN_FUNC("unreg fail!\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
+index 10fcda3c482b2fe63f2271098d5364dc57de25c0..f1f4242082ce963478f0921e531085f5e4ea25f8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_exp.h
+@@ -329,8 +329,35 @@ typedef enum _ENUM_WMT_ANT_RAM_STATUS_T {
+ } ENUM_WMT_ANT_RAM_STATUS, *P_ENUM_WMT_ANT_RAM_STATUS;
+ #endif
+ 
++/*
++ * Callback lifetime contract (mainline port), for every callback another
++ * module registers with WMT:
++ *  - mtk_wcn_wmt_msgcb_reg()/_unreg(): the message/reset callback (the
++ *    Wi-Fi driver's glResetCallback);
++ *  - mtk_wcn_wmt_wlan_reg()/_unreg(): the Wi-Fi probe, remove and bus
++ *    counter get/clear callbacks.
++ * (The wmt_chrdev_wifi adaptor registers nothing with WMT; its
++ * wifi_reset_start/_end hooks are called by the Wi-Fi driver itself.)
++ * 1. _unreg() returns only after no invocation of the unregistered callback
++ *    is in progress, and none can start after it returned.
++ * 2. Callbacks are invoked from process context (STP BTM thread for the
++ *    reset messages, mtk_wmtd or the registering thread for probe/remove)
++ *    with no WMT spinlock held; they may sleep.
++ * 3. Registering while a dispatch of the previous callback is in flight is
++ *    safe: _reg() waits for it.
++ * 4. A callback must not call the _reg()/_unreg() function of its own kind.
++ * Mechanism: one rw_semaphore per kind, read-held across each invocation,
++ * write-held by _reg()/_unreg(). _unreg() therefore waits as long as an
++ * invocation runs (e.g. a RESET_START callback blocked on the adaptor's
++ * write lock until a pending function-on op times out); it never waits for
++ * anything else.
++ */
+ extern INT32 mtk_wcn_wmt_wlan_reg(P_MTK_WCN_WMT_WLAN_CB_INFO pWmtWlanCbInfo);
+ extern INT32 mtk_wcn_wmt_wlan_unreg(VOID);
++/* mainline port: WMT-internal invocation helpers of the wlan callbacks (not exported) */
++MTK_WCN_BOOL wmt_exp_wlan_probe_call(PINT32 pRet);
++MTK_WCN_BOOL wmt_exp_wlan_remove_call(PINT32 pRet);
++MTK_WCN_BOOL wmt_exp_wlan_bus_cnt_call(PINT32 pCnt, MTK_WCN_BOOL clear);
+ /*******************************************************************************
+ *                            P U B L I C   D A T A
+ ********************************************************************************
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 02131660f5225e85e4a3d3254fc0521b0d77279c..7b84fd1bea0dd2d4a0f22f0445a92c472507ab17 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -748,15 +748,16 @@ static UINT32 wmt_dev_tra_poll(VOID)
+ 		during_count = count_last_access_sdio;
+ 		break;
+ 	case WMT_CHIP_TYPE_SOC:
+-		if (mtk_wcn_wlan_bus_tx_cnt == NULL) {
+-			WMT_ERR_FUNC("WMT-DEV:mtk_wcn_wlan_bus_tx_cnt null pointer\n");
+-			return -1;
++		{
++			INT32 cnt = 0;
++
++			/* mainline port: invoked under the callback lifetime lock (wmt_exp.c) */
++			if (wmt_exp_wlan_bus_cnt_call(&cnt, MTK_WCN_BOOL_FALSE) == MTK_WCN_BOOL_FALSE) {
++				WMT_ERR_FUNC("WMT-DEV:mtk_wcn_wlan_bus_tx_cnt null pointer\n");
++				return -1;
++			}
++			during_count = cnt;
+ 		}
+-		if (mtk_wcn_wlan_bus_tx_cnt_clr == NULL) {
+-			WMT_ERR_FUNC("WMT-DEV:mtk_wcn_wlan_bus_tx_cnt_clr null pointer\n");
+-			return -3;
+-		}
+-		during_count = (*mtk_wcn_wlan_bus_tx_cnt)();
+ 		break;
+ 	default:
+ 		WMT_ERR_FUNC("WMT-DEV:error chip type(%d)\n", chip_type);
+@@ -771,8 +772,11 @@ static UINT32 wmt_dev_tra_poll(VOID)
+ 	jiffies_last_poll = jiffies;
+ 	if (chip_type == WMT_CHIP_TYPE_COMBO)
+ 		count_last_access_sdio = 0;
+-	else if (chip_type == WMT_CHIP_TYPE_SOC)
+-		(*mtk_wcn_wlan_bus_tx_cnt_clr)();
++	else if (chip_type == WMT_CHIP_TYPE_SOC) {
++		INT32 cnt = 0;
++
++		wmt_exp_wlan_bus_cnt_call(&cnt, MTK_WCN_BOOL_TRUE);
++	}
+ 	else
+ 		WMT_ERR_FUNC("WMT-DEV:error chip type(%d)\n", chip_type);
+ 	WMT_INFO_FUNC("**poll_during_time = %lu > %lu, during_count = %lu > %lu, query\n",

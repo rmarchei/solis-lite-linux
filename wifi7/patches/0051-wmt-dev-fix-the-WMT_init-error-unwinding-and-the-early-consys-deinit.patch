@@ -1,0 +1,271 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:51:45 +0100
+Subject: [PATCH] wmt: dev: fix the WMT_init() error unwinding and the early
+ consys deinit
+
+WMT_init()'s error path ran wmt_lib_deinit() even when the failure happened
+before wmt_lib_init(), tested IS_ERR() on class/device pointers it had not
+set, skipped unregister_chrdev_region() once ret had been reused, and left
+stp_drv_init()/mtk_wcn_hif_sdio_drv_init() registered (a stale SDIO driver
+after the module is unloaded). The /dev/stpwmt setup moves into
+wmt_dev_cdev_init()/wmt_dev_cdev_exit() with proper unwinding;
+wmt_lib_deinit() is only called after a failed wmt_lib_init(), as the vendor
+intended. Nothing changes on success.
+
+mtk_wcn_consys_hw_deinit() unregistered the consys platform driver even if
+wmt_lib_init() failed before registering it (missing WMT_SOC.cfg is the
+likely case; "Unexpected driver unregister!" WARN). It now unregisters only
+what was registered, and unmaps the EMI area after the driver is gone
+(remove() powers CONSYS off and unmaps it first).
+
+This path becomes reachable at module load with the in-kernel loader.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 54d069ea368acb17a23d959f77d61ce00e8f552e..707f1d9d5030c4aedfc6f64c8e495e0abaad4fbb 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -1358,10 +1358,81 @@ VOID wmt_dev_send_cmd_to_daemon(UINT32 cmd)
+ 	send_command_to_daemon(cmd);
+ }
+ 
+-static INT32 WMT_init(VOID)
++/*
++ * Mainline port: /dev/stpwmt setup and teardown, moved out of WMT_init() /
++ * WMT_exit() unchanged except for the error unwinding (the vendor error path
++ * called wmt_lib_deinit() before wmt_lib_init() had run, used IS_ERR() on
++ * NULL pointers and leaked the chrdev region once ret had been reused).
++ */
++static INT32 wmt_dev_cdev_init(VOID)
+ {
+ 	dev_t devID = MKDEV(gWmtMajor, 0);
+-	INT32 cdevErr = -1;
++	INT32 ret;
++
++	ret = register_chrdev_region(devID, WMT_DEV_NUM, WMT_DRIVER_NAME);
++	if (ret) {
++		WMT_ERR_FUNC("fail to register chrdev\n");
++		return ret;
++	}
++
++	cdev_init(&gWmtCdev, &gWmtFops);
++	gWmtCdev.owner = THIS_MODULE;
++
++	ret = cdev_add(&gWmtCdev, devID, WMT_DEV_NUM);
++	if (ret) {
++		WMT_ERR_FUNC("cdev_add() fails (%d)\n", ret);
++		goto err_region;
++	}
++	WMT_INFO_FUNC("driver(major %d) installed\n", gWmtMajor);
++
++#if WMT_CREATE_NODE_DYNAMIC
++	wmt_class = class_create("stpwmt");
++	if (IS_ERR(wmt_class)) {
++		ret = PTR_ERR(wmt_class);
++		wmt_class = NULL;
++		goto err_cdev;
++	}
++	wmt_dev = device_create(wmt_class, NULL, devID, NULL, "stpwmt");
++	if (IS_ERR(wmt_dev)) {
++		ret = PTR_ERR(wmt_dev);
++		wmt_dev = NULL;
++		goto err_class;
++	}
++#endif
++	return 0;
++
++#if WMT_CREATE_NODE_DYNAMIC
++err_class:
++	class_destroy(wmt_class);
++	wmt_class = NULL;
++err_cdev:
++#endif
++	cdev_del(&gWmtCdev);
++err_region:
++	unregister_chrdev_region(devID, WMT_DEV_NUM);
++	return ret;
++}
++
++static VOID wmt_dev_cdev_exit(VOID)
++{
++	dev_t dev = MKDEV(gWmtMajor, 0);
++
++#if WMT_CREATE_NODE_DYNAMIC
++	if (wmt_dev) {
++		device_destroy(wmt_class, dev);
++		wmt_dev = NULL;
++	}
++	if (wmt_class) {
++		class_destroy(wmt_class);
++		wmt_class = NULL;
++	}
++#endif
++	cdev_del(&gWmtCdev);
++	unregister_chrdev_region(dev, WMT_DEV_NUM);
++}
++
++static INT32 WMT_init(VOID)
++{
+ 	INT32 ret = -1;
+ 	ENUM_WMT_CHIP_TYPE chip_type;
+ 
+@@ -1373,30 +1444,9 @@ static INT32 WMT_init(VOID)
+ 	mtk_wcn_hif_sdio_drv_init();
+ 	stp_drv_init();
+ 
+-	ret = register_chrdev_region(devID, WMT_DEV_NUM, WMT_DRIVER_NAME);
+-	if (ret) {
+-		WMT_ERR_FUNC("fail to register chrdev\n");
+-		return ret;
+-	}
+-
+-	cdev_init(&gWmtCdev, &gWmtFops);
+-	gWmtCdev.owner = THIS_MODULE;
+-
+-	cdevErr = cdev_add(&gWmtCdev, devID, WMT_DEV_NUM);
+-	if (cdevErr) {
+-		WMT_ERR_FUNC("cdev_add() fails (%d)\n", cdevErr);
+-		goto error;
+-	}
+-	WMT_INFO_FUNC("driver(major %d) installed\n", gWmtMajor);
+-
+-#if WMT_CREATE_NODE_DYNAMIC
+-	wmt_class = class_create("stpwmt");
+-	if (IS_ERR(wmt_class))
+-		goto error;
+-	wmt_dev = device_create(wmt_class, NULL, devID, NULL, "stpwmt");
+-	if (IS_ERR(wmt_dev))
+-		goto error;
+-#endif
++	ret = wmt_dev_cdev_init();
++	if (ret)
++		goto err_drv;
+ 
+ #if 0
+ 	pWmtDevCtx = wmt_drv_create();
+@@ -1423,7 +1473,9 @@ static INT32 WMT_init(VOID)
+ 	ret = wmt_lib_init();
+ 	if (ret) {
+ 		WMT_ERR_FUNC("wmt_lib_init() fails (%d)\n", ret);
+-		goto error;
++		/* vendor: undo the partial wmt_lib_init() */
++		wmt_lib_deinit();
++		goto err_cdev;
+ 	}
+ #if CFG_WMT_DBG_SUPPORT
+ 	wmt_dev_dbg_setup();
+@@ -1464,28 +1516,12 @@ static INT32 WMT_init(VOID)
+ 	mtk_wcn_stp_sdio_drv_init();
+ 	return 0;
+ 
+-error:
+-	wmt_lib_deinit();
+-#if CFG_WMT_DBG_SUPPORT
+-	wmt_dev_dbg_remove();
+-#endif
+-#if WMT_CREATE_NODE_DYNAMIC
+-	if (!(IS_ERR(wmt_dev)))
+-		device_destroy(wmt_class, devID);
+-	if (!(IS_ERR(wmt_class))) {
+-		class_destroy(wmt_class);
+-		wmt_class = NULL;
+-	}
+-#endif
+-
+-	if (cdevErr == 0)
+-		cdev_del(&gWmtCdev);
+-
+-	if (ret == 0) {
+-		unregister_chrdev_region(devID, WMT_DEV_NUM);
+-		gWmtMajor = -1;
+-	}
+-
++err_cdev:
++	wmt_dev_cdev_exit();
++err_drv:
++	/* mainline port: the vendor error path left these two registered */
++	stp_drv_exit();
++	mtk_wcn_hif_sdio_driver_exit();
+ 	WMT_ERR_FUNC("fail\n");
+ 
+ 	return -1;
+@@ -1493,8 +1529,6 @@ static INT32 WMT_init(VOID)
+ 
+ static VOID WMT_exit(VOID)
+ {
+-	dev_t dev = MKDEV(gWmtMajor, 0);
+-
+ 	osal_unsleepable_lock_deinit(&g_temp_query_spinlock);
+ #ifdef CONFIG_EARLYSUSPEND
+ 	unregister_early_suspend(&wmt_early_suspend_handler);
+@@ -1519,18 +1553,7 @@ static VOID WMT_exit(VOID)
+ #if CFG_WMT_PROC_FOR_AEE
+ 	wmt_dev_proc_for_aee_remove();
+ #endif
+-#if WMT_CREATE_NODE_DYNAMIC
+-	if (wmt_dev) {
+-		device_destroy(wmt_class, dev);
+-		wmt_dev = NULL;
+-	}
+-	if (wmt_class) {
+-		class_destroy(wmt_class);
+-		wmt_class = NULL;
+-	}
+-#endif
+-	cdev_del(&gWmtCdev);
+-	unregister_chrdev_region(dev, WMT_DEV_NUM);
++	wmt_dev_cdev_exit();
+ 	gWmtMajor = -1;
+ 
+ 	stp_drv_exit();
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index e6dddbd8901905b423bda04c0f997fc6b4fc8419..752700ac26876189bc484e32becc6f477e42fbbd 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -343,6 +343,7 @@ static const char * const consys_rail_vote_name[CONSYS_VOTE_NR] = {
+ };
+ static unsigned long consys_rail_votes;
+ static DEFINE_MUTEX(consys_rail_lock);
++static bool consys_drv_registered;
+ 
+ static INT32 consys_rail_vote_op(enum consys_rail_vote v, UINT32 enable)
+ {
+@@ -795,6 +796,8 @@ INT32 mtk_wcn_consys_hw_init(VOID)
+ 	iRet = platform_driver_register(&mtk_wmt_dev_drv);
+ 	if (iRet)
+ 		WMT_PLAT_ERR_FUNC("WMT platform driver registered failed(%d)\n", iRet);
++	else
++		consys_drv_registered = true;
+ 
+ 
+ 	return iRet;
+@@ -803,15 +806,24 @@ INT32 mtk_wcn_consys_hw_init(VOID)
+ 
+ INT32 mtk_wcn_consys_hw_deinit(VOID)
+ {
+-	if (pEmibaseaddr) {
+-		iounmap(pEmibaseaddr);
+-		pEmibaseaddr = NULL;
+-	}
+ #ifdef CONFIG_MTK_HIBERNATION
+ 	unregister_swsusp_restore_noirq_func(ID_M_CONNSYS);
+ #endif
+ 
+-	platform_driver_unregister(&mtk_wmt_dev_drv);
++	/*
++	 * Mainline port: wmt_lib_deinit() also runs after a failed wmt_lib_init()
++	 * (e.g. missing WMT_SOC.cfg), before this driver was registered. And the
++	 * EMI mapping is released by remove() now, after CONSYS is off (the
++	 * vendor unmapped it first).
++	 */
++	if (consys_drv_registered) {
++		platform_driver_unregister(&mtk_wmt_dev_drv);
++		consys_drv_registered = false;
++	}
++	if (pEmibaseaddr) {
++		iounmap(pEmibaseaddr);
++		pEmibaseaddr = NULL;
++	}
+ 
+ 	if (wmt_consys_ic_ops)
+ 		wmt_consys_ic_ops = NULL;

@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 13:14:22 +0100
+Subject: [PATCH] ARM: mediatek: add MACH_MT6739 (GICv3, architected timer)
+
+---
+ arch/arm/mach-mediatek/Kconfig | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
+index 64ec487c1..44b18955a 100644
+--- a/arch/arm/mach-mediatek/Kconfig
++++ b/arch/arm/mach-mediatek/Kconfig
+@@ -31,6 +31,16 @@ config MACH_MT6592
+ 	bool "MediaTek MT6592 SoCs support"
+ 	default ARCH_MEDIATEK
+ 
++config MACH_MT6739
++	bool "MediaTek MT6739 SoCs support"
++	default ARCH_MEDIATEK
++	select ARM_GIC_V3
++	select HAVE_ARM_ARCH_TIMER
++	help
++	  Support for the MediaTek MT6739, a quad Cortex-A53 SoC that vendor
++	  firmware commonly runs in AArch32 state.  It has a GICv3 and relies
++	  on the ARM architected timer and on PSCI for SMP.
++
+ config MACH_MT7623
+ 	bool "MediaTek MT7623 SoCs support"
+ 	default ARCH_MEDIATEK
+-- 
+2.56.0
+

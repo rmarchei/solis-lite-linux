@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:47:54 +0100
+Subject: [PATCH] wlan: firmware - validate the MTKW container before anything
+ is sent
+
+Codex audit IMPORTANT (MTKW firmware container validation, wlan_lib.c:406).
+
+Finding: wlanAdapterStart() (and the D0 path nicpmSetAcpiPowerD0()) read
+the FIRMWARE_DIVIDED_DOWNLOAD_T header without checking the file size,
+computed the CRC over (size - 8) bytes (wraps for files under 8 bytes),
+then trusted u4NumOfEntries and every section's u4Offset/u4Length/
+u4DestAddr. A file without the MTKW signature or with a CRC mismatch was
+downloaded as one raw image at u4LoadAddress.
+
+Failing scenarios: a truncated or corrupted WIFI_RAM_CODE_6755 whose first
+4 bytes survive is sent to the chip as a raw image; a file under 16 bytes
+or a section table/offset beyond the file reads past the firmware buffer;
+a huge section count loops over out-of-bounds entries.
+
+Fix:
+ - wlanFwContainerCheck() (wlan_lib.c), in the style of the WMT patch
+   validation: header size; MTKW signature; 1..32 sections and the table
+   must fit the file; per section non-zero length, source range after the
+   table and inside the file (u4Offset <= size, u4Length <= size -
+   u4Offset, no wrapping addition), destination range inside the 32-bit
+   address the download command carries (u4Length - 1 <= 0xffffffff -
+   u4DestAddr); only then the CRC32 over file[8..].
+ - kalFirmwareImageMapping() runs it right after request_firmware() and
+   refuses the file with its name ("FW mediatek/mt6739/WIFI_RAM_CODE_6755:
+   ... - invalid Wi-Fi RAM code, Wi-Fi start refused"), before the probe
+   touches the chip. wlanAdapterStart() and nicpmSetAcpiPowerD0() run it
+   again before step 1 and fail ("Wi-Fi RAM code rejected, nothing
+   downloaded"); the raw-image fallback is removed (#error if divided
+   download were ever disabled).
+ - wlanFWDLDebugInit() moved after the early exits (stock leaked its
+   buffer on them).
+ - Host replica: tmp/wlan/fwcheck.py; the staged WIFI_RAM_CODE_6755
+   passes (4 sections, CRC 0x67ba1703) and 18 malformed variants of it
+   are rejected (fwcheck.py --selftest).
+
+Relative to stock: a non-MTKW file is no longer downloaded raw; the CRC is
+computed twice per start (loader and adapter start, ~1 ms each).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index 666cbb79424a987f46eb90c533fa32fbdc12d0d8..d99c30fc95d9ec5d46a50bcca8af18eb905ec1de 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -299,13 +299,11 @@ wlanAdapterStart(IN P_ADAPTER_T prAdapter,
+ 	UINT_32 u4Time, u4Current;
+ 	UINT_8 aucTxCount[8];
+ #if CFG_ENABLE_FW_DOWNLOAD
+-	UINT_32 u4FwLoadAddr, u4ImgSecSize;
++	UINT_32 u4ImgSecSize;
+ 	BOOLEAN fgFWDLDumped = FALSE;
+ #if CFG_ENABLE_FW_DIVIDED_DOWNLOAD
+ 	UINT_32 j;
+ 	P_FIRMWARE_DIVIDED_DOWNLOAD_T prFwHead;
+-	BOOLEAN fgValidHead;
+-	const UINT_32 u4CRCOffset = offsetof(FIRMWARE_DIVIDED_DOWNLOAD_T, u4NumOfEntries);
+ #endif
+ #endif
+ 	enum Adapter_Start_Fail_Reason {
+@@ -385,8 +383,6 @@ wlanAdapterStart(IN P_ADAPTER_T prAdapter,
+ 
+ 		prAdapter->prGlueInfo->fgIsFwDlDone = FALSE;
+ 
+-		wlanFWDLDebugInit();
+-
+ 		if (pvFwImageMapFile == NULL) {
+ 			DBGLOG(INIT, ERROR, "No Firmware found!\n");
+ 			u4Status = WLAN_STATUS_FAILURE;
+@@ -394,6 +390,24 @@ wlanAdapterStart(IN P_ADAPTER_T prAdapter,
+ 			break;
+ 		}
+ 
++		/*
++		 * port: validate the whole container before anything is sent.
++		 * kalFirmwareImageMapping() already refused a bad file with its
++		 * name; this keeps wlanAdapterStart() safe on its own. Stock
++		 * downloaded a file whose header or CRC did not check out as one
++		 * raw image at prRegInfo->u4LoadAddress.
++		 */
++		if (wlanFwContainerCheck((PUINT_8) pvFwImageMapFile, u4FwImageFileLength, NULL) !=
++		    WLAN_STATUS_SUCCESS) {
++			DBGLOG(INIT, ERROR, "Wi-Fi RAM code rejected, nothing downloaded\n");
++			u4Status = WLAN_STATUS_FAILURE;
++			eFailReason = RAM_CODE_DOWNLOAD_FAIL;
++			break;
++		}
++
++		/* port: after the early exits above, which stock took with it allocated */
++		wlanFWDLDebugInit();
++
+ 		/* 1. disable interrupt, download is done by polling mode only */
+ 		nicDisableInterrupt(prAdapter);
+ 
+@@ -401,28 +415,17 @@ wlanAdapterStart(IN P_ADAPTER_T prAdapter,
+ 		nicTxInitResetResource(prAdapter);
+ 
+ 		/* 3. FW download here */
+-		u4FwLoadAddr = prRegInfo->u4LoadAddress;
+-
+ #if CFG_ENABLE_FW_DIVIDED_DOWNLOAD
+-		/* 3a. parse file header for decision of divided firmware download or not */
++		/* 3a. the header was validated above */
+ 		prFwHead = (P_FIRMWARE_DIVIDED_DOWNLOAD_T) pvFwImageMapFile;
+ 
+-		if (prFwHead->u4Signature == MTK_WIFI_SIGNATURE &&
+-		    prFwHead->u4CRC == wlanCRC32((PUINT_8) pvFwImageMapFile + u4CRCOffset,
+-						 u4FwImageFileLength - u4CRCOffset)) {
+-			fgValidHead = TRUE;
+-		} else {
+-			fgValidHead = FALSE;
+-		}
+-
+ 		u4Time = kalGetTimeTick();
+ 
+ 		DBGLOG(INIT, INFO, "<wifi> Start to download firmware, time=%u\n",
+ 			u4Time);
+ 
+ 		/* 3b. engage divided firmware downloading */
+-		if (fgValidHead == TRUE) {
+-			DBGLOG(INIT, TRACE, "wlanAdapterStart(): fgValidHead == TRUE\n");
++		{
+ 			wlanDumpMcuChipId(prAdapter);
+ 			for (i = 0; i < prFwHead->u4NumOfEntries; i++) {
+ 
+@@ -482,47 +485,9 @@ wlanAdapterStart(IN P_ADAPTER_T prAdapter,
+ 				if (u4Status == WLAN_STATUS_FAILURE)
+ 					break;
+ 			}
+-		} else
+-#endif
+-#if CFG_ENABLE_FW_DOWNLOAD_AGGREGATION
+-		if (wlanImageSectionDownloadAggregated(prAdapter,
+-							       u4FwLoadAddr,
+-							       u4FwImageFileLength,
+-							       (PUINT_8) pvFwImageMapFile) !=
+-			    WLAN_STATUS_SUCCESS) {
+-			DBGLOG(INIT, ERROR, "Firmware scatter download failed!\n");
+-			u4Status = WLAN_STATUS_FAILURE;
+ 		}
+ #else
+-			for (i = 0; i < u4FwImageFileLength; i += CMD_PKT_SIZE_FOR_IMAGE) {
+-				if (i + CMD_PKT_SIZE_FOR_IMAGE < u4FwImageFileLength)
+-					u4ImgSecSize = CMD_PKT_SIZE_FOR_IMAGE;
+-				else
+-					u4ImgSecSize = u4FwImageFileLength - i;
+-
+-				wlanFWDLDebugStartSectionPacketInfo(0, i, kalGetTimeTick());
+-
+-				if (wlanImageSectionDownload(prAdapter,
+-							     u4FwLoadAddr + i,
+-							     u4ImgSecSize,
+-							     (PUINT_8) pvFwImageMapFile + i) !=
+-				    WLAN_STATUS_SUCCESS) {
+-					DBGLOG(INIT, ERROR, "Firmware scatter download failed!\n");
+-					u4Status = WLAN_STATUS_FAILURE;
+-					break;
+-				}
+-
+-				/* timeout exceeding check, dump FWDL log if timeout (>2.5s) */
+-				u4Current = kalGetTimeTick();
+-				if ((u4Current > u4Time) &&
+-					((u4Current - u4Time) > WLAN_DOWNLOAD_IMAGE_TIMEOUT) &&
+-					(fgFWDLDumped == FALSE)) {
+-					DBGLOG(INIT, ERROR, "FW download timeout > 2.5s, FWDL dump info! Pkt Cnt=%u\n",
+-						wlanFWDLDebugGetPktCnt());
+-					wlanFWDLDebugDumpInfo();
+-					fgFWDLDumped = TRUE;
+-				}
+-			}
++#error "port: only the MTKW divided download is supported (wlanFwContainerCheck)"
+ #endif
+ 
+ 		DBGLOG(INIT, INFO, "<wifi> Download FW done, total cnt11=%u spend time=%u\n",
+@@ -2517,6 +2482,88 @@ UINT_32 wlanCRC32(PUINT_8 buf, UINT_32 len)
+ 
+ 	return ~crc32;
+ }
++
++/*----------------------------------------------------------------------------*/
++/*!
++* @brief port: validate an MTKW (FIRMWARE_DIVIDED_DOWNLOAD_T) firmware container
++*        before anything of it is used.
++*
++* Stock read the header without checking the file size, computed the CRC
++* over (size - 8) bytes (wraps below 8 bytes), trusted u4NumOfEntries and
++* every section's offset/length (reads past the image), and downloaded any
++* file without a valid header as one raw image. Checks, in order (mirrored by
++* the host-side tmp/wlan/fwcheck.py of the port notes):
++*  1. the file holds the 16-byte header and the signature is "MTKW";
++*  2. 1 <= u4NumOfEntries <= WLAN_FW_MAX_SECTIONS and the section table
++*     (16 bytes per entry) fits the file;
++*  3. per section: u4Length != 0; the source range starts after the table
++*     and lies inside the file (u4Offset <= size, u4Length <= size -
++*     u4Offset: no addition that could wrap); the destination range fits
++*     the 32-bit address the download command (INIT_CMD_DOWNLOAD_BUF.
++*     u4Address, advanced per CMD_PKT_SIZE_FOR_IMAGE packet) carries:
++*     u4Length - 1 <= 0xffffffff - u4DestAddr;
++*  4. only then: CRC32 over file[8..size) equals u4CRC.
++*
++* @param pucImage  image, pcName  file name for the messages (may be NULL)
++*
++* @return WLAN_STATUS_SUCCESS, or WLAN_STATUS_FAILURE with an error logged
++*/
++/*----------------------------------------------------------------------------*/
++WLAN_STATUS wlanFwContainerCheck(IN PUINT_8 pucImage, IN UINT_32 u4Size, IN const char *pcName)
++{
++	P_FIRMWARE_DIVIDED_DOWNLOAD_T prFwHead = (P_FIRMWARE_DIVIDED_DOWNLOAD_T) pucImage;
++	const UINT_32 u4CRCOffset = offsetof(FIRMWARE_DIVIDED_DOWNLOAD_T, u4NumOfEntries);
++	const UINT_32 u4HdrSize = sizeof(FIRMWARE_DIVIDED_DOWNLOAD_T);
++	const UINT_32 u4EntrySize = sizeof(FWDL_SECTION_INFO_T);
++	UINT_32 u4TableEnd, u4Crc, i;
++
++	if (!pcName)
++		pcName = "firmware";
++
++	if (pucImage == NULL || u4Size < u4HdrSize) {
++		DBGLOG(INIT, ERROR, "FW %s: %u bytes, shorter than the %u-byte MTKW header\n",
++		       pcName, u4Size, u4HdrSize);
++		return WLAN_STATUS_FAILURE;
++	}
++	if (prFwHead->u4Signature != MTK_WIFI_SIGNATURE) {
++		DBGLOG(INIT, ERROR, "FW %s: no MTKW signature (0x%08x), not a Wi-Fi RAM code container\n",
++		       pcName, prFwHead->u4Signature);
++		return WLAN_STATUS_FAILURE;
++	}
++	if (prFwHead->u4NumOfEntries == 0 || prFwHead->u4NumOfEntries > WLAN_FW_MAX_SECTIONS ||
++	    prFwHead->u4NumOfEntries > (u4Size - u4HdrSize) / u4EntrySize) {
++		DBGLOG(INIT, ERROR, "FW %s: section count %u invalid for a %u-byte file (1..%u, table must fit)\n",
++		       pcName, prFwHead->u4NumOfEntries, u4Size, WLAN_FW_MAX_SECTIONS);
++		return WLAN_STATUS_FAILURE;
++	}
++	u4TableEnd = u4HdrSize + prFwHead->u4NumOfEntries * u4EntrySize;
++
++	for (i = 0; i < prFwHead->u4NumOfEntries; i++) {
++		P_FWDL_SECTION_INFO_T prSec = &prFwHead->arSection[i];
++
++		if (prSec->u4Length == 0 || prSec->u4Offset < u4TableEnd || prSec->u4Offset > u4Size ||
++		    prSec->u4Length > u4Size - prSec->u4Offset) {
++			DBGLOG(INIT, ERROR,
++			       "FW %s: section %u source 0x%x+0x%x outside the image data (0x%x..0x%x)\n",
++			       pcName, i, prSec->u4Offset, prSec->u4Length, u4TableEnd, u4Size);
++			return WLAN_STATUS_FAILURE;
++		}
++		if (prSec->u4Length - 1 > 0xFFFFFFFFU - prSec->u4DestAddr) {
++			DBGLOG(INIT, ERROR,
++			       "FW %s: section %u destination 0x%08x+0x%x wraps the 32-bit download address\n",
++			       pcName, i, prSec->u4DestAddr, prSec->u4Length);
++			return WLAN_STATUS_FAILURE;
++		}
++	}
++
++	u4Crc = wlanCRC32(pucImage + u4CRCOffset, u4Size - u4CRCOffset);
++	if (u4Crc != prFwHead->u4CRC) {
++		DBGLOG(INIT, ERROR, "FW %s: CRC32 0x%08x, header says 0x%08x (corrupted or truncated)\n",
++		       pcName, u4Crc, prFwHead->u4CRC);
++		return WLAN_STATUS_FAILURE;
++	}
++	return WLAN_STATUS_SUCCESS;
++}
+ #endif
+ 
+ /*----------------------------------------------------------------------------*/
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+index fc8f4b3c3ee012f07e0c70bb939267e27322311f..b813e223a9394cbb59435cf1b23826fdcfcd96a7 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+@@ -506,6 +506,10 @@ WLAN_STATUS wlanConfigWifiFunc(IN P_ADAPTER_T prAdapter, IN BOOLEAN fgEnable, IN
+ 
+ UINT_32 wlanCRC32(PUINT_8 buf, UINT_32 len);
+ 
++/* port: MTKW container validation, see wlan_lib.c */
++#define WLAN_FW_MAX_SECTIONS	32	/* WIFI_RAM_CODE_6755 has 4 */
++WLAN_STATUS wlanFwContainerCheck(IN PUINT_8 pucImage, IN UINT_32 u4Size, IN const char *pcName);
++
+ #endif
+ 
+ WLAN_STATUS wlanSendNicPowerCtrlCmd(IN P_ADAPTER_T prAdapter, IN UINT_8 ucPowerMode);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_pwr_mgt.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_pwr_mgt.c
+index 60cd0ba6d17f7534e80e670993c29d483d60c05a..163fd67f3304276d1747abd8dac7e3b036529daf 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_pwr_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_pwr_mgt.c
+@@ -232,14 +232,12 @@ BOOLEAN nicpmSetAcpiPowerD0(IN P_ADAPTER_T prAdapter)
+ 	UINT_8 aucTxCount[8];
+ 	UINT_32 i;
+ #if CFG_ENABLE_FW_DOWNLOAD
+-	UINT_32 u4FwImgLength, u4FwLoadAddr, u4ImgSecSize;
++	UINT_32 u4FwImgLength, u4ImgSecSize;
+ 	PVOID prFwMappingHandle;
+ 	PVOID pvFwImageMapFile = NULL;
+ #if CFG_ENABLE_FW_DIVIDED_DOWNLOAD
+ 	UINT_32 j;
+ 	P_FIRMWARE_DIVIDED_DOWNLOAD_T prFwHead;
+-	BOOLEAN fgValidHead;
+-	const UINT_32 u4CRCOffset = offsetof(FIRMWARE_DIVIDED_DOWNLOAD_T, u4NumOfEntries);
+ #endif
+ #endif
+ 
+@@ -279,6 +277,14 @@ BOOLEAN nicpmSetAcpiPowerD0(IN P_ADAPTER_T prAdapter)
+ 			break;
+ 		}
+ 
++		/* port: same validation as wlanAdapterStart(), no raw fallback */
++		if (wlanFwContainerCheck((PUINT_8) pvFwImageMapFile, u4FwImgLength, NULL) != WLAN_STATUS_SUCCESS) {
++			DBGLOG(NIC, ERROR, "Wi-Fi RAM code rejected, nothing downloaded\n");
++			kalFirmwareImageUnmapping(prAdapter->prGlueInfo, prFwMappingHandle, pvFwImageMapFile);
++			u4Status = WLAN_STATUS_FAILURE;
++			break;
++		}
++
+ 		/* 3.1 disable interrupt, download is done by polling mode only */
+ 		nicDisableInterrupt(prAdapter);
+ 
+@@ -286,22 +292,12 @@ BOOLEAN nicpmSetAcpiPowerD0(IN P_ADAPTER_T prAdapter)
+ 		nicTxInitResetResource(prAdapter);
+ 
+ 		/* 3.3 FW download here */
+-		u4FwLoadAddr = kalGetFwLoadAddress(prAdapter->prGlueInfo);
+-
+ #if CFG_ENABLE_FW_DIVIDED_DOWNLOAD
+-		/* 3a. parse file header for decision of divided firmware download or not */
++		/* 3a. the header was validated above */
+ 		prFwHead = (P_FIRMWARE_DIVIDED_DOWNLOAD_T) pvFwImageMapFile;
+ 
+-		if (prFwHead->u4Signature == MTK_WIFI_SIGNATURE &&
+-		    prFwHead->u4CRC == wlanCRC32((PUINT_8) pvFwImageMapFile + u4CRCOffset,
+-						 u4FwImgLength - u4CRCOffset)) {
+-			fgValidHead = TRUE;
+-		} else {
+-			fgValidHead = FALSE;
+-		}
+-
+ 		/* 3b. engage divided firmware downloading */
+-		if (fgValidHead == TRUE) {
++		{
+ 			for (i = 0; i < prFwHead->u4NumOfEntries; i++) {
+ #if CFG_ENABLE_FW_DOWNLOAD_AGGREGATION
+ 				if (wlanImageSectionDownloadAggregated(prAdapter,
+@@ -335,32 +331,9 @@ BOOLEAN nicpmSetAcpiPowerD0(IN P_ADAPTER_T prAdapter)
+ 				if (u4Status == WLAN_STATUS_FAILURE)
+ 					break;
+ 			}
+-		} else
+-#endif
+-#if CFG_ENABLE_FW_DOWNLOAD_AGGREGATION
+-		if (wlanImageSectionDownloadAggregated(prAdapter,
+-			u4FwLoadAddr,
+-			u4FwImgLength,
+-			(PUINT_8) pvFwImageMapFile) != WLAN_STATUS_SUCCESS) {
+-			DBGLOG(NIC, ERROR, "Firmware scatter download failed!\n");
+-			u4Status = WLAN_STATUS_FAILURE;
+ 		}
+ #else
+-			for (i = 0; i < u4FwImgLength; i += CMD_PKT_SIZE_FOR_IMAGE) {
+-				if (i + CMD_PKT_SIZE_FOR_IMAGE < u4FwImgLength)
+-					u4ImgSecSize = CMD_PKT_SIZE_FOR_IMAGE;
+-				else
+-					u4ImgSecSize = u4FwImgLength - i;
+-
+-				if (wlanImageSectionDownload(prAdapter,
+-					u4FwLoadAddr + i,
+-					u4ImgSecSize,
+-					(PUINT_8) pvFwImageMapFile + i) != WLAN_STATUS_SUCCESS) {
+-					DBGLOG(NIC, ERROR, "wlanImageSectionDownload failed!\n");
+-					u4Status = WLAN_STATUS_FAILURE;
+-					break;
+-				}
+-			}
++#error "port: only the MTKW divided download is supported (wlanFwContainerCheck)"
+ #endif
+ 
+ 		if (u4Status != WLAN_STATUS_SUCCESS) {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 702bfd6b61f06dbca4127155338f855c1a7fb370..3fe4e6718cc94233dd10a3f29e8e920ec3e35b1c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -187,6 +187,20 @@ PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFile
+ 		return NULL;
+ 	}
+ 
++#if CFG_ENABLE_FW_DIVIDED_DOWNLOAD
++	/*
++	 * port: refuse a malformed or truncated container here, with the file
++	 * name, before the caller starts the chip (wlanFwContainerCheck()).
++	 */
++	if (wlanFwContainerCheck((PUINT_8) prGlueInfo->prFw->data, (UINT_32) prGlueInfo->prFw->size,
++				 (const char *)aucFilePath) != WLAN_STATUS_SUCCESS) {
++		DBGLOG(INIT, ERROR, "FW %s: invalid Wi-Fi RAM code, Wi-Fi start refused\n", aucFilePath);
++		release_firmware(prGlueInfo->prFw);
++		prGlueInfo->prFw = NULL;
++		return NULL;
++	}
++#endif
++
+ 	*pu4FileLength = prGlueInfo->prFw->size;
+ 	*ppvMapFileBuf = ((u8 *) prGlueInfo->prFw->data);
+ 

@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:37:37 +0100
+Subject: [PATCH] wmt: ctrl: keep WMT state consistent with a failed power-on
+ or reset
+
+wmt_ctrl_hw_pwr_on() sets WMT_STAT_PWR before calling the platform
+power-on. Now that a failed power-on is undone and reported, clear the bit
+again on failure; otherwise the next attempt would report "already on"
+without powering anything.
+
+wmt_ctrl_hw_rst() returned 0 regardless of the platform result; return it,
+so that a whole-chip reset without a confirmed power cycle is logged as
+failed by opfunc_hw_rst() (wmt_core.c), and clear WMT_STAT_PWR in that case
+too: both failure modes (power-off not confirmed, or power-on undone) leave
+CONSYS off, so the next function-on must run the full power-on again.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+index 7922d76b81d2280aca6a4b4e401c8f08ca740e08..8b4a1a434c8bca55d7e28a2822728cc2d7b7c7b3 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_ctrl.c
+@@ -364,6 +364,13 @@ INT32 wmt_ctrl_hw_pwr_on(P_WMT_CTRL_DATA pWmtCtrlData)
+ 	} else {
+ 		WMT_DBG_FUNC("off->on\n");
+ 		iret = wmt_plat_pwr_ctrl(FUNC_ON);
++		/*
++		 * Mainline port: a failed CONSYS power-on is now undone and reported;
++		 * do not leave WMT_STAT_PWR set, or the next attempt would return
++		 * "already on" without powering anything.
++		 */
++		if (iret)
++			osal_clear_bit(WMT_STAT_PWR, &pDev->state);
+ 	}
+ 
+ 	return iret;
+@@ -415,8 +422,16 @@ INT32 wmt_ctrl_ul_cmd(P_DEV_WMT pWmtDev, const PUINT8 pCmdStr)
+ 
+ INT32 wmt_ctrl_hw_rst(P_WMT_CTRL_DATA pWmtCtrlData)
+ {
+-	wmt_plat_pwr_ctrl(FUNC_RST);
+-	return 0;
++	/*
++	 * Mainline port: report a reset without a confirmed power cycle (vendor
++	 * returned 0). Either failure leaves CONSYS off (power-off done, or the
++	 * power-on undone), so drop WMT_STAT_PWR as wmt_ctrl_hw_pwr_on() does.
++	 */
++	INT32 iret = wmt_plat_pwr_ctrl(FUNC_RST);
++
++	if (iret)
++		osal_clear_bit(WMT_STAT_PWR, &gDevWmt.state);
++	return iret;
+ }
+ 
+ INT32 wmt_ctrl_hw_state_show(P_WMT_CTRL_DATA pWmtCtrlData)

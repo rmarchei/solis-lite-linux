@@ -1,0 +1,779 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:27:18 +0100
+Subject: [PATCH] btif: bound the DMA polls and the IRQ drains, fix the clock
+ refcount, propagate init failures
+
+Finding (Codex audit BLOCKER 4, lines at 0edc2e997):
+ - btif_dma_plat.c:413/:446 (warm-reset completion) and :524/:556 (STOP)
+   spin on AP-DMA bits without a deadline: a channel that never finishes
+   hangs the CPU (callers may hold spinlocks).
+ - btif_dma_plat.c:1014 drains the Rx vFIFO in the hard IRQ with local
+   IRQs off for as long as data keeps arriving; btif_plat.c:794/:845 do
+   the same for the PIO Rx FIFO. A fast or stuck source keeps the CPU in
+   IRQ context.
+ - btif_dma_plat.c:287 (and btif_plat.c:360) increment the clock refcount
+   before clk_enable() and keep it on failure: every later user believes
+   the clock is on and the final disable is lost/unbalanced.
+ - mtk_btif.c:1358 (and the Tx twin) ignore hal_btif_dma_hw_init() and the
+   DMA IRQ request: a failed bring-up is reported as success.
+
+Fix:
+ - every AP-DMA poll (Rx/Tx warm reset, Rx/Tx STOP) is bounded:
+   readx_poll_timeout_atomic(), 1 us steps, 1 ms. Stock: unbounded spin.
+   Bound derived from the mainline driver for the same AP-DMA VFF block,
+   drivers/dma/mediatek/mtk-uart-apdma.c, which waits at most 100 us for
+   both the warm reset and the stop (10x margin here). Timeout -> error.
+ - hal_btif_dma_hw_init() failures are propagated through both callers
+   (_btif_rx_dma_setup, _btif_tx_dma_setup) as -ETIMEDOUT, the clock is
+   released, and _btif_controller_{rx,tx}_setup() then fail the bring-up
+   instead of falling back to PIO (the channel may still be running into
+   the vFIFO); _btif_init() -> btif_open() -> mtk_wcn_btif_open() fail,
+   so STP open and the WMT function-on fail cleanly. A failed DMA IRQ
+   request undoes the channel and falls back to PIO (vendor policy for
+   DMA setup failures; it was ignored before). The Tx DMA setup released
+   the clock on its error path only without the refcount it uses.
+ - clock refcount: rolled back when clk_enable() fails; a disable never
+   takes the count below zero; the IRQ handlers check the enable and do
+   not touch registers (or disable) without the clock.
+ - Rx drain budget: one call moves at most one vFIFO's worth (8 KiB, all
+   the hardware could hold when the IRQ fired) or 256 bytes from the PIO
+   FIFO (the vendor's chunk). A remainder keeps the device-level Rx IER off
+   (rx_pending) and is picked up by the existing Rx bottom half
+   (btif_rx_data_consummer() calls the same drain from thread context,
+   yielding with cond_resched() between chunks); the IER is re-enabled only
+   when the hardware is empty. Order is preserved (one drain function,
+   pointer order, serialised by g_clk_cg_spinlock, into the ring the bottom
+   half reads in order); flow control is unchanged (data waits in the
+   hardware FIFO instead of being pushed into a full ring). A drain that
+   finds neither an interrupt flag nor data returns IRQ_NONE, so a stuck
+   line is disabled by the IRQ core's spurious-interrupt detection; a
+   zero-length step with data reported ends the loop.
+ - also: the PIO Rx chunk accounting added 0 instead of the flushed chunk;
+   the Tx worker retried a zero-length send forever without sleeping (now
+   gives up after 10, as the other Tx paths; not used in this build,
+   BTIF_TX_CTX is the user context).
+
+Loops reviewed and left: _btif_pio_write / _btif_dma_write (retry bound
+10), the Tx-complete wait (5 s, msleep), the Rx thread loop (completion
+driven), the ring-buffer dump/search loops (bounded by length).
+
+diff --git a/drivers/misc/mediatek/btif/common/btif_dma_plat.c b/drivers/misc/mediatek/btif/common/btif_dma_plat.c
+index 9c24d8d5936db4b3ed4376d188050597b9735069..d0e6a8b8bdfc5d431bd7f0a81e0ff068c8565dde 100644
+--- a/drivers/misc/mediatek/btif/common/btif_dma_plat.c
++++ b/drivers/misc/mediatek/btif/common/btif_dma_plat.c
+@@ -12,6 +12,7 @@
+  */
+ 
+ #include <linux/kernel.h>
++#include <linux/iopoll.h>
+ #include <mtk_wcn_mainline.h>	/* BSP <mtk_lpae.h>, for enable_4G() */
+ 
+ #ifdef DFT_TAG
+@@ -296,10 +297,19 @@ int hal_btif_dma_clk_ctrl(P_MTK_DMA_INFO_STR p_dma_info, ENUM_CLOCK_CTRL flag)
+ 				BTIF_WARN_FUNC
+ 					("enable_clock for MTK_BTIF_APDMA_CLK_CG failed, ret:%d",
+ 					 i_ret);
++				/*
++				 * mainline port: roll the count back, the clock is not
++				 * on; the caller must not call CLK_OUT_DISABLE for this
++				 */
++				atomic_dec(&s_clk_ref);
+ 			}
+ 		}
+ 	} else if (flag == CLK_OUT_DISABLE) {
+-		if (atomic_dec_return(&s_clk_ref) == 0) {
++		/* mainline port: never below zero (a stray disable must not unbalance others) */
++		if (atomic_add_unless(&s_clk_ref, -1, 0) == 0) {
++			BTIF_ERR_FUNC("APDMA clock disable without enable\n");
++			i_ret = ERR_INVALID_PAR;
++		} else if (atomic_read(&s_clk_ref) == 0) {
+ #if defined(CONFIG_MTK_CLKMGR)
+ 			i_ret = disable_clock(MTK_BTIF_APDMA_CLK_CG, DMA_USER_ID);
+ 			if (i_ret) {
+@@ -394,10 +404,38 @@ int hal_btif_dma_clk_ctrl(P_MTK_DMA_INFO_STR p_dma_info, ENUM_CLOCK_CTRL flag)
+ 	return i_ret;
+ }
+ 
++/*
++ * Mainline port: bounded wait for a self-clearing AP-DMA channel bit (the
++ * warm-reset completion seen in VFF_EN, the STOP request). The vendor spun
++ * without any deadline. Bound: the mainline driver for the same AP-DMA VFF
++ * block (drivers/dma/mediatek/mtk-uart-apdma.c) waits at most 100 us for
++ * both the warm reset and the stop; 1 ms is used here (10x margin), polled
++ * atomically every 1 us because the callers may hold spinlocks.
++ */
++#define BTIF_DMA_POLL_DELAY_US		1
++#define BTIF_DMA_POLL_TIMEOUT_US	1000
++
++static unsigned int btif_dma_reg_read(unsigned long reg)
++{
++	return BTIF_READ32(reg);
++}
++
++static int btif_dma_wait_bit0_clear(unsigned long reg, const char *what)
++{
++	unsigned int dat;
++	int ret;
++
++	ret = readx_poll_timeout_atomic(btif_dma_reg_read, reg, dat, !(dat & 0x1),
++					BTIF_DMA_POLL_DELAY_US, BTIF_DMA_POLL_TIMEOUT_US);
++	if (ret)
++		BTIF_ERR_FUNC("%s: still busy after %u us (0x%08x)\n", what,
++			      BTIF_DMA_POLL_TIMEOUT_US, dat);
++	return ret;
++}
++
+ int hal_btif_dma_hw_init(P_MTK_DMA_INFO_STR p_dma_info)
+ {
+ 	int i_ret = 0;
+-	unsigned int dat = 0;
+ 	unsigned long base = p_dma_info->base;
+ 	unsigned long addr_h = 0;
+ 	P_DMA_VFIFO p_vfifo = p_dma_info->p_vfifo;
+@@ -411,9 +449,9 @@ int hal_btif_dma_hw_init(P_MTK_DMA_INFO_STR p_dma_info)
+ 		/*		BTIF_SET_BIT(RX_DMA_RST(base), DMA_HARD_RST);*/
+ 		/*		BTIF_CLR_BIT(RX_DMA_RST(base), DMA_HARD_RST);*/
+ 		BTIF_SET_BIT(RX_DMA_RST(base), DMA_WARM_RST);
+-		do {
+-			dat = BTIF_READ32(RX_DMA_EN(base));
+-		} while (0x01 & dat);
++		i_ret = btif_dma_wait_bit0_clear(RX_DMA_EN(base), "Rx DMA warm reset");
++		if (i_ret)
++			return i_ret;	/* channel state unknown: not programmed */
+ 		/*write vfifo base address to VFF_ADDR*/
+ 		btif_reg_sync_writel(p_vfifo->phy_addr, RX_DMA_VFF_ADDR(base));
+ 		if (enable_4G())
+@@ -437,6 +475,7 @@ int hal_btif_dma_hw_init(P_MTK_DMA_INFO_STR p_dma_info)
+ 			     RX_DMA_INT_DONE | RX_DMA_INT_THRE);
+ 
+ 		/*enable Rx IER by default*/
++		p_dma_info->rx_pending = false;	/* mainline port */
+ 		btif_rx_dma_ier_ctrl(p_dma_info, true);
+ 	} else {
+ /*Tx DMA*/
+@@ -444,9 +483,9 @@ int hal_btif_dma_hw_init(P_MTK_DMA_INFO_STR p_dma_info)
+ /*		BTIF_SET_BIT(TX_DMA_RST(base), DMA_HARD_RST);*/
+ /*		BTIF_CLR_BIT(TX_DMA_RST(base), DMA_HARD_RST);*/
+ 		BTIF_SET_BIT(TX_DMA_RST(base), DMA_WARM_RST);
+-		do {
+-			dat = BTIF_READ32(TX_DMA_EN(base));
+-		} while (0x01 & dat);
++		i_ret = btif_dma_wait_bit0_clear(TX_DMA_EN(base), "Tx DMA warm reset");
++		if (i_ret)
++			return i_ret;	/* channel state unknown: not programmed */
+ /*write vfifo base address to VFF_ADDR*/
+ 		btif_reg_sync_writel(p_vfifo->phy_addr, TX_DMA_VFF_ADDR(base));
+ 		if (enable_4G())
+@@ -518,7 +557,6 @@ int btif_tx_dma_ctrl(P_MTK_DMA_INFO_STR p_dma_info, ENUM_DMA_CTRL ctrl_id)
+ {
+ 	unsigned int i_ret = -1;
+ 	unsigned long base = p_dma_info->base;
+-	unsigned int dat;
+ 
+ 	BTIF_TRC_FUNC();
+ 	if (ctrl_id == DMA_CTRL_DISABLE) {
+@@ -526,12 +564,9 @@ int btif_tx_dma_ctrl(P_MTK_DMA_INFO_STR p_dma_info, ENUM_DMA_CTRL ctrl_id)
+ 		/*if write 1 to STOP bit, DMA will be stopped after current transaction finished*/
+ 		/*BTIF_CLR_BIT(TX_DMA_EN(base), DMA_EN_BIT);*/
+ 		BTIF_SET_BIT(TX_DMA_STOP(base), DMA_STOP_BIT);
+-		do {
+-			dat = BTIF_READ32(TX_DMA_STOP(base));
+-		} while (0x1 & dat);
++		i_ret = btif_dma_wait_bit0_clear(TX_DMA_STOP(base), "Tx DMA stop");
+ 		BTIF_DBG_FUNC("BTIF Tx DMA disabled,EN(0x%x),STOP(0x%x)\n",
+ 			BTIF_READ32(TX_DMA_EN(base)), BTIF_READ32(TX_DMA_STOP(base)));
+-		i_ret = 0;
+ 	} else if (ctrl_id == DMA_CTRL_ENABLE) {
+ 		BTIF_SET_BIT(TX_DMA_EN(base), DMA_EN_BIT);
+ 		BTIF_DBG_FUNC("BTIF Tx DMA enabled\n");
+@@ -549,7 +584,6 @@ int btif_rx_dma_ctrl(P_MTK_DMA_INFO_STR p_dma_info, ENUM_DMA_CTRL ctrl_id)
+ {
+ 	unsigned int i_ret = -1;
+ 	unsigned long base = p_dma_info->base;
+-	unsigned int dat;
+ 
+ 	BTIF_TRC_FUNC();
+ 
+@@ -558,12 +592,9 @@ int btif_rx_dma_ctrl(P_MTK_DMA_INFO_STR p_dma_info, ENUM_DMA_CTRL ctrl_id)
+ 		/*if write 1 to STOP bit, DMA will be stopped after current transaction finished*/
+ 		/*BTIF_CLR_BIT(RX_DMA_EN(base), DMA_EN_BIT);*/
+ 		BTIF_SET_BIT(RX_DMA_STOP(base), DMA_STOP_BIT);
+-		do {
+-			dat = BTIF_READ32(RX_DMA_STOP(base));
+-		} while (0x1 & dat);
++		i_ret = btif_dma_wait_bit0_clear(RX_DMA_STOP(base), "Rx DMA stop");
+ 		BTIF_DBG_FUNC("BTIF Rx DMA disabled,EN(0x%x),STOP(0x%x)\n",
+ 			BTIF_READ32(RX_DMA_EN(base)), BTIF_READ32(RX_DMA_STOP(base)));
+-		i_ret = 0;
+ 	} else if (ctrl_id == DMA_CTRL_ENABLE) {
+ 		BTIF_SET_BIT(RX_DMA_EN(base), DMA_EN_BIT);
+ 		BTIF_DBG_FUNC("BTIF Rx DMA enabled\n");
+@@ -989,6 +1020,23 @@ bool hal_dma_is_tx_allow(P_MTK_DMA_INFO_STR p_dma_info)
+ * RETURNS
+ *  0 means success, negative means fail
+ *****************************************************************************/
++/*
++ * Mainline port: work budget. The vendor drained the vFIFO in a loop with
++ * local IRQs off for as long as data kept arriving. Now one call copies at
++ * most one vFIFO's worth (vff_size bytes: everything the hardware could hold
++ * when the interrupt was raised) to the BTIF ring buffer. If data remains,
++ * the channel's Rx IER stays disabled (so the interrupt cannot re-fire) and
++ * rx_pending is set; the BTIF Rx bottom half (btif_rx_data_consummer(),
++ * mtk_btif.c) calls this again from thread context until the vFIFO is empty
++ * and only then is the IER re-enabled. Data order is preserved: the vFIFO is
++ * always consumed in pointer order by this one function, serialised by
++ * g_clk_cg_spinlock, into the ring the bottom half reads in order. A
++ * zero-length step with data reported (stuck pointers) ends the loop.
++ * Returns the number of bytes moved, or -ENODATA when neither an interrupt
++ * flag nor data was present (the caller reports IRQ_NONE, so a line that
++ * keeps firing without work is disabled by the IRQ core's spurious-interrupt
++ * detection instead of livelocking the CPU).
++ */
+ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ 			   unsigned char *p_buf, const unsigned int max_len)
+ {
+@@ -1010,6 +1058,9 @@ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ 							MTK_BTIF_DMA_VFIFO,
+ 							vfifo);
+ 	unsigned long flag = 0;
++	unsigned int int_flag;
++	unsigned int budget = vff_size;
++	bool pending = false;
+ 
+ 	spin_lock_irqsave(&(g_clk_cg_spinlock), flag);
+ #if defined(CONFIG_MTK_CLKMGR)
+@@ -1023,6 +1074,7 @@ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ /*disable DMA Rx IER*/
+ 	hal_btif_dma_ier_ctrl(p_dma_info, false);
+ 
++	int_flag = BTIF_READ32(RX_DMA_INT_FLAG(base)) & (RX_DMA_INT_DONE | RX_DMA_INT_THRE);
+ /*clear Rx DMA's interrupt status*/
+ 	BTIF_SET_BIT(RX_DMA_INT_FLAG(base), RX_DMA_INT_DONE | RX_DMA_INT_THRE);
+ 
+@@ -1038,6 +1090,10 @@ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ 	i_ret = 0;
+ 
+ 	while ((valid_len > 0) || (rpt != wpt)) {
++		if (!budget) {
++			pending = true;
++			break;
++		}
+ 		rpt_wrap = rpt & DMA_RPT_WRAP;
+ 		wpt_wrap = wpt & DMA_WPT_WRAP;
+ 		rpt &= DMA_RPT_MASK;
+@@ -1048,6 +1104,13 @@ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ 			real_len = wpt + vff_size - rpt;
+ 		else
+ 			real_len = wpt - rpt;
++		if (real_len > budget)
++			real_len = budget;
++		if (!real_len || real_len > vff_size) {
++			BTIF_ERR_FUNC("Rx vFIFO pointers inconsistent (rpt 0x%x wpt 0x%x valid %u)\n",
++				      rpt, wpt, valid_len);
++			break;
++		}
+ 
+ 		if (rx_cb != NULL) {
+ 			tail_len = vff_size - rpt;
+@@ -1064,6 +1127,7 @@ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ 		} else
+ 			BTIF_ERR_FUNC("no rx_cb found, please check your init process\n");
+ 		mb();
++		budget -= real_len;
+ 		rpt += real_len;
+ 		if (rpt >= vff_size) {
+ 			/*read wrap bit should be revert*/
+@@ -1088,11 +1152,19 @@ int hal_rx_dma_irq_handler(P_MTK_DMA_INFO_STR p_dma_info,
+ 		wpt = BTIF_READ32(RX_DMA_VFF_WPT(base));
+ 	}
+ 
++	if (pending) {
++		/* IER stays off until the bottom half has drained the rest */
++		WRITE_ONCE(p_dma_info->rx_pending, true);
++	} else {
++		WRITE_ONCE(p_dma_info->rx_pending, false);
+ /*enable DMA Rx IER*/
+-	hal_btif_dma_ier_ctrl(p_dma_info, true);
++		hal_btif_dma_ier_ctrl(p_dma_info, true);
++	}
+ 
+ 	spin_unlock_irqrestore(&(g_clk_cg_spinlock), flag);
+ 
++	if (!i_ret && !int_flag && !pending)
++		return -ENODATA;
+ 	return i_ret;
+ }
+ 
+diff --git a/drivers/misc/mediatek/btif/common/btif_plat.c b/drivers/misc/mediatek/btif/common/btif_plat.c
+index 92201bc3d4e5f4b6ed4bfdb869e7525ed362b6cb..5e2b66491119f31e7fa511c04f297b7d98ac6fa9 100644
+--- a/drivers/misc/mediatek/btif/common/btif_plat.c
++++ b/drivers/misc/mediatek/btif/common/btif_plat.c
+@@ -368,10 +368,19 @@ int hal_btif_clk_ctrl(P_MTK_BTIF_INFO_STR p_btif, ENUM_CLOCK_CTRL flag)
+ 				BTIF_WARN_FUNC
+ 					("enable_clock for MTK_BTIF_CG_BIT failed, ret:%d",
+ 					 i_ret);
++				/*
++				 * mainline port: roll the count back, the clock is not
++				 * on; the caller must not call CLK_OUT_DISABLE for this
++				 */
++				atomic_dec(&s_clk_ref);
+ 			}
+ 		}
+ 	} else if (flag == CLK_OUT_DISABLE) {
+-		if (atomic_dec_return(&s_clk_ref) == 0) {
++		/* mainline port: never below zero (a stray disable must not unbalance others) */
++		if (atomic_add_unless(&s_clk_ref, -1, 0) == 0) {
++			BTIF_ERR_FUNC("BTIF clock disable without enable\n");
++			i_ret = ERR_INVALID_PAR;
++		} else if (atomic_read(&s_clk_ref) == 0) {
+ #if defined(CONFIG_MTK_CLKMGR)
+ 			i_ret = disable_clock(MTK_BTIF_CG_BIT, BTIF_USER_ID);
+ 			if (i_ret) {
+@@ -529,6 +538,7 @@ int hal_btif_hw_init(P_MTK_BTIF_INFO_STR p_btif)
+ /*disable Tx IER*/
+ 	hal_btif_tx_ier_ctrl(p_btif, false);
+ /*enable Rx IER by default*/
++	p_btif->rx_pending = false;	/* mainline port */
+ 	hal_btif_rx_ier_ctrl(p_btif, true);
+ 
+ 	i_ret = 0;
+@@ -736,6 +746,9 @@ int hal_btif_loopback_ctrl(P_MTK_BTIF_INFO_STR p_btif, bool en)
+ }
+ 
+ 
++/* mainline port: PIO Rx bytes moved per call (the vendor's 256-byte chunk) */
++#define BTIF_PIO_RX_BUDGET 256
++
+ /*****************************************************************************
+ * FUNCTION
+ *  hal_btif_rx_handler
+@@ -754,6 +767,7 @@ int hal_btif_irq_handler(P_MTK_BTIF_INFO_STR p_btif,
+ /*Chaozhong: To be implement*/
+ 	int i_ret = -1;
+ 	unsigned int iir = 0;
++	unsigned int iir0;
+ 	unsigned int rx_len = 0;
+ 	unsigned long base = p_btif->base;
+ 
+@@ -791,18 +805,37 @@ int hal_btif_irq_handler(P_MTK_BTIF_INFO_STR p_btif,
+ 	}
+ #endif
+ 
+-	while (iir & (BTIF_IIR_RX | BTIF_IIR_RX_TIMEOUT)) {
+-		rx_len += btif_rx_irq_handler(p_btif, p_buf, max_len);
++	/*
++	 * Mainline port: work budget (BTIF_PIO_RX_BUDGET bytes per call; the
++	 * vendor looped for as long as the Rx FIFO kept data). If data remains,
++	 * the Rx IER is switched off and rx_pending set; the BTIF Rx bottom half
++	 * calls this again from thread context until the FIFO is empty, then the
++	 * IER is switched on again. Order: the FIFO is read only here, under
++	 * g_clk_cg_spinlock, into the ring the bottom half reads in order.
++	 */
++	iir0 = iir;
++	while ((iir & (BTIF_IIR_RX | BTIF_IIR_RX_TIMEOUT)) && rx_len < BTIF_PIO_RX_BUDGET) {
++		rx_len += btif_rx_irq_handler(p_btif, p_buf, BTIF_PIO_RX_BUDGET - rx_len);
+ 
+ /*update IIR*/
+ 		iir = BTIF_READ32(BTIF_IIR(base));
+ 	}
++	if (iir & (BTIF_IIR_RX | BTIF_IIR_RX_TIMEOUT)) {
++		hal_btif_rx_ier_ctrl(p_btif, false);
++		WRITE_ONCE(p_btif->rx_pending, true);
++	} else if (p_btif->rx_pending) {
++		WRITE_ONCE(p_btif->rx_pending, false);
++		hal_btif_rx_ier_ctrl(p_btif, true);
++	}
+ 
+ /*is tx interrupt exist?*/
+ 	if (iir & BTIF_IIR_TX_EMPTY)
+ 		i_ret = btif_tx_irq_handler(p_btif);
+ 	spin_unlock_irqrestore(&(g_clk_cg_spinlock), irq_flag);
+ 
++	/* mainline port: nothing pending and nothing done: not our interrupt */
++	if ((iir0 & BTIF_IIR_NINT) && !rx_len)
++		return -ENODATA;
+ 	i_ret = rx_len != 0 ? rx_len : i_ret;
+ 	return i_ret;
+ }
+@@ -839,11 +872,13 @@ static int btif_rx_irq_handler(P_MTK_BTIF_INFO_STR p_btif_info,
+ 	unsigned int local_buf_len = 256;
+ 	btif_rx_buf_write rx_cb = p_btif_info->rx_cb;
+ 	unsigned int total_len = 0;
++	/* mainline port: max_len is the caller's remaining budget (bytes) */
++	unsigned int budget = max_len ? max_len : local_buf_len;
+ 
+ /*read interrupt identifier register*/
+ 	iir = BTIF_READ32(BTIF_IIR(base));
+ 	while ((iir & (BTIF_IIR_RX | BTIF_IIR_RX_TIMEOUT)) &&
+-	       (rx_len < local_buf_len)) {
++	       (rx_len < local_buf_len) && (total_len + rx_len < budget)) {
+ 		rx_buf[rx_len] = BTIF_READ8(base);
+ 		rx_len++;
+ /*need to consult CC Hwang for advice */
+@@ -858,8 +893,9 @@ static int btif_rx_irq_handler(P_MTK_BTIF_INFO_STR p_btif_info,
+ 		if (rx_len == local_buf_len) {
+ 			if (rx_cb)
+ 				(*rx_cb) (p_btif_info, rx_buf, rx_len);
+-			rx_len = 0;
++			/* mainline port: count the flushed chunk (vendor added 0) */
+ 			total_len += rx_len;
++			rx_len = 0;
+ 		}
+ 		iir = BTIF_READ32(BTIF_IIR(base));
+ 	}
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 9b9584da9d98c777b9c9af1a907db06ce5f667a4..dd821aa185f956297628bdf70c4228495f6a7370 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -100,6 +100,7 @@ static void btif_rx_tasklet(unsigned long func_data);
+ static void btif_rx_worker(struct work_struct *p_work);
+ static int btif_rx_thread(void *p_data);
+ static int btif_rx_data_consummer(p_mtk_btif p_btif);
++static int btif_rx_dma_drain(p_mtk_btif p_btif);	/* mainline port */
+ 
+ static int _btif_tx_ctx_init(p_mtk_btif p_btif);
+ static int _btif_tx_ctx_deinit(p_mtk_btif p_btif);
+@@ -1051,22 +1052,30 @@ irqreturn_t btif_irq_handler(int irq, void *data)
+ /*Chaozhong: do we need lock here?*/
+ 
+ 	p_mtk_btif p_btif = (p_mtk_btif) data;	/*&(g_btif[index]); */
++	int ret;
+ 
+ 	BTIF_DBG_FUNC("++, p_btif(0x%p)\n", data);
+ 
+ 	_btif_irq_ctrl(p_btif->p_btif_info->p_irq, false);
+ 
+ #if MTK_BTIF_ENABLE_CLK_REF_COUNTER
+-	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE);
++	/* mainline port: no register access (and no disable) without the clock */
++	if (hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE)) {
++		_btif_irq_ctrl(p_btif->p_btif_info->p_irq, true);
++		return IRQ_NONE;
++	}
+ #endif
+ 
+-	hal_btif_irq_handler(p_btif->p_btif_info, NULL, 0);
++	ret = hal_btif_irq_handler(p_btif->p_btif_info, NULL, 0);
+ 
+ #if MTK_BTIF_ENABLE_CLK_REF_COUNTER
+ 	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_DISABLE);
+ #endif
+ 
+ 	_btif_irq_ctrl(p_btif->p_btif_info->p_irq, true);
++	/* mainline port: nothing pending and nothing done (see hal_btif_irq_handler()) */
++	if (ret == -ENODATA)
++		return IRQ_NONE;
+ 	_btif_rx_btm_sched(p_btif);
+ 
+ 	BTIF_DBG_FUNC("--\n");
+@@ -1085,7 +1094,11 @@ irqreturn_t btif_tx_dma_irq_handler(int irq, void *data)
+ 	_btif_irq_ctrl(p_dma_info->p_irq, false);
+ 
+ #if MTK_BTIF_ENABLE_CLK_REF_COUNTER
+-	hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_ENABLE);
++	/* mainline port: no register access (and no disable) without the clock */
++	if (hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_ENABLE)) {
++		_btif_irq_ctrl(p_dma_info->p_irq, true);
++		return IRQ_NONE;
++	}
+ #endif
+ 
+ 	hal_tx_dma_irq_handler(p_dma_info);
+@@ -1105,24 +1118,22 @@ irqreturn_t btif_rx_dma_irq_handler(int irq, void *data)
+ 	p_mtk_btif p_btif = (p_mtk_btif) data;	/*&(g_btif[index]); */
+ 	p_mtk_btif_dma p_rx_dma = p_btif->p_rx_dma;
+ 	P_MTK_DMA_INFO_STR p_rx_dma_info = p_rx_dma->p_dma_info;
++	int ret;
+ 
+ 	BTIF_DBG_FUNC("++, p_btif(0x%p)\n", data);
+ 
+ 	_btif_irq_ctrl(p_rx_dma_info->p_irq, false);
+ 
+-#if MTK_BTIF_ENABLE_CLK_REF_COUNTER
+-	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE);
+-	hal_btif_dma_clk_ctrl(p_rx_dma_info, CLK_OUT_ENABLE);
+-#endif
+-
+-	hal_rx_dma_irq_handler(p_rx_dma_info, NULL, 0);
+-
+-#if MTK_BTIF_ENABLE_CLK_REF_COUNTER
+-	hal_btif_dma_clk_ctrl(p_rx_dma_info, CLK_OUT_DISABLE);
+-	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_DISABLE);
+-#endif
++	/*
++	 * mainline port: the drain is budgeted (hal_rx_dma_irq_handler()); a
++	 * remainder keeps the channel IER off and is picked up by the bottom
++	 * half scheduled below (btif_rx_data_consummer()).
++	 */
++	ret = btif_rx_dma_drain(p_btif);
+ 
+ 	_btif_irq_ctrl(p_rx_dma_info->p_irq, true);
++	if (ret == -ENODATA || ret == -EIO)
++		return IRQ_NONE;
+ #if BTIF_DBG_SUPPORT
+ 	if (g_enable_btif_rxd_test)
+ 		schedule_delayed_work(&p_btif->btif_rx_test_work,
+@@ -1246,6 +1257,13 @@ int _btif_controller_tx_setup(p_mtk_btif p_btif)
+ 
+ 	if (p_btif->tx_mode == BTIF_MODE_DMA) {
+ 		i_ret = _btif_tx_dma_setup(p_btif);
++		/*
++		 * mainline port: a DMA channel whose warm reset did not complete
++		 * (-ETIMEDOUT) is in an unknown state and may still be running:
++		 * fail the bring-up instead of falling back to PIO.
++		 */
++		if (i_ret == -ETIMEDOUT)
++			return i_ret;
+ 		if (i_ret) {
+ 			BTIF_ERR_FUNC("_btif_tx_dma_setup failed,i_ret(%d),",
+ 				"set tx to PIO mode\n", i_ret);
+@@ -1280,6 +1298,9 @@ int _btif_controller_rx_setup(p_mtk_btif p_btif)
+ 
+ 	if (p_btif->rx_mode == BTIF_MODE_DMA) {
+ 		i_ret = _btif_rx_dma_setup(p_btif);
++		/* mainline port: see _btif_controller_tx_setup() */
++		if (i_ret == -ETIMEDOUT)
++			return i_ret;
+ 		if (i_ret) {
+ 			BTIF_ERR_FUNC("_btif_tx_dma_setup failed, i_ret(%d),",
+ 				"set tx to PIO mode\n", i_ret);
+@@ -1355,7 +1376,13 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ 		return _btif_rx_pio_setup(p_btif);
+ 	}
+ /*hardware init*/
+-	hal_btif_dma_hw_init(p_dma_info);
++	i_ret = hal_btif_dma_hw_init(p_dma_info);
++	if (i_ret) {
++		/* mainline port: was ignored; the channel did not finish its reset */
++		BTIF_ERR_FUNC("Rx DMA hardware init failed(%d)\n", i_ret);
++		hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++		return -ETIMEDOUT;
++	}
+ 
+ 	hal_btif_dma_rx_cb_reg(p_dma_info,
+ 			       (dma_rx_buf_write) btif_dma_rx_data_receiver);
+@@ -1373,7 +1400,15 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ 		hal_btif_rx_mode_ctrl(p_btif_info, BTIF_MODE_DMA);
+ 
+ /*DMA Rx IRQ register*/
+-		_btif_irq_reg(p_btif_irq, btif_rx_dma_irq_handler, p_btif);
++		i_ret = _btif_irq_reg(p_btif_irq, btif_rx_dma_irq_handler, p_btif);
++		if (i_ret) {
++			/* mainline port: was ignored (no Rx at all); fall back to PIO */
++			BTIF_ERR_FUNC("Rx DMA IRQ request failed(%d), set rx to pio mode\n", i_ret);
++			hal_btif_dma_rx_cb_reg(p_dma_info, (dma_rx_buf_write) NULL);
++			hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++			hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++			return _btif_rx_pio_setup(p_btif);
++		}
+ #if 0
+ /*Enable DMA Rx IRQ*/
+ 		_btif_irq_ctrl(p_btif_irq, true);
+@@ -1413,7 +1448,13 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ 		return i_ret;
+ 	}
+ /*DMA controller setup*/
+-	hal_btif_dma_hw_init(p_dma_info);
++	i_ret = hal_btif_dma_hw_init(p_dma_info);
++	if (i_ret) {
++		/* mainline port: was ignored; the channel did not finish its reset */
++		BTIF_ERR_FUNC("Tx DMA hardware init failed(%d)\n", i_ret);
++		hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++		return -ETIMEDOUT;
++	}
+ 
+ /*DMA HW Enable*/
+ 	i_ret = hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_ENABLE);
+@@ -1421,15 +1462,25 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ 		BTIF_ERR_FUNC("hal_btif_dma_ctrl failed, i_ret(%d),",
+ 			"set tx to pio mode\n", i_ret);
+ 
+-#if !(MTK_BTIF_ENABLE_CLK_REF_COUNTER)
++		/*
++		 * mainline port: the vendor disabled the clock only without the
++		 * reference counter, which this build uses: the count leaked
++		 */
+ 		hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
+-#endif
+ 
+ 		_btif_tx_pio_setup(p_btif);
+ 	} else {
+ 		hal_btif_tx_mode_ctrl(p_btif_info, BTIF_MODE_DMA);
+ /*DMA Tx IRQ register*/
+-		_btif_irq_reg(p_btif_irq, btif_tx_dma_irq_handler, p_btif);
++		i_ret = _btif_irq_reg(p_btif_irq, btif_tx_dma_irq_handler, p_btif);
++		if (i_ret) {
++			/* mainline port: was ignored; let the caller fall back to PIO */
++			BTIF_ERR_FUNC("Tx DMA IRQ request failed(%d)\n", i_ret);
++			hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++			hal_btif_tx_mode_ctrl(p_btif_info, BTIF_MODE_PIO);
++			hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++			return i_ret;
++		}
+ #if 0
+ /*disable DMA Tx IRQ*/
+ 		_btif_irq_ctrl(p_btif_irq, false);
+@@ -2160,6 +2211,72 @@ static int _btif_state_deinit(p_mtk_btif p_btif)
+ 	return 0;
+ }
+ 
++/*
++ * mainline port: one budgeted drain of the Rx vFIFO (or, in PIO mode, of the
++ * BTIF Rx FIFO) into the ring buffer, with the clocks held. Used by the Rx
++ * DMA interrupt and, while a remainder is pending (IER off), by the bottom
++ * half. -ENODATA: nothing pending and nothing done; -EIO: clock failure.
++ */
++static int btif_rx_dma_drain(p_mtk_btif p_btif)
++{
++	P_MTK_DMA_INFO_STR p_dma_info = p_btif->p_rx_dma->p_dma_info;
++	int ret;
++
++#if MTK_BTIF_ENABLE_CLK_REF_COUNTER
++	if (hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE))
++		return -EIO;
++	if (hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_ENABLE)) {
++		hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_DISABLE);
++		return -EIO;
++	}
++#endif
++	ret = hal_rx_dma_irq_handler(p_dma_info, NULL, 0);
++#if MTK_BTIF_ENABLE_CLK_REF_COUNTER
++	hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_DISABLE);
++#endif
++	return ret;
++}
++
++static int btif_rx_pio_drain(p_mtk_btif p_btif)
++{
++	int ret;
++
++#if MTK_BTIF_ENABLE_CLK_REF_COUNTER
++	if (hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_ENABLE))
++		return -EIO;
++#endif
++	ret = hal_btif_irq_handler(p_btif->p_btif_info, NULL, 0);
++#if MTK_BTIF_ENABLE_CLK_REF_COUNTER
++	hal_btif_clk_ctrl(p_btif->p_btif_info, CLK_OUT_DISABLE);
++#endif
++	return ret;
++}
++
++/* mainline port: true while a budget-limited hardware drain left data behind */
++static bool btif_rx_hw_pending(p_mtk_btif p_btif)
++{
++	if (p_btif->rx_mode == BTIF_MODE_DMA && p_btif->p_rx_dma && p_btif->p_rx_dma->p_dma_info)
++		return READ_ONCE(p_btif->p_rx_dma->p_dma_info->rx_pending);
++	return READ_ONCE(p_btif->p_btif_info->rx_pending);
++}
++
++/* mainline port: continue a deferred hardware drain (bottom-half context) */
++static int btif_rx_hw_continue(p_mtk_btif p_btif)
++{
++	int ret;
++
++	if (!btif_rx_hw_pending(p_btif))
++		return 0;
++	if (p_btif->rx_mode == BTIF_MODE_DMA && p_btif->p_rx_dma && p_btif->p_rx_dma->p_dma_info)
++		ret = btif_rx_dma_drain(p_btif);
++	else
++		ret = btif_rx_pio_drain(p_btif);
++	if (ret == -EIO)
++		BTIF_ERR_FUNC("deferred Rx drain: clock enable failed, Rx stalled\n");
++	return ret;
++}
++
+ static int btif_rx_data_consummer(p_mtk_btif p_btif)
+ {
+ 	unsigned int length = 0;
+@@ -2171,8 +2288,10 @@ static int btif_rx_data_consummer(p_mtk_btif p_btif)
+  * in order not to be effected by case in which irq interrupt this operation,
+  * we record wr_idx here
+  */
+-	unsigned int wr_idx = p_bbs->wr_idx;
++	unsigned int wr_idx;
+ 
++	btif_rx_hw_continue(p_btif);	/* mainline port: deferred drain first */
++	wr_idx = p_bbs->wr_idx;
+ 	length = BBS_COUNT_CUR(p_bbs, wr_idx);
+ 
+ /*make sure length of rx buffer data > 0*/
+@@ -2225,10 +2344,22 @@ static int btif_rx_data_consummer(p_mtk_btif p_btif)
+ 				     p_btif);
+ 				break;
+ 			}
++		} else if (btif_rx_hw_pending(p_btif)) {
++			/*
++			 * mainline port: ring empty but the hardware still holds
++			 * data (budgeted drain): yield, then drain the next part.
++			 * The interrupt stays off meanwhile, so neither a fast
++			 * sender nor a stuck interrupt can monopolise the CPU.
++			 */
++			if (p_btif->btm_type != BTIF_TASKLET_CTX)
++				cond_resched();
++			if (btif_rx_hw_continue(p_btif) == -EIO)
++				break;
+ 		} else {
+ 			BTIF_DBG_FUNC("length:%d\n", length);
+ 			break;
+ 		}
++		btif_rx_hw_continue(p_btif);
+ 		wr_idx = p_bbs->wr_idx;
+ 		length = BBS_COUNT_CUR(p_bbs, wr_idx);
+ 	} while (1);
+@@ -2387,6 +2518,7 @@ static void btif_tx_worker(struct work_struct *p_work)
+ 	int leng_sent = 0;
+ /*tx fifo out*/
+ 	int how_much_get = 0;
++	unsigned int zero_sends = 0;
+ 	unsigned char local_buf[384];
+ 
+ /*get mtk_btif's pointer*/
+@@ -2401,15 +2533,26 @@ static void btif_tx_worker(struct work_struct *p_work)
+ 	how_much_get =
+ 	    kfifo_out(p_btif->p_tx_fifo, local_buf, sizeof(local_buf));
+ 	do {
++		zero_sends = 0;
+ 		while (leng_sent < how_much_get) {
+ 			i_ret = _btif_send_data(p_btif,
+ 						local_buf + leng_sent,
+ 						how_much_get - leng_sent);
+ 			if (i_ret > 0) {
+ 				leng_sent += i_ret;
++				zero_sends = 0;
+ 			} else if (i_ret == 0) {
+ 				BTIF_WARN_FUNC
+ 				    ("_btif_send_data return 0, retry\n");
++				/*
++				 * mainline port: the vendor retried forever without
++				 * sleeping; give up like the other Tx paths do (10)
++				 */
++				if (++zero_sends >= 10) {
++					BTIF_ERR_FUNC("Tx stuck, dropping queued data\n");
++					kfifo_reset(p_btif->p_tx_fifo);
++					break;
++				}
+ 			} else {
+ 				BTIF_WARN_FUNC
+ 				    ("btif send data fail,reset tx fifo, i_ret(%d)\n",
+diff --git a/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h b/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
+index ecc0a81400141fa9ed93387e4d9f3d79d15ab850..8ee99e93d41b71cfa9e420aeb2d8b488ad90b84c 100644
+--- a/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
++++ b/drivers/misc/mediatek/btif/common/plat_inc/plat_common.h
+@@ -282,6 +282,7 @@ typedef struct _MTK_DMA_INFO_STR_ {
+ 	P_MTK_BTIF_IRQ_STR p_irq;
+ 	dma_rx_buf_write rx_cb;
+ 	P_DMA_VFIFO p_vfifo;
++	bool rx_pending;	/* mainline port: Rx drain budget hit, IER off, remainder deferred */
+ } MTK_DMA_INFO_STR, *P_MTK_DMA_INFO_STR;
+ 
+ /*DMA related information*/
+@@ -305,6 +306,7 @@ typedef struct _MTK_BTIF_INFO_STR_ {
+ 
+ 	struct kfifo *p_tx_fifo;	/*tx fifo */
+ 	spinlock_t tx_fifo_spinlock;	/*tx fifo spinlock */
++	bool rx_pending;	/* mainline port: PIO Rx budget hit, Rx IER off, remainder deferred */
+ } MTK_BTIF_INFO_STR, *P_MTK_BTIF_INFO_STR;
+ 
+ /**********End of Structure Definition***********/

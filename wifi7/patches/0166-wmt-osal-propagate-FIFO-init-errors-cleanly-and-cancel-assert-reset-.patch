@@ -1,0 +1,260 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 18:25:26 +0100
+Subject: [PATCH] wmt/osal: propagate FIFO init errors cleanly and cancel
+ assert/reset fallback during teardown
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+index 5558f97407ceec29cb23dc6bd40f70bc83d7fee6..f4d0854676cdb0225e55dd30ee54522f93fb0774 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+@@ -92,6 +92,17 @@ static INT32 _stp_btm_handler(MTKSTP_BTM_T *stp_btm, P_STP_BTM_OP pStpOp)
+ 	if (pStpOp == NULL)
+ 		return -1;
+ 
++	/*
++	 * mainline port: discard queued reset/retry/dump/assert-timeout work
++	 * once WMT closing has begun so BTMd never dispatches into a stopped
++	 * mtk_wmtd during teardown.
++	 */
++	if (pStpOp->opId != STP_OPID_BTM_EXIT &&
++	    mtk_wcn_stp_get_wmt_last_close() != 0) {
++		STP_BTM_WARN_FUNC("discarding BTM op %d: WMT closing\n", pStpOp->opId);
++		return 0;
++	}
++
+ 	switch (pStpOp->opId) {
+ 	case STP_OPID_BTM_EXIT:
+ 		/* TODO: clean all up? */
+@@ -443,6 +454,9 @@ static inline INT32 _stp_btm_dump_type(MTKSTP_BTM_T *stp_btm, ENUM_STP_BTM_OPID_
+ 	INT32 bRet;
+ 	INT32 retval;
+ 
++	if (opid != STP_OPID_BTM_EXIT && mtk_wcn_stp_get_wmt_last_close() != 0)
++		return STP_BTM_OPERATION_FAIL;
++
+ 	pOp = _stp_btm_get_free_op(stp_btm);
+ 	if (!pOp) {
+ 		STP_BTM_WARN_FUNC("get_free_lxop fail\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index fbac9ebd3c9137959aaac60cae6cf3f3806110a3..b0c91d0bc84c0c5650f83611ea5900f3bb0b41fa 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -2670,6 +2670,7 @@ INT32 mtk_wcn_stp_set_wmt_last_close(UINT32 value)
+ 	STP_INFO_FUNC("set wmt_last_close flag (%d)\n", value);
+ 
+ 	STP_SET_WMT_LAST_CLOSE(stp_core_ctx, value);
++	smp_mb();
+ 	if (value != 0)
+ 		osal_timer_stop_sync(&stp_core_ctx.tx_timer);
+ 
+@@ -3611,7 +3612,7 @@ VOID mtk_wcn_stp_ctx_restore(void)
+ 	stp_psm_set_sleep_enable(stp_core_ctx.psm);
+ 	stp_btm_reset_btm_wq(STP_BTM_CORE(stp_core_ctx));
+ 
+-	if (STP_IS_ENABLE_RST(stp_core_ctx))
++	if (STP_WMT_LAST_CLOSE(stp_core_ctx) == 0 && STP_IS_ENABLE_RST(stp_core_ctx))
+ 		stp_btm_notify_wmt_rst_wq(STP_BTM_CORE(stp_core_ctx));
+ 	else
+ 		STP_INFO_FUNC("No to launch whole chip reset! for debugging purpose\n");
+@@ -3624,6 +3625,19 @@ INT32 mtk_wcn_stp_wmt_trg_assert(VOID)
+ {
+ 	INT32 ret = -1;
+ 
++	/*
++	 * mainline port: treat closing transport or latched transport fault as
++	 * cancellation so an in-flight retry never pulses assert or falls back
++	 * to queueing STP_OPID_BTM_RST during teardown.
++	 */
++	if (STP_WMT_LAST_CLOSE(stp_core_ctx) != 0 ||
++	    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
++		STP_WARN_FUNC("trigger assert cancelled (%s)\n",
++			      STP_WMT_LAST_CLOSE(stp_core_ctx) != 0 ?
++			      "wmt closing" : "transport fault latched");
++		return 0;
++	}
++
+ 	if (mtk_wcn_stp_coredump_start_get() != 0) {
+ 		STP_INFO_FUNC("firmware assert has been triggered\n");
+ 		return 1;
+@@ -3631,6 +3645,13 @@ INT32 mtk_wcn_stp_wmt_trg_assert(VOID)
+ 	ret = stp_notify_btm_do_fw_assert(STP_BTM_CORE(stp_core_ctx));
+ 
+ 	if (ret) {
++		if (STP_WMT_LAST_CLOSE(stp_core_ctx) != 0 ||
++		    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
++			STP_WARN_FUNC("trigger assert cancelled after return (%s): skipping chip reset\n",
++				      STP_WMT_LAST_CLOSE(stp_core_ctx) != 0 ?
++				      "wmt closing" : "transport fault latched");
++			return 0;
++		}
+ 		STP_ERR_FUNC("trigger assert fail,do chip reset to recovery\n");
+ 		if (STP_IS_ENABLE_RST(stp_core_ctx))
+ 			stp_btm_notify_wmt_rst_wq(STP_BTM_CORE(stp_core_ctx));
+@@ -3647,6 +3668,11 @@ INT32 mtk_wcn_stp_assert_timeout_handle(VOID)
+ 	PUINT8 pbuf;
+ 	INT32 len;
+ 
++	if (STP_WMT_LAST_CLOSE(stp_core_ctx) != 0) {
++		STP_WARN_FUNC("host trigger fw assert timeout ignored: wmt closing\n");
++		return 0;
++	}
++
+ 	/*host trigger assert but no coredump data will polling fw cpupcr*/
+ 	STP_INFO_FUNC("host trigger fw assert timeout!\n");
+ 	stp_dbg_poll_cpupcr(5, 1, 1);
+@@ -3654,7 +3680,7 @@ INT32 mtk_wcn_stp_assert_timeout_handle(VOID)
+ 	len = osal_strlen(pbuf);
+ 	stp_dbg_trigger_collect_ftrace(pbuf, len);
+ 
+-	if (STP_IS_ENABLE_RST(stp_core_ctx))
++	if (STP_WMT_LAST_CLOSE(stp_core_ctx) == 0 && STP_IS_ENABLE_RST(stp_core_ctx))
+ 		ret = stp_btm_notify_wmt_rst_wq(STP_BTM_CORE(stp_core_ctx));
+ 	else
+ 		STP_INFO_FUNC("No to launch whole chip reset! for debugging purpose\n");
+@@ -3666,7 +3692,7 @@ INT32 mtk_wcn_stp_coredump_timeout_handle(VOID)
+ 	stp_core_ctx.assert_info_cnt = 0;
+ 	stp_psm_set_sleep_enable(stp_core_ctx.psm);
+ 	stp_btm_reset_btm_wq(STP_BTM_CORE(stp_core_ctx));
+-	if (STP_IS_ENABLE_RST(stp_core_ctx))
++	if (STP_WMT_LAST_CLOSE(stp_core_ctx) == 0 && STP_IS_ENABLE_RST(stp_core_ctx))
+ 		stp_btm_notify_wmt_rst_wq(STP_BTM_CORE(stp_core_ctx));
+ 	else
+ 		STP_INFO_FUNC("No to launch whole chip reset! for debugging purpose\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index ebc3095ffab9d9a253eae37ad1bf624f15bcc30f..5266a60be79333c1aa0b06241eb15926dad94422 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -190,6 +190,9 @@ VOID ENABLE_PSM_MONITOR(VOID)
+ }
+ 
+ 
++/* mainline port: set at the start of wmt_lib_deinit() before stopping mtk_wmtd */
++static bool wmt_lib_closing;
++
+ INT32 wmt_lib_init(VOID)
+ {
+ 	INT32 iRet;
+@@ -198,6 +201,9 @@ INT32 wmt_lib_init(VOID)
+ 	P_OSAL_THREAD pThread;
+ 	ENUM_WMT_CHIP_TYPE chip_type;
+ 
++	WRITE_ONCE(wmt_lib_closing, false);
++	smp_mb();
++
+ 	/* create->init->start */
+ 	/* 1. create: static allocation with zero initialization */
+ 	pDevWmt = &gDevWmt;
+@@ -344,6 +350,15 @@ INT32 wmt_lib_deinit(VOID)
+ 
+ 	/* stop->deinit->destroy */
+ 
++	/*
++	 * mainline port: publish closing state and stop STP retry timer BEFORE
++	 * stopping mtk_wmtd so BTMd/other callers never submit or dispatch new
++	 * reset/WMT ops against a stopped mtk_wmtd.
++	 */
++	WRITE_ONCE(wmt_lib_closing, true);
++	smp_mb();
++	mtk_wcn_stp_set_wmt_last_close(1);
++
+ 	/* 1. stop: stop running mtk_wmtd */
+ 	iRet = osal_thread_stop(pThraed);
+ 	if (iRet) {
+@@ -1354,6 +1369,11 @@ static INT32 wmt_lib_put_act_op_wait(P_OSAL_OP pOp)
+ 			break;
+ 		}
+ 		opId = pOp->op.opId;
++		if (READ_ONCE(wmt_lib_closing)) {
++			bCleanup = MTK_WCN_BOOL_TRUE;
++			WMT_WARN_FUNC("opId(%d) cancelled: wmt_lib closing\n", opId);
++			break;
++		}
+ 		if ((mtk_wcn_stp_coredump_start_get() != 0) &&
+ 		    (opId != WMT_OPID_HW_RST) &&
+ 		    (opId != WMT_OPID_SW_RST) && (opId != WMT_OPID_GPIO_STATE)) {
+@@ -2101,6 +2121,11 @@ ENUM_WMTRSTRET_TYPE_T wmt_lib_cmb_rst(ENUM_WMTRSTSRC_TYPE_T src)
+ 	if (src < WMTRSTSRC_RESET_MAX)
+ 		WMT_INFO_FUNC("reset source = %s\n", srcName[src]);
+ 
++	if (READ_ONCE(wmt_lib_closing) || mtk_wcn_stp_get_wmt_last_close() != 0) {
++		WMT_WARN_FUNC("skipping whole chip reset: wmt closing\n");
++		return WMTRSTRET_FAIL;
++	}
++
+ 	if (src == WMTRSTSRC_RESET_TEST) {
+ 		pOp = wmt_lib_get_current_op(pDevWmt);
+ 		if (pOp && ((pOp->op.opId == WMT_OPID_FUNC_ON)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+index b61f485395d347a0aa332be6c0ef5d6582e5e3c8..7b1a6aee1b763dce52c76a975302cc568cbb91f2 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/osal.c
+@@ -872,22 +872,29 @@ INT32 _osal_fifo_init(OSAL_FIFO *pFifo, PUINT8 buf, UINT32 size)
+ 		return -1;
+ 	}
+ 	fifo = kzalloc(sizeof(struct kfifo), GFP_ATOMIC);
++	if (!fifo) {
++		pr_err("%s: kzalloc(struct kfifo) failed\n", __func__);
++		return -1;
++	}
+ 	if (!buf) {
+ 		/*fifo's buffer is not ready, we allocate automatically */
+ 		ret = kfifo_alloc(fifo, size, /*GFP_KERNEL */ GFP_ATOMIC);
++		if (ret < 0) {
++			kfree(fifo);
++			return -1;
++		}
+ 	} else {
+ 		if (is_power_of_2(size)) {
+ 			kfifo_init(fifo, buf, size);
+ 			ret = 0;
+ 		} else {
+-			kfifo_free(fifo);
+-			fifo = NULL;
+-			ret = -1;
++			kfree(fifo);
++			return -1;
+ 		}
+ 	}
+ 
+ 	pFifo->pFifoBody = fifo;
+-	return (ret < 0) ? (-1) : (0);
++	return 0;
+ }
+ 
+ INT32 _osal_fifo_deinit(OSAL_FIFO *pFifo)
+@@ -1109,24 +1116,24 @@ INT32 osal_fifo_init(P_OSAL_FIFO pFifo, UINT8 *buffer, UINT32 size)
+ 
+ 	if (pFifo->pFifoBody != NULL) {
+ 		pr_err("%s:Because pFifo room is avialable, we clear the room and allocate them again.\n", __func__);
+-		pFifo->FifoDeInit(pFifo->pFifoBody);
+-		pFifo->pFifoBody = NULL;
++		osal_fifo_deinit(pFifo);
+ 	}
+ 
+-	pFifo->FifoInit(pFifo, buffer, size);
+-
+-	return 0;
++	return pFifo->FifoInit(pFifo, buffer, size);
+ }
+ 
+ VOID osal_fifo_deinit(P_OSAL_FIFO pFifo)
+ {
+-	if (pFifo)
+-		pFifo->FifoDeInit(pFifo);
+-	else {
++	if (!pFifo) {
+ 		pr_err("%s:pFifo = NULL, error\n", __func__);
+ 		return;
+ 	}
+-	kfree(pFifo->pFifoBody);
++	if (pFifo->pFifoBody) {
++		if (pFifo->FifoDeInit)
++			pFifo->FifoDeInit(pFifo);
++		kfree(pFifo->pFifoBody);
++		pFifo->pFifoBody = NULL;
++	}
+ }
+ 
+ INT32 osal_fifo_reset(P_OSAL_FIFO pFifo)

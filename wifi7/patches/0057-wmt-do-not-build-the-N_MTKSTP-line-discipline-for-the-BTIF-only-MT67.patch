@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:05:19 +0100
+Subject: [PATCH] wmt: do not build the N_MTKSTP line discipline for the
+ BTIF-only MT6739
+
+stp_uart.c registers the N_MTKSTP tty line discipline at WMT_init(): STP
+over a UART to an external combo chip, attached by wmt_launcher. On MT6739
+STP runs over BTIF (SET_STP_MODE 0x23); the discipline was dead code, but
+any user able to open a tty could attach it and feed the STP parser.
+
+With CONFIG_MTK_COMBO_CHIP_CONSYS_6739 the Makefile builds
+stp_uart_stub.c instead, which keeps the two symbols the stock module
+exports from stp_uart.c (mtk_wcn_stp_uart_drv_init/exit, called from
+WMT_init/WMT_exit) as no-ops, so the export list stays identical.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/Makefile b/drivers/misc/mediatek/connectivity/wmt/Makefile
+index 5598ae194f5b8c038ccd11f3b4500fb37e26147f..0440d176fcb94e76838b4b2f242ed9326ab6db6f 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/Makefile
++++ b/drivers/misc/mediatek/connectivity/wmt/Makefile
+@@ -125,7 +125,14 @@ wmt_drv-y += common_main/linux/wmt_dev.o
+ wmt_drv-y += common_main/linux/stp_sdio.o
+ wmt_drv-y += common_main/linux/bgw_desense.o
+ wmt_drv-y += common_main/linux/wmt_idc.o
++# Mainline port: the N_MTKSTP line discipline (STP over a UART, external
++# combo chips) is not built for the BTIF-only MT6739; a stub keeps the two
++# exports of the stock module (common_main/linux/stp_uart_stub.c).
++ifeq ($(CONFIG_MTK_COMBO_CHIP_CONSYS_6739),y)
++wmt_drv-y += common_main/linux/stp_uart_stub.o
++else
+ wmt_drv-y += common_main/linux/stp_uart.o
++endif
+ wmt_drv-y += common_main/linux/wmt_dbg.o
+ wmt_drv-y += common_main/linux/stp_dbg.o
+ # mmc_card_removed() lives in the MMC core-private card.h since 4.19 (the vendor
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart_stub.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart_stub.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..302a6a70fad7390c8456f1938efdd2dde72f984c
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart_stub.c
+@@ -0,0 +1,31 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Mainline port: stand-in for stp_uart.c on SoCs whose CONSYS talks STP over
++ * BTIF only (MT6739).
++ *
++ * stp_uart.c registers the N_MTKSTP tty line discipline, which carries STP
++ * over a UART to an external combo chip and is attached by wmt_launcher
++ * ("open_stp" etc. commands, hifType UART). On MT6739 the launcher selects
++ * BTIF (SET_STP_MODE 0x23, now done by the kernel), so the line discipline
++ * is never used; registering it would only give every user that can open a
++ * tty a way into the STP core. This file keeps the two symbols the stock
++ * wmt_drv.ko exports from stp_uart.c (called from WMT_init()/WMT_exit()),
++ * without the line discipline.
++ */
++
++#include <linux/export.h>
++#include "osal_typedef.h"
++
++INT32 mtk_wcn_stp_uart_drv_init(VOID);
++VOID mtk_wcn_stp_uart_drv_exit(VOID);
++
++INT32 mtk_wcn_stp_uart_drv_init(VOID)
++{
++	return 0;
++}
++EXPORT_SYMBOL(mtk_wcn_stp_uart_drv_init);
++
++VOID mtk_wcn_stp_uart_drv_exit(VOID)
++{
++}
++EXPORT_SYMBOL(mtk_wcn_stp_uart_drv_exit);

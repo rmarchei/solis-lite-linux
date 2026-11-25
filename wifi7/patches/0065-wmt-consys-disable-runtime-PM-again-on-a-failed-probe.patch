@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:10:15 +0100
+Subject: [PATCH] wmt: consys: disable runtime PM again on a failed probe
+
+The probe enables runtime PM for chips that store the platform device
+(consys_ic_need_store_pdev, not MT6739) before the steps that can now fail;
+the error path disables it again, as remove() does.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index 752700ac26876189bc484e32becc6f477e42fbbd..d7249af344f8da2187a3b686732c43777cc12d96 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -275,6 +275,9 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 
+ err:
+ 	/* mainline port: undo the non-devm parts; devres releases the rest */
++	if (wmt_consys_ic_ops->consys_ic_need_store_pdev &&
++	    wmt_consys_ic_ops->consys_ic_need_store_pdev() == MTK_WCN_BOOL_TRUE)
++		pm_runtime_disable(&pdev->dev);
+ 	if (pEmibaseaddr) {
+ 		iounmap(pEmibaseaddr);
+ 		pEmibaseaddr = NULL;

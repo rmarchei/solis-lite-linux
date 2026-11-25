@@ -1,0 +1,385 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 01:33:48 +0100
+Subject: [PATCH] wmt/btif/mainline: harden quarantine lifetime, reset order,
+ BTIF IRQ/dpidle, func_off
+
+Close remaining Step 2 quarantine and reporting gaps:
+- mtk_wcn_mainline: pin module via try_module_get() on first transport_fault
+  latch and keep conn-power child + virtual genpd consumer attached (do not
+  call dev_pm_domain_detach(), whose power_off arg is ignored by Linux genpd
+  and queues domain power-off); refuse consys/BTIF re-probe while latched.
+- wmt_core: quiesce and close STP/BTIF BEFORE WMT_CTRL_HW_RST power cycle and
+  abort with -EIO if STP close or transport_fault fails; in opfunc_func_off(),
+  refuse already-non-FUN_ON retries with -EIO when transport_fault is latched
+  (and retry unconfirmed power-off rather than returning 0).
+- btif/stp: synchronously quiesce host IRQs in faulted btif_close() and
+  btif_sw_deinit() before software teardown; require positive TX-complete
+  (using monotonic jiffies deadline) in _btif_enter_dpidle_from_on() before
+  gating clocks; propagate dpidle errors through stp_btif.c and stp_core.c.
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 1e09325e0d027ae3e06f9a7fe61d2e98f8eea716..1d504a4e610285d03a14c209b92a6a94b859c2de 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -277,6 +277,10 @@ static int mtk_btif_probe(struct platform_device *pdev)
+ 		dev_info(&pdev->dev, "pre-flight mode (mtk_wcn_mainline.preflight_only=1): BTIF not set up\n");
+ 		return -ENODEV;
+ 	}
++	if (mtk_wcn_mainline_transport_fault()) {
++		dev_err(&pdev->dev, "transport fault latched: BTIF quarantined until reboot\n");
++		return -EIO;
++	}
+ 	if (g_btif[0].private_data) {
+ 		/* g_btif[] is a single static instance */
+ 		dev_err(&pdev->dev, "only one BTIF device is supported\n");
+@@ -1690,6 +1694,32 @@ static inline bool _btif_dma_faulted(p_mtk_btif p_btif)
+ 	       (p_btif->p_rx_dma && p_btif->p_rx_dma->dma_fault);
+ }
+ 
++/*
++ * mainline port: synchronously release all host-side IRQ handlers and clear
++ * software callbacks without touching BTIF/DMA hardware registers or clocks.
++ * Idempotent via p_irq->reg_flag so faulted close and module removal never
++ * leave IRQ handlers pointing at torn-down bottom halves or software buffers.
++ */
++static void _btif_quiesce_host_irqs(p_mtk_btif p_btif)
++{
++	if (!p_btif)
++		return;
++	if (p_btif->p_btif_info) {
++		hal_btif_rx_cb_reg(p_btif->p_btif_info, (btif_rx_buf_write) NULL);
++		if (p_btif->p_btif_info->p_irq)
++			_btif_irq_free(p_btif->p_btif_info->p_irq, p_btif);
++	}
++	if (p_btif->p_tx_dma && p_btif->p_tx_dma->p_dma_info &&
++	    p_btif->p_tx_dma->p_dma_info->p_irq)
++		_btif_irq_free(p_btif->p_tx_dma->p_dma_info->p_irq, p_btif);
++	if (p_btif->p_rx_dma && p_btif->p_rx_dma->p_dma_info) {
++		hal_btif_dma_rx_cb_reg(p_btif->p_rx_dma->p_dma_info,
++				       (dma_rx_buf_write) NULL);
++		if (p_btif->p_rx_dma->p_dma_info->p_irq)
++			_btif_irq_free(p_btif->p_rx_dma->p_dma_info->p_irq, p_btif);
++	}
++}
++
+ int _btif_init(p_mtk_btif p_btif)
+ {
+ 	int i_ret = 0;
+@@ -1795,7 +1825,8 @@ int btif_close(p_mtk_btif p_btif)
+ 		return E_BTIF_INTR;
+ 
+ 	if (_btif_dma_faulted(p_btif)) {
+-		BTIF_ERR_FUNC("btif_close: BTIF DMA fault already latched, keeping port quarantined until reboot\n");
++		BTIF_ERR_FUNC("btif_close: BTIF DMA fault already latched, quiescing host IRQs and keeping port quarantined until reboot\n");
++		_btif_quiesce_host_irqs(p_btif);
+ 		p_btif->rx_cb = NULL;
+ 		p_btif->rx_notify = NULL;
+ 		p_btif->lpbk_flag = false;
+@@ -1813,8 +1844,9 @@ int btif_close(p_mtk_btif p_btif)
+ 		if (p_btif->p_rx_dma)
+ 			p_btif->p_rx_dma->dma_fault = true;
+ 		mtk_wcn_mainline_latch_transport_fault("BTIF close deep-idle wake failed");
+-		BTIF_ERR_FUNC("btif_close: _btif_exit_dpidle failed(%d): latching DMA fault, skipping DMA access, port not marked OFF\n",
++		BTIF_ERR_FUNC("btif_close: _btif_exit_dpidle failed(%d): latching DMA fault, quiescing host IRQs, skipping DMA access, port not marked OFF\n",
+ 			      wake_ret);
++		_btif_quiesce_host_irqs(p_btif);
+ 		p_btif->rx_cb = NULL;
+ 		p_btif->rx_notify = NULL;
+ 		p_btif->lpbk_flag = false;
+@@ -1833,8 +1865,7 @@ int btif_close(p_mtk_btif p_btif)
+ 	rx_ret = _btif_controller_rx_free(p_btif);
+ 	if (tx_ret || rx_ret || _btif_dma_faulted(p_btif)) {
+ 		mtk_wcn_mainline_latch_transport_fault("BTIF close DMA teardown failed");
+-		hal_btif_rx_cb_reg(p_btif->p_btif_info, (btif_rx_buf_write) NULL);
+-		_btif_irq_free(p_btif->p_btif_info->p_irq, p_btif);
++		_btif_quiesce_host_irqs(p_btif);
+ 		ctl_ret = 0;
+ 	} else {
+ 		ctl_ret = _btif_controller_free(p_btif);
+@@ -2001,23 +2032,31 @@ int _btif_enter_dpidle_from_on(p_mtk_btif p_btif)
+ 	unsigned int retry = 0;
+ 	unsigned int wait_period = 1;
+ 	unsigned int max_retry = MAX_WAIT_TIME_MS / wait_period;
+-	struct btif_timeval timer_start;
+-	struct btif_timeval timer_now;
++	unsigned long deadline = jiffies + msecs_to_jiffies(MAX_WAIT_TIME_MS);
++	bool tx_done = false;
+ 
+-	btif_do_gettimeofday(&timer_start);
+-
+-	while ((!_btif_is_tx_complete(p_btif)) && (retry < max_retry)) {
+-		btif_do_gettimeofday(&timer_now);
+-		if ((MAX_WAIT_TIME_MS/1000) <= (timer_now.tv_sec - timer_start.tv_sec)) {
+-			BTIF_WARN_FUNC("max retry timer expired, timer_start.tv_sec:%d, timer_now.tv_sec:%d, retry:%d\n",
+-				(int)timer_start.tv_sec, (int)timer_now.tv_sec, retry);
++	/*
++	 * mainline port: require a positive TX-complete check before gating
++	 * BTIF/DMA clocks. The vendor loop broke out on the 5 s wall-clock
++	 * check while retry < max_retry was still true and gated clocks anyway.
++	 */
++	while (retry < max_retry) {
++		if (_btif_is_tx_complete(p_btif)) {
++			tx_done = true;
++			break;
++		}
++		if (time_after_eq(jiffies, deadline)) {
++			BTIF_WARN_FUNC("max retry timer expired after %u ms (retry:%u), TX still busy\n",
++				       MAX_WAIT_TIME_MS, retry);
+ 			break;
+ 		}
+ 		msleep(wait_period);
+ 		retry++;
+ 	}
++	if (!tx_done)
++		tx_done = _btif_is_tx_complete(p_btif);
+ 
+-	if (retry < max_retry) {
++	if (tx_done) {
+ 		if (p_btif->tx_mode == BTIF_MODE_DMA) {
+ 			/*disable BTIF Tx DMA's clock*/
+ 			i_ret +=
+@@ -2036,8 +2075,10 @@ int _btif_enter_dpidle_from_on(p_mtk_btif p_btif)
+ 
+ 		if (i_ret)
+ 			BTIF_WARN_FUNC("failed, i_ret:%d\n", i_ret);
+-	} else
+-		i_ret = -1;
++	} else {
++		BTIF_ERR_FUNC("BTIF deep-idle refused: TX not complete after wait, keeping BTIF/DMA clocks on\n");
++		i_ret = -ETIMEDOUT;
++	}
+ 
+ 	return i_ret;
+ }
+@@ -3841,6 +3882,12 @@ static void btif_sw_deinit(void)
+ 			BTIF_WARN_FUNC("BTIF still open at remove, closing\n");
+ 			btif_close(&g_btif[index]);
+ 		}
++		/*
++		 * mainline port: guarantee all host IRQ handlers are freed and
++		 * synchronized before tearing down bottom halves and software
++		 * buffers, even if btif_close() failed on a latched DMA fault.
++		 */
++		_btif_quiesce_host_irqs(&g_btif[index]);
+ 		g_btif[index].open_counter = 0;
+ 		g_btif[index].enable = false;
+ 		p_tx_dma = &g_dma[index][BTIF_TX];
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 42f1bb75936ad71725f78e5660d2755f51346b66..887db2496aeeee55d522e2ee8241d163447492b0 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -3343,9 +3343,7 @@ INT32 mtk_wcn_stp_wakeup_consys(VOID)
+ *****************************************************************************/
+ INT32 mtk_wcn_stp_dpidle_ctrl(ENUM_BTIF_DPIDLE_CTRL en_flag)
+ {
+-	mtk_wcn_consys_stp_btif_dpidle_ctrl(en_flag);
+-
+-	return 0;
++	return mtk_wcn_consys_stp_btif_dpidle_ctrl(en_flag);
+ }
+ 
+ INT32 mtk_wcn_stp_notify_sleep_for_thermal(VOID)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index 810280f8b99fd66ccd4115f44da2236e0b3602eb..93496a1cb4c04d6ecdcc0187b79c0343f69509fc 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -1413,6 +1413,24 @@ static INT32 opfunc_func_off(P_WMT_OP pWmtOp)
+ 	}
+ 
+ 	if (gMtkWmtCtx.eDrvStatus[drvType] != DRV_STS_FUNC_ON) {
++		if (wmt_core_transport_faulted() == MTK_WCN_BOOL_TRUE) {
++			WMT_ERR_FUNC("WMT-CORE: Fun(%d) off refused: transport fault latched, CONSYS stays powered until reboot\n",
++				     drvType);
++			return -EIO;
++		}
++		if (g_pwr_off_unconfirmed == MTK_WCN_BOOL_TRUE &&
++		    gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] != DRV_STS_POWER_OFF &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_BT] == DRV_STS_POWER_OFF) &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_GPS] == DRV_STS_POWER_OFF) &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_FM] == DRV_STS_POWER_OFF) &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WIFI] == DRV_STS_POWER_OFF) &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_LPBK] == DRV_STS_POWER_OFF) &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_ANT] == DRV_STS_POWER_OFF) &&
++		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_COREDUMP] == DRV_STS_POWER_OFF)) {
++			WMT_WARN_FUNC("WMT-CORE: Fun(%d) already non-FUN_ON, retrying unconfirmed CONSYS power-off\n",
++				      drvType);
++			return opfunc_pwr_off(pWmtOp);
++		}
+ 		WMT_WARN_FUNC
+ 		    ("WMT-CORE: Fun(%d) DRV_STS_[0x%x] already non-FUN_ON in wmt_func_off\n",
+ 		     drvType, gMtkWmtCtx.eDrvStatus[drvType]);
+@@ -2158,9 +2176,46 @@ static INT32 opfunc_hw_rst(P_WMT_OP pWmtOp)
+ 	else
+ 		WMT_INFO_FUNC("WMT-CORE: [HW RST] WMT_CTRL_POWER_OFF ok (%d)", iRet);
+ #endif
++	/*
++	 * mainline port: quiesce and close STP/BTIF BEFORE issuing
++	 * WMT_CTRL_HW_RST (which power-cycles CONSYS). If BTIF DMA cannot be
++	 * proven idle or WLAN PDMA has latched a transport fault, abort before
++	 * cutting CONSYS power and keep WMT in POWER_ON until reboot.
++	 */
++	{
++		INT32 stpCloseRet = 0;
++		INT32 r;
++
++		ctrlPa1 = WMT_STP_CONF_RDY;
++		ctrlPa2 = 0;
++		r = wmt_core_ctrl(WMT_CTRL_STP_CONF, &ctrlPa1, &ctrlPa2);
++		if (r && !stpCloseRet)
++			stpCloseRet = r;
++		ctrlPa1 = WMT_STP_CONF_EN;
++		ctrlPa2 = 0;
++		r = wmt_core_ctrl(WMT_CTRL_STP_CONF, &ctrlPa1, &ctrlPa2);
++		if (r && !stpCloseRet)
++			stpCloseRet = r;
++		ctrlPa1 = 0;
++		ctrlPa2 = 0;
++		r = wmt_core_ctrl(WMT_CTRL_STP_CLOSE, &ctrlPa1, &ctrlPa2);
++		if (r && !stpCloseRet)
++			stpCloseRet = r;
++
++		if (stpCloseRet || wmt_core_transport_faulted() == MTK_WCN_BOOL_TRUE) {
++			wmt_core_latch_transport_fault("WMT hw_rst transport quiescence failed before power cycle");
++			WMT_ERR_FUNC("WMT-CORE: STP close/transport fault(%d) before HW RST: refusing CONSYS power cycle until reboot\n",
++				     stpCloseRet);
++			gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_ON;
++			return -EIO;
++		}
++	}
++
+ 	gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_OFF;
+ 
+     /*-->PesetCombo chip*/
++	ctrlPa1 = 0;
++	ctrlPa2 = 0;
+ 	rstRet = wmt_core_ctrl(WMT_CTRL_HW_RST, &ctrlPa1, &ctrlPa2);
+ 	iRet = rstRet;
+ 	if (iRet) {
+@@ -2176,17 +2231,6 @@ static INT32 opfunc_hw_rst(P_WMT_OP pWmtOp)
+ 	} else
+ 		WMT_INFO_FUNC("WMT-CORE: -->[HW RST] ok\n");
+ 
+-	/* 4  close stp */
+-	ctrlPa1 = 0;
+-	ctrlPa2 = 0;
+-	iRet = wmt_core_ctrl(WMT_CTRL_STP_CLOSE, &ctrlPa1, &ctrlPa2);
+-	if (iRet) {
+-		wmt_core_latch_transport_fault("WMT hw_rst STP close failed");
+-		WMT_ERR_FUNC("WMT-CORE: wmt close stp failed(%d): transport fault latched\n", iRet);
+-		gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_ON;
+-		return -1;
+-	}
+-
+ 	wmt_core_dump_func_state("AF HW RST");
+ 	/*
+ 	 * mainline port: the vendor returned the STP close result here, so a
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_btif.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_btif.c
+index e1facd9db3fba4f00c081cc2bbb57802b610378a..209cb753d96fec78639f10a7cd1ca84347f8ab5e 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_btif.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_btif.c
+@@ -221,8 +221,11 @@ INT32 mtk_wcn_consys_stp_btif_dpidle_ctrl(ENUM_BTIF_DPIDLE_CTRL en_flag)
+ 		WMT_WARN_FUNC("NULL BTIF ID reference!\n");
+ 		iRet = -1;
+ 	} else {
+-		mtk_wcn_btif_dpidle_ctrl(stpBtifId, en_flag);
+-		WMT_DBG_FUNC("stp btif dpidle ctrl done,en_flag(%d)\n", en_flag);
++		iRet = mtk_wcn_btif_dpidle_ctrl(stpBtifId, en_flag);
++		if (iRet)
++			WMT_WARN_FUNC("stp btif dpidle ctrl(%d) fail(%d)\n", en_flag, iRet);
++		else
++			WMT_DBG_FUNC("stp btif dpidle ctrl done,en_flag(%d)\n", en_flag);
+ 	}
+ 
+ 	return iRet;
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 4088b00e4c83475b9c926e84abb07f5e31467b65..d334e58c8340989b3d2781af880a77555eb1f3d9 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -89,6 +89,13 @@ static struct mtk_wcn_consys_glue {
+  */
+ static bool conn_fault;
+ static bool transport_fault;
++/*
++ * Quarantined genpd consumer and conn-power child kept alive until reboot when
++ * transport_fault is latched (Linux genpd_dev_pm_detach() ignores power_off
++ * and queues domain power-off work, so detaching would drop the power vote).
++ */
++static struct device *quarantined_conn_pd;
++static struct platform_device *quarantined_conn_cpdev;
+ 
+ /*
+  * Bound of the SPM acknowledge polls after genpd returned. Stock
+@@ -367,6 +374,13 @@ static void mtk_wcn_conn_cpdev_destroy(void *data)
+ {
+ 	struct platform_device *cpdev = data;
+ 
++	if (READ_ONCE(transport_fault)) {
++		quarantined_conn_cpdev = cpdev;
++		glue.conn_cpdev = NULL;
++		pr_err("conn-power child %s kept alive at remove due to latched transport fault (reboot required)\n",
++		       dev_name(&cpdev->dev));
++		return;
++	}
+ 	/* clears OF_POPULATED so a later probe can create it again (5a step 3) */
+ 	of_platform_device_destroy(&cpdev->dev, NULL);
+ 	glue.conn_cpdev = NULL;
+@@ -375,13 +389,22 @@ static void mtk_wcn_conn_cpdev_destroy(void *data)
+ static void mtk_wcn_conn_pd_detach(void *data)
+ {
+ 	struct device *pd = data;
+-	bool power_off = !READ_ONCE(transport_fault);
+ 
+ 	mtk_wcn_set_conn_confirmed_on(false);
+ 	dev_pm_genpd_remove_notifier(pd);
+-	if (!power_off)
+-		pr_err("CONN domain detached with transport fault latched: keeping domain powered until reboot\n");
+-	dev_pm_domain_detach(pd, power_off);
++	if (READ_ONCE(transport_fault)) {
++		/*
++		 * genpd_dev_pm_detach() ignores its power_off argument and
++		 * queues domain power-off once the last consumer is removed.
++		 * Keep this virtual consumer attached with its active runtime
++		 * PM vote (and mtk_wcn_mainline pinned) until reboot.
++		 */
++		quarantined_conn_pd = pd;
++		pr_err("CONN domain consumer %s kept attached and powered at remove due to latched transport fault (reboot required)\n",
++		       dev_name(pd));
++	} else {
++		dev_pm_domain_detach(pd, true);
++	}
+ 	glue.conn_pd = NULL;
+ 	glue.conn_genpd_event = -1;
+ 	glue.conn_held = false;
+@@ -400,6 +423,8 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 
+ 	if (glue.pdev)
+ 		return dev_err_probe(dev, -EBUSY, "a consys device is already bound\n");
++	if (READ_ONCE(transport_fault))
++		return dev_err_probe(dev, -EIO, "transport fault latched: CONSYS quarantined until reboot\n");
+ 
+ 	ret = devm_add_action_or_reset(dev, mtk_wcn_glue_clear, NULL);
+ 	if (ret)
+@@ -913,12 +938,20 @@ void mtk_wcn_mainline_latch_transport_fault(const char *reason)
+ 	glue.conn_confirmed_on = false;
+ 	spin_unlock_irqrestore(&glue.mmio_lock, flags);
+ 
+-	if (first)
++	if (first) {
++		/*
++		 * Pin mtk_wcn_mainline in memory until reboot so the fault
++		 * latch and quarantined genpd consumer/power vote cannot be
++		 * lost by module unload.
++		 */
++		if (!try_module_get(THIS_MODULE))
++			pr_warn("transport fault latched while module is unloading\n");
+ 		pr_err("transport fault latched (%s): keeping CONN powered and core rails on until reboot\n",
+ 		       reason ? reason : "unknown");
+-	else
++	} else {
+ 		pr_err("transport fault already latched (additional cause: %s)\n",
+ 		       reason ? reason : "unknown");
++	}
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_latch_transport_fault);
+ 

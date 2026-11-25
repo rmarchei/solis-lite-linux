@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:56:18 +0100
+Subject: [PATCH] wmt: in-kernel launcher: skip the FW log mode write in
+ pre-flight mode
+
+In pre-flight mode the consys probe stops before the EMI mapping, so the
+launcher's wmt_plat_set_dbg_mode(0) found no mapping and logged "EMI base
+address is NULL" and "get vir address fail" (nothing was written). Skip
+the step in pre-flight mode with one informational line instead, so the
+pre-flight log contains no error lines of our own.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 7b84fd1bea0dd2d4a0f22f0445a92c472507ab17..89856b5cc5e0ac4a9ca0a70270e6075599106d6a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -1089,7 +1089,9 @@ INT32 wmt_dev_launcher_init(VOID)
+ 
+ 	wmt_lib_set_stp_wmt_last_close(0);
+ 
+-	if (mtk_wcn_mainline_consys_dev())
++	if (mtk_wcn_mainline_preflight_only())	/* no EMI mapping: nothing to write */
++		WMT_INFO_FUNC("in-kernel launcher: pre-flight mode, FW log mode word untouched\n");
++	else if (mtk_wcn_mainline_consys_dev())
+ 		wmt_plat_set_dbg_mode(0);	/* returns -1 for flag 0 (vendor) */
+ 	else
+ 		WMT_INFO_FUNC("in-kernel launcher: consys not probed, FW log mode word untouched\n");

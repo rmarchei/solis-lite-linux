@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:50:52 +0100
+Subject: [PATCH] wlan: gen2: no rmmod while Wi-Fi is up; undo the wiphys when
+ module init fails
+
+- wlan_drv_gen2 takes a reference on itself after a successful
+  HifAhbProbe() and drops it in HifAhbRemove() (WMT's function-off and
+  whole-chip reset paths). exitWlan() cannot shut down a running
+  instance: it unregisters the wiphys before the netdevs (cfg80211 then
+  waits for the open interfaces in wiphy_unregister()), WMT keeps the
+  Wi-Fi function marked on with no driver behind it, and the
+  vcn33_wifi vote stays held. rmmod now reports the module as in use
+  until Wi-Fi is turned off with "0" on /dev/wmtWifi.
+- initWlan(): when glRegisterBus() fails, the station and P2P wiphys and
+  the procfs root registered just before were left behind with ops
+  pointing into the module that failed to load. They are removed now;
+  destroyWirelessDevice() and glP2pDestroyWirelessDevice() tolerate a
+  device that was never created (also relevant for exitWlan()).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 38ab6cd47e1bb1e37920d3269cf4dc0522c21ce4..067c9578e157106ff1a873b0e122470e19e027f4 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1320,6 +1320,8 @@ static void createWirelessDevice(void)
+ 
+ static void destroyWirelessDevice(void)
+ {
++	if (!gprWdev)	/* port: createWirelessDevice() may have failed */
++		return;
+ #if CFG_SUPPORT_PERSIST_NETDEV
+ 	unregister_netdev(gprWdev->netdev);
+ 	free_netdev(gprWdev->netdev);
+@@ -3563,6 +3565,14 @@ static int initWlan(void)
+ 	ret = ((glRegisterBus(wlanProbe, wlanRemove) == WLAN_STATUS_SUCCESS) ? 0 : -EIO);
+ 
+ 	if (ret == -EIO) {
++		/*
++		 * port: also undo the wiphys and the procfs root registered above;
++		 * stock left them registered with ops pointing into the module
++		 * that failed to load.
++		 */
++		glP2pDestroyWirelessDevice();
++		destroyWirelessDevice();
++		procUninitProcFs();
+ 		kalUninitIOBuffer();
+ 		return ret;
+ 	}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 7234c3420989a50c88e841b3f257fb94af86e11b..da0382e85da1d878a2c9f8ff345f9700d946677e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -819,6 +819,8 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ void glP2pDestroyWirelessDevice(VOID)
+ {
+ #if CFG_ENABLE_WIFI_DIRECT_CFG_80211
++	if (!gprP2pWdev)	/* port: glP2pCreateWirelessDevice() may have failed or not run */
++		return;
+ #if CFG_SUPPORT_PERSIST_NETDEV
+ 	unregister_netdev(gprP2pWdev->netdev);
+ 	free_netdev(gprP2pWdev->netdev);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index b2c7f0eaedf99371a8cdb0da483be7a2d17785b7..e6199cf42e19d34bb158fece420ae3539b531c6e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -1308,6 +1308,16 @@ static irqreturn_t HifDmaISR(IN int Irq, IN void *Arg)
+ #endif
+ #endif
+ 
++/*
++ * port: wlan_drv_gen2 holds a reference on itself while Wi-Fi is up (between
++ * a successful HifAhbProbe() and HifAhbRemove()). exitWlan() cannot tear down
++ * a running instance cleanly (WMT still has the function on, the vcn33_wifi
++ * vote is held, and cfg80211 would wait for the open interfaces in
++ * wiphy_unregister()), so rmmod reports "in use" until Wi-Fi is turned off
++ * through /dev/wmtWifi.
++ */
++static BOOLEAN fgHifModuleRef;
++
+ static int HifAhbProbe(VOID)
+ {
+ 	int Ret = 0;
+@@ -1380,6 +1390,9 @@ static int HifAhbProbe(VOID)
+ 		mtk_wcn_consys_hw_wifi_paldo_ctrl(0);
+ #endif
+ 		Ret = -1;
++	} else if (!fgHifModuleRef) {
++		__module_get(THIS_MODULE);	/* port: see fgHifModuleRef */
++		fgHifModuleRef = TRUE;
+ 	}
+ 
+ 	return Ret;
+@@ -1432,6 +1445,11 @@ static int HifAhbRemove(VOID)
+ 
+ 	}
+ 
++	if (fgHifModuleRef) {
++		fgHifModuleRef = FALSE;
++		module_put(THIS_MODULE);	/* port: see fgHifModuleRef */
++	}
++
+ 	return 0;
+ }
+ 

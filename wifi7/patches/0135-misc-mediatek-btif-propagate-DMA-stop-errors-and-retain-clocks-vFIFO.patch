@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 23:26:43 +0100
+Subject: [PATCH] misc: mediatek: btif: propagate DMA stop errors and retain
+ clocks/vFIFOs on fault
+
+
+diff --git a/drivers/misc/mediatek/btif/common/inc/mtk_btif.h b/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
+index 0f3bf0f8303373564de873dd67ba82a59d4b46db..10b899f5f0db9d5e2a9f8d87630e2726f904ded1 100644
+--- a/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
++++ b/drivers/misc/mediatek/btif/common/inc/mtk_btif.h
+@@ -167,6 +167,7 @@ typedef struct _mtk_btif_dma_ {
+ 
+ 	ENUM_BTIF_DIR dir;	/*DMA's direction: */
+ 	bool enable;		/*DMA enable or disable flag */
++	bool dma_fault;		/*mainline port: DMA stop/reset failed; retain clk & vFIFO */
+ 
+ 	P_MTK_DMA_INFO_STR p_dma_info;	/*DMA's IRQ information */
+ 
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 32e1b19a002a33bcad90a7839e9f5f8d52240f65..6d4383caeb8c669cc66443e3f920a96dcd967044 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -1288,7 +1288,7 @@ int _btif_controller_tx_setup(p_mtk_btif p_btif)
+ 
+ int _btif_controller_tx_free(p_mtk_btif p_btif)
+ {
+-	int i_ret = -1;
++	int i_ret = 0;
+ 
+ 	if (p_btif->tx_mode == BTIF_MODE_DMA) {
+ 		i_ret = _btif_tx_dma_free(p_btif);
+@@ -1325,7 +1325,7 @@ int _btif_controller_rx_setup(p_mtk_btif p_btif)
+ 
+ int _btif_controller_rx_free(p_mtk_btif p_btif)
+ {
+-	int i_ret = -1;
++	int i_ret = 0;
+ 
+ 	if (p_btif->rx_mode == BTIF_MODE_DMA) {
+ 		i_ret = _btif_rx_dma_free(p_btif);
+@@ -1372,6 +1372,11 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ 	P_MTK_BTIF_IRQ_STR p_btif_irq = NULL;
+ 	P_MTK_DMA_INFO_STR p_dma_info = p_btif->p_rx_dma->p_dma_info;
+ 
++	if (p_btif->p_rx_dma->dma_fault) {
++		BTIF_ERR_FUNC("Rx DMA fault latched: refusing setup\n");
++		return -ETIMEDOUT;
++	}
++
+ 	p_btif_info = p_btif->p_btif_info;
+ 	p_btif_irq = p_dma_info->p_irq;
+ 
+@@ -1388,9 +1393,12 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ /*hardware init*/
+ 	i_ret = hal_btif_dma_hw_init(p_dma_info);
+ 	if (i_ret) {
+-		/* mainline port: was ignored; the channel did not finish its reset */
+-		BTIF_ERR_FUNC("Rx DMA hardware init failed(%d)\n", i_ret);
+-		hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++		/*
++		 * mainline port: the channel did not confirm reset; keep the
++		 * clock and vFIFO fenced off rather than gating under active DMA
++		 */
++		p_btif->p_rx_dma->dma_fault = true;
++		BTIF_ERR_FUNC("Rx DMA hardware init failed(%d): keeping DMA clock and vFIFO\n", i_ret);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -1412,10 +1420,18 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ /*DMA Rx IRQ register*/
+ 		i_ret = _btif_irq_reg(p_btif_irq, btif_rx_dma_irq_handler, p_btif);
+ 		if (i_ret) {
+-			/* mainline port: was ignored (no Rx at all); fall back to PIO */
+-			BTIF_ERR_FUNC("Rx DMA IRQ request failed(%d), set rx to pio mode\n", i_ret);
++			int stop_ret;
++
++			/* mainline port: stop DMA and check result before gating clk or PIO fallback */
++			BTIF_ERR_FUNC("Rx DMA IRQ request failed(%d)\n", i_ret);
+ 			hal_btif_dma_rx_cb_reg(p_dma_info, (dma_rx_buf_write) NULL);
+-			hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++			stop_ret = hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++			if (stop_ret) {
++				p_btif->p_rx_dma->dma_fault = true;
++				BTIF_ERR_FUNC("Rx DMA stop after IRQ failure failed(%d): keeping DMA clock and vFIFO, refusing PIO fallback\n",
++					      stop_ret);
++				return -ETIMEDOUT;
++			}
+ 			hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
+ 			return _btif_rx_pio_setup(p_btif);
+ 		}
+@@ -1423,6 +1439,7 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ /*Enable DMA Rx IRQ*/
+ 		_btif_irq_ctrl(p_btif_irq, true);
+ #endif
++		p_btif->p_rx_dma->enable = true;
+ 		BTIF_DBG_FUNC("succeed\n");
+ 	}
+ 	return i_ret;
+@@ -1430,15 +1447,28 @@ int _btif_rx_dma_setup(p_mtk_btif p_btif)
+ 
+ int _btif_rx_dma_free(p_mtk_btif p_btif)
+ {
++	int i_ret;
+ 	P_MTK_DMA_INFO_STR p_dma_info = p_btif->p_rx_dma->p_dma_info;
+ 	P_MTK_BTIF_IRQ_STR p_irq = p_btif->p_rx_dma->p_dma_info->p_irq;
+ 
+ 	hal_btif_dma_rx_cb_reg(p_dma_info, (dma_rx_buf_write) NULL);
+ 	_btif_irq_free(p_irq, p_btif);
++	if (p_btif->p_rx_dma->dma_fault)
++		return -EIO;
++	if (!p_btif->p_rx_dma->enable)
++		return 0;
+ /*disable BTIF Rx DMA channel*/
+-	hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++	i_ret = hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++	if (i_ret) {
++		p_btif->p_rx_dma->dma_fault = true;
++		BTIF_ERR_FUNC("Rx DMA stop failed(%d): keeping DMA clock and vFIFO\n", i_ret);
++		return i_ret;
++	}
+ /*disable clock output*/
+-	return hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++	i_ret = hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++	if (!i_ret)
++		p_btif->p_rx_dma->enable = false;
++	return i_ret;
+ }
+ 
+ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+@@ -1448,6 +1478,11 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ 	P_MTK_DMA_INFO_STR p_dma_info = p_btif->p_tx_dma->p_dma_info;
+ 	P_MTK_BTIF_IRQ_STR p_btif_irq = p_dma_info->p_irq;
+ 
++	if (p_btif->p_tx_dma->dma_fault) {
++		BTIF_ERR_FUNC("Tx DMA fault latched: refusing setup\n");
++		return -ETIMEDOUT;
++	}
++
+ /*vFIFO reset*/
+ 	hal_btif_vfifo_reset(p_dma_info);
+ 
+@@ -1460,9 +1495,9 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ /*DMA controller setup*/
+ 	i_ret = hal_btif_dma_hw_init(p_dma_info);
+ 	if (i_ret) {
+-		/* mainline port: was ignored; the channel did not finish its reset */
+-		BTIF_ERR_FUNC("Tx DMA hardware init failed(%d)\n", i_ret);
+-		hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++		/* mainline port: keep clock and vFIFO fenced off on failed reset */
++		p_btif->p_tx_dma->dma_fault = true;
++		BTIF_ERR_FUNC("Tx DMA hardware init failed(%d): keeping DMA clock and vFIFO\n", i_ret);
+ 		return -ETIMEDOUT;
+ 	}
+ 
+@@ -1484,9 +1519,17 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ /*DMA Tx IRQ register*/
+ 		i_ret = _btif_irq_reg(p_btif_irq, btif_tx_dma_irq_handler, p_btif);
+ 		if (i_ret) {
+-			/* mainline port: was ignored; let the caller fall back to PIO */
++			int stop_ret;
++
++			/* mainline port: stop DMA and check result before gating clk or PIO fallback */
+ 			BTIF_ERR_FUNC("Tx DMA IRQ request failed(%d)\n", i_ret);
+-			hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++			stop_ret = hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++			if (stop_ret) {
++				p_btif->p_tx_dma->dma_fault = true;
++				BTIF_ERR_FUNC("Tx DMA stop after IRQ failure failed(%d): keeping DMA clock and vFIFO, refusing PIO fallback\n",
++					      stop_ret);
++				return -ETIMEDOUT;
++			}
+ 			hal_btif_tx_mode_ctrl(p_btif_info, BTIF_MODE_PIO);
+ 			hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
+ 			return i_ret;
+@@ -1496,6 +1539,7 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ 		_btif_irq_ctrl(p_btif_irq, false);
+ #endif
+ 
++		p_btif->p_tx_dma->enable = true;
+ 		BTIF_DBG_FUNC("succeed\n");
+ 	}
+ 	return i_ret;
+@@ -1503,14 +1547,27 @@ int _btif_tx_dma_setup(p_mtk_btif p_btif)
+ 
+ int _btif_tx_dma_free(p_mtk_btif p_btif)
+ {
++	int i_ret;
+ 	P_MTK_DMA_INFO_STR p_dma_info = p_btif->p_tx_dma->p_dma_info;
+ 	P_MTK_BTIF_IRQ_STR p_irq = p_btif->p_tx_dma->p_dma_info->p_irq;
+ 
+ 	_btif_irq_free(p_irq, p_btif);
++	if (p_btif->p_tx_dma->dma_fault)
++		return -EIO;
++	if (!p_btif->p_tx_dma->enable)
++		return 0;
+ /*disable BTIF Tx DMA channel*/
+-	hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++	i_ret = hal_btif_dma_ctrl(p_dma_info, DMA_CTRL_DISABLE);
++	if (i_ret) {
++		p_btif->p_tx_dma->dma_fault = true;
++		BTIF_ERR_FUNC("Tx DMA stop failed(%d): keeping DMA clock and vFIFO\n", i_ret);
++		return i_ret;
++	}
+ /*disable clock output*/
+-	return hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++	i_ret = hal_btif_dma_clk_ctrl(p_dma_info, CLK_OUT_DISABLE);
++	if (!i_ret)
++		p_btif->p_tx_dma->enable = false;
++	return i_ret;
+ }
+ 
+ int btif_lpbk_ctrl(p_mtk_btif p_btif, bool flag)
+@@ -1649,10 +1706,17 @@ int _btif_init(p_mtk_btif p_btif)
+ 
+ 	i_ret = _btif_controller_rx_setup(p_btif);
+ 	if (i_ret) {
+-		BTIF_ERR_FUNC("_btif_controller_tx_setup failed, i_ret(%d)\n",
++		int tx_free_ret;
++
++		BTIF_ERR_FUNC("_btif_controller_rx_setup failed, i_ret(%d)\n",
+ 			      i_ret);
+-		_btif_controller_tx_free(p_btif);
+-		_btif_controller_free(p_btif);
++		tx_free_ret = _btif_controller_tx_free(p_btif);
++		if (tx_free_ret || (p_btif->p_rx_dma && p_btif->p_rx_dma->dma_fault)) {
++			hal_btif_rx_cb_reg(p_btif->p_btif_info, (btif_rx_buf_write) NULL);
++			_btif_irq_free(p_btif->p_btif_info->p_irq, p_btif);
++		} else {
++			_btif_controller_free(p_btif);
++		}
+ 		_btif_dpidle_notify_ctrl(p_btif, BTIF_DPIDLE_ENABLE);
+ 		return i_ret;
+ 	}
+@@ -1666,6 +1730,11 @@ int btif_open(p_mtk_btif p_btif)
+ 	/* mainline port: covers the debug paths that bypass mtk_wcn_btif_open() */
+ 	if (!mtk_btif_ready())
+ 		return -ENODEV;
++	if ((p_btif->p_tx_dma && p_btif->p_tx_dma->dma_fault) ||
++	    (p_btif->p_rx_dma && p_btif->p_rx_dma->dma_fault)) {
++		BTIF_ERR_FUNC("BTIF DMA fault latched: refusing open\n");
++		return -EIO;
++	}
+ 	if (p_btif->enable)
+ 		return E_BTIF_ALREADY_OPEN;
+ 
+@@ -1696,6 +1765,7 @@ int btif_open(p_mtk_btif p_btif)
+ int btif_close(p_mtk_btif p_btif)
+ {
+ 	int i_ret = 0;
++	int tx_ret, rx_ret, ctl_ret;
+ 
+ 	if (!(p_btif->enable))
+ 		return E_BTIF_NOT_OPEN;
+@@ -1705,24 +1775,39 @@ int btif_close(p_mtk_btif p_btif)
+ 		return E_BTIF_INTR;
+ /*always set state back to B_S_ON before do close operation*/
+ 	_btif_exit_dpidle(p_btif);
+-/*set BTIF's state to disable state*/
+-	p_btif->enable = false;
+ 
+-	_btif_controller_free(p_btif);
+-	_btif_controller_tx_free(p_btif);
+-	_btif_controller_rx_free(p_btif);
++	/*
++	 * mainline port: stop TX and RX DMA channels first and check their
++	 * results. If either fails to stop, retain the DMA clock, BTIF clock
++	 * and vFIFOs, do not mark the port OFF, and propagate the error.
++	 */
++	tx_ret = _btif_controller_tx_free(p_btif);
++	rx_ret = _btif_controller_rx_free(p_btif);
++	if (tx_ret || rx_ret) {
++		hal_btif_rx_cb_reg(p_btif->p_btif_info, (btif_rx_buf_write) NULL);
++		_btif_irq_free(p_btif->p_btif_info->p_irq, p_btif);
++		ctl_ret = 0;
++	} else {
++		ctl_ret = _btif_controller_free(p_btif);
++	}
+ 
+ /*reset BTIF's rx_cb function*/
+ 	p_btif->rx_cb = NULL;
+ 	p_btif->rx_notify = NULL;
+ 	p_btif->lpbk_flag = false;
+ 
+-/*set state mechine to B_S_OFF*/
+-	_btif_state_set(p_btif, B_S_OFF);
+-
+ 	btif_log_buf_disable(&p_btif->tx_log);
+ 	btif_log_buf_disable(&p_btif->rx_log);
+ 
++	i_ret = tx_ret ? tx_ret : (rx_ret ? rx_ret : ctl_ret);
++	if (i_ret) {
++		BTIF_ERR_FUNC("btif_close failed (tx=%d rx=%d ctl=%d): port not marked OFF\n",
++			      tx_ret, rx_ret, ctl_ret);
++	} else {
++		p_btif->enable = false;
++		_btif_state_set(p_btif, B_S_OFF);
++	}
++
+ 	BTIF_STATE_RELEASE(p_btif);
+ 
+ 	return i_ret;
+@@ -2046,6 +2131,13 @@ static int _btif_vfifo_deinit(p_mtk_btif_dma p_dma)
+ 
+ 	p_vfifo = p_dma->p_dma_info->p_vfifo;
+ 
++	if (p_dma->dma_fault) {
++		BTIF_ERR_FUNC("BTIF %s DMA faulted (not proven idle): keeping coherent vFIFO %p (%pad) allocated on purpose\n",
++			      p_dma->dir == BTIF_TX ? "Tx" : "Rx",
++			      p_vfifo->p_vir_addr, &p_vfifo->phy_addr);
++		return -EBUSY;
++	}
++
+ /*free DMA memory if allocated successfully before*/
+ 	if (p_vfifo->p_vir_addr != NULL) {
+ 		dma_free_coherent(dev,
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+index 765d3ceda75b69778a9cab58308715f1b279319c..afba5da493b8e959658cca9feb3407e689ccd2a0 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+@@ -190,6 +190,7 @@ int mtk_wcn_btif_close(unsigned long u_id)
+ 		BTIF_ERR_FUNC("mutex_lock_killable return failed\n");
+ 		return E_BTIF_INTR;
+ 	}
++	i_ret = E_BTIF_INVAL_PARAM;
+ 	p_user_list = &(p_btif->user_list);
+ 	list_for_each(pos, p_user_list) {
+ 		p_mtk_btif_user p_user =
+@@ -203,13 +204,13 @@ int mtk_wcn_btif_close(unsigned long u_id)
+ 			vfree(p_user);
+ 			i_ret = btif_close(p_btif);
+ 			if (i_ret)
+-				BTIF_WARN_FUNC("BTIF close failed");
++				BTIF_WARN_FUNC("BTIF close failed(%d)\n", i_ret);
+ 			break;
+ 		}
+ 	}
+ 	BTIF_MUTEX_UNLOCK(&(p_btif->ops_mtx));
+ 	BTIF_DBG_FUNC("--");
+-	return 0;
++	return i_ret;
+ }
+ EXPORT_SYMBOL(mtk_wcn_btif_close);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index f5e7e6825a87f7c46c1a258bd8ae85a2ea8df8ca..24d10fb426e089b6c83734e6462b1e76e2ad1083 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -853,15 +853,23 @@ static INT32 wmt_core_stp_deinit(VOID)
+ deinit_ic_ops_done:
+ 
+ 	/* 4 <1> un-ready, disable, and close stp. */
+-	ctrlPa1 = WMT_STP_CONF_RDY;
+-	ctrlPa2 = 0;
+-	iRet = wmt_core_ctrl(WMT_CTRL_STP_CONF, &ctrlPa1, &ctrlPa2);
+-	ctrlPa1 = WMT_STP_CONF_EN;
+-	ctrlPa2 = 0;
+-	iRet += wmt_core_ctrl(WMT_CTRL_STP_CONF, &ctrlPa1, &ctrlPa2);
+-	ctrlPa1 = 0;
+-	ctrlPa2 = 0;
+-	iRet += wmt_core_ctrl(WMT_CTRL_STP_CLOSE, &ctrlPa1, &ctrlPa2);
++	{
++		INT32 r;
++
++		ctrlPa1 = WMT_STP_CONF_RDY;
++		ctrlPa2 = 0;
++		iRet = wmt_core_ctrl(WMT_CTRL_STP_CONF, &ctrlPa1, &ctrlPa2);
++		ctrlPa1 = WMT_STP_CONF_EN;
++		ctrlPa2 = 0;
++		r = wmt_core_ctrl(WMT_CTRL_STP_CONF, &ctrlPa1, &ctrlPa2);
++		if (r && !iRet)
++			iRet = r;
++		ctrlPa1 = 0;
++		ctrlPa2 = 0;
++		r = wmt_core_ctrl(WMT_CTRL_STP_CLOSE, &ctrlPa1, &ctrlPa2);
++		if (r && !iRet)
++			iRet = r;
++	}
+ 
+ 	/* 4 <1.1> turn off SDIO2 for common SDIO */
+ 	if (gMtkWmtCtx.wmtHifConf.hifType == WMT_HIF_SDIO) {
+@@ -1107,11 +1115,13 @@ static INT32 opfunc_pwr_on(P_WMT_OP pWmtOp)
+ 	/* init stp */
+ 	iRet = wmt_core_stp_init();
+ 	if (iRet) {
++		INT32 stpDeinitRet;
++
+ 		WMT_ERR_FUNC("WMT-CORE: wmt_core_stp_init fail (%d)\n", iRet);
+ 		osal_assert(0);
+ 
+ 		/* deinit stp */
+-		iRet = wmt_core_stp_deinit();
++		stpDeinitRet = wmt_core_stp_deinit();
+ 		iRet = opfunc_pwr_off(pWmtOp);
+ 		if (iRet) {
+ 			WMT_ERR_FUNC("WMT-CORE: opfunc_pwr_off fail during pwr_on retry\n");
+@@ -1119,6 +1129,11 @@ static INT32 opfunc_pwr_on(P_WMT_OP pWmtOp)
+ 			if (g_pwr_off_unconfirmed == MTK_WCN_BOOL_TRUE)
+ 				return -2;
+ 		}
++		if (stpDeinitRet) {
++			WMT_ERR_FUNC("WMT-CORE: wmt_core_stp_deinit fail(%d) during pwr_on unwind, aborting retry\n",
++				     stpDeinitRet);
++			return -2;
++		}
+ 
+ 		if (retry-- > 0) {
+ 			WMT_INFO_FUNC("WMT-CORE: retry (%d)\n", retry);
+@@ -1144,6 +1159,7 @@ static INT32 opfunc_pwr_off(P_WMT_OP pWmtOp)
+ {
+ 
+ 	INT32 iRet;
++	INT32 stpRet = 0;
+ 	ULONG ctrlPa1;
+ 	ULONG ctrlPa2;
+ 
+@@ -1160,9 +1176,9 @@ static INT32 opfunc_pwr_off(P_WMT_OP pWmtOp)
+ 	}
+ 	/* wmt and stp are initialized successfully */
+ 	if (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] == DRV_STS_FUNC_ON) {
+-		iRet = wmt_core_stp_deinit();
+-		if (iRet) {
+-			WMT_WARN_FUNC("wmt_core_stp_deinit fail (%d)\n", iRet);
++		stpRet = wmt_core_stp_deinit();
++		if (stpRet) {
++			WMT_WARN_FUNC("wmt_core_stp_deinit fail (%d)\n", stpRet);
+ 			/*should let run to power down chip */
+ 		}
+ 	}
+@@ -1190,7 +1206,7 @@ static INT32 opfunc_pwr_off(P_WMT_OP pWmtOp)
+ 	}
+ 	g_pwr_off_unconfirmed = MTK_WCN_BOOL_FALSE;
+ 	gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_OFF;
+-	return iRet;
++	return iRet ? iRet : stpRet;
+ 
+ }
+ 

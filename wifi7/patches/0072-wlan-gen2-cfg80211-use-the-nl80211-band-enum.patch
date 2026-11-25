@@ -1,0 +1,290 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:33:06 +0100
+Subject: [PATCH] wlan: gen2: cfg80211: use the nl80211 band enum
+
+enum ieee80211_band and IEEE80211_BAND_* / IEEE80211_NUM_BANDS were
+replaced by enum nl80211_band, NL80211_BAND_* and NUM_NL80211_BANDS
+(same values: 2GHZ = 0, 5GHZ = 1, 60GHZ = 2). Mechanical rename.
+
+The one ordering test, "band >= NL80211_BAND_60GHZ" when building a
+partial scan channel list (wlan_oid.c), still skips everything that is
+neither 2.4 nor 5 GHz, now including the 6 GHz/S1G/LC bands that were
+added after 60 GHz.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index 07faa7af4aebcf362585ae331fb4f939a103fe92..b0de20d6a182bda8ff7327a3e3d8cc0cf0abc9bf 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -549,16 +549,16 @@ BOOLEAN wlanoidGetChannelInfo(IN P_ADAPTER_T prAdapter, IN PUINT_8 puPartialScan
+ 			channel_tmp = scan_req_t->channels[j];
+ 
+ 			DBGLOG(OID, TRACE, "set channel band=%d\n", channel_tmp->band);
+-			if (channel_tmp->band >= IEEE80211_BAND_60GHZ) {
++			if (channel_tmp->band >= NL80211_BAND_60GHZ) {
+ 				j++;
+ 				continue;
+ 			}
+ 
+ 			if (i >= MAXIMUM_OPERATION_CHANNEL_LIST)
+ 				break;
+-			if (channel_tmp->band == IEEE80211_BAND_2GHZ)
++			if (channel_tmp->band == NL80211_BAND_2GHZ)
+ 				PartialScanChannel->arChnlInfoList[i].eBand = BAND_2G4;
+-			else if (channel_tmp->band == IEEE80211_BAND_5GHZ)
++			else if (channel_tmp->band == NL80211_BAND_5GHZ)
+ 				PartialScanChannel->arChnlInfoList[i].eBand = BAND_5G;
+ 
+ 			DBGLOG(OID, TRACE, "set channel channel_center_freq =%d\n",
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+index 30d854238dabaf3b255a4b78aaf218abe3f55348..bf6453f8dffe79b92275ab0cfbed2a6fc5b877fe 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+@@ -2054,15 +2054,15 @@ VOID aisFsmSetChannelInfo(IN P_ADAPTER_T prAdapter, IN P_MSG_SCN_SCAN_REQ ScanRe
+ 						break;
+ 
+ 					DBGLOG(AIS, TRACE, "set channel band=%d\n", channel_tmp->band);
+-					if (channel_tmp->band >= IEEE80211_BAND_60GHZ) {
++					if (channel_tmp->band >= NL80211_BAND_60GHZ) {
+ 						j++;
+ 						continue;
+ 					}
+ 					if (i >= MAXIMUM_OPERATION_CHANNEL_LIST)
+ 						break;
+-					if (channel_tmp->band == IEEE80211_BAND_2GHZ)
++					if (channel_tmp->band == NL80211_BAND_2GHZ)
+ 						ScanReqMsg->arChnlInfoList[i].eBand = BAND_2G4;
+-					else if (channel_tmp->band == IEEE80211_BAND_5GHZ)
++					else if (channel_tmp->band == NL80211_BAND_5GHZ)
+ 						ScanReqMsg->arChnlInfoList[i].eBand = BAND_5G;
+ 
+ 					DBGLOG(AIS, TRACE, "set channel channel_rer =%d\n",
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+index b520028aaf262fea81ef61969bb3bb640143ad31..6e2a4e5fb9a2050e00fa110a8f706aad69e345d1 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+@@ -1796,10 +1796,10 @@ int mtk_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 		prMsgChnlReq->ucChannelNum = nicFreq2ChannelNum(chan->center_freq * 1000);
+ 
+ 		switch (chan->band) {
+-		case IEEE80211_BAND_2GHZ:
++		case NL80211_BAND_2GHZ:
+ 			prMsgChnlReq->eBand = BAND_2G4;
+ 			break;
+-		case IEEE80211_BAND_5GHZ:
++		case NL80211_BAND_5GHZ:
+ 			prMsgChnlReq->eBand = BAND_5G;
+ 			break;
+ 		default:
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 77311d2b784548210642f34ced3e1e7f6b67e8f6..b913bc243050a69499d85d8aad1bc403e4f47ef5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -68,7 +68,7 @@ typedef struct _WLANDEV_INFO_T {
+ 
+ #define CHAN2G(_channel, _freq, _flags)         \
+ {                                           \
+-	.band               = IEEE80211_BAND_2GHZ,  \
++	.band               = NL80211_BAND_2GHZ,  \
+ 	.center_freq        = (_freq),              \
+ 	.hw_value           = (_channel),           \
+ 	.flags              = (_flags),             \
+@@ -95,7 +95,7 @@ static struct ieee80211_channel mtk_2ghz_channels[] = {
+ 
+ #define CHAN5G(_channel, _flags)                    \
+ {                                               \
+-	.band               = IEEE80211_BAND_5GHZ,      \
++	.band               = NL80211_BAND_5GHZ,      \
+ 	.center_freq        = (((_channel >= 182) && (_channel <= 196)) ? \
+ 				 (4000 + (5 * (_channel))) : (5000 + (5 * (_channel)))),  \
+ 	.hw_value           = (_channel),               \
+@@ -179,7 +179,7 @@ static struct ieee80211_rate mtk_rates[] = {
+ * Public for both legacy Wi-Fi and P2P to access
+ **********************************************************/
+ struct ieee80211_supported_band mtk_band_2ghz = {
+-	.band = IEEE80211_BAND_2GHZ,
++	.band = NL80211_BAND_2GHZ,
+ 	.channels = mtk_2ghz_channels,
+ 	.n_channels = ARRAY_SIZE(mtk_2ghz_channels),
+ 	.bitrates = mtk_g_rates,
+@@ -188,7 +188,7 @@ struct ieee80211_supported_band mtk_band_2ghz = {
+ };
+ 
+ struct ieee80211_supported_band mtk_band_5ghz = {
+-	.band = IEEE80211_BAND_5GHZ,
++	.band = NL80211_BAND_5GHZ,
+ 	.channels = mtk_5ghz_channels,
+ 	.n_channels = ARRAY_SIZE(mtk_5ghz_channels),
+ 	.bitrates = mtk_a_rates,
+@@ -1120,12 +1120,12 @@ static void createWirelessDevice(void)
+ 	prWiphy->iface_combinations = p_mtk_sta_iface_combos;
+ 	prWiphy->n_iface_combinations = mtk_sta_iface_combos_num;
+ 
+-	prWiphy->bands[IEEE80211_BAND_2GHZ] = &mtk_band_2ghz;
++	prWiphy->bands[NL80211_BAND_2GHZ] = &mtk_band_2ghz;
+ 	/*
+ 	 * always assign 5Ghz bands here, if the chip is not support 5Ghz,
+-	 * bands[IEEE80211_BAND_5GHZ] will be assign to NULL
++	 * bands[NL80211_BAND_5GHZ] will be assign to NULL
+ 	 */
+-	prWiphy->bands[IEEE80211_BAND_5GHZ] = &mtk_band_5ghz;
++	prWiphy->bands[NL80211_BAND_5GHZ] = &mtk_band_5ghz;
+ 	prWiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+ 	prWiphy->cipher_suites = mtk_cipher_suites;
+ 	prWiphy->n_cipher_suites = ARRAY_SIZE(mtk_cipher_suites);
+@@ -2809,9 +2809,9 @@ static INT_32 wlanProbe(PVOID pvData)
+ 		}
+ #endif
+ 		if (prAdapter->fgEnable5GBand == FALSE)
+-			prWdev->wiphy->bands[IEEE80211_BAND_5GHZ] = NULL;
++			prWdev->wiphy->bands[NL80211_BAND_5GHZ] = NULL;
+ 		else
+-			prWdev->wiphy->bands[IEEE80211_BAND_5GHZ] = &mtk_band_5ghz;
++			prWdev->wiphy->bands[NL80211_BAND_5GHZ] = &mtk_band_5ghz;
+ 
+ 		prGlueInfo->main_thread = kthread_run(tx_thread, prGlueInfo->prDevHandler, "tx_thread");
+ #if CFG_SUPPORT_MULTITHREAD
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index d870e0be94ae98639a4ca11eec5899c8ce9f7ab8..c49d988db7ddad5a4bcd7b11d3c4fcd7dfe133c6 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1081,12 +1081,12 @@ kalIndicateStatusAndComplete(IN P_GLUE_INFO_T prGlueInfo, IN WLAN_STATUS eStatus
+ 				prChannel =
+ 				    ieee80211_get_channel(priv_to_wiphy(prGlueInfo),
+ 							  ieee80211_channel_to_frequency(ucChannelNum,
+-											 IEEE80211_BAND_2GHZ));
++											 NL80211_BAND_2GHZ));
+ 			} else {
+ 				prChannel =
+ 				    ieee80211_get_channel(priv_to_wiphy(prGlueInfo),
+ 							  ieee80211_channel_to_frequency(ucChannelNum,
+-											 IEEE80211_BAND_5GHZ));
++											 NL80211_BAND_5GHZ));
+ 			}
+ 
+ 			if (!prChannel)
+@@ -3748,10 +3748,10 @@ kalIndicateBssInfo(IN P_GLUE_INFO_T prGlueInfo,
+ 	/* search through channel entries */
+ 	if (ucChannelNum <= 14) {
+ 		prChannel =
+-		    ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(ucChannelNum, IEEE80211_BAND_2GHZ));
++		    ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_2GHZ));
+ 	} else {
+ 		prChannel =
+-		    ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(ucChannelNum, IEEE80211_BAND_5GHZ));
++		    ieee80211_get_channel(wiphy, ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_5GHZ));
+ 	}
+ 
+ 	if (prChannel != NULL && prGlueInfo->fgIsRegistered == TRUE) {
+@@ -3807,11 +3807,11 @@ kalReadyOnChannel(IN P_GLUE_INFO_T prGlueInfo,
+ 		if (ucChannelNum <= 14) {
+ 			prChannel =
+ 			    ieee80211_get_channel(priv_to_wiphy(prGlueInfo),
+-						  ieee80211_channel_to_frequency(ucChannelNum, IEEE80211_BAND_2GHZ));
++						  ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_2GHZ));
+ 		} else {
+ 			prChannel =
+ 			    ieee80211_get_channel(priv_to_wiphy(prGlueInfo),
+-						  ieee80211_channel_to_frequency(ucChannelNum, IEEE80211_BAND_5GHZ));
++						  ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_5GHZ));
+ 		}
+ 
+ 		switch (eSco) {
+@@ -3863,11 +3863,11 @@ kalRemainOnChannelExpired(IN P_GLUE_INFO_T prGlueInfo,
+ 		if (ucChannelNum <= 14) {
+ 			prChannel =
+ 			    ieee80211_get_channel(priv_to_wiphy(prGlueInfo),
+-						  ieee80211_channel_to_frequency(ucChannelNum, IEEE80211_BAND_2GHZ));
++						  ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_2GHZ));
+ 		} else {
+ 			prChannel =
+ 			    ieee80211_get_channel(priv_to_wiphy(prGlueInfo),
+-						  ieee80211_channel_to_frequency(ucChannelNum, IEEE80211_BAND_5GHZ));
++						  ieee80211_channel_to_frequency(ucChannelNum, NL80211_BAND_5GHZ));
+ 		}
+ 
+ 		switch (eSco) {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index f107c3142633b112677890d3f0d768982ba4c0d1..4f3feec236eac4a0d872e2a8ac584011c77c6df9 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -696,8 +696,8 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ 	prWiphy->iface_combinations = mtk_p2p_iface_combos;
+ 	prWiphy->n_iface_combinations = ARRAY_SIZE(mtk_p2p_iface_combos);
+ 
+-	prWiphy->bands[IEEE80211_BAND_2GHZ] = &mtk_band_2ghz;
+-	prWiphy->bands[IEEE80211_BAND_5GHZ] = &mtk_band_5ghz;
++	prWiphy->bands[NL80211_BAND_2GHZ] = &mtk_band_2ghz;
++	prWiphy->bands[NL80211_BAND_5GHZ] = &mtk_band_5ghz;
+ 
+ 	prWiphy->mgmt_stypes = mtk_cfg80211_default_mgmt_stypes;
+ 	prWiphy->max_remain_on_channel_duration = 500;
+@@ -852,7 +852,7 @@ BOOLEAN glRegisterP2P(P_GLUE_INFO_T prGlueInfo, const char *prDevName, BOOLEAN f
+ #endif
+ 	/*set_wiphy_dev(gprP2pWdev->wiphy, prDev);*/
+ 	if (!prGlueInfo->prAdapter->fgEnable5GBand)
+-		gprP2pWdev->wiphy->bands[IEEE80211_BAND_5GHZ] = NULL;
++		gprP2pWdev->wiphy->bands[NL80211_BAND_5GHZ] = NULL;
+ 
+ 	/* 2. set priv as pointer to glue structure */
+ 	*(P_GLUE_INFO_T *) wiphy_priv(gprP2pWdev->wiphy) = prGlueInfo;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+index 114e69f980d9f29d960e29a6898eb98a7fb485e6..5bf5f80aa3c449f1010c3d7c077422099e18f72e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+@@ -86,10 +86,10 @@ static BOOLEAN __channel_format_switch(IN struct ieee80211_channel *channel,
+ 		prRfChnlInfo->ucChannelNum = nicFreq2ChannelNum(channel->center_freq * 1000);
+ 
+ 		switch (channel->band) {
+-		case IEEE80211_BAND_2GHZ:
++		case NL80211_BAND_2GHZ:
+ 			prRfChnlInfo->eBand = BAND_2G4;
+ 			break;
+-		case IEEE80211_BAND_5GHZ:
++		case NL80211_BAND_5GHZ:
+ 			prRfChnlInfo->eBand = BAND_5G;
+ 			break;
+ 		default:
+@@ -362,10 +362,10 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req
+ 			DBGLOG(P2P, TRACE, "Scanning Channel: %d, freq: %d\n",
+ 			       prRfChannelInfo->ucChannelNum, prChannel->center_freq);
+ 			switch (prChannel->band) {
+-			case IEEE80211_BAND_2GHZ:
++			case NL80211_BAND_2GHZ:
+ 				prRfChannelInfo->eBand = BAND_2G4;
+ 				break;
+-			case IEEE80211_BAND_5GHZ:
++			case NL80211_BAND_5GHZ:
+ 				prRfChannelInfo->eBand = BAND_5G;
+ 				break;
+ 			default:
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c
+index 89927fb8a494aa14279b84dd8c4052bf047e63bb..df73c125a0f1735798847bb9e8538271cc123880 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_kal.c
+@@ -1314,19 +1314,19 @@ struct ieee80211_channel *kalP2pFuncGetChannelEntry(IN P_GL_P2P_INFO_T prP2pInfo
+ 		bands = &prP2pInfo->prWdev->wiphy->bands[0];
+ 		switch (prChannelInfo->eBand) {
+ 		case BAND_2G4:
+-			if (bands[IEEE80211_BAND_2GHZ] == NULL)
++			if (bands[NL80211_BAND_2GHZ] == NULL)
+ 				DBGLOG(P2P, ERROR, "kalP2pFuncGetChannelEntry 2.4G NULL Bands!!\n");
+ 			else {
+-				prTargetChannelEntry = bands[IEEE80211_BAND_2GHZ]->channels;
+-				u4TblSize = bands[IEEE80211_BAND_2GHZ]->n_channels;
++				prTargetChannelEntry = bands[NL80211_BAND_2GHZ]->channels;
++				u4TblSize = bands[NL80211_BAND_2GHZ]->n_channels;
+ 			}
+ 			break;
+ 		case BAND_5G:
+-			if (bands[IEEE80211_BAND_5GHZ] == NULL)
++			if (bands[NL80211_BAND_5GHZ] == NULL)
+ 				DBGLOG(P2P, ERROR, "kalP2pFuncGetChannelEntry 5G NULL Bands!!\n");
+ 			else {
+-				prTargetChannelEntry = bands[IEEE80211_BAND_5GHZ]->channels;
+-				u4TblSize = bands[IEEE80211_BAND_5GHZ]->n_channels;
++				prTargetChannelEntry = bands[NL80211_BAND_5GHZ]->channels;
++				u4TblSize = bands[NL80211_BAND_5GHZ]->n_channels;
+ 			}
+ 			break;
+ 		default:

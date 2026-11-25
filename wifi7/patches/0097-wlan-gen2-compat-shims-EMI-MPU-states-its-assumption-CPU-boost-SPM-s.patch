@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:28:55 +0100
+Subject: [PATCH] wlan: gen2: compat shims: EMI MPU states its assumption, CPU
+ boost/SPM silent
+
+- emi_mpu_set_region_protection() (region 21 over the first 512 KiB of
+  the CONSYS reservation): the one-time message is now an informational
+  statement of the assumption instead of a "missing service" warning:
+  the region is not programmed, and the boot chain leaves the range
+  open (phase1/02-soc-dependencies.md section 3). Still returns -ENODEV.
+- spm_resource_req() and mt_ppm_sysboost_freq() (deep-idle veto and CPU
+  frequency floor under heavy traffic) are performance hints only and are
+  now silent no-ops.
+The shims stay local to gen2.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index 82e4543e3a9c7383d349b21ded1b3321fa34d336..f49123d07d4e85ddb3b1516efbc838153da6b11d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -196,14 +196,13 @@ static inline void connectivity_export_tracing_record_cmdline(struct task_struct
+  * SPM_RESOURCE_ALL) keeps the SoC out of deep idle/SODI while throughput is
+  * high, spm_resource_req(..., 0) releases it. Values from the stock binary
+  * (r0 = 5, r1 = 0x1f). Mainline has no MT6739 SPM idle driver, so there is
+- * no deep idle to keep the SoC out of; hardware-affecting, so warn once.
++ * no deep idle to keep the SoC out of: a silent no-op (a performance hint,
++ * not a service the driver depends on).
+  */
+ #define SPM_RESOURCE_USER_CONN	5
+ #define SPM_RESOURCE_ALL	0x1f
+ static inline bool spm_resource_req(unsigned int user, unsigned int req_mask)
+ {
+-	pr_warn_once("wlan_gen2: spm_resource_req(user %u, mask 0x%x) not available on mainline (MTK SPM deep-idle control), ignored\n",
+-		     user, req_mask);
+ 	return false;
+ }
+ 
+@@ -213,7 +212,8 @@ static inline bool spm_resource_req(unsigned int user, unsigned int req_mask)
+ /*
+  * Stock (plat/mt6739 kalBoostCpu): mt_ppm_sysboost_freq(BOOST_BY_WIFI,
+  * 23400000 or 0) raises the CPU frequency floor under heavy traffic.
+- * Mainline: no PPM; a cpufreq QoS request would be the equivalent. Warn once.
++ * Mainline: no PPM; a cpufreq QoS request would be the equivalent. A silent
++ * no-op (performance hint only).
+  */
+ enum ppm_sysboost_user {
+ 	BOOST_BY_UT = 0,
+@@ -222,8 +222,6 @@ enum ppm_sysboost_user {
+ static inline void mt_ppm_sysboost_freq(enum ppm_sysboost_user user,
+ 					unsigned int freq)
+ {
+-	pr_warn_once("wlan_gen2: mt_ppm_sysboost_freq(user %d, %u) not available on mainline (MTK PPM CPU boost), ignored\n",
+-		     user, freq);
+ }
+ 
+ /* ------------------------------------------------------------------------ */
+@@ -234,8 +232,12 @@ static inline void mt_ppm_sysboost_freq(enum ppm_sysboost_user user,
+  * first 512 KiB of the CONSYS reserved memory with the AP domain forbidden
+  * (permission word 0x00b6da2d), through the ATF SMC 0x82000209. Mainline has
+  * no emi_mpu driver. Function is not affected (the region only REMOVES AP
+- * access), but it is a hardware protection, so warn once. The macros are the
+- * MT6739 ones, so the call site computes the identical permission word.
++ * access). Assumption, stated once at run time: region 21 is not programmed,
++ * and the boot chain leaves the range open (LK programs EMI MPU regions only
++ * for the modem, ATF only AMMS; nothing covers the CONSYS reservation before
++ * the kernel; wifi7/phase1/02-soc-dependencies.md section 3). Reproducing it
++ * (SMC 0x82000209 from the CONSYS glue) is a hardening item. The macros are
++ * the MT6739 ones, so the call site computes the identical permission word.
+  */
+ #define NO_PROTECTION	0
+ #define SEC_RW		1
+@@ -256,8 +258,8 @@ static inline int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 						int region,
+ 						unsigned int access_permission)
+ {
+-	pr_warn_once("wlan_gen2: emi_mpu_set_region_protection(0x%llx-0x%llx, region %d, apc 0x%08x) not available on mainline (MTK EMI MPU), region left unprotected\n",
+-		     start_addr, end_addr, region, access_permission);
++	pr_info_once("wlan_gen2: EMI MPU region %d (0x%llx-0x%llx, apc 0x%08x) not programmed: no EMI MPU driver on mainline; assuming the boot chain left the range open, AP access to it is not blocked\n",
++		     region, start_addr, end_addr, access_permission);
+ 	return -ENODEV;
+ }
+ 

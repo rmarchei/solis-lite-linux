@@ -1,0 +1,188 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 17:03:59 +0100
+Subject: [PATCH] wmt/btif: block mid-retry assert escalation and SLEEP
+ deep-idle clock gating on global transport fault
+
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index c42954ea9142500bfb156663d8d2d1ea14193ed8..ec6a281fef645b487f571c235193a0f2b8406be2 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -1959,8 +1959,8 @@ int _btif_enter_dpidle(p_mtk_btif p_btif)
+ 	int i_ret = 0;
+ 	ENUM_BTIF_STATE state = B_S_MAX;
+ 
+-	if (_btif_dma_faulted(p_btif)) {
+-		BTIF_ERR_FUNC("BTIF DMA fault latched: refusing deep-idle\n");
++	if (mtk_wcn_mainline_transport_fault() || _btif_dma_faulted(p_btif)) {
++		BTIF_ERR_FUNC("BTIF transport/DMA fault latched: refusing deep-idle\n");
+ 		return -EIO;
+ 	}
+ 	state = _btif_state_get(p_btif);
+@@ -2077,6 +2077,10 @@ int _btif_enter_dpidle_from_on(p_mtk_btif p_btif)
+ 	 * check while retry < max_retry was still true and gated clocks anyway.
+ 	 */
+ 	while (retry < max_retry) {
++		if (mtk_wcn_mainline_transport_fault() || _btif_dma_faulted(p_btif)) {
++			BTIF_ERR_FUNC("BTIF deep-idle aborted: transport/DMA fault latched\n");
++			return -EIO;
++		}
+ 		if (_btif_is_tx_complete(p_btif)) {
+ 			tx_done = true;
+ 			break;
+@@ -2089,10 +2093,18 @@ int _btif_enter_dpidle_from_on(p_mtk_btif p_btif)
+ 		msleep(wait_period);
+ 		retry++;
+ 	}
++	if (mtk_wcn_mainline_transport_fault() || _btif_dma_faulted(p_btif)) {
++		BTIF_ERR_FUNC("BTIF deep-idle refused before clock gate: transport/DMA fault latched\n");
++		return -EIO;
++	}
+ 	if (!tx_done)
+ 		tx_done = _btif_is_tx_complete(p_btif);
+ 
+ 	if (tx_done) {
++		if (mtk_wcn_mainline_transport_fault() || _btif_dma_faulted(p_btif)) {
++			BTIF_ERR_FUNC("BTIF deep-idle refused at clock gate: transport/DMA fault latched\n");
++			return -EIO;
++		}
+ 		if (p_btif->tx_mode == BTIF_MODE_DMA) {
+ 			/*disable BTIF Tx DMA's clock*/
+ 			i_ret +=
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+index ade0ec50e68d89cf41c0163691593529313fef53..800122da38951359bb07c176b1e343d93a48c213 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/btm_core.c
+@@ -678,6 +678,12 @@ static inline INT32 _stp_btm_do_fw_assert(MTKSTP_BTM_T *stp_btm)
+ 	PUINT8 pbuf;
+ 	INT32 len;
+ 
++	/* mainline port: never pulse hardware assert once transport fault is latched */
++	if (wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
++		STP_BTM_WARN_FUNC("skipping firmware assert: transport fault latched\n");
++		return -1;
++	}
++
+ 	/* send assert command */
+ 	STP_BTM_INFO_FUNC("trigger stp assert process\n");
+ 	if (mtk_wcn_stp_is_sdio_mode()) {
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index 09899f6623bd443011d99dfd4a436b79654b5df1..89373e226ad98e8f05fcfa3e3fc0c9cd4611fa9b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -1263,8 +1263,11 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm, UINT32 req
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+ 		smp_mb();
+-		if (mtk_wcn_stp_coredump_start_get() != 0) {
+-			STP_PSM_WARN_FUNC("coredump active before host deep-idle entry: skipping enter_deep_idle, keeping BTIF awake and traffic blocked\n");
++		if (mtk_wcn_stp_coredump_start_get() != 0 ||
++		    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
++			STP_PSM_WARN_FUNC("%s active before host deep-idle entry: skipping enter_deep_idle, keeping BTIF awake and traffic blocked\n",
++					  wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE ?
++					  "transport fault" : "coredump");
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+ 			_stp_psm_set_state(stp_psm, INACT);
+@@ -1292,17 +1295,21 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm, UINT32 req
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+ 		/*
+-		 * mainline port: if coredump raced with enter_deep_idle(),
+-		 * immediately re-enable BTIF clocks so the dump can arrive.
++		 * mainline port: if coredump or transport fault raced with
++		 * enter_deep_idle(), immediately re-enable BTIF clocks so the
++		 * dump can arrive and quarantined hardware never loses clocks.
+ 		 */
+ 		smp_mb();
+-		if (mtk_wcn_stp_coredump_start_get() != 0) {
++		if (mtk_wcn_stp_coredump_start_get() != 0 ||
++		    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
+ 			INT32 exit_ret = 0;
+ 
+-			STP_PSM_WARN_FUNC("coredump raced with host deep-idle entry: exiting deep idle immediately to keep BTIF awake\n");
++			STP_PSM_WARN_FUNC("%s raced with host deep-idle entry: exiting deep idle immediately to keep BTIF awake\n",
++					  wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE ?
++					  "transport fault" : "coredump");
+ 			exit_ret = _stp_psm_exit_deep_idle_hw();
+ 			if (exit_ret)
+-				wmt_plat_latch_transport_fault("BTIF deep-idle exit failed after coredump race");
++				wmt_plat_latch_transport_fault("BTIF deep-idle exit failed after coredump/fault race");
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+ 			_stp_psm_set_state(stp_psm, INACT);
+@@ -1314,7 +1321,8 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm, UINT32 req
+ 		_stp_psm_set_state(stp_psm, INACT);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+ 		if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_FALSE &&
+-		    mtk_wcn_stp_coredump_start_get() == 0)
++		    mtk_wcn_stp_coredump_start_get() == 0 &&
++		    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
+ 			osal_wake_unlock(&stp_psm->wake_lock);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock#(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+ 		mutex_unlock(&stp_psm->dpidle_lock);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index fe8a610e81502a426c2b5f8519b541eb48e4224c..a919a4b6ae41fe2c501396ba7fa2b34b93a92a69 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -739,6 +739,15 @@ VOID stp_do_tx_timeout(VOID)
+ 	osal_dump_thread_state("btif_rxd");
+ 	if (!mtk_wcn_stp_is_sdio_mode())
+ 		mtk_wcn_consys_stp_btif_logger_ctrl(BTIF_DUMP_BTIF_IRQ);
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0 ||
++	    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
++		STP_WARN_FUNC("stp_do_tx_timeout aborted after diag (%s)\n",
++			      wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE ?
++			      "transport fault latched" : "coredump active");
++		osal_timer_stop(&stp_core_ctx.tx_timer);
++		stp_ctx_unlock(&stp_core_ctx);
++		return;
++	}
+ 	seq = stp_core_ctx.sequence.rxack;
+ 	INDEX_INC(seq);
+ 
+@@ -769,6 +778,16 @@ VOID stp_do_tx_timeout(VOID)
+ 
+ 	}
+ 
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0 ||
++	    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
++		STP_WARN_FUNC("stp_do_tx_timeout aborted before rearm/escalate (%s)\n",
++			      wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE ?
++			      "transport fault latched" : "coredump active");
++		osal_timer_stop(&stp_core_ctx.tx_timer);
++		stp_ctx_unlock(&stp_core_ctx);
++		return;
++	}
++
+ 	osal_timer_stop(&stp_core_ctx.tx_timer);
+ 	osal_timer_start(&stp_core_ctx.tx_timer, mtkstp_tx_timeout);
+ 
+@@ -808,7 +827,9 @@ VOID stp_do_tx_timeout(VOID)
+ 
+ 	stp_ctx_unlock(&stp_core_ctx);
+ 	/*polling cpupcr when no ack occurs at first retry */
+-	stp_dbg_poll_cpupcr(STP_POLL_CPUPCR_NUM, STP_POLL_CPUPCR_DELAY, 1);
++	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) == 0 &&
++	    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
++		stp_dbg_poll_cpupcr(STP_POLL_CPUPCR_NUM, STP_POLL_CPUPCR_DELAY, 1);
+ 	STP_WARN_FUNC
+ 	    ("==============================================================================#\n");
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index a9699e16fc894ffd7e4e498a447c67adbb983421..83d3bddb154c0f306c4182c7d237f8a8e8c719ec 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -1294,6 +1294,11 @@ static VOID force_trigger_assert_debug_pin(VOID)
+ 	 */
+ 	UINT32 val = 0;
+ 
++	if (mtk_wcn_mainline_transport_fault()) {
++		WMT_PLAT_WARN_FUNC("skipping AP2CONN_WAKEUP assert pulse: transport fault latched\n");
++		return;
++	}
++
+ 	mtk_wcn_mainline_infracfg_update_bits(CONSYS_AP2CONN_OSC_EN_OFFSET - 0x1000,
+ 					      CONSYS_AP2CONN_WAKEUP_BIT, 0);
+ 	mtk_wcn_mainline_infracfg_read(CONSYS_AP2CONN_OSC_EN_OFFSET - 0x1000, &val);

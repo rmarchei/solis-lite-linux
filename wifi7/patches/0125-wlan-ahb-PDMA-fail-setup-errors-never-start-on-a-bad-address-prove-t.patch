@@ -1,0 +1,2440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:17:51 +0100
+Subject: [PATCH] wlan: ahb: PDMA - fail setup errors, never start on a bad
+ address, prove the engine idle
+
+Codex audit BLOCKER 3.
+
+Finding: the AP-DMA (PDMA) path could start a transfer with an invalid DMA
+address and outlive its mapping.
+ - glSetHifInfo() carried on after the "wifi-dma" clock lookup failed and
+   after unchecked ioremap()s; HifPdmaInit() set fgDmaEnable/DmaOps before
+   ioremap and dma_set_mask() were checked; a clk_prepare_enable() error
+   was logged at TRACE level only.
+ - kalDevPortRead/Write logged dma_mapping_error() and started the engine
+   anyway (DMA to the error cookie).
+ - On a 5 s timeout HifPdmaStop() only masked the interrupt; after a
+   bounded EN poll the caller gated the clock and unmapped the buffer
+   while the engine could still be writing it.
+ - A 36-bit mask was requested while SRC2/DST2 are written 0 on a 32-bit
+   kernel (silent truncation above 4 GiB).
+ - Extra: the RX buffers include on-stack arrays (wlan_lib.c aucBuffer for
+   nicRxWaitResponse) that were dma_map_single()d directly; glResetHif()
+   touched the channel with its clock gated; devm_clk_get() ran on every
+   Wi-Fi on; HifPdmaRegDump() tested an inverted ioremap result.
+
+Failing scenarios: Wi-Fi start with no clock or a refused mask proceeds
+and DMA runs anyway; a mapping failure makes the engine write to the
+error cookie; a HIF slave hang ends with the clock gated and the buffer
+unmapped and later freed (wlanRemove) under an active engine.
+
+Fix:
+ - glSetHifInfo() returns 0/-errno and wlanNetCreate() fails the start
+   (and now frees the net_device; stock also leaked it when the adapter
+   allocation failed). The clock is looked up once per binding.
+ - HifPdmaInit() checks clock, ioremap, 32-bit mask and the bounce buffer,
+   proves the channel idle, and only then sets DmaOps and fgDmaEnable.
+ - The engine only ever transfers to/from one module-lifetime bounce
+   buffer (kmalloc, pre-allocated at platform probe like the vendor's
+   kalInitIOBuffer, mapped once DMA_BIDIRECTIONAL, address+size checked
+   against 32 bits - refused, never truncated). Each transfer syncs it
+   for the device/CPU and copies in (TX) / out (RX). There is no
+   per-transfer mapping left that could fail, and caller memory (stack,
+   buffers freed on remove) is never a DMA target.
+ - One helper (HifAhbDmaXfer) replaces both stock copies. Size and clock
+   enable are checked before the engine is touched; after INT (or the 5 s
+   timeout) INT is masked and acked, EN is polled (bounded, as stock) and
+   if still set DmaReset() runs the bounded vendor sequence: warm reset
+   (RST=1, poll EN 1000 us), hard reset (RST=2, 1 ms, RST=0, poll EN
+   100 us). Clock gating and the CPU sync happen only after EN reads back
+   clear.
+ - If EN never clears: HifPdmaQuarantine() keeps the clock reference and
+   leaves the bounce buffer mapped and allocated (logged, deliberate
+   leak), WlanDmaFatalErr fails every further transfer and register
+   access, and the existing chip-reset trigger runs. The next
+   HifPdmaInit() repeats the idle proof: if it passes the clock reference
+   is dropped and the buffer reused, otherwise the start is refused.
+   HifPdmaRelease() frees the buffer at unbind unless quarantined.
+ - glResetHif() enables the clock around the idle proof and quarantines
+   on failure.
+ - Remove the unbuilt mt6755/mt6763 PDMA variants, which no longer match
+   the ops in hif.h.
+
+Relative to stock: a memcpy per data-port transfer (at most the 89.6 KB
+coalescing size, typically a few KB) instead of zero-copy streaming
+mappings; one extra pre-allocated buffer of the coalescing size; Wi-Fi
+start now fails where stock carried on.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 067c9578e157106ff1a873b0e122470e19e027f4..7e647a3f9c0c3f6f1844671e2bb43fd1b749621d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2257,7 +2257,9 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ 	/* initialize semaphore for ioctl */
+ 	sema_init(&prGlueInfo->ioctl_sem, 1);
+ 
+-	glSetHifInfo(prGlueInfo, (ULONG) pvData);
++	/* port: HIF/PDMA setup failures now fail the Wi-Fi start */
++	if (glSetHifInfo(prGlueInfo, (ULONG) pvData) != 0)
++		goto err_free_netdev;
+ 
+ 	/* 4 <8> Init Queues */
+ 	init_waitqueue_head(&prGlueInfo->waitq);
+@@ -2272,7 +2274,9 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ 
+ 	if (!prGlueInfo->prAdapter) {
+ 		DBGLOG(INIT, ERROR, "Allocating memory to adapter failed\n");
+-		return NULL;
++		/* port: stock leaked the HIF mappings and the net_device here */
++		glClearHifInfo(prGlueInfo);
++		goto err_free_netdev;
+ 	}
+ 	KAL_WAKE_LOCK_INIT(prAdapter, &prGlueInfo->rAhbIsrWakeLock, "WLAN AHB ISR");
+ 
+@@ -2292,6 +2296,14 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ #endif
+ 
+ 	return prWdev;
++
++err_free_netdev:
++#if !CFG_SUPPORT_PERSIST_NETDEV
++	prWdev->netdev = NULL;
++	free_netdev(prGlueInfo->prDevHandler);
++	prGlueInfo->prDevHandler = NULL;
++#endif
++	return NULL;
+ }				/* end of wlanNetCreate() */
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -2842,7 +2854,7 @@ static INT_32 wlanProbe(PVOID pvData)
+ 		/* 4 <2> Create network device, Adapter, KalInfo, prDevHandler(netdev) */
+ 		prWdev = wlanNetCreate(pvData);
+ 		if (prWdev == NULL) {
+-			DBGLOG(INIT, ERROR, "wlanProbe: No memory for dev and its private\n");
++			DBGLOG(INIT, ERROR, "wlanProbe: wlanNetCreate failed (HIF/PDMA setup or memory, see above)\n");
+ 			i4Status = -ENOMEM;
+ 			eFailReason = NET_CREATE_FAIL;
+ 			break;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+index e6199cf42e19d34bb158fece420ae3539b531c6e..5e2107df4d3f17d455303dccf3293af5b80cd7f8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/ahb.c
+@@ -157,8 +157,22 @@ static probe_card pfWlanProbe;
+ /* release function from other module */
+ static remove_card pfWlanRemove;
+ 
++/*
++ * HIF fault latch: set when a data-port transfer failed after the engine was
++ * started. kalDevPortRead/Write and kalDevRegRead/Write refuse while it is
++ * set; it is cleared only by the next glSetHifInfo() (new instance after the
++ * chip reset or a Wi-Fi off/on).
++ */
+ static BOOLEAN WlanDmaFatalErr;
+ 
++#if !defined(CONFIG_MTK_CLKMGR)
++/*
++ * port: the "wifi-dma" clock is looked up once per driver binding. Stock
++ * called devm_clk_get() on every Wi-Fi on, adding a devres entry each time.
++ */
++static struct clk *g_clk_wifi_dma;
++#endif
++
+ #if (CONF_HIF_DEV_MISC == 1)
+ static const struct file_operations MtkAhbOps = {
+ 	.owner = THIS_MODULE,
+@@ -292,8 +306,23 @@ VOID glResetHif(GLUE_INFO_T *GlueInfo)
+ 
+ 	ASSERT(GlueInfo);
+ 	HifInfo = &GlueInfo->rHifInfo;
+-	if (HifInfo->DmaOps)
+-		HifInfo->DmaOps->DmaReset(HifInfo);
++	if (!HifInfo->DmaOps || !HifInfo->DmaRegBaseAddr)
++		return;
++
++	/*
++	 * port: stock touched the channel registers with the wifi-dma clock
++	 * gated and ignored the result. Every transfer already ends with the
++	 * engine proven idle or quarantined; this is the last check before the
++	 * adapter is stopped.
++	 */
++	if (HifInfo->DmaOps->DmaClockCtrl(TRUE) != 0)
++		return;
++	if (HifInfo->DmaOps->DmaReset(HifInfo)) {
++		HifInfo->DmaOps->DmaClockCtrl(FALSE);
++	} else {
++		HifPdmaQuarantine(HifInfo);	/* keeps the clock reference */
++		WlanDmaFatalErr = 1;
++	}
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -303,13 +332,16 @@ VOID glResetHif(GLUE_INFO_T *GlueInfo)
+ * \param[in] GlueInfo Pointer to glue info structure
+ * \param[in] u4Cookie   Pointer to UINT_32 memory base variable for _HIF_HPI
+ *
+-* \return (none)
++* \return 0 or -errno (port: stock returned nothing and carried on after
++*         ioremap, clock and DMA setup failures). On failure nothing set up
++*         here is left mapped.
+ */
+ /*----------------------------------------------------------------------------*/
+-VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
++INT_32 glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ {
+ 	GL_HIF_INFO_T *HifInfo;
+ 	const struct of_device_id *of_id;
++	INT_32 ret = 0;
+ 
+ 	/* Init HIF */
+ 	ASSERT(GlueInfo);
+@@ -334,6 +366,12 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ 	HifInfo->fgDmaEnable = FALSE;
+ 	HifInfo->DmaRegBaseAddr = 0;
+ 	HifInfo->DmaOps = NULL;
++
++	if (!HifInfo->HifRegBaseAddr || !HifInfo->McuRegBaseAddr || !HifInfo->APMcuRegBaseAddr) {
++		DBGLOG(INIT, ERROR, "[WiFi/HIF] cannot map the HIF/CONN MCU register windows, Wi-Fi start refused\n");
++		ret = -ENOMEM;
++		goto err;
++	}
+ 	of_id = of_match_node(apwifi_of_ids, HifAhbPDev->dev.of_node);
+ 	if (of_id && of_id->data) {
+ 		HifInfo->ChipID = (UINT_32)(unsigned long)of_id->data;
+@@ -361,13 +399,19 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ 	DBGLOG(INIT, INFO, "[WiFi/HIF] ChipID=0x%x, HifInfo->HifRegBaseAddr=0x%p, HifInfo->McuRegBaseAddr=0x%p\n",
+ 		HifInfo->ChipID, HifInfo->HifRegBaseAddr, HifInfo->McuRegBaseAddr);
+ 
+-#ifdef CONFIG_OF
+ #if !defined(CONFIG_MTK_CLKMGR)
+-	HifInfo->clk_wifi_dma = devm_clk_get(&HifAhbPDev->dev, "wifi-dma");
+-	if (IS_ERR(HifInfo->clk_wifi_dma))
+-		DBGLOG(INIT, ERROR, "[WiFi/HIF][CCF]cannot get HIF clk_wifi_dma clock.\n");
+-	DBGLOG(INIT, TRACE, "[WiFi/HIF][CCF]HIF clk_wifi_dma=0x%p\n", HifInfo->clk_wifi_dma);
+-#endif
++	if (!g_clk_wifi_dma) {
++		struct clk *clk = devm_clk_get(&HifAhbPDev->dev, "wifi-dma");
++
++		if (IS_ERR(clk)) {
++			ret = PTR_ERR(clk);
++			DBGLOG(INIT, ERROR, "[WiFi/HIF] cannot get the \"wifi-dma\" clock (%d), Wi-Fi start refused\n",
++			       ret);
++			goto err;
++		}
++		g_clk_wifi_dma = clk;
++	}
++	HifInfo->clk_wifi_dma = g_clk_wifi_dma;
+ #endif
+ 
+ 	/* Init DMA */
+@@ -376,7 +420,9 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ #if (CONF_MTK_AHB_DMA == 1)
+ 	spin_lock_init(&HifInfo->DdmaLock);
+ 
+-	HifPdmaInit(HifInfo);
++	ret = HifPdmaInit(HifInfo);
++	if (ret)
++		goto err;
+ #endif /* CONF_MTK_AHB_DMA */
+ 
+ 	/* Start loopback test after 10 seconds */
+@@ -406,6 +452,11 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+     /* Default set DMA usleep enable for CPU optimization*/
+ 	HifInfo->fgDmaUsleepEnable = TRUE;
+ 
++	return 0;
++
++err:
++	glClearHifInfo(GlueInfo);
++	return ret;
+ } /* end of glSetHifInfo() */
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -419,12 +470,17 @@ VOID glSetHifInfo(GLUE_INFO_T *GlueInfo, ULONG ulCookie)
+ /*----------------------------------------------------------------------------*/
+ VOID glClearHifInfo(GLUE_INFO_T *GlueInfo)
+ {
+-	iounmap(GlueInfo->rHifInfo.HifRegBaseAddr);
+-	iounmap(GlueInfo->rHifInfo.DmaRegBaseAddr);
+-	iounmap(GlueInfo->rHifInfo.McuRegBaseAddr);
+-	iounmap(GlueInfo->rHifInfo.APMcuRegBaseAddr);
++#if (CONF_MTK_AHB_DMA == 1)
++	/* port: the bounce buffer is module lifetime (HifPdmaRelease) */
++	HifPdmaUninit(&GlueInfo->rHifInfo);
++#endif
++	if (GlueInfo->rHifInfo.HifRegBaseAddr)
++		iounmap(GlueInfo->rHifInfo.HifRegBaseAddr);
++	if (GlueInfo->rHifInfo.McuRegBaseAddr)
++		iounmap(GlueInfo->rHifInfo.McuRegBaseAddr);
++	if (GlueInfo->rHifInfo.APMcuRegBaseAddr)
++		iounmap(GlueInfo->rHifInfo.APMcuRegBaseAddr);
+ 	GlueInfo->rHifInfo.HifRegBaseAddr = NULL;
+-	GlueInfo->rHifInfo.DmaRegBaseAddr = NULL;
+ 	GlueInfo->rHifInfo.McuRegBaseAddr = NULL;
+ 	GlueInfo->rHifInfo.APMcuRegBaseAddr = NULL;
+ 	return;
+@@ -751,6 +807,158 @@ BOOLEAN kalDevRegWrite(IN GLUE_INFO_T *GlueInfo, IN UINT_32 RegOffset, IN UINT_3
+ }
+ 
+ 
++#if (CONF_MTK_AHB_DMA == 1)
++/*----------------------------------------------------------------------------*/
++/*!
++* \brief port: one PDMA transfer between a HIF data port and Buf.
++*
++* Replaces the two stock copies in kalDevPortRead/Write, which mapped the
++* caller's buffer, started the engine even when dma_mapping_error() reported
++* a failure, ignored the clock-enable result, and after a timeout only masked
++* the interrupt before gating the clock and unmapping while the engine could
++* still be active.
++*
++* The engine only ever sees the module-lifetime bounce buffer (32-bit address
++* checked once in HifPdmaInit), so nothing is mapped per transfer and the
++* caller's memory (stack buffers in wlan_lib.c, buffers freed on remove) is
++* never a DMA target. Order:
++*   1. refuse a transfer larger than the bounce buffer, then copy in (TX)
++*      and hand the buffer to the device; enable the clock - any failure here
++*      fails the transfer before the engine is touched;
++*   2. configure, start, wait for INT_FLAG (5 s, as stock);
++*   3. mask INT, ack, wait (bounded, as stock) for EN to clear; if it does
++*      not, run the bounded warm/hard reset sequence (DmaReset);
++*   4. only when EN is proven clear: gate the clock, take the buffer back
++*      and copy out (RX). Otherwise quarantine: the clock stays on, the
++*      buffer stays mapped and allocated, the HIF fault is latched.
++*
++* \retval TRUE  data transferred
++* \retval FALSE transfer failed; WlanDmaFatalErr is set when the engine was
++*               started (timeout, reset, quarantine)
++*/
++/*----------------------------------------------------------------------------*/
++static BOOLEAN HifAhbDmaXfer(IN P_GLUE_INFO_T GlueInfo, IN MTK_WCN_HIF_DMA_DIR Dir, IN UINT_16 Port,
++			     IN OUT PUINT_8 Buf, IN UINT_32 Size, IN UINT_32 u4HSTCRValue,
++			     IN OUT PUINT_32 pu4CntStart, IN OUT PUINT_32 pu4CntEnd)
++{
++	GL_HIF_INFO_T *HifInfo = &GlueInfo->rHifInfo;
++	GL_HIF_DMA_OPS_T *prDmaOps = HifInfo->DmaOps;
++	struct device *Dev = HifInfo->Dev;
++	MTK_WCN_HIF_DMA_CONF DmaConf;
++	BOOLEAN fgUsleep = (HifInfo->fgDmaUsleepEnable && GlueInfo->fgIsFwDlDone) ? TRUE : FALSE;
++	BOOLEAN fgDone = FALSE;
++	UINT_32 LoopCnt;
++#if (CONF_HIF_DMA_INT == 0)
++	unsigned long PollTimeout;
++#endif
++
++	if (Size == 0)
++		return TRUE;
++	if (HifInfo->DmaBufVa == NULL || Size > HifInfo->DmaBufSize) {
++		DBGLOG(HAL, ERROR, "PDMA: %s of %u bytes does not fit the %u-byte DMA buffer, refused\n",
++		       (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX", Size, HifInfo->DmaBufSize);
++		return FALSE;
++	}
++
++	kalMemSet(&DmaConf, 0, sizeof(MTK_WCN_HIF_DMA_CONF));
++	DmaConf.Count = Size;
++	DmaConf.Dir = Dir;
++	if (Dir == HIF_DMA_DIR_TX) {
++		kalMemCopy(HifInfo->DmaBufVa, Buf, Size);
++		DmaConf.Src = lower_32_bits(HifInfo->DmaBufPa);
++		DmaConf.Dst = HIF_DRV_BASE + Port;	/* must be physical addr */
++	} else {
++		DmaConf.Src = HIF_DRV_BASE + Port;	/* must be physical addr */
++		DmaConf.Dst = lower_32_bits(HifInfo->DmaBufPa);
++	}
++	dma_sync_single_for_device(Dev, HifInfo->DmaBufPa, Size, DMA_BIDIRECTIONAL);
++
++	if (prDmaOps->DmaClockCtrl(TRUE) != 0) {
++		dma_sync_single_for_cpu(Dev, HifInfo->DmaBufPa, Size, DMA_BIDIRECTIONAL);
++		return FALSE;
++	}
++
++	AP_DMA_HIF_LOCK(HifInfo);	/* lock to avoid other codes config GDMA */
++	prDmaOps->DmaConfig(HifInfo, &DmaConf);
++	prDmaOps->DmaStart(HifInfo);
++
++#if (CONF_HIF_DMA_INT == 1)
++	fgDone = (wait_event_interruptible_timeout(HifInfo->HifDmaWaitq, (HifInfo->HifDmaWaitFlg != 0), 1000) > 0)
++		 ? TRUE : FALSE;
++	HifInfo->HifDmaWaitFlg = 0;
++#else
++	PollTimeout = jiffies + HZ * 5;
++	while (!(fgDone = prDmaOps->DmaPollIntr(HifInfo) ? TRUE : FALSE)) {
++		if (!time_before(jiffies, PollTimeout))
++			break;
++		if (fgUsleep) {
++			/* usleep while polling to reduce CPU usage */
++			(*pu4CntStart)++;
++			kalUsleepRange(1, 1);
++		} else {
++			cpu_relax();
++		}
++	}
++#endif /* CONF_HIF_DMA_INT */
++
++	if (!fgDone) {
++		DBGLOG(HAL, ERROR, "PDMA %s timeout, HSTCR: 0x%08x\n", (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX",
++		       u4HSTCRValue);
++		if (Dir == HIF_DMA_DIR_RX)
++			HifDumpEnhanceModeData(GlueInfo->prAdapter);
++		if (prDmaOps->DmaRegDump != NULL)
++			prDmaOps->DmaRegDump(HifInfo);
++	}
++
++	/*
++	 * we should disable dma interrupt then clear dma interrupt, otherwise,
++	 * for dma timeout case, interrupt may be set after we clear it
++	 */
++	prDmaOps->DmaStop(HifInfo);
++	prDmaOps->DmaAckIntr(HifInfo);
++
++	if (fgDone) {
++		/* the channel drops EN by itself after the last beat */
++		LoopCnt = 0;
++		while (prDmaOps->DmaPollStart(HifInfo) && LoopCnt++ < 100000) {
++			if (fgUsleep) {
++				(*pu4CntEnd)++;
++				kalUsleepRange(1, 1);
++			} else {
++				cpu_relax();
++			}
++		}
++	}
++
++	if (prDmaOps->DmaPollStart(HifInfo)) {
++		DBGLOG(HAL, ERROR, "PDMA %s: channel still active, resetting\n", (Dir == HIF_DMA_DIR_TX) ? "TX" : "RX");
++		if (!prDmaOps->DmaReset(HifInfo)) {
++			/* not proven idle: clock stays on, buffer stays mapped and allocated */
++			AP_DMA_HIF_UNLOCK(HifInfo);
++			HifPdmaQuarantine(HifInfo);
++			WlanDmaFatalErr = 1;
++			return FALSE;
++		}
++		/* the reset ended the transfer: its data cannot be trusted */
++		fgDone = FALSE;
++	}
++
++	/* engine proven idle from here on */
++	prDmaOps->DmaClockCtrl(FALSE);
++	AP_DMA_HIF_UNLOCK(HifInfo);
++	dma_sync_single_for_cpu(Dev, HifInfo->DmaBufPa, Size, DMA_BIDIRECTIONAL);
++
++	if (!fgDone) {
++		WlanDmaFatalErr = 1;
++		return FALSE;
++	}
++
++	if (Dir == HIF_DMA_DIR_RX)
++		kalMemCopy(Buf, HifInfo->DmaBufVa, Size);
++	return TRUE;
++}
++#endif /* CONF_MTK_AHB_DMA */
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+ * \brief Read device I/O port
+@@ -804,148 +1012,16 @@ kalDevPortRead(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, OUT
+ 	if ((HifInfo->fgDmaEnable == TRUE) && (HifInfo->DmaOps != NULL)
+ 		&& ((Port == MCR_WRDR0) || (Port == MCR_WRDR1))) {
+ 		/* only for data port */
+-#ifdef MTK_DMA_BUF_MEMCPY_SUP
+-		VOID *DmaVBuf = NULL, *DmaPBuf = NULL;
+-#endif /* MTK_DMA_BUF_MEMCPY_SUP */
+-		GL_HIF_DMA_OPS_T *prDmaOps = HifInfo->DmaOps;
+-		MTK_WCN_HIF_DMA_CONF DmaConf;
+-		UINT_32 LoopCnt;
+-		unsigned long PollTimeout;
+-		INT_32 DmaErrorCode = 0;
+-#if (CONF_HIF_DMA_INT == 1)
+-		INT_32 RtnVal = 0;
+-#endif
+-		/* config DMA, Port = MCR_WRDR0 or MCR_WRDR1 */
+-		DmaConf.Count = Size;
+-		DmaConf.Dir = HIF_DMA_DIR_RX;
+-		DmaConf.Src = HIF_DRV_BASE + Port;	/* must be physical addr */
++		BOOLEAN fgOk;
+ 
+-#ifdef MTK_DMA_BUF_MEMCPY_SUP
+-		DmaConf.Dst = kalIOPhyAddrGet(Buf);	/* must be physical addr */
+-
+-		/* TODO: use virt_to_phys() */
+-		if (DmaConf.Dst == NULL) {
+-			HIF_DBG(("[WiFi/HIF] Use Dma Buffer to RX packet (%d %d)...\n", Size, CFG_RX_MAX_PKT_SIZE));
+-			ASSERT(Size <= CFG_RX_MAX_PKT_SIZE);
+-
+-			kalDmaBufGet(&DmaVBuf, &DmaPBuf);
+-			DmaConf.Dst = (ULONG) DmaPBuf;
+-		}
+-#else
+-		/*
+-		 * http://kernelnewbies.org/KernelMemoryAllocation
+-		 * Since the cache-coherent mapping may be expensive, also a streaming allocation exists.
+-		 *
+-		 *  This is a buffer for one-way communication, which means coherency is limited to
+-		 *  flushing the data from the cache after a write finishes. The buffer has to be
+-		 *  pre-allocated (e.g. using kmalloc()). DMA for it is set up with dma_map_single().
+-		 *
+-		 *  When the DMA is finished (e.g. when the device has sent an interrupt signaling end of
+-		 *  DMA), call dma_unmap_single(). Between map and unmap, the device is in control of the
+-		 *  buffer: if you write to the device, do it before dma_map_single(), if you read from
+-		 *  it, do it after dma_unmap_single().
+-		 */
+-		/* DMA_FROM_DEVICE invalidated (without writeback) the cache */
+-		/* TODO: if dst_off was not cacheline aligned */
+-		DmaConf.Dst = dma_map_single(HifInfo->Dev, Buf, Size, DMA_FROM_DEVICE);
+-		DmaErrorCode = dma_mapping_error(HifInfo->Dev, DmaConf.Dst);
+-		if (DmaErrorCode != 0)
+-			DBGLOG(RX, INFO, "DMA mapping error: %d\n", DmaErrorCode);
+-#endif /* MTK_DMA_BUF_MEMCPY_SUP */
+-
+-		/* start to read data */
+-		AP_DMA_HIF_LOCK(HifInfo);	/* lock to avoid other codes config GDMA */
+-
+-		prDmaOps->DmaClockCtrl(TRUE);
+-		prDmaOps->DmaConfig(HifInfo, &DmaConf);
+-		prDmaOps->DmaStart(HifInfo);
+-
+-#if (CONF_HIF_DMA_INT == 1)
+-		RtnVal = wait_event_interruptible_timeout(HifInfo->HifDmaWaitq, (HifInfo->HifDmaWaitFlg != 0), 1000);
+-		if (RtnVal <= 0)
+-			DBGLOG(RX, ERROR, "fatal error1! reset DMA!\n");
+-		HifInfo->HifDmaWaitFlg = 0;
+-#else
+-		PollTimeout = jiffies + HZ * 5;
+-
+-		if (HifInfo->fgDmaUsleepEnable && GlueInfo->fgIsFwDlDone) {
+-			/* usleep while polling to reduce CPUusage */
+-			do {
+-				if (time_before(jiffies, PollTimeout)) {
+-					u4PortReadCntStart++;
+-					kalUsleepRange(1, 1);
+-					continue;
+-				}
+-				DBGLOG(RX, INFO, "RX DMA Timeout, HSTCR: 0x%08x, and dump WHISR EnhanceMode data\n",
+-						u4HSTCRValue);
+-				HifDumpEnhanceModeData(GlueInfo->prAdapter);
+-				if (prDmaOps->DmaRegDump != NULL)
+-					prDmaOps->DmaRegDump(HifInfo);
+-				WlanDmaFatalErr = 1;
+-				/* we still need complete dma progress even dma timeout */
+-				break;
+-			} while (!prDmaOps->DmaPollIntr(HifInfo));
+-		} else {
+-			do {
+-				if (time_before(jiffies, PollTimeout))
+-					continue;
+-				DBGLOG(RX, INFO, "RX DMA Timeout, HSTCR: 0x%08x, and dump WHISR EnhanceMode data\n",
+-						u4HSTCRValue);
+-				HifDumpEnhanceModeData(GlueInfo->prAdapter);
+-				if (prDmaOps->DmaRegDump != NULL)
+-					prDmaOps->DmaRegDump(HifInfo);
+-				WlanDmaFatalErr = 1;
+-				/* we still need complete dma progress even dma timeout */
+-				break;
+-			} while (!prDmaOps->DmaPollIntr(HifInfo));
+-		}
+-
+-#endif /* CONF_HIF_DMA_INT */
+-		/*
+-		 * we should disable dma interrupt then clear dma interrupt, otherwise,
+-		 *  for dma timeout case, interrupt may be set after we clear it
+-		 */
+-		prDmaOps->DmaStop(HifInfo);
+-		prDmaOps->DmaAckIntr(HifInfo);
+-
+-		LoopCnt = 0;
+-		if (HifInfo->fgDmaUsleepEnable && GlueInfo->fgIsFwDlDone) {
+-			/* usleep while polling to reduce CPU usage */
+-			do {
+-				if (LoopCnt++ > 100000) {
+-					/* TODO: impossible! reset DMA */
+-					DBGLOG(RX, ERROR, "fatal error2! reset DMA!\n");
+-					break;
+-				}
+-				u4PortReadCntEnd++;
+-				kalUsleepRange(1, 1);
+-			} while (prDmaOps->DmaPollStart(HifInfo) != 0);
+-		} else {
+-			do {
+-				if (LoopCnt++ > 100000) {
+-					/* TODO: impossible! reset DMA */
+-					DBGLOG(RX, ERROR, "fatal error2! reset DMA!\n");
+-					break;
+-				}
+-			} while (prDmaOps->DmaPollStart(HifInfo) != 0);
+-		}
+-
+-		prDmaOps->DmaClockCtrl(FALSE);
+-
+-		AP_DMA_HIF_UNLOCK(HifInfo);
+-
+-#ifdef MTK_DMA_BUF_MEMCPY_SUP
+-		if (DmaVBuf != NULL)
+-			kalMemCopy(Buf, DmaVBuf, Size);
+-#else
+-		dma_unmap_single(HifInfo->Dev, DmaConf.Dst, Size, DMA_FROM_DEVICE);
+-#endif /* MTK_DMA_BUF_MEMCPY_SUP */
++		fgOk = HifAhbDmaXfer(GlueInfo, HIF_DMA_DIR_RX, Port, Buf, Size, u4HSTCRValue,
++				     &u4PortReadCntStart, &u4PortReadCntEnd);
+ 
+ 		if ((RegWHLPCR & WHLPCR_INT_EN_SET) == 1)
+ 			HIF_REG_WRITEL(HifInfo, MCR_WHLPCR, WHLPCR_INT_EN_SET);
+ 
+-		if (WlanDmaFatalErr) {
+-			if (!fgIsResetting)
++		if (!fgOk) {
++			if (WlanDmaFatalErr && !fgIsResetting)
+ 				GL_RESET_TRIGGER(GlueInfo->prAdapter, RST_FLAG_CHIP_RESET);
+ 			return FALSE;
+ 		}
+@@ -1033,133 +1109,17 @@ kalDevPortWrite(IN P_GLUE_INFO_T GlueInfo, IN UINT_16 Port, IN UINT_32 Size, IN
+ 	if ((HifInfo->fgDmaEnable == TRUE) && (HifInfo->DmaOps != NULL) && ((Port == MCR_WTDR0) ||
+ 		(Port == MCR_WTDR1))) {
+ 		/* only for data port */
+-#ifdef MTK_DMA_BUF_MEMCPY_SUP
+-		VOID *DmaVBuf = NULL, *DmaPBuf = NULL;
+-#endif /* MTK_DMA_BUF_MEMCPY_SUP */
+-		GL_HIF_DMA_OPS_T *prDmaOps = HifInfo->DmaOps;
+-		MTK_WCN_HIF_DMA_CONF DmaConf;
+-		UINT_32 LoopCnt;
+-		unsigned long PollTimeout;
+-		INT_32 DmaErrorCode = 0;
+-#if (CONF_HIF_DMA_INT == 1)
+-		INT_32 RtnVal = 0;
+-#endif
++		BOOLEAN fgOk;
+ 
+-		kalMemSet(&DmaConf, 0, sizeof(MTK_WCN_HIF_DMA_CONF));
+-		/* config GDMA */
+ 		HIF_DBG_TX(("[WiFi/HIF/DMA] Prepare to send data...\n"));
+-		DmaConf.Count = Size;
+-		DmaConf.Dir = HIF_DMA_DIR_TX;
+-		DmaConf.Dst = HIF_DRV_BASE + Port;	/* must be physical addr */
+-
+-#ifdef MTK_DMA_BUF_MEMCPY_SUP
+-		DmaConf.Src = kalIOPhyAddrGet(Buf);	/* must be physical addr */
+-
+-		/* TODO: use virt_to_phys() */
+-		if (DmaConf.Src == NULL) {
+-			HIF_DBG_TX(("[WiFi/HIF] Use Dma Buffer to TX packet (%d %d)...\n", Size, CFG_RX_MAX_PKT_SIZE));
+-			ASSERT(Size <= CFG_RX_MAX_PKT_SIZE);
+-
+-			kalDmaBufGet(&DmaVBuf, &DmaPBuf);
+-			DmaConf.Src = (ULONG) DmaPBuf;
+-
+-			kalMemCopy(DmaVBuf, Buf, Size);
+-		}
+-#else
+-
+-		/* DMA_TO_DEVICE writeback the cache */
+-		DmaConf.Src = dma_map_single(HifInfo->Dev, Buf, Size, DMA_TO_DEVICE);
+-		DmaErrorCode = dma_mapping_error(HifInfo->Dev, DmaConf.Src);
+-		if (DmaErrorCode != 0)
+-			DBGLOG(TX, INFO, "DMA mapping error: %d\n", DmaErrorCode);
+-#endif /* MTK_DMA_BUF_MEMCPY_SUP */
+-
+-		/* start to write */
+-		AP_DMA_HIF_LOCK(HifInfo);
+-
+-		prDmaOps->DmaClockCtrl(TRUE);
+-		prDmaOps->DmaConfig(HifInfo, &DmaConf);
+-		prDmaOps->DmaStart(HifInfo);
+-
+-#if (CONF_HIF_DMA_INT == 1)
+-		RtnVal = wait_event_interruptible_timeout(HifInfo->HifDmaWaitq, (HifInfo->HifDmaWaitFlg != 0), 1000);
+-		if (RtnVal <= 0)
+-			DBGLOG(TX, ERROR, "fatal error1! reset DMA!\n");
+-		HifInfo->HifDmaWaitFlg = 0;
+-#else
+-
+-		LoopCnt = 0;
+-		PollTimeout = jiffies + HZ * 5;
+-
+-		if (HifInfo->fgDmaUsleepEnable && GlueInfo->fgIsFwDlDone) {
+-			/* usleep while polling to reduce CPU usage */
+-			do {
+-				if (time_before(jiffies, PollTimeout)) {
+-					u4PortWriteCntStart++;
+-					kalUsleepRange(1, 1);
+-					continue;
+-				}
+-				DBGLOG(TX, INFO, "TX DMA Timeout, HSTCR: 0x%08x\n", u4HSTCRValue);
+-				if (prDmaOps->DmaRegDump != NULL)
+-					prDmaOps->DmaRegDump(HifInfo);
+-				WlanDmaFatalErr = 1;
+-				/* we still need complete dma progress even dma timeout */
+-				break;
+-			} while (!prDmaOps->DmaPollIntr(HifInfo));
+-		} else {
+-			do {
+-				if (time_before(jiffies, PollTimeout))
+-					continue;
+-				DBGLOG(TX, INFO, "TX DMA Timeout, HSTCR: 0x%08x\n", u4HSTCRValue);
+-				if (prDmaOps->DmaRegDump != NULL)
+-					prDmaOps->DmaRegDump(HifInfo);
+-				WlanDmaFatalErr = 1;
+-				/* we still need complete dma progress even dma timeout */
+-				break;
+-			} while (!prDmaOps->DmaPollIntr(HifInfo));
+-		}
+-
+-#endif /* CONF_HIF_DMA_INT */
+-		/*
+-		 * we should disable dma interrupt then clear dma interrupt, otherwise,
+-		 * for dma timeout case, interrupt may be set after we clear it
+-		 */
+-		prDmaOps->DmaStop(HifInfo);
+-		prDmaOps->DmaAckIntr(HifInfo);
+-
+-		LoopCnt = 0;
+-		if (HifInfo->fgDmaUsleepEnable && GlueInfo->fgIsFwDlDone) {
+-			/* usleep while polling to reduce CPU usage */
+-			do {
+-				if (LoopCnt++ > 100000) {
+-					DBGLOG(TX, ERROR, "fatal error2! reset DMA!\n");
+-					break;
+-				}
+-				u4PortWriteCntEnd++;
+-				kalUsleepRange(1, 1);
+-			} while (prDmaOps->DmaPollStart(HifInfo) != 0);
+-		} else {
+-			do {
+-				if (LoopCnt++ > 100000) {
+-					DBGLOG(TX, ERROR, "fatal error2! reset DMA!\n");
+-					break;
+-				}
+-			} while (prDmaOps->DmaPollStart(HifInfo) != 0);
+-		}
+-
+-		prDmaOps->DmaClockCtrl(FALSE);
+-
+-		AP_DMA_HIF_UNLOCK(HifInfo);
+-
+-#ifndef MTK_DMA_BUF_MEMCPY_SUP
+-		dma_unmap_single(HifInfo->Dev, DmaConf.Src, Size, DMA_TO_DEVICE);
+-#endif /* MTK_DMA_BUF_MEMCPY_SUP */
++		fgOk = HifAhbDmaXfer(GlueInfo, HIF_DMA_DIR_TX, Port, Buf, Size, u4HSTCRValue,
++				     &u4PortWriteCntStart, &u4PortWriteCntEnd);
+ 
+ 		if ((RegWHLPCR & WHLPCR_INT_EN_SET) == 1)
+ 			HIF_REG_WRITEL(HifInfo, MCR_WHLPCR, WHLPCR_INT_EN_SET);
+ 
+-		if (WlanDmaFatalErr) {
+-			if (!fgIsResetting)
++		if (!fgOk) {
++			if (WlanDmaFatalErr && !fgIsResetting)
+ 				GL_RESET_TRIGGER(GlueInfo->prAdapter, RST_FLAG_CHIP_RESET);
+ 			return FALSE;
+ 		}
+@@ -1563,6 +1523,15 @@ static int HifAhbPltmProbe(IN struct platform_device *PDev)
+ 
+ 	DBGLOG(INIT, INFO, "HifAhbPltmProbe\n");
+ 
++#if (CONF_MTK_AHB_DMA == 1)
++	/*
++	 * port: pre-allocate the PDMA bounce buffer now, like the vendor's
++	 * kalInitIOBuffer(). A failure is not fatal here: HifPdmaInit() retries
++	 * and refuses the Wi-Fi start with a clear message if it fails again.
++	 */
++	HifPdmaBufGet(&PDev->dev);
++#endif
++
+ #if (CONF_HIF_PMIC_TEST == 1)
+ 	wmt_set_jtag_for_mcu();
+ 	wmt_set_jtag_for_gps();
+@@ -1606,6 +1575,13 @@ static void __exit HifAhbPltmRemove(IN struct platform_device *PDev)
+ #if (MTK_WCN_SINGLE_MODULE == 0)
+ 	mtk_wcn_wmt_wlan_unreg();
+ #endif /* MTK_WCN_SINGLE_MODULE */
++#if (CONF_MTK_AHB_DMA == 1)
++	/* port: wlanRemove() already ran (glUnregisterBus), no transfer can start */
++	HifPdmaRelease();
++#endif
++#if !defined(CONFIG_MTK_CLKMGR)
++	g_clk_wifi_dma = NULL;	/* the devm reference goes with this binding */
++#endif
+ }
+ 
+ #ifdef CONFIG_PM
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h
+index 126b99112e12ce9caf6f9e7f9d190693e9d32148..6854f33a56e084500897800973e946f6daa74757 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/include/hif.h
+@@ -107,11 +107,17 @@ typedef struct _GL_HIF_DMA_OPS_T {	/* DMA Operators */
+ 
+ 	void (*DmaAckIntr)(IN PVOID HifInfo);
+ 
+-	void (*DmaClockCtrl)(IN UINT_32 FlgIsEnabled);
++	/* port: returns 0 or the clk_prepare_enable() error */
++	INT32 (*DmaClockCtrl)(IN UINT_32 FlgIsEnabled);
+ 
+ 	void (*DmaRegDump)(IN PVOID HifInfo);
+ 
+-	void (*DmaReset)(IN PVOID HifInfo);
++	/*
++	 * port: bounded stop of the channel (INT masked, warm reset, then hard
++	 * reset with its delay). Needs the wifi-dma clock on. Returns TRUE only
++	 * when EN reads back clear, i.e. the engine is proven idle.
++	 */
++	MTK_WCN_BOOL (*DmaReset)(IN PVOID HifInfo);
+ 
+ } GL_HIF_DMA_OPS_T;
+ 
+@@ -166,6 +172,15 @@ typedef struct _GL_HIF_INFO_T {
+ 	UINT_8 *DmaRegBaseAddr;	/* DMA register base */
+ 	GL_HIF_DMA_OPS_T *DmaOps;	/* DMA Operators */
+ 
++	/*
++	 * port: the PDMA only ever transfers to/from this bounce buffer
++	 * (module lifetime, owned by ahb_pdma.c, mapped once, address checked
++	 * to fit the 32-bit SRC/DST registers). Valid while fgDmaEnable.
++	 */
++	PUINT_8 DmaBufVa;
++	dma_addr_t DmaBufPa;
++	UINT_32 DmaBufSize;
++
+ #if !defined(CONFIG_MTK_CLKMGR)
+ 	struct clk *clk_wifi_dma;
+ #endif
+@@ -203,8 +218,8 @@ typedef struct _MTK_WCN_HIF_DMA_CONF {
+ 	UINT_32 Ratio;
+ 	UINT_32 Connect;
+ 	UINT_32 Fix_en;
+-	ULONG Src;
+-	ULONG Dst;
++	UINT_32 Src;	/* port: 32-bit bus addresses, SRC2/DST2 stay 0 */
++	UINT_32 Dst;
+ } MTK_WCN_HIF_DMA_CONF;
+ 
+ /*******************************************************************************
+@@ -259,7 +274,7 @@ VOID glUnregisterBus(remove_card pfRemove);
+ 
+ VOID glResetHif(GLUE_INFO_T *GlueInfo);
+ 
+-VOID glSetHifInfo(P_GLUE_INFO_T prGlueInfo, ULONG ulCookie);
++INT_32 glSetHifInfo(P_GLUE_INFO_T prGlueInfo, ULONG ulCookie);
+ 
+ VOID glClearHifInfo(P_GLUE_INFO_T prGlueInfo);
+ 
+@@ -295,17 +310,22 @@ VOID glDumpConnSysCpuInfo(P_GLUE_INFO_T prGlueInfo);
+ /*----------------------------------------------------------------------------*/
+ VOID HifGdmaInit(GL_HIF_INFO_T *HifInfo);
+ 
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Config PDMA TX/RX.
+-*
+-* \param[in] DmaRegBaseAddr     Pointer to the IO register base.
+-* \param[in] Conf               Pointer to the DMA operator.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-VOID HifPdmaInit(GL_HIF_INFO_T *HifInfo);
++/*
++ * port: PDMA setup. HifPdmaInit() returns 0 or -errno and enables DMA
++ * (fgDmaEnable/DmaOps) only after every prerequisite succeeded and the
++ * channel was proven idle. HifPdmaBufGet() sets the 32-bit mask and
++ * pre-allocates the bounce buffer (platform probe; retried by HifPdmaInit).
++ * HifPdmaUninit() undoes the per-instance part.
++ * HifPdmaQuarantine() latches "engine not proven idle": the bounce buffer
++ * stays mapped and allocated and the wifi-dma clock stays on until a later
++ * HifPdmaInit() proves the channel idle. HifPdmaRelease() frees the bounce
++ * buffer at driver unbind unless it is quarantined.
++ */
++INT_32 HifPdmaBufGet(struct device *Dev);
++INT_32 HifPdmaInit(GL_HIF_INFO_T *HifInfo);
++VOID HifPdmaUninit(GL_HIF_INFO_T *HifInfo);
++VOID HifPdmaQuarantine(GL_HIF_INFO_T *HifInfo);
++VOID HifPdmaRelease(VOID);
+ 
+ /*******************************************************************************
+ *                              F U N C T I O N S
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+index 1d8a52c88e1dd31ba09089a642181e41f54f5b05..86e73d7cd0bb1d8b94c06f89c180d01f34a5c15d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+@@ -71,6 +71,7 @@
+ #include "hif.h"
+ #include "hif_pdma.h"
+ #include "gl_os.h"
++#include "precomp.h"	/* port: CFG_COALESCING_BUFFER_SIZE needs nic_tx.h */
+ 
+ /* mainline: EMI MPU API shimmed in gl_mainline_compat.h (via gl_os.h) */
+ 
+@@ -84,14 +85,49 @@
+ #define PDMA_DBG(_fmt, ...)
+ #endif /* PDMA_DEBUG_SUP */
+ 
+-/* set DMA mask bits */
+-#define DMA_MASK_BITS     36
++/*
++ * set DMA mask bits
++ * port: stock asked for 36 bits but HifPdmaConfig() writes SRC2/DST2 = 0 on
++ * a 32-bit kernel, so an address above 4 GiB would have been truncated. The
++ * channel is driven with 32-bit addresses only.
++ */
++#define DMA_MASK_BITS     32
++
++/*
++ * port: bounce buffer size = the largest data-port transfer the NIC layer
++ * issues (the common coalescing buffer, see nicAllocateAdapterMemory()).
++ * A C expression on purpose: an undefined macro is a build error here, not 0.
++ */
++#define HIF_PDMA_BUF_SIZE \
++	ALIGN(max_t(UINT_32, CFG_COALESCING_BUFFER_SIZE, CFG_RX_COALESCING_BUFFER_SIZE), 64)
++
++/* port: bounds of the stop sequence (HifPdmaReset) */
++#define HIF_PDMA_WARM_RST_POLL_US	1000
++#define HIF_PDMA_HARD_RST_DELAY_MS	1	/* vendor: mdelay(1) between RST=2 and RST=0 */
++#define HIF_PDMA_HARD_RST_POLL_US	100
+ 
+ static UINT32 gDmaReg[AP_DMA_HIF_0_LENGTH / 4 + 1];
+ #if !defined(CONFIG_MTK_CLKMGR)
+-struct clk *g_clk_wifi_pdma;
++static struct clk *g_clk_wifi_pdma;
+ #endif
+ 
++/*
++ * port: module-lifetime PDMA state.
++ * gPdmaBuf*: the only memory the engine ever reads or writes. It is
++ * allocated and mapped once (first HifPdmaInit) and reused by every Wi-Fi
++ * on/off cycle, so a transfer never targets caller memory (stack buffers,
++ * buffers freed by wlanRemove) and a stuck engine can be fenced off by not
++ * releasing this one buffer.
++ * gPdmaQuarantined: a stop sequence could not prove the engine idle; the
++ * buffer must stay mapped and allocated, and gPdmaClkHeld records the
++ * wifi-dma clock reference kept for it.
++ */
++static PUINT_8 gPdmaBufVa;
++static dma_addr_t gPdmaBufPa;
++static struct device *gPdmaBufDev;
++static BOOLEAN gPdmaQuarantined;
++static BOOLEAN gPdmaClkHeld;
++
+ /*******************************************************************************
+ *                              C O N S T A N T S
+ ********************************************************************************
+@@ -123,11 +159,11 @@ static MTK_WCN_BOOL HifPdmaPollIntr(IN void *HifInfoSrc);
+ 
+ static VOID HifPdmaAckIntr(IN void *HifInfoSrc);
+ 
+-static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled);
++static INT32 HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled);
+ 
+ static VOID HifPdmaRegDump(IN void *HifInfoSrc);
+ 
+-static VOID HifPdmaReset(IN void *HifInfoSrc);
++static MTK_WCN_BOOL HifPdmaReset(IN void *HifInfoSrc);
+ 
+ /*******************************************************************************
+ *                            P U B L I C   D A T A
+@@ -157,30 +193,135 @@ GL_HIF_DMA_OPS_T HifPdmaOps = {
+ 
+ /*----------------------------------------------------------------------------*/
+ /*!
+-* \brief Config PDMA TX/RX.
++* \brief port: set the 32-bit DMA mask, then allocate and map the bounce
++*        buffer once per driver binding. Called early from the platform probe
++*        (next to the vendor's own kalInitIOBuffer() pre-allocation, while
++*        memory is unfragmented) and again from HifPdmaInit() if that failed.
+ *
+-* \param[in] prGlueInfo         Pointer to the GLUE_INFO_T structure.
+-* \param[in] Conf               Pointer to the settings.
+-*
+-* \retval NONE
++* \retval 0 or -errno; on error nothing is left allocated or mapped
+ */
+ /*----------------------------------------------------------------------------*/
+-VOID HifPdmaInit(GL_HIF_INFO_T *HifInfo)
++INT_32 HifPdmaBufGet(struct device *Dev)
+ {
+-	/* IO remap PDMA register memory */
+-	HifInfo->DmaRegBaseAddr = ioremap(AP_DMA_HIF_BASE, AP_DMA_HIF_0_LENGTH);
++	PUINT_8 Va;
++	dma_addr_t Pa;
++	INT_32 ret;
+ 
+-	/* assign PDMA operators */
+-	HifInfo->DmaOps = &HifPdmaOps;
++	BUILD_BUG_ON(HIF_PDMA_BUF_SIZE > ADH_CR_LEN);
+ 
+-	/* enable PDMA mode */
+-	HifInfo->fgDmaEnable = TRUE;
++	if (gPdmaBufVa) {
++		if (gPdmaBufDev != Dev) {
++			DBGLOG(INIT, ERROR, "PDMA: DMA buffer is mapped for another device, Wi-Fi start refused\n");
++			return -EINVAL;
++		}
++		return 0;
++	}
+ 
+ 	/*initialize DMA mask*/
+-	if (!dma_set_mask(HifInfo->Dev, DMA_BIT_MASK(DMA_MASK_BITS)))
+-		PDMA_DBG("PDMA> Initialize DMA mask OK!\n");
+-	else
+-		PDMA_DBG("PDMA> Initialize DMA mask fail!\n");
++	ret = dma_set_mask(Dev, DMA_BIT_MASK(DMA_MASK_BITS));
++	if (ret) {
++		DBGLOG(INIT, ERROR, "PDMA: %d-bit DMA mask refused (%d), Wi-Fi start refused\n",
++		       DMA_MASK_BITS, ret);
++		return ret;
++	}
++
++	Va = kmalloc(HIF_PDMA_BUF_SIZE, GFP_KERNEL);
++	if (!Va) {
++		DBGLOG(INIT, ERROR, "PDMA: cannot allocate the %u-byte DMA buffer, Wi-Fi start refused\n",
++		       (UINT_32)HIF_PDMA_BUF_SIZE);
++		return -ENOMEM;
++	}
++
++	Pa = dma_map_single(Dev, Va, HIF_PDMA_BUF_SIZE, DMA_BIDIRECTIONAL);
++	if (dma_mapping_error(Dev, Pa)) {
++		DBGLOG(INIT, ERROR, "PDMA: cannot map the DMA buffer, Wi-Fi start refused\n");
++		kfree(Va);
++		return -ENOMEM;
++	}
++
++	/* refuse, never truncate: SRC/DST are 32 bits and SRC2/DST2 stay 0 */
++	if ((u64)Pa + HIF_PDMA_BUF_SIZE - 1 > DMA_BIT_MASK(DMA_MASK_BITS)) {
++		DBGLOG(INIT, ERROR, "PDMA: DMA buffer at %pad does not fit the 32-bit PDMA address registers, Wi-Fi start refused\n",
++		       &Pa);
++		dma_unmap_single(Dev, Pa, HIF_PDMA_BUF_SIZE, DMA_BIDIRECTIONAL);
++		kfree(Va);
++		return -ERANGE;
++	}
++
++	gPdmaBufVa = Va;
++	gPdmaBufPa = Pa;
++	gPdmaBufDev = Dev;
++	return 0;
++}
++
++/*----------------------------------------------------------------------------*/
++/*!
++* \brief Init PDMA for one Wi-Fi instance (called from glSetHifInfo).
++*
++* port: stock enabled DMA (fgDmaEnable, DmaOps) first and then ignored the
++* ioremap, dma_set_mask and clock results. Every prerequisite is now checked
++* first, the channel is proven idle, and only then is DMA enabled.
++*
++* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
++*
++* \retval 0 or -errno (DMA left disabled, nothing left mapped by this call)
++*/
++/*----------------------------------------------------------------------------*/
++INT_32 HifPdmaInit(GL_HIF_INFO_T *HifInfo)
++{
++	INT_32 ret;
++
++	HifInfo->fgDmaEnable = FALSE;
++	HifInfo->DmaOps = NULL;
++	HifInfo->DmaBufVa = NULL;
++	HifInfo->DmaBufSize = 0;
++
++#if !defined(CONFIG_MTK_CLKMGR)
++	if (IS_ERR_OR_NULL(HifInfo->clk_wifi_dma)) {
++		DBGLOG(INIT, ERROR, "PDMA: no \"wifi-dma\" clock, Wi-Fi start refused\n");
++		return -ENODEV;
++	}
++	g_clk_wifi_pdma = HifInfo->clk_wifi_dma;
++#endif
++
++	/* IO remap PDMA register memory */
++	HifInfo->DmaRegBaseAddr = ioremap(AP_DMA_HIF_BASE, AP_DMA_HIF_0_LENGTH);
++	if (!HifInfo->DmaRegBaseAddr) {
++		DBGLOG(INIT, ERROR, "PDMA: cannot map the AP-DMA channel at 0x%08x, Wi-Fi start refused\n",
++		       AP_DMA_HIF_BASE);
++		return -ENOMEM;
++	}
++
++	ret = HifPdmaBufGet(HifInfo->Dev);
++	if (ret)
++		goto err_unmap;
++
++	ret = HifPdmaClockCtrl(TRUE);
++	if (ret)
++		goto err_unmap;
++
++	/*
++	 * prove the channel idle before first use: a previous instance may have
++	 * quarantined it, and nothing else guarantees EN == 0 here
++	 */
++	if (!HifPdmaReset(HifInfo)) {
++		DBGLOG(INIT, ERROR, "PDMA: channel still active after warm and hard reset, Wi-Fi start refused\n");
++		HifPdmaQuarantine(HifInfo);	/* takes over the clock reference */
++		ret = -EBUSY;
++		goto err_unmap;
++	}
++
++	if (gPdmaQuarantined) {
++		/* the engine is proven idle now: the fence is no longer needed */
++		gPdmaQuarantined = FALSE;
++		if (gPdmaClkHeld) {
++			gPdmaClkHeld = FALSE;
++			HifPdmaClockCtrl(FALSE);
++		}
++		DBGLOG(INIT, WARN, "PDMA: quarantined channel proven idle, DMA buffer and clock released\n");
++	}
++
++	HifPdmaClockCtrl(FALSE);
+ 
+ 	/* MPU Setting */
+ 	/* WIFI using TOP 512KB */
+@@ -191,12 +332,83 @@ VOID HifPdmaInit(GL_HIF_INFO_T *HifInfo)
+ 		SET_ACCESS_PERMISSON(UNLOCK, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+ 			NO_PROTECTION, FORBIDDEN, FORBIDDEN));
+ 
++	HifInfo->DmaBufVa = gPdmaBufVa;
++	HifInfo->DmaBufPa = gPdmaBufPa;
++	HifInfo->DmaBufSize = HIF_PDMA_BUF_SIZE;
+ 
+-#if !defined(CONFIG_MTK_CLKMGR)
+-	g_clk_wifi_pdma = HifInfo->clk_wifi_dma;
+-#endif
++	/* assign PDMA operators and enable PDMA mode: last */
++	HifInfo->DmaOps = &HifPdmaOps;
++	HifInfo->fgDmaEnable = TRUE;
+ 
+ 	PDMA_DBG("PDMA> HifPdmaInit ok!\n");
++	return 0;
++
++err_unmap:
++	iounmap(HifInfo->DmaRegBaseAddr);
++	HifInfo->DmaRegBaseAddr = NULL;
++	return ret;
++}
++
++/*----------------------------------------------------------------------------*/
++/*!
++* \brief port: per-instance PDMA teardown (from glClearHifInfo). The bounce
++*        buffer is module lifetime and is not touched here.
++*/
++/*----------------------------------------------------------------------------*/
++VOID HifPdmaUninit(GL_HIF_INFO_T *HifInfo)
++{
++	HifInfo->fgDmaEnable = FALSE;
++	HifInfo->DmaOps = NULL;
++	HifInfo->DmaBufVa = NULL;
++	HifInfo->DmaBufSize = 0;
++	if (HifInfo->DmaRegBaseAddr)
++		iounmap(HifInfo->DmaRegBaseAddr);
++	HifInfo->DmaRegBaseAddr = NULL;
++}
++
++/*----------------------------------------------------------------------------*/
++/*!
++* \brief port: latch "PDMA engine not proven idle".
++*
++* Called with one wifi-dma clock reference held by the caller, after
++* HifPdmaReset() failed. The reference is kept (the clock is never gated under
++* an active engine) and the bounce buffer is neither synced, unmapped nor
++* freed: this is a deliberate leak until a later HifPdmaInit() proves the
++* channel idle. The caller latches the HIF fault so every further transfer
++* fails and the chip-reset path takes over.
++*/
++/*----------------------------------------------------------------------------*/
++VOID HifPdmaQuarantine(GL_HIF_INFO_T *HifInfo)
++{
++	if (gPdmaClkHeld)
++		HifPdmaClockCtrl(FALSE);	/* one held reference is enough */
++	gPdmaClkHeld = TRUE;
++
++	if (!gPdmaQuarantined)
++		DBGLOG(INIT, ERROR,
++		       "PDMA: engine not proven idle; keeping the %u-byte DMA buffer at %pad mapped and allocated and the wifi-dma clock on (deliberate leak until a re-init proves the channel idle)\n",
++		       (UINT_32)HIF_PDMA_BUF_SIZE, &gPdmaBufPa);
++	gPdmaQuarantined = TRUE;
++}
++
++/*----------------------------------------------------------------------------*/
++/*!
++* \brief port: release the bounce buffer at driver unbind, unless quarantined.
++*/
++/*----------------------------------------------------------------------------*/
++VOID HifPdmaRelease(VOID)
++{
++	if (!gPdmaBufVa)
++		return;
++	if (gPdmaQuarantined) {
++		DBGLOG(INIT, ERROR, "PDMA: unloading with the channel quarantined, DMA buffer at %pad leaked on purpose\n",
++		       &gPdmaBufPa);
++		return;
++	}
++	dma_unmap_single(gPdmaBufDev, gPdmaBufPa, HIF_PDMA_BUF_SIZE, DMA_BIDIRECTIONAL);
++	kfree(gPdmaBufVa);
++	gPdmaBufVa = NULL;
++	gPdmaBufDev = NULL;
+ }
+ 
+ /*******************************************************************************
+@@ -235,39 +447,19 @@ static VOID HifPdmaConfig(IN void *HifInfoSrc, IN void *Param)
+ 	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_CON, RegVal);
+ 	PDMA_DBG("PDMA> AP_DMA_HIF_0_CON = 0x%08x\n", RegVal);
+ 
++	/*
++	 * port: Src/Dst are 32-bit bus addresses by construction (32-bit mask,
++	 * bounce buffer checked in HifPdmaBufGet), so the upper halves are 0
++	 */
+ 	/* AP_DMA_HIF_0_SRC_ADDR */
+ 	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR, Conf->Src);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_SRC_ADDR = 0x%08lx\n", Conf->Src);
+-
+-	/* AP_DMA_HIF_0_SRC_ADDR2 */
+-#if (__SIZEOF_LONG__  == 4)
+-	/* support 32 bit */
++	PDMA_DBG("PDMA> AP_DMA_HIF_0_SRC_ADDR = 0x%08x\n", Conf->Src);
+ 	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR2, 0);
+-	PDMA_DBG("support 32bit, PDMA> AP_DMA_HIF_0_SRC_ADDR2 = 0x%08lx\n", 0);
+-#elif (__SIZEOF_LONG__  == 8)
+-	/* support 64 bit */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR2, (ULONG)((UINT_64)(Conf->Src) >> 32));
+-	PDMA_DBG("support 64bit, PDMA> AP_DMA_HIF_0_SRC_ADDR2 = 0x%08lx\n", (ULONG)((UINT_64)(Conf->Src) >> 32));
+-#else
+-	PDMA_DBG("LONG isn't defined !!");
+-#endif
+ 
+ 	/* AP_DMA_HIF_0_DST_ADDR */
+ 	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR, Conf->Dst);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_DST_ADDR = 0x%08lx\n", Conf->Dst);
+-
+-	/* AP_DMA_HIF_0_DST_ADDR2 */
+-#if (__SIZEOF_LONG__ == 4)
+-	/* support 32 bit */
++	PDMA_DBG("PDMA> AP_DMA_HIF_0_DST_ADDR = 0x%08x\n", Conf->Dst);
+ 	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR2, 0);
+-	PDMA_DBG("support 32bit, PDMA> AP_DMA_HIF_0_DST_ADDR2 = 0x%08lx\n", 0);
+-#elif (__SIZEOF_LONG__ == 8)
+-	/* support 64 bit */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR2, (ULONG)((UINT_64)(Conf->Dst) >> 32));
+-	PDMA_DBG("support 64bit, PDMA> AP_DMA_HIF_0_DST_ADDR2 = 0x%08lx\n", (ULONG)((UINT_64)(Conf->Dst) >> 32));
+-#else
+-	PDMA_DBG("LONG isn't defined !!");
+-#endif
+ 
+ 
+ 	/* AP_DMA_HIF_0_LEN */
+@@ -406,14 +598,14 @@ static VOID HifPdmaAckIntr(IN void *HifInfoSrc)
+ *
+ * \param[in] FlgIsEnabled       TRUE: enable; FALSE: disable
+ *
+-* \retval NONE
++* \retval 0 or the clk_prepare_enable() error (port: stock only logged it
++*         at TRACE level and started the transfer on a gated clock)
+ */
+ /*----------------------------------------------------------------------------*/
+-static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled)
++static INT32 HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled)
+ {
+-#if !defined(CONFIG_MTK_CLKMGR)
+ 	int ret = 0;
+-#endif
++
+ #if defined(CONFIG_MTK_CLKMGR)
+ 	if (FlgIsEnabled == TRUE)
+ 		enable_clock(MT_CG_INFRA_APDMA, "WLAN");
+@@ -423,11 +615,12 @@ static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled)
+ 	if (FlgIsEnabled == TRUE) {
+ 		ret = clk_prepare_enable(g_clk_wifi_pdma);
+ 		if (ret)
+-			DBGLOG(INIT, TRACE, "[CCF]clk_prepare_enable ret= %d\n", ret);
++			DBGLOG(INIT, ERROR, "PDMA: cannot enable the wifi-dma clock (%d)\n", ret);
+ 	} else {
+ 		clk_disable_unprepare(g_clk_wifi_pdma);
+ 	}
+ #endif
++	return ret;
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -501,7 +694,8 @@ static VOID HifPdmaRegDump(IN void *HifInfoSrc)
+ 			if ((chnlStatus >> i & 0x1) == 0)
+ 				continue;
+ 			pucChnlStatus = (PUINT_8) ioremap(AP_DMA_HIF_BASE + i * 0x80, 0x70);
+-			if (pucChnlStatus) {
++			/* port: stock tested the inverted condition (NULL deref, mapping leak) */
++			if (!pucChnlStatus) {
+ 				DBGLOG(INIT, INFO, "AP_DMA_BASE+%x, ioremap fail\n", i * 0x80);
+ 				continue;
+ 			}
+@@ -516,37 +710,62 @@ static VOID HifPdmaRegDump(IN void *HifInfoSrc)
+ 
+ /*----------------------------------------------------------------------------*/
+ /*!
+-* \brief Reset DMA.
++* \brief Stop the channel with a bounded sequence and report whether it is idle.
++*
++* port: stock masked the interrupt only (HifPdmaStop) and its reset did not
++* check the result of the hard reset. Sequence (vendor HifPdmaReset and
++* phase1/02-soc-dependencies.md section 8): mask INT_EN; if EN is set, warm reset
++* (RST = 1, the channel finishes the current beat) and poll EN for up to
++* HIF_PDMA_WARM_RST_POLL_US; if EN is still set, hard reset (RST = 2, 1 ms,
++* RST = 0) and poll EN again; finally clear INT_FLAG. Uses udelay/mdelay only,
++* so it is valid in any context. The wifi-dma clock must be on.
+ *
+ * \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+ *
+-* \retval NONE
++* \retval TRUE   EN reads back clear: no transfer is or can become active
++* \retval FALSE  the engine could not be proven idle
+ */
+ /*----------------------------------------------------------------------------*/
+-static VOID HifPdmaReset(IN void *HifInfoSrc)
++static MTK_WCN_BOOL HifPdmaReset(IN void *HifInfoSrc)
+ {
+ 	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+ 	UINT_32 LoopCnt;
+ 
+-	/* do warm reset: DMA will wait for current traction finished */
+-	DBGLOG(INIT, INFO, "\nDMA> do warm reset...\n");
++	HifPdmaStop(HifInfo);
+ 
+-	/* normally, we need to sure that bit0 of AP_P_DMA_G_DMA_2_EN is 1 here */
+-
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x01);
+-
+-	for (LoopCnt = 0; LoopCnt < 10000; LoopCnt++) {
+-		if (!HifPdmaPollStart(HifInfo))
+-			break;	/* reset ok */
++	if (HifPdmaPollStart(HifInfo)) {
++		/* do warm reset: DMA will wait for current traction finished */
++		DBGLOG(INIT, WARN, "PDMA: channel active, warm reset\n");
++		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, ADH_CR_WARM_RST);
++		for (LoopCnt = 0; LoopCnt < HIF_PDMA_WARM_RST_POLL_US; LoopCnt++) {
++			if (!HifPdmaPollStart(HifInfo))
++				break;	/* reset ok */
++			udelay(1);
++		}
+ 	}
+ 
+ 	if (HifPdmaPollStart(HifInfo)) {
+ 		/* do hard reset because warm reset fails */
+-		DBGLOG(INIT, INFO, "\nDMA> do hard reset...\n");
+-		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x02);
+-		mdelay(1);
++		DBGLOG(INIT, WARN, "PDMA: warm reset did not stop the channel, hard reset\n");
++		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, ADH_CR_HARD_RST);
++		mdelay(HIF_PDMA_HARD_RST_DELAY_MS);
+ 		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x00);
++		for (LoopCnt = 0; LoopCnt < HIF_PDMA_HARD_RST_POLL_US; LoopCnt++) {
++			if (!HifPdmaPollStart(HifInfo))
++				break;
++			udelay(1);
++		}
+ 	}
++
++	if (HifPdmaPollStart(HifInfo)) {
++		DBGLOG(INIT, ERROR, "PDMA: channel still active after hard reset (EN=0x%08x INT_FLAG=0x%08x DEBUG=0x%08x)\n",
++		       HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN), HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_FLAG),
++		       HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_DEBUG_STATUS));
++		return FALSE;
++	}
++
++	HifPdmaAckIntr(HifInfo);
++	return TRUE;
+ }
+ 
+ /* #endif */ /* CONF_MTK_AHB_DMA */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6755/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6755/ahb_pdma.c
+deleted file mode 100644
+index c5ee6eba96f65e4c1c38d81e5dc4a59c34897216..0000000000000000000000000000000000000000
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6755/ahb_pdma.c
++++ /dev/null
+@@ -1,525 +0,0 @@
+-/*
+-* This program is free software; you can redistribute it and/or modify
+-* it under the terms of the GNU General Public License version 2 as
+-* published by the Free Software Foundation.
+-*
+-* This program is distributed in the hope that it will be useful,
+-* but WITHOUT ANY WARRANTY; without even the implied warranty of
+-* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+-* See http://www.gnu.org/licenses/gpl-2.0.html for more details.
+-*/
+-
+-/*******************************************************************************
+-*                         C O M P I L E R   F L A G S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                    E X T E R N A L   R E F E R E N C E S
+-********************************************************************************
+-*/
+-
+-#define MODULE_AHB_DMA
+-
+-#include <linux/version.h>	/* constant of kernel version */
+-
+-#include <linux/kernel.h>	/* bitops.h */
+-
+-#include <linux/timer.h>	/* struct timer_list */
+-#include <linux/jiffies.h>	/* jiffies */
+-#include <linux/delay.h>	/* udelay and mdelay macro */
+-
+-#if CONFIG_ANDROID
+-#include <linux/wakelock.h>
+-#endif
+-
+-#include <linux/irq.h>		/* IRQT_FALLING */
+-
+-#include <linux/netdevice.h>	/* struct net_device, struct net_device_stats */
+-#include <linux/etherdevice.h>	/* for eth_type_trans() function */
+-#include <linux/wireless.h>	/* struct iw_statistics */
+-#include <linux/if_arp.h>
+-#include <linux/inetdevice.h>	/* struct in_device */
+-
+-#include <linux/ip.h>		/* struct iphdr */
+-
+-#include <linux/string.h>	/* for memcpy()/memset() function */
+-#include <linux/stddef.h>	/* for offsetof() macro */
+-
+-#include <linux/proc_fs.h>	/* The proc filesystem constants/structures */
+-
+-#include <linux/rtnetlink.h>	/* for rtnl_lock() and rtnl_unlock() */
+-#include <linux/kthread.h>	/* kthread_should_stop(), kthread_run() */
+-#include <linux/uaccess.h>	/* for copy_from_user() */
+-#include <linux/fs.h>		/* for firmware download */
+-#include <linux/vmalloc.h>
+-
+-#include <linux/kfifo.h>	/* for kfifo interface */
+-#include <linux/cdev.h>		/* for cdev interface */
+-
+-#include <linux/firmware.h>	/* for firmware download */
+-
+-#include <linux/random.h>
+-
+-#include <linux/io.h>		/* readw and writew */
+-
+-#include <linux/module.h>
+-
+-#if defined(CONFIG_MTK_CLKMGR)
+-#include <mach/mt_clkmgr.h>
+-#else
+-#include <linux/clk.h>
+-#endif /* defined(CONFIG_MTK_CLKMGR) */
+-
+-#include "hif.h"
+-#include "hif_pdma.h"
+-#include "gl_os.h"
+-
+-#include <mach/emi_mpu.h>
+-
+-/* #if (CONF_MTK_AHB_DMA == 1) */
+-
+-/* #define PDMA_DEBUG_SUP */
+-
+-#ifdef PDMA_DEBUG_SUP
+-#define PDMA_DBG	pr_info
+-#else
+-#define PDMA_DBG(_fmt, ...)
+-#endif /* PDMA_DEBUG_SUP */
+-
+-static UINT32 gDmaReg[AP_DMA_HIF_0_LENGTH / 4 + 1];
+-#if !defined(CONFIG_MTK_CLKMGR)
+-struct clk *g_clk_wifi_pdma;
+-#endif
+-
+-/*******************************************************************************
+-*                              C O N S T A N T S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                             D A T A   T Y P E S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                                 M A C R O S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                   F U N C T I O N   D E C L A R A T I O N S
+-********************************************************************************
+-*/
+-static VOID HifPdmaConfig(IN void *HifInfoSrc, IN void *Conf);
+-
+-static VOID HifPdmaStart(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaStop(IN void *HifInfoSrc);
+-
+-static MTK_WCN_BOOL HifPdmaPollStart(IN void *HifInfoSrc);
+-
+-static MTK_WCN_BOOL HifPdmaPollIntr(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaAckIntr(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled);
+-
+-static VOID HifPdmaRegDump(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaReset(IN void *HifInfoSrc);
+-
+-/*******************************************************************************
+-*                            P U B L I C   D A T A
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                           P R I V A T E   D A T A
+-********************************************************************************
+-*/
+-GL_HIF_DMA_OPS_T HifPdmaOps = {
+-	.DmaConfig = HifPdmaConfig,
+-	.DmaStart = HifPdmaStart,
+-	.DmaStop = HifPdmaStop,
+-	.DmaPollStart = HifPdmaPollStart,
+-	.DmaPollIntr = HifPdmaPollIntr,
+-	.DmaAckIntr = HifPdmaAckIntr,
+-	.DmaClockCtrl = HifPdmaClockCtrl,
+-	.DmaRegDump = HifPdmaRegDump,
+-	.DmaReset = HifPdmaReset
+-};
+-
+-/*******************************************************************************
+-*                        P U B L I C   F U N C T I O N S
+-********************************************************************************
+-*/
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Config PDMA TX/RX.
+-*
+-* \param[in] prGlueInfo         Pointer to the GLUE_INFO_T structure.
+-* \param[in] Conf               Pointer to the settings.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-VOID HifPdmaInit(GL_HIF_INFO_T *HifInfo)
+-{
+-	/* IO remap PDMA register memory */
+-	HifInfo->DmaRegBaseAddr = ioremap(AP_DMA_HIF_BASE, AP_DMA_HIF_0_LENGTH);
+-
+-	/* assign PDMA operators */
+-	HifInfo->DmaOps = &HifPdmaOps;
+-
+-	/* enable PDMA mode */
+-	HifInfo->fgDmaEnable = TRUE;
+-
+-#if 1				/* MPU Setting */
+-	/* WIFI using TOP 512KB */
+-	DBGLOG(INIT, INFO, "[wlan] MPU region 12, 0x%08x - 0x%08x\n", (UINT_32) gConEmiPhyBase,
+-	       (UINT_32) (gConEmiPhyBase + 512 * 1024));
+-	emi_mpu_set_region_protection(gConEmiPhyBase, gConEmiPhyBase + 512 * 1024 - 1, 12,
+-				      SET_ACCESS_PERMISSON(FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+-							   NO_PROTECTION, FORBIDDEN, FORBIDDEN));
+-#endif
+-
+-#if !defined(CONFIG_MTK_CLKMGR)
+-	g_clk_wifi_pdma = HifInfo->clk_wifi_dma;
+-#endif
+-
+-	PDMA_DBG("PDMA> HifPdmaInit ok!\n");
+-}
+-
+-/*******************************************************************************
+-*                       P R I V A T E   F U N C T I O N S
+-********************************************************************************
+-*/
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Config PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-* \param[in] Param              Pointer to the settings.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaConfig(IN void *HifInfoSrc, IN void *Param)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	MTK_WCN_HIF_DMA_CONF *Conf = (MTK_WCN_HIF_DMA_CONF *) Param;
+-	UINT_32 RegVal;
+-
+-	/* Assign fixed value */
+-	Conf->Burst = HIF_PDMA_BURST_4_4;	/* vs. HIF_BURST_4DW */
+-	Conf->Fix_en = FALSE;
+-
+-	/* AP_P_DMA_G_DMA_2_CON */
+-	PDMA_DBG("PDMA> Conf->Dir = %d\n", Conf->Dir);
+-
+-	/* AP_DMA_HIF_0_CON */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_CON);
+-	RegVal &= ~(ADH_CR_BURST_LEN | ADH_CR_FIX_EN | ADH_CR_DIR);
+-	RegVal |= (((Conf->Burst << ADH_CR_BURST_LEN_OFFSET) & ADH_CR_BURST_LEN) |
+-		   (Conf->Fix_en << ADH_CR_FIX_EN_OFFSET) | (Conf->Dir));
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_CON, RegVal);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_CON = 0x%08x\n", RegVal);
+-
+-	/* AP_DMA_HIF_0_SRC_ADDR */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR, Conf->Src);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_SRC_ADDR = 0x%08lx\n", Conf->Src);
+-
+-	/* AP_DMA_HIF_0_DST_ADDR */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR, Conf->Dst);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_DST_ADDR = 0x%08lx\n", Conf->Dst);
+-
+-	/* AP_DMA_HIF_0_LEN */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_LEN, (Conf->Count & ADH_CR_LEN));
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_LEN = %u\n", (UINT_32)(Conf->Count & ADH_CR_LEN));
+-
+-}				/* End of HifPdmaConfig */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Start PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaStart(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal, RegId, RegIdx;
+-
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_SRC_ADDR2);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR2, (RegVal | ADH_CR_SRC_ADDR2));
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_DST_ADDR2);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR2, (RegVal | ADH_CR_DST_ADDR2));
+-
+-	/* Enable interrupt */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_EN);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_INT_EN, (RegVal | ADH_CR_INTEN_FLAG_0));
+-
+-	/* keep old register settings */
+-	RegIdx = 0;
+-	for (RegId = 0; RegId < AP_DMA_HIF_0_LENGTH; RegId += 4)
+-		gDmaReg[RegIdx++] = HIF_DMAR_READL(HifInfo, RegId);
+-
+-	/* Start DMA */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_EN, (RegVal | ADH_CR_EN));
+-
+-	PDMA_DBG("PDMA> HifPdmaStart...\n");
+-
+-}				/* End of HifPdmaStart */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Stop PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaStop(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-/* UINT32 pollcnt; */
+-
+-	/* Disable interrupt */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_EN);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_INT_EN, (RegVal & ~(ADH_CR_INTEN_FLAG_0)));
+-
+-#if 0				/* DE says we donot need to do it */
+-	/* Stop DMA */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_STOP);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_STOP, (RegVal | ADH_CR_STOP));
+-
+-	/* Polling START bit turn to 0 */
+-	pollcnt = 0;
+-	do {
+-		RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN);
+-		if (pollcnt++ > 100000)
+-			; /* TODO: warm reset PDMA */
+-	} while (RegVal & ADH_CR_EN);
+-#endif
+-
+-}				/* End of HifPdmaStop */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Enable PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static MTK_WCN_BOOL HifPdmaPollStart(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN);
+-	return ((RegVal & ADH_CR_EN) != 0) ? TRUE : FALSE;
+-
+-}				/* End of HifPdmaPollStart */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Poll PDMA TX/RX done.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static MTK_WCN_BOOL HifPdmaPollIntr(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_FLAG);
+-	return ((RegVal & ADH_CR_FLAG_0) != 0) ? TRUE : FALSE;
+-
+-}				/* End of HifPdmaPollIntr */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Acknowledge PDMA TX/RX done.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaAckIntr(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-
+-	/* Write 0 to clear interrupt */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_FLAG);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_INT_FLAG, (RegVal & ~ADH_CR_FLAG_0));
+-
+-}				/* End of HifPdmaAckIntr */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Acknowledge PDMA TX/RX done.
+-*
+-* \param[in] FlgIsEnabled       TRUE: enable; FALSE: disable
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled)
+-{
+-#if !defined(CONFIG_MTK_CLKMGR)
+-	int ret = 0;
+-#endif
+-#if defined(CONFIG_MTK_CLKMGR)
+-	if (FlgIsEnabled == TRUE)
+-		enable_clock(MT_CG_INFRA_APDMA, "WLAN");
+-	else
+-		disable_clock(MT_CG_INFRA_APDMA, "WLAN");
+-#else
+-	if (FlgIsEnabled == TRUE) {
+-		ret = clk_prepare_enable(g_clk_wifi_pdma);
+-		if (ret)
+-			DBGLOG(INIT, TRACE, "[CCF]clk_prepare_enable ret= %d\n", ret);
+-	} else {
+-		clk_disable_unprepare(g_clk_wifi_pdma);
+-	}
+-#endif
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Dump PDMA related registers.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaRegDump(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	INT_8 *pucIoAddr;
+-	UINT_32 RegId, RegVal, RegIdx;
+-	UINT_32 RegNum = 0;
+-
+-	DBGLOG(INIT, INFO, "PDMA> Register content before start 0x%x=\n\t", AP_DMA_HIF_BASE);
+-	for (RegId = 0, RegIdx = 0; RegId < AP_DMA_HIF_0_LENGTH; RegId += 4) {
+-		RegVal = gDmaReg[RegIdx++];
+-		DBGLOG(INIT, INFO, "0x%08x ", RegVal);
+-
+-		if (RegNum++ >= 3) {
+-			DBGLOG(INIT, INFO, "\n");
+-			DBGLOG(INIT, INFO, "PDMA> Register content 0x%x=\n\t", AP_DMA_HIF_BASE + RegId + 4);
+-			RegNum = 0;
+-		}
+-	}
+-
+-	DBGLOG(INIT, INFO, "PDMA> Register content after start 0x%x=\n\t", AP_DMA_HIF_BASE);
+-	for (RegId = 0; RegId < AP_DMA_HIF_0_LENGTH; RegId += 4) {
+-		RegVal = HIF_DMAR_READL(HifInfo, RegId);
+-		DBGLOG(INIT, INFO, "0x%08x ", RegVal);
+-
+-		if (RegNum++ >= 3) {
+-			DBGLOG(INIT, INFO, "\n");
+-			DBGLOG(INIT, INFO, "PDMA> Register content 0x%x=\n\t", AP_DMA_HIF_BASE + RegId + 4);
+-			RegNum = 0;
+-		}
+-	}
+-
+-	pucIoAddr = ioremap(0x10001000, 0x100);
+-	if (pucIoAddr != 0) {
+-		DBGLOG(INIT, INFO, "\nPDMA> clock status = 0x%x\n\n", *(volatile unsigned int *)(pucIoAddr + 0x94));
+-		iounmap(pucIoAddr);
+-	}
+-	pucIoAddr = ioremap(0x10201180, 0x10);
+-	if (pucIoAddr) {	/* DMA bus status */
+-		DBGLOG(INIT, INFO, "0x10201180~0x10201090: 0x%x, 0x%x, 0x%x, 0x%x",
+-		       *(volatile unsigned int *)pucIoAddr, *(volatile unsigned int *)(pucIoAddr + 4),
+-		       *(volatile unsigned int *)(pucIoAddr + 8), *(volatile unsigned int *)(pucIoAddr + 12));
+-		iounmap(pucIoAddr);
+-	}
+-	pucIoAddr = ioremap(0x1000320c, 0x8);
+-	if (pucIoAddr) {
+-		DBGLOG(INIT, INFO, "0x1000320C~0x10003214: 0x%x, 0x%x",
+-		       *(volatile unsigned int *)pucIoAddr, *(volatile unsigned int *)(pucIoAddr + 4));
+-		iounmap(pucIoAddr);
+-	}
+-	pucIoAddr = ioremap(0x11000008, 0x4);
+-	if (pucIoAddr) {	/* DMA global register status, to observe the channel status of all channels */
+-		UINT_16 chnlStatus = 0;
+-		UINT_8 i = 1;
+-		PUINT_8 pucChnlStatus = NULL;
+-
+-		chnlStatus = (*(volatile PUINT_32)pucIoAddr) & 0xffff;
+-		DBGLOG(INIT, INFO, "0x11000008: 0x%x", *(volatile unsigned int *)pucIoAddr);
+-		iounmap(pucIoAddr);
+-		for (; i < 16; i++) {
+-			if ((chnlStatus >> i & 0x1) == 0)
+-				continue;
+-			pucChnlStatus = (PUINT_8) ioremap(AP_DMA_HIF_BASE + i * 0x80, 0x70);
+-			if (!pucChnlStatus) {
+-				DBGLOG(INIT, INFO, "AP_DMA_BASE+%x, ioremap fail\n", i * 0x80);
+-				continue;
+-			}
+-			DBGLOG(INIT, INFO, "AP_DMA_BASE+%x status:\n", i * 0x80);
+-			DBGLOG(INIT, INFO, "channel enabled: %u\n", *(volatile PUINT_32)(pucChnlStatus + 0x8));
+-			DBGLOG(INIT, INFO, "channel direction: %u\n", *(volatile PUINT_32)(pucChnlStatus + 0x18));
+-			DBGLOG(INIT, INFO, "channel debug status: %u\n", *(volatile PUINT_32)(pucChnlStatus + 0x50));
+-			iounmap(pucChnlStatus);
+-		}
+-	}
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Reset DMA.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaReset(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 LoopCnt;
+-
+-	/* do warm reset: DMA will wait for current traction finished */
+-	DBGLOG(INIT, INFO, "\nDMA> do warm reset...\n");
+-
+-	/* normally, we need to sure that bit0 of AP_P_DMA_G_DMA_2_EN is 1 here */
+-
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x01);
+-
+-	for (LoopCnt = 0; LoopCnt < 10000; LoopCnt++) {
+-		if (!HifPdmaPollStart(HifInfo))
+-			break;	/* reset ok */
+-	}
+-
+-	if (HifPdmaPollStart(HifInfo)) {
+-		/* do hard reset because warm reset fails */
+-		DBGLOG(INIT, INFO, "\nDMA> do hard reset...\n");
+-		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x02);
+-		mdelay(1);
+-		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x00);
+-	}
+-}
+-
+-/* #endif */ /* CONF_MTK_AHB_DMA */
+-
+-/* End of ahb_pdma.c */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6763/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6763/ahb_pdma.c
+deleted file mode 100644
+index 2279ab431e9deda6286da79076e72dc36c5e8a41..0000000000000000000000000000000000000000
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6763/ahb_pdma.c
++++ /dev/null
+@@ -1,567 +0,0 @@
+-/*
+-* This program is free software; you can redistribute it and/or modify
+-* it under the terms of the GNU General Public License version 2 as
+-* published by the Free Software Foundation.
+-*
+-* This program is distributed in the hope that it will be useful,
+-* but WITHOUT ANY WARRANTY; without even the implied warranty of
+-* MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+-* See http://www.gnu.org/licenses/gpl-2.0.html for more details.
+-*/
+-
+-/*******************************************************************************
+-*                         C O M P I L E R   F L A G S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                    E X T E R N A L   R E F E R E N C E S
+-********************************************************************************
+-*/
+-
+-#define MODULE_AHB_DMA
+-
+-#include <linux/version.h>	/* constant of kernel version */
+-
+-#include <linux/kernel.h>	/* bitops.h */
+-
+-#include <linux/timer.h>	/* struct timer_list */
+-#include <linux/jiffies.h>	/* jiffies */
+-#include <linux/delay.h>	/* udelay and mdelay macro */
+-
+-#if CONFIG_ANDROID
+-#include <linux/wakelock.h>
+-#endif
+-
+-#include <linux/irq.h>		/* IRQT_FALLING */
+-
+-#include <linux/netdevice.h>	/* struct net_device, struct net_device_stats */
+-#include <linux/etherdevice.h>	/* for eth_type_trans() function */
+-#include <linux/wireless.h>	/* struct iw_statistics */
+-#include <linux/if_arp.h>
+-#include <linux/inetdevice.h>	/* struct in_device */
+-
+-#include <linux/ip.h>		/* struct iphdr */
+-
+-#include <linux/string.h>	/* for memcpy()/memset() function */
+-#include <linux/stddef.h>	/* for offsetof() macro */
+-
+-#include <linux/proc_fs.h>	/* The proc filesystem constants/structures */
+-
+-#include <linux/rtnetlink.h>	/* for rtnl_lock() and rtnl_unlock() */
+-#include <linux/kthread.h>	/* kthread_should_stop(), kthread_run() */
+-#include <linux/uaccess.h>	/* for copy_from_user() */
+-#include <linux/fs.h>		/* for firmware download */
+-#include <linux/vmalloc.h>
+-
+-#include <linux/kfifo.h>	/* for kfifo interface */
+-#include <linux/cdev.h>		/* for cdev interface */
+-
+-#include <linux/firmware.h>	/* for firmware download */
+-
+-#include <linux/random.h>
+-
+-#include <linux/io.h>		/* readw and writew */
+-
+-#include <linux/module.h>
+-
+-#if defined(CONFIG_MTK_CLKMGR)
+-#include <mach/mt_clkmgr.h>
+-#else
+-#include <linux/clk.h>
+-#endif /* defined(CONFIG_MTK_CLKMGR) */
+-
+-#include "hif.h"
+-#include "hif_pdma.h"
+-#include "gl_os.h"
+-
+-#ifdef CONFIG_MTK_EMI
+-#include <mt_emi_api.h>
+-#endif
+-
+-/* #if (CONF_MTK_AHB_DMA == 1) */
+-
+-/* #define PDMA_DEBUG_SUP */
+-
+-#ifdef PDMA_DEBUG_SUP
+-#define PDMA_DBG	pr_info
+-#else
+-#define PDMA_DBG(_fmt, ...)
+-#endif /* PDMA_DEBUG_SUP */
+-
+-/* set DMA mask bits */
+-#define DMA_MASK_BITS     34
+-
+-static UINT32 gDmaReg[AP_DMA_HIF_0_LENGTH / 4 + 1];
+-#if !defined(CONFIG_MTK_CLKMGR)
+-struct clk *g_clk_wifi_pdma;
+-#endif
+-
+-/*******************************************************************************
+-*                              C O N S T A N T S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                             D A T A   T Y P E S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                                 M A C R O S
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                   F U N C T I O N   D E C L A R A T I O N S
+-********************************************************************************
+-*/
+-static VOID HifPdmaConfig(IN void *HifInfoSrc, IN void *Conf);
+-
+-static VOID HifPdmaStart(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaStop(IN void *HifInfoSrc);
+-
+-static MTK_WCN_BOOL HifPdmaPollStart(IN void *HifInfoSrc);
+-
+-static MTK_WCN_BOOL HifPdmaPollIntr(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaAckIntr(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled);
+-
+-static VOID HifPdmaRegDump(IN void *HifInfoSrc);
+-
+-static VOID HifPdmaReset(IN void *HifInfoSrc);
+-
+-/*******************************************************************************
+-*                            P U B L I C   D A T A
+-********************************************************************************
+-*/
+-
+-/*******************************************************************************
+-*                           P R I V A T E   D A T A
+-********************************************************************************
+-*/
+-GL_HIF_DMA_OPS_T HifPdmaOps = {
+-	.DmaConfig = HifPdmaConfig,
+-	.DmaStart = HifPdmaStart,
+-	.DmaStop = HifPdmaStop,
+-	.DmaPollStart = HifPdmaPollStart,
+-	.DmaPollIntr = HifPdmaPollIntr,
+-	.DmaAckIntr = HifPdmaAckIntr,
+-	.DmaClockCtrl = HifPdmaClockCtrl,
+-	.DmaRegDump = HifPdmaRegDump,
+-	.DmaReset = HifPdmaReset
+-};
+-
+-/*******************************************************************************
+-*                        P U B L I C   F U N C T I O N S
+-********************************************************************************
+-*/
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Config PDMA TX/RX.
+-*
+-* \param[in] prGlueInfo         Pointer to the GLUE_INFO_T structure.
+-* \param[in] Conf               Pointer to the settings.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-VOID HifPdmaInit(GL_HIF_INFO_T *HifInfo)
+-{
+-	struct emi_region_info_t region_info;
+-
+-	/* IO remap PDMA register memory */
+-	HifInfo->DmaRegBaseAddr = ioremap(AP_DMA_HIF_BASE, AP_DMA_HIF_0_LENGTH);
+-
+-	/* assign PDMA operators */
+-	HifInfo->DmaOps = &HifPdmaOps;
+-
+-	/* enable PDMA mode */
+-	HifInfo->fgDmaEnable = TRUE;
+-
+-	/*initialize DMA mask*/
+-	if (!dma_set_mask(HifInfo->Dev, DMA_BIT_MASK(DMA_MASK_BITS))) {
+-		PDMA_DBG("PDMA> Initialize DMA mask OK!\n");
+-	} else {
+-		PDMA_DBG("PDMA> Initialize DMA mask fail!\n");
+-	}
+-
+-	/* MPU Setting */
+-	/* WIFI using TOP 512KB */
+-	DBGLOG(INIT, INFO, "[wlan] MPU region 23, 0x%08x - 0x%08x\n", (UINT_32) gConEmiPhyBase,
+-	       (UINT_32) (gConEmiPhyBase + 512 * 1024));
+-
+-	region_info.start = gConEmiPhyBase;
+-	region_info.end = gConEmiPhyBase + 512 * 1024 - 1;
+-	region_info.region = 23;
+-	SET_ACCESS_PERMISSION(region_info.apc, UNLOCK,
+-		FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+-		FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+-		FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+-		FORBIDDEN, NO_PROTECTION, FORBIDDEN, FORBIDDEN);
+-	emi_mpu_set_protection(&region_info);
+-
+-#if !defined(CONFIG_MTK_CLKMGR)
+-	g_clk_wifi_pdma = HifInfo->clk_wifi_dma;
+-#endif
+-
+-	PDMA_DBG("PDMA> HifPdmaInit ok!\n");
+-}
+-
+-/*******************************************************************************
+-*                       P R I V A T E   F U N C T I O N S
+-********************************************************************************
+-*/
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Config PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-* \param[in] Param              Pointer to the settings.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaConfig(IN void *HifInfoSrc, IN void *Param)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	MTK_WCN_HIF_DMA_CONF *Conf = (MTK_WCN_HIF_DMA_CONF *) Param;
+-	UINT_32 RegVal;
+-
+-	/* Assign fixed value */
+-	Conf->Burst = HIF_PDMA_BURST_4_4;	/* vs. HIF_BURST_4DW */
+-	Conf->Fix_en = FALSE;
+-
+-	/* AP_P_DMA_G_DMA_2_CON */
+-	PDMA_DBG("PDMA> Conf->Dir = %d\n", Conf->Dir);
+-
+-	/* AP_DMA_HIF_0_CON */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_CON);
+-	RegVal &= ~(ADH_CR_BURST_LEN | ADH_CR_FIX_EN | ADH_CR_DIR | ADH_CR_INTA_INCR);
+-	RegVal |= (((Conf->Burst << ADH_CR_BURST_LEN_OFFSET) & ADH_CR_BURST_LEN) |
+-		   (Conf->Fix_en << ADH_CR_FIX_EN_OFFSET) | (Conf->Dir));
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_CON, RegVal);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_CON = 0x%08x\n", RegVal);
+-
+-	/* AP_DMA_HIF_0_SRC_ADDR */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR, Conf->Src);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_SRC_ADDR = 0x%08lx\n", Conf->Src);
+-
+-	/* AP_DMA_HIF_0_SRC_ADDR2 */
+-#if (__SIZEOF_LONG__  == 4)
+-	/* support 32 bit */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR2, 0);
+-	PDMA_DBG("support 32bit, PDMA> AP_DMA_HIF_0_SRC_ADDR2 = 0x%08lx\n", 0);
+-#elif (__SIZEOF_LONG__  == 8)
+-	/* support 64 bit */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_SRC_ADDR2, (ULONG)((UINT_64)(Conf->Src) >> 32));
+-	PDMA_DBG("support 64bit, PDMA> AP_DMA_HIF_0_SRC_ADDR2 = 0x%08lx\n", (ULONG)((UINT_64)(Conf->Src) >> 32));
+-#else
+-	PDMA_DBG("LONG isn't defined !!");
+-#endif
+-
+-	/* AP_DMA_HIF_0_DST_ADDR */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR, Conf->Dst);
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_DST_ADDR = 0x%08lx\n", Conf->Dst);
+-
+-	/* AP_DMA_HIF_0_DST_ADDR2 */
+-#if (__SIZEOF_LONG__ == 4)
+-	/* support 32 bit */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR2, 0);
+-	PDMA_DBG("support 32bit, PDMA> AP_DMA_HIF_0_DST_ADDR2 = 0x%08lx\n", 0);
+-#elif (__SIZEOF_LONG__ == 8)
+-	/* support 64 bit */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_DST_ADDR2, (ULONG)((UINT_64)(Conf->Dst) >> 32));
+-	PDMA_DBG("support 64bit, PDMA> AP_DMA_HIF_0_DST_ADDR2 = 0x%08lx\n", (ULONG)((UINT_64)(Conf->Dst) >> 32));
+-#else
+-	PDMA_DBG("LONG isn't defined !!");
+-#endif
+-
+-
+-	/* AP_DMA_HIF_0_LEN */
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_LEN, (Conf->Count & ADH_CR_LEN));
+-	PDMA_DBG("PDMA> AP_DMA_HIF_0_LEN = %u\n", (UINT_32)(Conf->Count & ADH_CR_LEN));
+-
+-}				/* End of HifPdmaConfig */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Start PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaStart(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal, RegId, RegIdx;
+-
+-	/* Enable interrupt */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_EN);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_INT_EN, (RegVal | ADH_CR_INTEN_FLAG_0));
+-
+-	/* keep old register settings */
+-	RegIdx = 0;
+-	for (RegId = 0; RegId < AP_DMA_HIF_0_LENGTH; RegId += 4)
+-		gDmaReg[RegIdx++] = HIF_DMAR_READL(HifInfo, RegId);
+-
+-	/* Start DMA */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_EN, (RegVal | ADH_CR_EN));
+-
+-	PDMA_DBG("PDMA> HifPdmaStart...\n");
+-
+-}				/* End of HifPdmaStart */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Stop PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaStop(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-/* UINT32 pollcnt; */
+-
+-	/* Disable interrupt */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_EN);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_INT_EN, (RegVal & ~(ADH_CR_INTEN_FLAG_0)));
+-
+-#if 0				/* DE says we donot need to do it */
+-	/* Stop DMA */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_STOP);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_STOP, (RegVal | ADH_CR_STOP));
+-
+-	/* Polling START bit turn to 0 */
+-	pollcnt = 0;
+-	do {
+-		RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN);
+-		if (pollcnt++ > 100000)
+-			; /* TODO: warm reset PDMA */
+-	} while (RegVal & ADH_CR_EN);
+-#endif
+-
+-}				/* End of HifPdmaStop */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Enable PDMA TX/RX.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static MTK_WCN_BOOL HifPdmaPollStart(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_EN);
+-	return ((RegVal & ADH_CR_EN) != 0) ? TRUE : FALSE;
+-
+-}				/* End of HifPdmaPollStart */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Poll PDMA TX/RX done.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static MTK_WCN_BOOL HifPdmaPollIntr(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_FLAG);
+-	return ((RegVal & ADH_CR_FLAG_0) != 0) ? TRUE : FALSE;
+-
+-}				/* End of HifPdmaPollIntr */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Acknowledge PDMA TX/RX done.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaAckIntr(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 RegVal;
+-
+-	/* Write 0 to clear interrupt */
+-	RegVal = HIF_DMAR_READL(HifInfo, AP_DMA_HIF_0_INT_FLAG);
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_INT_FLAG, (RegVal & ~ADH_CR_FLAG_0));
+-
+-}				/* End of HifPdmaAckIntr */
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Acknowledge PDMA TX/RX done.
+-*
+-* \param[in] FlgIsEnabled       TRUE: enable; FALSE: disable
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaClockCtrl(IN UINT_32 FlgIsEnabled)
+-{
+-#if !defined(CONFIG_MTK_CLKMGR)
+-	int ret = 0;
+-#endif
+-#if defined(CONFIG_MTK_CLKMGR)
+-	if (FlgIsEnabled == TRUE)
+-		enable_clock(MT_CG_INFRA_APDMA, "WLAN");
+-	else
+-		disable_clock(MT_CG_INFRA_APDMA, "WLAN");
+-#else
+-	if (FlgIsEnabled == TRUE) {
+-		ret = clk_prepare_enable(g_clk_wifi_pdma);
+-		if (ret)
+-			DBGLOG(INIT, TRACE, "[CCF]clk_prepare_enable ret= %d\n", ret);
+-	} else {
+-		clk_disable_unprepare(g_clk_wifi_pdma);
+-	}
+-#endif
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Dump PDMA related registers.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaRegDump(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	INT_8 *pucIoAddr;
+-	UINT_32 RegId, RegVal, RegIdx;
+-	UINT_32 RegNum = 0;
+-
+-	DBGLOG(INIT, INFO, "PDMA> Register content before start 0x%x=\n\t", AP_DMA_HIF_BASE);
+-	for (RegId = 0, RegIdx = 0; RegId < AP_DMA_HIF_0_LENGTH; RegId += 4) {
+-		RegVal = gDmaReg[RegIdx++];
+-		DBGLOG(INIT, INFO, "0x%08x ", RegVal);
+-
+-		if (RegNum++ >= 3) {
+-			DBGLOG(INIT, INFO, "\n");
+-			DBGLOG(INIT, INFO, "PDMA> Register content 0x%x=\n\t", AP_DMA_HIF_BASE + RegId + 4);
+-			RegNum = 0;
+-		}
+-	}
+-
+-	DBGLOG(INIT, INFO, "PDMA> Register content after start 0x%x=\n\t", AP_DMA_HIF_BASE);
+-	for (RegId = 0; RegId < AP_DMA_HIF_0_LENGTH; RegId += 4) {
+-		RegVal = HIF_DMAR_READL(HifInfo, RegId);
+-		DBGLOG(INIT, INFO, "0x%08x ", RegVal);
+-
+-		if (RegNum++ >= 3) {
+-			DBGLOG(INIT, INFO, "\n");
+-			DBGLOG(INIT, INFO, "PDMA> Register content 0x%x=\n\t", AP_DMA_HIF_BASE + RegId + 4);
+-			RegNum = 0;
+-		}
+-	}
+-
+-	pucIoAddr = ioremap(0x10001000, 0x100);
+-	if (pucIoAddr != 0) {
+-		DBGLOG(INIT, INFO, "\nPDMA> clock status = 0x%x\n\n", *(volatile unsigned int *)(pucIoAddr + 0x94));
+-		iounmap(pucIoAddr);
+-	}
+-	pucIoAddr = ioremap(0x10201180, 0x10);
+-	if (pucIoAddr) {	/* DMA bus status */
+-		DBGLOG(INIT, INFO, "0x10201180~0x10201090: 0x%x, 0x%x, 0x%x, 0x%x",
+-		       *(volatile unsigned int *)pucIoAddr, *(volatile unsigned int *)(pucIoAddr + 4),
+-		       *(volatile unsigned int *)(pucIoAddr + 8), *(volatile unsigned int *)(pucIoAddr + 12));
+-		iounmap(pucIoAddr);
+-	}
+-	pucIoAddr = ioremap(0x1000320c, 0x8);
+-	if (pucIoAddr) {
+-		DBGLOG(INIT, INFO, "0x1000320C~0x10003214: 0x%x, 0x%x",
+-		       *(volatile unsigned int *)pucIoAddr, *(volatile unsigned int *)(pucIoAddr + 4));
+-		iounmap(pucIoAddr);
+-	}
+-	pucIoAddr = ioremap(0x11000008, 0x4);
+-	if (pucIoAddr) {	/* DMA global register status, to observe the channel status of all channels */
+-		UINT_16 chnlStatus = 0;
+-		UINT_8 i = 1;
+-		PUINT_8 pucChnlStatus = NULL;
+-
+-		chnlStatus = (*(volatile PUINT_32)pucIoAddr) & 0xffff;
+-		DBGLOG(INIT, INFO, "0x11000008: 0x%x", *(volatile unsigned int *)pucIoAddr);
+-		iounmap(pucIoAddr);
+-		for (; i < 16; i++) {
+-			if ((chnlStatus >> i & 0x1) == 0)
+-				continue;
+-			pucChnlStatus = (PUINT_8) ioremap(AP_DMA_HIF_BASE + i * 0x80, 0x70);
+-			if (pucChnlStatus) {
+-				DBGLOG(INIT, INFO, "AP_DMA_BASE+%x, ioremap fail\n", i * 0x80);
+-				continue;
+-			}
+-			DBGLOG(INIT, INFO, "AP_DMA_BASE+%x status:\n", i * 0x80);
+-			DBGLOG(INIT, INFO, "channel enabled: %u\n", *(volatile PUINT_32)(pucChnlStatus + 0x8));
+-			DBGLOG(INIT, INFO, "channel direction: %u\n", *(volatile PUINT_32)(pucChnlStatus + 0x18));
+-			DBGLOG(INIT, INFO, "channel debug status: %u\n", *(volatile PUINT_32)(pucChnlStatus + 0x50));
+-			iounmap(pucChnlStatus);
+-		}
+-	}
+-}
+-
+-/*----------------------------------------------------------------------------*/
+-/*!
+-* \brief Reset DMA.
+-*
+-* \param[in] HifInfo            Pointer to the GL_HIF_INFO_T structure.
+-*
+-* \retval NONE
+-*/
+-/*----------------------------------------------------------------------------*/
+-static VOID HifPdmaReset(IN void *HifInfoSrc)
+-{
+-	GL_HIF_INFO_T *HifInfo = (GL_HIF_INFO_T *) HifInfoSrc;
+-	UINT_32 LoopCnt;
+-
+-	/* do warm reset: DMA will wait for current traction finished */
+-	DBGLOG(INIT, INFO, "\nDMA> do warm reset...\n");
+-
+-	/* normally, we need to sure that bit0 of AP_P_DMA_G_DMA_2_EN is 1 here */
+-
+-	HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x01);
+-
+-	for (LoopCnt = 0; LoopCnt < 10000; LoopCnt++) {
+-		if (!HifPdmaPollStart(HifInfo))
+-			break;	/* reset ok */
+-	}
+-
+-	if (HifPdmaPollStart(HifInfo)) {
+-		/* do hard reset because warm reset fails */
+-		DBGLOG(INIT, INFO, "\nDMA> do hard reset...\n");
+-		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x02);
+-		mdelay(1);
+-		HIF_DMAR_WRITEL(HifInfo, AP_DMA_HIF_0_RST, 0x00);
+-	}
+-}
+-
+-/* #endif */ /* CONF_MTK_AHB_DMA */
+-
+-/* End of ahb_pdma.c */

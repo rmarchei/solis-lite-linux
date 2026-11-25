@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 16:29:14 +0100
+Subject: [PATCH] ARM: dts: mediatek: solis-lite-stage2: add empty mmc0 pinctrl
+ states
+
+---
+ .../mt6739-skyroam-solis-lite-stage2.dts      | 26 ++++++++++++++-----
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index 2dc8abc8c..1253a6696 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -6,14 +6,18 @@
+  *
+  * Not for the first boot.  What this adds on top of stage 1:
+  *  - mtk-sd re-initialises the eMMC controller and the card (identification
+- *    and bus configuration commands; nothing mounts or writes the medium);
++ *    and bus configuration commands; main user area is marked read-only by the
++ *    kernel before add_disk_fwnode() via mmcblk.default_ro_main=1, and nothing
++ *    mounts or writes the medium);
+  *  - pinctrl-mt6739 masks all external interrupts when it probes;
+- *  - the PMIC wrapper driver rewrites its watchdog, timer and interrupt
+- *    enable registers (values as for MT8365);
+- *  - the MT6357 key driver rewrites the long-press reset control of the PMIC.
+- *    The properties below reproduce the vendor setting (power key alone,
+- *    RST_TD 0), which is what makes "hold the button to hard-reset" work.
+- *    Do not change them unless you have another way to reset the device.
++ *  - the PMIC wrapper driver verifies LK's warm handover (INIT_DONE2 bit 0 and
++ *    WACS2 ready/idle) and preserves the bootloader's wrapper watchdog, timer
++ *    and interrupt-enable registers rather than running cold init;
++ *  - the MT6357 key driver checks and configures TOP_RST_MISC (0x14c) with
++ *    readback verification.  The properties below reproduce the vendor normal-
++ *    boot setting (power key alone, RST_TD 0), which is what makes "hold the
++ *    button to hard-reset" work.  Do not change them unless you have another
++ *    way to reset the device.
+  *
+  * Still not touched: MT6357 regulators (driver not built), the BQ25601
+  * charger, GPIO direction/levels.
+@@ -29,6 +33,14 @@ aliases {
+ };
+ 
+ &mmc0 {
++	/*
++	 * mtk-sd requires both "default" and "state_uhs" pinctrl states even
++	 * with HS200/HS400 disabled.  Empty lists create dummy states in
++	 * drivers/pinctrl/devicetree.c so LK's eMMC pad settings are preserved.
++	 */
++	pinctrl-names = "default", "state_uhs";
++	pinctrl-0 = <>;
++	pinctrl-1 = <>;
+ 	status = "okay";
+ };
+ 
+-- 
+2.56.0
+

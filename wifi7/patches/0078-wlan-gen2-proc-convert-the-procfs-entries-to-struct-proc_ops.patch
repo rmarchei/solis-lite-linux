@@ -1,0 +1,165 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:53:43 +0100
+Subject: [PATCH] wlan: gen2: proc: convert the procfs entries to struct
+ proc_ops
+
+proc_create() takes a struct proc_ops since 5.6. Convert the eight
+/proc/net/wlan/* entries (dbg_level, need_tx_done, auto_perf, cmd_debug,
+country, wlan_thermo, set_cam, cfg) and the MET entries
+(/proc/net/wlan0/met_ctrl, met_port): .read/.write become
+.proc_read/.proc_write, .owner is dropped (proc_ops has none; procfs
+pins the module through the proc_dir_entry).
+
+proc_ops without .proc_lseek are made non-seekable by 7.3
+(FMODE_LSEEK cleared), whereas in 4.4 file_operations without .llseek
+fell back to default_llseek. Every entry gets .proc_lseek =
+default_llseek so lseek()/pread() behave as before; the read handlers
+still drive EOF through *f_pos.
+
+Names, modes and the Android ownership (uid 2000 "shell", gid 1010
+"wifi" via proc_set_user()) are unchanged.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 68cd114e60a4abffe5cf88ce6201a49d2b453ff5..c396e0d77aa1221d125cc207070c4055bfb1c9db 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -4175,12 +4175,14 @@ static ssize_t kalMetPortWriteProcfs(struct file *file, const char __user *buffe
+ 	return count;
+ }
+ 
+-const struct file_operations rMetProcCtrlFops = {
+-	.write = kalMetCtrlWriteProcfs
++const struct proc_ops rMetProcCtrlFops = {
++	.proc_write = kalMetCtrlWriteProcfs,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+-const struct file_operations rMetProcPortFops = {
+-	.write = kalMetPortWriteProcfs
++const struct proc_ops rMetProcPortFops = {
++	.proc_write = kalMetPortWriteProcfs,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ int kalMetInitProcfs(IN P_GLUE_INFO_T prGlueInfo)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+index 99dc1582ecc15d6b45eb7fbcced40cdfe8034dc8..e51dbae5777e1a8b89ff2df98c563cc4b188a336 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_proc.c
+@@ -523,10 +523,10 @@ static ssize_t procDbgLevelWrite(struct file *file, const char *buffer, size_t c
+ }
+ 
+ 
+-static const struct file_operations dbglevel_ops = {
+-	.owner = THIS_MODULE,
+-	.read = procDbgLevelRead,
+-	.write = procDbgLevelWrite,
++static const struct proc_ops dbglevel_ops = {
++	.proc_read = procDbgLevelRead,
++	.proc_write = procDbgLevelWrite,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ static ssize_t procTxDoneCfgRead(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
+@@ -607,10 +607,10 @@ static ssize_t procTxDoneCfgWrite(struct file *file, const char *buffer, size_t
+ 	return count;
+ }
+ 
+-static const struct file_operations proc_txdone_ops = {
+-	.owner = THIS_MODULE,
+-	.read = procTxDoneCfgRead,
+-	.write = procTxDoneCfgWrite,
++static const struct proc_ops proc_txdone_ops = {
++	.proc_read = procTxDoneCfgRead,
++	.proc_write = procTxDoneCfgWrite,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ static ssize_t procAutoPerfCfgRead(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
+@@ -668,10 +668,10 @@ static ssize_t procAutoPerfCfgWrite(struct file *file, const char *buffer, size_
+ 	return u4CopySize;
+ }
+ 
+-static const struct file_operations auto_perf_ops = {
+-	.owner = THIS_MODULE,
+-	.read = procAutoPerfCfgRead,
+-	.write = procAutoPerfCfgWrite,
++static const struct proc_ops auto_perf_ops = {
++	.proc_read = procAutoPerfCfgRead,
++	.proc_write = procAutoPerfCfgWrite,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ 
+@@ -697,9 +697,9 @@ static ssize_t procCmdDebug(struct file *filp, char __user *buf, size_t count, l
+ 	return (ssize_t)u4CopySize;
+ }
+ 
+-static const struct file_operations proc_CmdDebug_ops = {
+-	.owner = THIS_MODULE,
+-	.read = procCmdDebug,
++static const struct proc_ops proc_CmdDebug_ops = {
++	.proc_read = procCmdDebug,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ static ssize_t procCountryRead(struct file *filp, char __user *buf, size_t count, loff_t *f_pos)
+@@ -753,10 +753,10 @@ static ssize_t procCountryWrite(struct file *file, const char __user *buffer, si
+ 	return count;
+ }
+ 
+-static const struct file_operations country_ops = {
+-	.owner = THIS_MODULE,
+-	.read = procCountryRead,
+-	.write = procCountryWrite,
++static const struct proc_ops country_ops = {
++	.proc_read = procCountryRead,
++	.proc_write = procCountryWrite,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -963,10 +963,10 @@ static ssize_t procfile_write(struct file *filp, const char __user *buffer, size
+ 	/* len = gCoexBuf1.availSize; */
+ 	return len;
+ }
+-	static const struct file_operations proc_fops = {
+-		.owner = THIS_MODULE,
+-		.read = procfile_read,
+-		.write = procfile_write,
++	static const struct proc_ops proc_fops = {
++		.proc_read = procfile_read,
++		.proc_write = procfile_write,
++		.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ 	};
+ #endif
+ #if CFG_SUPPORT_SET_CAM_BY_PROC
+@@ -1015,9 +1015,9 @@ static ssize_t procSetCamCfgWrite(struct file *file, const char *buffer, size_t
+ 	return count;
+ }
+ 
+-static const struct file_operations proc_set_cam_ops = {
+-	.owner = THIS_MODULE,
+-	.write = procSetCamCfgWrite,
++static const struct proc_ops proc_set_cam_ops = {
++	.proc_write = procSetCamCfgWrite,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ #endif
+ 
+@@ -1294,10 +1294,10 @@ static ssize_t cfgWrite(struct file *filp, const char __user *buf, size_t count,
+ 	return count;
+ }
+ 
+-static const struct file_operations cfg_ops = {
+-	.owner = THIS_MODULE,
+-	.read = cfgRead,
+-	.write = cfgWrite,
++static const struct proc_ops cfg_ops = {
++	.proc_read = cfgRead,
++	.proc_write = cfgWrite,
++	.proc_lseek = default_llseek,	/* 4.4: proc fops without llseek were seekable */
+ };
+ 
+ INT_32 cfgRemoveProcEntry(void)

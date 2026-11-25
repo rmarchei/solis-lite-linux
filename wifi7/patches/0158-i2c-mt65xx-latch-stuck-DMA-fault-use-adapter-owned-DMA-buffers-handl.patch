@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 15:55:03 +0100
+Subject: [PATCH] i2c: mt65xx: latch stuck-DMA fault, use adapter-owned DMA
+ buffers, handle isolated ARB_LOST
+
+
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 02f8b75c9f31be676a59d704488c5ba1bb1f21e7..070bc7a71da6b53913ceb779969a31678d826045 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -335,6 +335,7 @@ struct mtk_i2c {
+ 	struct clk_bulk_data clocks[I2C_MT65XX_CLK_MAX]; /* clocks for i2c */
+ 	bool have_pmic;			/* can use i2c pins from PMIC */
+ 	bool use_push_pull;		/* IO config push-pull mode */
++	bool dma_fault;			/* stuck AP_DMA latched until reset */
+ 	int irq;
+ 
+ 	u16 irq_stat;			/* interrupt status */
+@@ -416,6 +417,7 @@ static const struct mtk_i2c_compatible mt2712_compat = {
+ };
+ 
+ static const struct mtk_i2c_compatible mt6739_compat = {
++	.quirks = &mt8183_i2c_quirks,
+ 	.regs = mt_i2c_regs_mt6739,
+ 	.pmic_i2c = 0,
+ 	.dcm = 1,
+@@ -1143,19 +1145,28 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 			dma_sync |= I2C_DMA_DIR_CHANGE;
+ 	}
+ 
+-	/* Prepare buffer data to start transfer */
++	/*
++	 * Prepare adapter-owned DMA buffers to start transfer. Always allocate
++	 * adapter-owned storage (never map caller msgs->buf even when
++	 * I2C_M_DMA_SAFE is set) so a stuck AP_DMA fault can safely retain DMA
++	 * buffer ownership after returning an error without risking caller
++	 * kfree() UAF.
++	 */
+ 	if (i2c->op == I2C_MASTER_RD) {
++		if (!msgs->len)
++			return -EOPNOTSUPP;
++
+ 		writel(I2C_DMA_INT_FLAG_NONE, i2c->pdmabase + OFFSET_INT_FLAG);
+ 		writel(I2C_DMA_CON_RX | dma_sync, i2c->pdmabase + OFFSET_CON);
+ 
+-		dma_rd_buf = i2c_get_dma_safe_msg_buf(msgs, 1);
++		dma_rd_buf = kmalloc(msgs->len, GFP_KERNEL);
+ 		if (!dma_rd_buf)
+ 			return -ENOMEM;
+ 
+ 		rpaddr = dma_map_single(i2c->dev, dma_rd_buf,
+ 					msgs->len, DMA_FROM_DEVICE);
+ 		if (dma_mapping_error(i2c->dev, rpaddr)) {
+-			i2c_put_dma_safe_msg_buf(dma_rd_buf, msgs, false);
++			kfree(dma_rd_buf);
+ 
+ 			return -ENOMEM;
+ 		}
+@@ -1168,17 +1179,21 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 		writel((u32)rpaddr, i2c->pdmabase + OFFSET_RX_MEM_ADDR);
+ 		writel(msgs->len, i2c->pdmabase + OFFSET_RX_LEN);
+ 	} else if (i2c->op == I2C_MASTER_WR) {
++		if (!msgs->len)
++			return -EOPNOTSUPP;
++
+ 		writel(I2C_DMA_INT_FLAG_NONE, i2c->pdmabase + OFFSET_INT_FLAG);
+ 		writel(I2C_DMA_CON_TX | dma_sync, i2c->pdmabase + OFFSET_CON);
+ 
+-		dma_wr_buf = i2c_get_dma_safe_msg_buf(msgs, 1);
++		dma_wr_buf = kmalloc(msgs->len, GFP_KERNEL);
+ 		if (!dma_wr_buf)
+ 			return -ENOMEM;
++		memcpy(dma_wr_buf, msgs->buf, msgs->len);
+ 
+ 		wpaddr = dma_map_single(i2c->dev, dma_wr_buf,
+ 					msgs->len, DMA_TO_DEVICE);
+ 		if (dma_mapping_error(i2c->dev, wpaddr)) {
+-			i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
++			kfree(dma_wr_buf);
+ 
+ 			return -ENOMEM;
+ 		}
+@@ -1191,27 +1206,31 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 		writel((u32)wpaddr, i2c->pdmabase + OFFSET_TX_MEM_ADDR);
+ 		writel(msgs->len, i2c->pdmabase + OFFSET_TX_LEN);
+ 	} else {
++		if (!msgs->len || !(msgs + 1)->len)
++			return -EOPNOTSUPP;
++
+ 		writel(I2C_DMA_CLR_FLAG, i2c->pdmabase + OFFSET_INT_FLAG);
+ 		writel(I2C_DMA_CLR_FLAG | dma_sync, i2c->pdmabase + OFFSET_CON);
+ 
+-		dma_wr_buf = i2c_get_dma_safe_msg_buf(msgs, 1);
++		dma_wr_buf = kmalloc(msgs->len, GFP_KERNEL);
+ 		if (!dma_wr_buf)
+ 			return -ENOMEM;
++		memcpy(dma_wr_buf, msgs->buf, msgs->len);
+ 
+ 		wpaddr = dma_map_single(i2c->dev, dma_wr_buf,
+ 					msgs->len, DMA_TO_DEVICE);
+ 		if (dma_mapping_error(i2c->dev, wpaddr)) {
+-			i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
++			kfree(dma_wr_buf);
+ 
+ 			return -ENOMEM;
+ 		}
+ 
+-		dma_rd_buf = i2c_get_dma_safe_msg_buf((msgs + 1), 1);
++		dma_rd_buf = kmalloc((msgs + 1)->len, GFP_KERNEL);
+ 		if (!dma_rd_buf) {
+ 			dma_unmap_single(i2c->dev, wpaddr,
+ 					 msgs->len, DMA_TO_DEVICE);
+ 
+-			i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
++			kfree(dma_wr_buf);
+ 
+ 			return -ENOMEM;
+ 		}
+@@ -1223,8 +1242,8 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 			dma_unmap_single(i2c->dev, wpaddr,
+ 					 msgs->len, DMA_TO_DEVICE);
+ 
+-			i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, false);
+-			i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), false);
++			kfree(dma_wr_buf);
++			kfree(dma_rd_buf);
+ 
+ 			return -ENOMEM;
+ 		}
+@@ -1309,8 +1328,9 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	}
+ 
+ 	if (dma_busy) {
++		i2c->dma_fault = true;
+ 		dev_err(i2c->dev,
+-			"addr: %x, AP_DMA still active (EN=0x%x) after reset; preserving DMA buffers\n",
++			"addr: %x, AP_DMA still active (EN=0x%x) after reset; latching adapter fault and retaining adapter DMA buffers\n",
+ 			msgs->addr, dma_en);
+ 		return timed_out ? -ETIMEDOUT : -EIO;
+ 	}
+@@ -1318,21 +1338,22 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	if (i2c->op == I2C_MASTER_WR) {
+ 		dma_unmap_single(i2c->dev, wpaddr,
+ 				 msgs->len, DMA_TO_DEVICE);
+-
+-		i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, xferred);
++		kfree(dma_wr_buf);
+ 	} else if (i2c->op == I2C_MASTER_RD) {
+ 		dma_unmap_single(i2c->dev, rpaddr,
+ 				 msgs->len, DMA_FROM_DEVICE);
+-
+-		i2c_put_dma_safe_msg_buf(dma_rd_buf, msgs, xferred);
++		if (xferred && msgs->len)
++			memcpy(msgs->buf, dma_rd_buf, msgs->len);
++		kfree(dma_rd_buf);
+ 	} else {
+ 		dma_unmap_single(i2c->dev, wpaddr, msgs->len,
+ 				 DMA_TO_DEVICE);
+ 		dma_unmap_single(i2c->dev, rpaddr, (msgs + 1)->len,
+ 				 DMA_FROM_DEVICE);
+-
+-		i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, xferred);
+-		i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), xferred);
++		if (xferred && (msgs + 1)->len)
++			memcpy((msgs + 1)->buf, dma_rd_buf, (msgs + 1)->len);
++		kfree(dma_wr_buf);
++		kfree(dma_rd_buf);
+ 	}
+ 
+ 	if (timed_out)
+@@ -1358,6 +1379,12 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
+ 	bool write_then_read_en = false;
+ 	struct mtk_i2c *i2c = i2c_get_adapdata(adap);
+ 
++	if (i2c->dma_fault) {
++		dev_err_ratelimited(i2c->dev,
++				    "AP_DMA fault latched: rejecting transfer until reset\n");
++		return -EIO;
++	}
++
+ 	if (i2c->adap.bus_regulator) {
+ 		ret = regulator_enable(i2c->adap.bus_regulator);
+ 		if (ret)
+@@ -1396,11 +1423,16 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
+ 		i2c->ignore_restart_irq = false;
+ 
+ 	while (left_num--) {
+-		if (!msgs->buf) {
++		if (!msgs->buf || (write_then_read_en && !(msgs + 1)->buf)) {
+ 			dev_dbg(i2c->dev, "data buffer is NULL.\n");
+ 			ret = -EINVAL;
+ 			goto err_exit;
+ 		}
++		if (!msgs->len || (write_then_read_en && !(msgs + 1)->len)) {
++			dev_dbg(i2c->dev, "zero-length DMA transfer unsupported.\n");
++			ret = -EOPNOTSUPP;
++			goto err_exit;
++		}
+ 
+ 		if (msgs->flags & I2C_M_RD)
+ 			i2c->op = I2C_MASTER_RD;
+@@ -1430,9 +1462,10 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
+ 	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
+ 	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+ 	disable_irq(i2c->irq);
+-	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
++	if (!i2c->dma_fault)
++		clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ err_regulator:
+-	if (i2c->adap.bus_regulator)
++	if (!i2c->dma_fault && i2c->adap.bus_regulator)
+ 		regulator_disable(i2c->adap.bus_regulator);
+ 
+ 	return ret;
+@@ -1460,7 +1493,7 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
+ 		mtk_i2c_writew(i2c, I2C_RS_MUL_CNFG | I2C_RS_MUL_TRIG |
+ 				    I2C_TRANSAC_START, OFFSET_START);
+ 		(void)mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+-	} else if (i2c->irq_stat & (I2C_TRANSAC_COMP | restart_flag)) {
++	} else if (i2c->irq_stat & (I2C_TRANSAC_COMP | I2C_ARB_LOST | restart_flag)) {
+ 		mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
+ 		(void)mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+ 		complete(&i2c->msg_complete);
+@@ -1646,13 +1679,17 @@ static void mtk_i2c_remove(struct platform_device *pdev)
+ 
+ 	i2c_del_adapter(&i2c->adap);
+ 
+-	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
++	if (!i2c->dma_fault)
++		clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ }
+ 
+ static int mtk_i2c_suspend_noirq(struct device *dev)
+ {
+ 	struct mtk_i2c *i2c = dev_get_drvdata(dev);
+ 
++	if (i2c->dma_fault)
++		return -EBUSY;
++
+ 	i2c_mark_adapter_suspended(&i2c->adap);
+ 	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 

@@ -1,0 +1,170 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:29:46 +0100
+Subject: [PATCH] wlan: gen2: build fixes for removed kernel string helpers and
+ macros
+
+ - strncpy() no longer exists in 7.x. kalStrnCpy() (and the five direct
+   strncpy() calls in gl_wext.c, switched to kalStrnCpy) now use
+   gl_compat_strncpy(), a byte-exact reimplementation (copy at most n
+   bytes, zero-pad, no forced NUL) in gl_mainline_compat.h: one user
+   fills the chip-config command buffer that is sent to the firmware, so
+   strscpy() semantics (forced NUL, -E2BIG) would change the bytes.
+ - wlan_oid.c includes <linux/stddef.h> instead of the libc <stddef.h>.
+ - MODULE_SUPPORTED_DEVICE() was removed from the kernel.
+ - wlanDbgSetLogLevelImpl() is void but returned WLAN_STATUS_SUCCESS
+   (GCC 14 -Wreturn-mismatch error); the value was never used.
+ - rsn.h: WLAN_AKM_SUITE_FT_{8021X,PSK} are now also defined by
+   <linux/ieee80211.h> with the same values; guard the vendor copies.
+ - Makefile: define CFG_WMT_LTE_COEX_HANDLING=0 for gen2. wmt_plat.h
+   tests it with #if, and only the abstract stp_exp.h (not used by gen2)
+   defines it, so in the vendor build it evaluated to 0 implicitly.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+index 29f0150b6ef6aa02f4e08811031b5ec5202b0efc..f0e2806b53073ca3a23600c0fc424326d7835e37 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+@@ -50,6 +50,9 @@ ccflags-y += -DCFG_ENABLE_GTK_FRAME_FILTER=0
+ ccflags-y += -DCFG_TC1_FEATURE=0		# CONFIG_MTK_TC1_FEATURE is not set
+ ccflags-y += -DCFG_TC10_FEATURE=0		# CONFIG_MTK_TC10_FEATURE is not set
+ ccflags-y += -DCFG_SRAM_SIZE_OPTION=2		# CONFIG_MACH_MT6739=y
++# wmt_plat.h tests CFG_WMT_LTE_COEX_HANDLING, which only the abstract
++# stp_exp.h defines; in the vendor gen2 build it was undefined (= 0).
++ccflags-y += -DCFG_WMT_LTE_COEX_HANDLING=0
+ # NOTE: unlike wmt_drv and the adaptor, gen2 is built WITHOUT
+ # MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT (as in the vendor Makefile): it carries
+ # its own copies of the WMT enums (os/linux/include/gl_typedef.h,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+index d449c6f8cbe1d04ab657b58b2beb02f9ffb067fe..8b57265530751fe78e2b9182de59faa4a84644e8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+@@ -1572,7 +1572,7 @@ VOID wlanDbgSetLogLevelImpl(IN P_ADAPTER_T prAdapter, UINT_32 u4Version,
+ 		set_logtoomuch_enable(0);
+ 	}
+ 
+-	return WLAN_STATUS_SUCCESS;
++	return;
+ }
+ 
+ VOID wlanDbgLevelSync(VOID)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index c3372516c3e2dac4bff1a46f5eb5e500e8e1cca4..07faa7af4aebcf362585ae331fb4f939a103fe92 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -24,7 +24,7 @@
+ #ifdef FW_CFG_SUPPORT
+ #include "fwcfg.h"
+ #endif
+-#include <stddef.h>
++#include <linux/stddef.h>
+ 
+ /******************************************************************************
+ *                              C O N S T A N T S
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h
+index 13244eee4b3b4e5c74ce6f87b583c9087cf3fbf1..d01a17558fcbfad9de22a4f0053b81753f71f6d3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h
+@@ -49,8 +49,13 @@
+ #define RSN_AKM_SUITE_PSK               0x02AC0F00
+ #define RSN_AKM_SUITE_FT_802_1X         0x03AC0F00
+ #define RSN_AKM_SUITE_FT_PSK            0x04AC0F00
++/* same values as <linux/ieee80211.h>, which defines them too in 7.3 */
++#ifndef WLAN_AKM_SUITE_FT_8021X
+ #define WLAN_AKM_SUITE_FT_8021X         0x000FAC03
++#endif
++#ifndef WLAN_AKM_SUITE_FT_PSK
+ #define WLAN_AKM_SUITE_FT_PSK           0x000FAC04
++#endif
+ #if CFG_SUPPORT_802_11W
+ #define RSN_AKM_SUITE_802_1X_SHA256     0x05AC0F00
+ #define RSN_AKM_SUITE_PSK_SHA256        0x06AC0F00
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index c43a8336671370b42857057d7d54bbbc1e6b17e2..77311d2b784548210642f34ced3e1e7f6b67e8f6 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -3486,5 +3486,4 @@ module_exit(exitWlan);
+ 
+ MODULE_AUTHOR(NIC_AUTHOR);
+ MODULE_DESCRIPTION(NIC_DESC);
+-MODULE_SUPPORTED_DEVICE(NIC_NAME);
+ MODULE_LICENSE("GPL");
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+index e08c1e99227334f9d68e5df651f7b99fb83766e3..c4ddd957b1bb71e03dcd6144108de6ffe11aaa6d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+@@ -771,22 +771,22 @@ wext_get_name(IN struct net_device *prNetDev, IN struct iw_request_info *prIwrIn
+ 
+ 		switch (eNetWorkType) {
+ 		case PARAM_NETWORK_TYPE_DS:
+-			strncpy(pcName, "IEEE 802.11b", pcNameSize);
++			kalStrnCpy(pcName, "IEEE 802.11b", pcNameSize);
+ 			break;
+ 		case PARAM_NETWORK_TYPE_OFDM24:
+-			strncpy(pcName, "IEEE 802.11bgn", pcNameSize);
++			kalStrnCpy(pcName, "IEEE 802.11bgn", pcNameSize);
+ 			break;
+ 		case PARAM_NETWORK_TYPE_AUTOMODE:
+ 		case PARAM_NETWORK_TYPE_OFDM5:
+-			strncpy(pcName, "IEEE 802.11abgn", pcNameSize);
++			kalStrnCpy(pcName, "IEEE 802.11abgn", pcNameSize);
+ 			break;
+ 		case PARAM_NETWORK_TYPE_FH:
+ 		default:
+-			strncpy(pcName, "IEEE 802.11", pcNameSize);
++			kalStrnCpy(pcName, "IEEE 802.11", pcNameSize);
+ 			break;
+ 		}
+ 	} else {
+-		strncpy(pcName, "Disconnected", pcNameSize);
++		kalStrnCpy(pcName, "Disconnected", pcNameSize);
+ 	}
+ 
+ 	pcName[pcNameSize - 1] = '\0';
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 78fb8a15c75ad6db3ad8588342f8dc5afb1895bc..1b0c6faa2c2b33dd529ed25d80dde2cfe2fbd605 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -389,7 +389,7 @@ typedef UINT_32 KAL_WAKE_LOCK_T, *P_KAL_WAKE_LOCK_T;
+ 
+ /* string operation */
+ #define kalStrCpy(dest, src)                         strcpy(dest, src)
+-#define kalStrnCpy(dest, src, n)                      strncpy(dest, src, n)
++#define kalStrnCpy(dest, src, n)                      gl_compat_strncpy(dest, src, n)
+ #define kalStrCmp(ct, cs)                            strcmp(ct, cs)
+ #define kalStrnCmp(ct, cs, n)                         strncmp(ct, cs, n)
+ #define kalStrChr(s, c)                              strchr(s, c)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index 8b096368681a9807de6b2fe26c3d27b4cb54aba9..3f6aa6039b7d4528dd618e3a5ec7f9484126f4dd 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -30,6 +30,7 @@
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+ #include <linux/types.h>
++#include <linux/string.h>
+ 
+ /* ------------------------------------------------------------------------ */
+ /* Port switch: kernel-side file writes and Android-only debug hooks.        */
+@@ -274,4 +275,22 @@ static inline int fb_unregister_client(struct notifier_block *nb)
+ 	return 0;
+ }
+ 
++/* ------------------------------------------------------------------------ */
++/* Kernel string helpers removed from mainline                                */
++/* ------------------------------------------------------------------------ */
++/*
++ * strncpy() was removed from the kernel (7.x). The vendor code relies on its
++ * exact semantics (copy at most n bytes, zero-pad the rest, no forced NUL),
++ * e.g. for the chip-config command buffer that goes to the firmware, so it
++ * is reimplemented byte-for-byte here rather than replaced by strscpy().
++ */
++static inline char *gl_compat_strncpy(char *dest, const char *src, size_t n)
++{
++	size_t len = strnlen(src, n);
++
++	memcpy(dest, src, len);
++	memset(dest + len, 0, n - len);
++	return dest;
++}
++
+ #endif /* _GL_MAINLINE_COMPAT_H */

@@ -1,0 +1,665 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:03:49 +0100
+Subject: [PATCH] wlan: regulatory - latch "out of sync" when a push fails,
+ gate scan/connect/AP/TX
+
+Codex audit IMPORTANT (regulatory update failure gating, gl_init.c:1914,
+:2014).
+
+Finding: glRegSync() pushed cfg80211's domain with kalIoctl(
+wlanoidSetRegDomain) and only logged a failure; the device kept scanning,
+connecting, beaconing and transmitting with whatever plan the firmware
+had. Worse, wlanoidSetRegDomain() queued the three commands (domain info,
+country power limits, passive-scan info) and returned success at once,
+ignoring allocation and queueing failures, so even a lost update looked
+applied. glRegSync() also returned silently when the card was not ready.
+
+Failing scenario: user or country-IE sets a more restrictive domain;
+command buffers are exhausted or the main thread times out; the firmware
+keeps the old, more permissive plan while cfg80211 believes the new one
+is in force.
+
+Fix:
+ - rlmDomainSendDomainInfoCmd/PassiveScanInfoCmd/PwrLimitCmd return a
+   status. rlmDomainSendCmdOid() queues all three and makes only the last
+   an OID: it completes with success when that command was handed to the
+   HIF (FIFO: the other two went first) and no HIF write failed
+   (ADAPTER_FLAG_HW_ERR / fgIsBusAccessFailed), with failure on a send
+   failure or the OID timeout; any build/queue failure fails at once.
+   wlanoidSetRegDomain() returns that.
+ - glRegSync() records the outcome in prGlueInfo->ucRegSync
+   (PENDING until the first confirmed push of an instance, OK, FAILED).
+   Card not ready, allocation/queue failure, send failure and timeout all
+   give FAILED - also after earlier successes (counted as restrictive:
+   the firmware may hold the old plan, the new one or part of either).
+   It now runs entirely under rtnl (the notifier holds it; the probe path
+   takes it) so outcomes are recorded in push order.
+ - While not OK: cfg80211 scan, sched_scan_start, connect, assoc,
+   join_ibss, remain_on_channel, mgmt_tx, P2P scan/connect/start_ap/ROC/
+   mgmt_tx/join_ibss, TDLS mgmt and the P2P wext discovery/connect fail
+   with -EPERM; kalIoctl() refuses the scan/connect OIDs (wext and private
+   ioctls) with WLAN_STATUS_NOT_ACCEPTED; xmit drops; carrier goes off on
+   wlan0 and the P2P interface. Messages: "regulatory domain XX NOT
+   applied to the firmware (...): scan, connect, AP start and TX refused
+   until an update succeeds" and a rate-limited "<op> refused: ..." per
+   refused operation; carrier comes back (if connected) and "applied to
+   the firmware, operations allowed again" on the next successful push.
+ - Retry: the next regulatory notifier (any domain change, including
+   `iw reg set`) and the next adapter start (probe pushes after card
+   ready). The notifier has no return path to cfg80211; a failed push now
+   shows as refused operations instead of a device that pretends to
+   follow the new domain.
+
+Relative to stock: Wi-Fi operations stop after a failed regulatory push
+until a push succeeds. Existing links are not torn down (see notes).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index d99c30fc95d9ec5d46a50bcca8af18eb905ec1de..c6b7b512948142f703b710a736d1e03c157aede5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -1872,6 +1872,35 @@ BOOLEAN wlanIsEngModeOid(IN PFN_OID_HANDLER_FUNC pfnOidHandler)
+ 	return FALSE;
+ }
+ 
++/*
++ * port: OIDs that start a scan or a connection; kalIoctl() refuses them while
++ * the regulatory domain is not confirmed in the firmware (glRegRefuse()).
++ * cfg80211 and P2P ops are gated at their entry as well.
++ */
++static const PFN_OID_HANDLER_FUNC apfnRegGatedOid[] = {
++	wlanoidSetBssidListScan,
++	wlanoidSetBssidListScanExt,
++	wlanoidSetBssidListScanAdv,
++	wlanoidSetStartSchedScan,
++#if CFG_SUPPORT_BATCH_SCAN
++	wlanoidSetBatchScanReq,
++#endif
++	wlanoidSetSsid,
++	wlanoidSetConnect,
++	wlanoidSetBssid,
++};
++
++BOOLEAN wlanIsRegGatedOid(IN PFN_OID_HANDLER_FUNC pfnOidHandler)
++{
++	UINT_32 i;
++
++	for (i = 0; i < ARRAY_SIZE(apfnRegGatedOid); i++) {
++		if (apfnRegGatedOid[i] == pfnOidHandler)
++			return TRUE;
++	}
++	return FALSE;
++}
++
+ /* port (hardening): TRUE if pfnOidHandler must be refused, see apfnEngModeOid */
+ BOOLEAN wlanEngModeRefused(IN PFN_OID_HANDLER_FUNC pfnOidHandler)
+ {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index 2b052bb09614247bc3f6aeee8b8c4f39322b2efc..b10a8bf86ba51450be860e16ed1602eac93e57ad 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -8617,9 +8617,13 @@ wlanoidSetRegDomain(IN P_ADAPTER_T prAdapter,
+ 	prAdapter->rWifiVar.rConnSettings.u2CountryCodeBakup = prParam->u2CountryCode;
+ 
+ 	prAdapter->prDomainInfo = NULL;
+-	rlmDomainSendCmd(prAdapter, FALSE);
+ 
+-	return WLAN_STATUS_SUCCESS;
++	/*
++	 * port: report success only once the plan reached the HIF (see
++	 * rlmDomainSendCmdOid()); stock queued the commands and returned
++	 * success at once, so a failed push looked like an applied domain.
++	 */
++	return rlmDomainSendCmdOid(prAdapter);
+ }
+ 
+ #if 0
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h
+index 05206142ee8f0f3e68606117640a4694fc3d1169..2c0cc9ce2d25007321e323659f335e19c4d78d1d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rlm_domain.h
+@@ -499,9 +499,11 @@ VOID rlmDomainGetDfsChnls(P_ADAPTER_T prAdapter,
+ 
+ VOID rlmDomainSendCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid);
+ 
+-VOID rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid);
++WLAN_STATUS rlmDomainSendCmdOid(P_ADAPTER_T prAdapter);
+ 
+-VOID rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid);
++WLAN_STATUS rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid);
++
++WLAN_STATUS rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid);
+ 
+ BOOLEAN rlmDomainIsLegalChannel(P_ADAPTER_T prAdapter, ENUM_BAND_T eBand, UINT_8 ucChannel);
+ 
+@@ -526,7 +528,7 @@ VOID rlmDomainCheckCountryPowerLimitTable(P_ADAPTER_T prAdapter);
+ 
+ UINT_16 rlmDomainPwrLimitDefaultTableDecision(P_ADAPTER_T prAdapter, UINT_16 u2CountryCode);
+ 
+-VOID rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter);
++WLAN_STATUS rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter);
+ #endif
+ 
+ /*******************************************************************************
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+index b813e223a9394cbb59435cf1b23826fdcfcd96a7..a94e7edc8279c6139ca4091d4c609285e54f3d8b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_lib.h
+@@ -520,6 +520,8 @@ BOOLEAN wlanIsEngModeOid(IN PFN_OID_HANDLER_FUNC pfnOidHandler);
+ 
+ BOOLEAN wlanEngModeRefused(IN PFN_OID_HANDLER_FUNC pfnOidHandler);
+ 
++BOOLEAN wlanIsRegGatedOid(IN PFN_OID_HANDLER_FUNC pfnOidHandler);
++
+ WLAN_STATUS wlanProcessQueuedSwRfb(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfbListHead);
+ 
+ WLAN_STATUS wlanProcessQueuedMsduInfo(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfoListHead);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c
+index 7f574acd4da8d598672d414cf97cf51a3b5a89f8..842d4a15e8933e33deeda46f8f71d5ffefceec44 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rlm_domain.c
+@@ -949,6 +949,44 @@ VOID rlmDomainSendCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	rlmDomainSendPassiveScanInfoCmd(prAdapter, fgIsOid);
+ }
+ 
++/*
++ * port: done handler of the last regulatory command. The command queue is
++ * FIFO, so the domain and power-limit commands were handed to the HIF
++ * before it. A failed HIF write is not returned by HAL_WRITE_TX_PORT; it
++ * sets ADAPTER_FLAG_HW_ERR / fgIsBusAccessFailed (and triggers a chip
++ * reset), so check those before reporting success.
++ */
++static VOID rlmDomainCmdDoneOid(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo, IN PUINT_8 pucEventBuf)
++{
++	WLAN_STATUS rStatus = WLAN_STATUS_SUCCESS;
++
++	if (HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) || fgIsBusAccessFailed)
++		rStatus = WLAN_STATUS_FAILURE;
++	kalOidComplete(prAdapter->prGlueInfo, prCmdInfo->fgSetQuery, prCmdInfo->u4InformationBufferLength, rStatus);
++}
++
++/*
++ * port: regulatory push for wlanoidSetRegDomain(). Returns
++ * WLAN_STATUS_PENDING when all three commands are queued; the OID then
++ * completes with success only after the last one was handed to the HIF
++ * without a bus error, and with failure on its timeout or a send failure.
++ * Returns WLAN_STATUS_FAILURE when any command could not be built or
++ * queued (commands already queued are still sent: the caller must treat
++ * the firmware's plan as unknown).
++ */
++WLAN_STATUS rlmDomainSendCmdOid(P_ADAPTER_T prAdapter)
++{
++	if (rlmDomainSendDomainInfoCmd(prAdapter, FALSE) != WLAN_STATUS_PENDING)
++		return WLAN_STATUS_FAILURE;
++#if CFG_SUPPORT_PWR_LIMIT_COUNTRY
++	if (rlmDomainSendPwrLimitCmd(prAdapter) != WLAN_STATUS_PENDING)
++		return WLAN_STATUS_FAILURE;
++#endif
++	if (rlmDomainSendPassiveScanInfoCmd(prAdapter, TRUE) != WLAN_STATUS_PENDING)
++		return WLAN_STATUS_FAILURE;
++	return WLAN_STATUS_PENDING;
++}
++
+ /*----------------------------------------------------------------------------*/
+ /*!
+ * @brief
+@@ -958,11 +996,12 @@ VOID rlmDomainSendCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ * @return (none)
+ */
+ /*----------------------------------------------------------------------------*/
+-VOID rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
++WLAN_STATUS rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ {
+ 	P_DOMAIN_INFO_ENTRY prDomainInfo;
+ 	P_CMD_SET_DOMAIN_INFO_T prCmd;
+ 	P_DOMAIN_SUBBAND_INFO prSubBand;
++	WLAN_STATUS rStatus;
+ 	UINT_8 i;
+ 
+ 	prDomainInfo = rlmDomainGetDomainInfo(prAdapter);
+@@ -971,7 +1010,7 @@ VOID rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	prCmd = cnmMemAlloc(prAdapter, RAM_TYPE_BUF, sizeof(CMD_SET_DOMAIN_INFO_T));
+ 	if (!prCmd) {
+ 		DBGLOG(RLM, ERROR, "Alloc cmd buffer failed\n");
+-		return;
++		return WLAN_STATUS_FAILURE;
+ 	}
+ 	kalMemZero(prCmd, sizeof(CMD_SET_DOMAIN_INFO_T));
+ 
+@@ -996,7 +1035,7 @@ VOID rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	}
+ 
+ 	/* Set domain info to chip */
+-	wlanSendSetQueryCmd(prAdapter, /* prAdapter */
++	rStatus = wlanSendSetQueryCmd(prAdapter, /* prAdapter */
+ 			 CMD_ID_SET_DOMAIN_INFO, /* ucCID */
+ 			 TRUE,  /* fgSetQuery */
+ 			 FALSE, /* fgNeedResp */
+@@ -1010,6 +1049,7 @@ VOID rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	    );
+ 
+ 	cnmMemFree(prAdapter, prCmd);
++	return rStatus;
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -1021,7 +1061,7 @@ VOID rlmDomainSendDomainInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ * @return (none)
+ */
+ /*----------------------------------------------------------------------------*/
+-VOID rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
++WLAN_STATUS rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ {
+ #define REG_DOMAIN_PASSIVE_DEF_IDX      0
+ #define REG_DOMAIN_PASSIVE_UDF_IDX      1
+@@ -1033,11 +1073,12 @@ VOID rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	P_DOMAIN_SUBBAND_INFO prSubBand;
+ 	UINT_16 u2TargetCountryCode;
+ 	UINT_8 i, j;
++	WLAN_STATUS rStatus;
+ 
+ 	prCmd = cnmMemAlloc(prAdapter, RAM_TYPE_BUF, sizeof(CMD_SET_DOMAIN_INFO_T));
+ 	if (!prCmd) {
+ 		DBGLOG(RLM, ERROR, "Alloc cmd buffer failed\n");
+-		return;
++		return WLAN_STATUS_FAILURE;
+ 	}
+ 	kalMemZero(prCmd, sizeof(CMD_SET_DOMAIN_INFO_T));
+ 
+@@ -1082,14 +1123,19 @@ VOID rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 		}
+ 	}
+ 
+-	/* Set passive scan channel info to chip */
+-	wlanSendSetQueryCmd(prAdapter, /* prAdapter */
++	/*
++	 * Set passive scan channel info to chip
++	 * port: as an OID it completes through rlmDomainCmdDoneOid() /
++	 * nicOidCmdTimeoutCommon(); stock passed no handlers, so the OID could
++	 * only end by its timeout.
++	 */
++	rStatus = wlanSendSetQueryCmd(prAdapter, /* prAdapter */
+ 			 CMD_ID_SET_DOMAIN_INFO, /* ucCID */
+ 			 TRUE,  /* fgSetQuery */
+ 			 FALSE, /* fgNeedResp */
+ 			 fgIsOid, /* fgIsOid */
+-			 NULL,  /* pfCmdDoneHandler */
+-			 NULL,  /* pfCmdTimeoutHandler */
++			 fgIsOid ? rlmDomainCmdDoneOid : NULL,  /* pfCmdDoneHandler */
++			 fgIsOid ? nicOidCmdTimeoutCommon : NULL,  /* pfCmdTimeoutHandler */
+ 			 sizeof(CMD_SET_DOMAIN_INFO_T), /* u4SetQueryInfoLen */
+ 			 (PUINT_8) prCmd, /* pucInfoBuffer */
+ 			 NULL,  /* pvSetQueryBuffer */
+@@ -1097,6 +1143,7 @@ VOID rlmDomainSendPassiveScanInfoCmd(P_ADAPTER_T prAdapter, BOOLEAN fgIsOid)
+ 	    );
+ 
+ 	cnmMemFree(prAdapter, prCmd);
++	return rStatus;
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -1767,9 +1814,10 @@ VOID rlmDomainBuildCmdByConfigTable(P_ADAPTER_T prAdapter, P_CMD_SET_COUNTRY_CHA
+ * @return (none)
+ */
+ /*----------------------------------------------------------------------------*/
+-VOID rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter)
++WLAN_STATUS rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter)
+ {
+ 	P_CMD_SET_COUNTRY_CHANNEL_POWER_LIMIT_T prCmd;
++	WLAN_STATUS rStatus = WLAN_STATUS_FAILURE;
+ 	UINT_8 i;
+ 	UINT_16 u2DefaultTableIndex;
+ 	UINT_32 u4SetCmdTableMaxSize;
+@@ -1784,7 +1832,7 @@ VOID rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter)
+ 
+ 	if (!prCmd) {
+ 		DBGLOG(RLM, ERROR, "Domain: no buf to send cmd\n");
+-		return;
++		return WLAN_STATUS_FAILURE;
+ 	}
+ 	kalMemZero(prCmd, u4SetCmdTableMaxSize);
+ 
+@@ -1884,7 +1932,7 @@ VOID rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter)
+ 
+ 	/* Update domain info to chip */
+ 	if (prCmd->ucNum <= MAX_CMD_SUPPORT_CHANNEL_NUM) {
+-		wlanSendSetQueryCmd(prAdapter, /* prAdapter */
++		rStatus = wlanSendSetQueryCmd(prAdapter, /* prAdapter */
+ 			     CMD_ID_SET_COUNTRY_POWER_LIMIT, /* ucCID */
+ 			     TRUE,  /* fgSetQuery */
+ 			     FALSE, /* fgNeedResp */
+@@ -1900,6 +1948,6 @@ VOID rlmDomainSendPwrLimitCmd(P_ADAPTER_T prAdapter)
+ 		DBGLOG(RLM, ERROR, "Domain: illegal power limit table");
+ 
+ 	cnmMemFree(prAdapter, prCmd);
+-
++	return rStatus;
+ }
+ #endif
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+index 332a096362c5fdbcb6e759e9aca8f4c457126192..8579928e2a0455c270a4db6b7661f9044acdc7e3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/tdls.c
+@@ -3858,6 +3858,7 @@ TdlsexCfg80211TdlsMgmt(struct wiphy *wiphy, struct net_device *dev,
+ 		DBGLOG(TDLS, ERROR, "<tdls_cfg> %s: wrong prGlueInfo 0x%p!\n", __func__, prGlueInfo);
+ 		return -EINVAL;
+ 	}
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "TDLS management TX", -EPERM);	/* port: regulatory gate */
+ 
+ 	prAdapter = prGlueInfo->prAdapter;
+ 	if (prAdapter->fgTdlsIsSup == FALSE) {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+index 4da7426da802229e89965122da26391cbb2b8d0e..44c722be517b0e3c442e7ddf33a32fcd565c92ef 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+@@ -809,6 +809,7 @@ int mtk_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *request
+ 
+ 	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "scan", -EPERM);	/* port: regulatory gate */
+ 	ASSERT(prGlueInfo);
+ 
+ 	if (!prGlueInfo->prAdapter->fgEnCfg80211Scan) {
+@@ -993,6 +994,7 @@ int mtk_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev, struct cf
+ 
+ 	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "connect", -EPERM);	/* port: regulatory gate */
+ 	ASSERT(prGlueInfo);
+ 
+ 	if (ndev == NULL) {
+@@ -1443,6 +1445,7 @@ int mtk_cfg80211_join_ibss(struct wiphy *wiphy, struct net_device *ndev, struct
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "IBSS join", -EPERM);	/* port: regulatory gate */
+ 	ASSERT(prGlueInfo);
+ 
+ 	/* set channel */
+@@ -1767,6 +1770,7 @@ int mtk_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 			break;
+ 
+ 		prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "remain-on-channel", -EPERM);	/* port: regulatory gate */
+ 		ASSERT(prGlueInfo);
+ 
+ #if 1
+@@ -1897,6 +1901,7 @@ mtk_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 			break;
+ 
+ 		prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "management TX", -EPERM);	/* port: regulatory gate */
+ 		ASSERT(prGlueInfo);
+ 
+ 		/* mainline: cookie assigned by cfg80211, see remain_on_channel */
+@@ -2000,6 +2005,7 @@ mtk_cfg80211_sched_scan_start(IN struct wiphy *wiphy,
+ 
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "scheduled scan", -EPERM);	/* port: regulatory gate */
+ 
+ 	ASSERT(prGlueInfo);
+ 
+@@ -2166,6 +2172,7 @@ int mtk_cfg80211_assoc(struct wiphy *wiphy, struct net_device *ndev, struct cfg8
+ 	DBGLOG(REQ, INFO, "--> %s()\n", __func__);
+ 
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "association", -EPERM);	/* port: regulatory gate */
+ 	ASSERT(prGlueInfo);
+ 
+ 	kalMemZero(arBssid, MAC_ADDR_LEN);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 5ff5f0838f51983afade4c5bc931b93c4343d7e8..3cbb8f9869122ba7ab587031e31f49b25caaac1d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1527,8 +1527,11 @@ netdev_tx_t wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev)
+ 		}
+ 	}
+ #endif
+-	/* check if WiFi is halt (port: or teardown started, see glQuiesceEntries) */
+-	if ((prGlueInfo->ulFlag & GLUE_FLAG_HALT) || kalIsHalted()) {
++	/*
++	 * check if WiFi is halt (port: or teardown started, see
++	 * glQuiesceEntries, or the regulatory domain is not in the firmware)
++	 */
++	if ((prGlueInfo->ulFlag & GLUE_FLAG_HALT) || kalIsHalted() || glRegRefuse(prGlueInfo, "data TX")) {
+ 		DBGLOG(INIT, INFO, "GLUE_FLAG_HALT skip tx\n");
+ 		dev_kfree_skb(prSkb);
+ 		prGlueInfo->u8SkbFreed++;
+@@ -2003,25 +2006,99 @@ VOID glRegApplyCfg80211Domain(P_GLUE_INFO_T prGlueInfo)
+ 	prAdapter->prDomainInfo = NULL;
+ }
+ 
+-/* running adapter: rebuild the plan and hand it to the main thread */
++/*
++ * port: regulatory gate. TRUE (and a rate-limited message naming the refused
++ * operation, if pcWhat) unless the last push of cfg80211's domain reached
++ * the firmware (GL_REG_SYNC_OK). Any context.
++ */
++BOOLEAN glRegRefuse(P_GLUE_INFO_T prGlueInfo, const char *pcWhat)
++{
++	UINT_8 ucState;
++
++	if (!prGlueInfo)
++		return FALSE;
++	ucState = READ_ONCE(prGlueInfo->ucRegSync);
++	if (likely(ucState == GL_REG_SYNC_OK))
++		return FALSE;
++	if (pcWhat)
++		pr_warn_ratelimited("wlan_gen2: %s refused: %s\n", pcWhat,
++				    ucState == GL_REG_SYNC_FAILED ?
++				    "the last regulatory domain update did not reach the firmware (set the domain again or restart Wi-Fi)" :
++				    "regulatory domain not applied to the firmware yet");
++	return TRUE;
++}
++
++/*
++ * port: record the outcome of a push. A failure - command allocation or
++ * queueing, send failure, OID timeout, card not ready - always counts as
++ * restrictive, also after earlier successes: the firmware may hold the old
++ * plan, the new one, or part of either. Carrier goes off on wlan0 (and the
++ * P2P interface) until a push succeeds; the gated operations fail with
++ * -EPERM / WLAN_STATUS_NOT_ACCEPTED.
++ */
++static VOID glRegSetSync(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgOk, const char *pcWhy)
++{
++	UINT_8 ucOld = READ_ONCE(prGlueInfo->ucRegSync);
++
++	WRITE_ONCE(prGlueInfo->ucRegSync, fgOk ? GL_REG_SYNC_OK : GL_REG_SYNC_FAILED);
++	if (fgOk) {
++		if (ucOld == GL_REG_SYNC_FAILED)
++			DBGLOG(RLM, WARN, "regulatory domain %c%c applied to the firmware, operations allowed again\n",
++			       prGlueInfo->aucRegAlpha2[0], prGlueInfo->aucRegAlpha2[1]);
++		if (ucOld != GL_REG_SYNC_OK && prGlueInfo->prDevHandler &&
++		    prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED)
++			netif_carrier_on(prGlueInfo->prDevHandler);
++		return;
++	}
++
++	DBGLOG(RLM, ERROR,
++	       "regulatory domain %c%c NOT applied to the firmware (%s): scan, connect, AP start and TX refused until an update succeeds\n",
++	       prGlueInfo->aucRegAlpha2[0], prGlueInfo->aucRegAlpha2[1], pcWhy);
++	if (prGlueInfo->prDevHandler)
++		netif_carrier_off(prGlueInfo->prDevHandler);
++#if CFG_ENABLE_WIFI_DIRECT
++	if (prGlueInfo->prAdapter && prGlueInfo->prAdapter->fgIsP2PRegistered &&
++	    prGlueInfo->prP2PInfo && prGlueInfo->prP2PInfo->prDevHandler)
++		netif_carrier_off(prGlueInfo->prP2PInfo->prDevHandler);
++#endif
++}
++
++/*
++ * running adapter: rebuild the plan and hand it to the main thread
++ * port: the outcome sets the regulatory gate (glRegSetSync()). The plan is
++ * retried on the next regulatory notifier and at the next adapter start.
++ * Every call runs under rtnl (the notifier is called with it; the probe
++ * path takes it here for the whole push), so pushes and their outcomes are
++ * recorded in order and the channel flags stay stable while they are read.
++ */
+ static VOID glRegSync(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgTakeRtnl)
+ {
+ 	PARAM_REG_DOMAIN_T rParam;
+ 	UINT_32 u4SetInfoLen = 0;
+-
+-	if (!prGlueInfo->prAdapter || prGlueInfo->u4ReadyFlag == 0 || kalIsHalted())
+-		return;	/* applied at the next adapter start */
++	WLAN_STATUS rStatus;
+ 
+ 	if (fgTakeRtnl)
+ 		rtnl_lock();
++	ASSERT_RTNL();
++
++	if (!prGlueInfo->prAdapter || kalIsHalted())
++		goto out;	/* applied at the next adapter start */
++	if (prGlueInfo->u4ReadyFlag == 0) {
++		glRegSetSync(prGlueInfo, FALSE, "card not ready");
++		goto out;
++	}
++
+ 	glRegBuildDomains(prGlueInfo, &rParam.rActive, &rParam.rPassive);
+-	if (fgTakeRtnl)
+-		rtnl_unlock();
+ 	rParam.u2CountryCode = glRegCountryCode(prGlueInfo->aucRegAlpha2);
+ 
+-	if (kalIoctl(prGlueInfo, wlanoidSetRegDomain, &rParam, sizeof(rParam),
+-		     FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen) != WLAN_STATUS_SUCCESS)
+-		DBGLOG(RLM, WARN, "regulatory domain update failed\n");
++	rStatus = kalIoctl(prGlueInfo, wlanoidSetRegDomain, &rParam, sizeof(rParam),
++			   FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen);
++	if (rStatus == WLAN_STATUS_ADAPTER_NOT_READY && kalIsHalted())
++		goto out;	/* teardown started meanwhile */
++	glRegSetSync(prGlueInfo, rStatus == WLAN_STATUS_SUCCESS ? TRUE : FALSE, "command failed or timed out");
++out:
++	if (fgTakeRtnl)
++		rtnl_unlock();
+ }
+ 
+ /* cfg80211 calls this (with RTNL held) after it updated the channel flags */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 3fe4e6718cc94233dd10a3f29e8e920ec3e35b1c..62cac2a3afe739f754c819bdffa226f4e511830e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1676,6 +1676,10 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 	if (kalIsHalted())
+ 		return WLAN_STATUS_ADAPTER_NOT_READY;
+ 
++	/* port: no scan/connection while the regulatory domain is not in the firmware */
++	if (wlanIsRegGatedOid(pfnOidHandler) && glRegRefuse(prGlueInfo, "scan/connect request"))
++		return WLAN_STATUS_NOT_ACCEPTED;
++
+ 	/* <1> Check if driver is halt */
+ 	/* if (prGlueInfo->u4Flag & GLUE_FLAG_HALT) { */
+ 	/* return WLAN_STATUS_ADAPTER_NOT_READY; */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 7b9d9616951556801570a117ebfd80c4ac376000..b1b7e2f571d8d90d3a18a4c829b22d2e5fef1f7c 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -232,6 +232,9 @@ static int mtk_p2p_wext_priv_gate(struct net_device *prDev, struct iw_request_in
+ 		return -EPERM;
+ 	if (u4Idx >= ARRAY_SIZE(rP2PIwPrivHandlerImpl) || !rP2PIwPrivHandlerImpl[u4Idx])
+ 		return -EOPNOTSUPP;
++	/* port: regulatory gate for the commands that put frames on air */
++	if (info->cmd == IOC_P2P_START_STOP_DISCOVERY || info->cmd == IOC_P2P_CONNECT_DISCONNECT)
++		GLUE_REG_SYNC_RETURN(*((P_GLUE_INFO_T *) netdev_priv(prDev)), "P2P discovery/connect", -EPERM);
+ 	return rP2PIwPrivHandlerImpl[u4Idx](prDev, info, wrqu, extra);
+ }
+ 
+@@ -1393,7 +1396,7 @@ netdev_tx_t p2pHardStartXmit(IN struct sk_buff *prSkb, IN struct net_device *prD
+ 	prGlueInfo = *((P_GLUE_INFO_T *) netdev_priv(prDev));
+ 	prGlueInfo->u8SkbToDriver++;
+ 
+-	if ((prGlueInfo->ulFlag & GLUE_FLAG_HALT) || kalIsHalted()) {
++	if ((prGlueInfo->ulFlag & GLUE_FLAG_HALT) || kalIsHalted() || glRegRefuse(prGlueInfo, "P2P data TX")) {
+ 		DBGLOG(P2P, ERROR, "GLUE_FLAG_HALT skip tx\n");
+ 		prGlueInfo->u8SkbFreed++;
+ 		dev_kfree_skb(prSkb);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+index 9eda9fe8462657d6903c2e8ffe9b5a047a645e9e..376eb526124b272d66a6346053d21145dd3f9249 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_cfg80211.c
+@@ -315,6 +315,7 @@ int mtk_p2p_cfg80211_scan(struct wiphy *wiphy, struct cfg80211_scan_request *req
+ 			break;
+ 
+ 		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "P2P scan", -EPERM);	/* port: regulatory gate */
+ 
+ 		prP2pGlueInfo = prGlueInfo->prP2PInfo;
+ 
+@@ -509,6 +510,7 @@ int mtk_p2p_cfg80211_join_ibss(struct wiphy *wiphy, struct net_device *dev, stru
+ 	ASSERT(wiphy);
+ 
+ 	prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
++	GLUE_REG_SYNC_RETURN(prGlueInfo, "P2P IBSS join", -EPERM);	/* port: regulatory gate */
+ 
+ 	/* not implemented yet */
+ 
+@@ -598,6 +600,7 @@ int mtk_p2p_cfg80211_start_ap(struct wiphy *wiphy, struct net_device *dev, struc
+ 		DBGLOG(P2P, INFO, "mtk_p2p_cfg80211_start_ap.\n");
+ 
+ 		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "AP start", -EPERM);	/* port: regulatory gate */
+ 
+ 		/* switch netif on */
+ 		netif_carrier_on(dev);
+@@ -846,6 +849,7 @@ int mtk_p2p_cfg80211_remain_on_channel(struct wiphy *wiphy,
+ 			break;
+ 
+ 		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "P2P remain-on-channel", -EPERM);	/* port: regulatory gate */
+ 		prGlueP2pInfo = prGlueInfo->prP2PInfo;
+ 		prP2pFsmInfo = prGlueInfo->prAdapter->rWifiVar.prP2pFsmInfo;
+ 		prChnlReqInfo = &(prP2pFsmInfo->rChnlReqInfo);
+@@ -981,6 +985,7 @@ int mtk_p2p_cfg80211_mgmt_tx(struct wiphy *wiphy,
+ 		/* DBGLOG(P2P, TRACE, ("mtk_p2p_cfg80211_mgmt_tx\n")); */
+ 
+ 		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "P2P management TX", -EPERM);	/* port: regulatory gate */
+ 		prGlueP2pInfo = prGlueInfo->prP2PInfo;
+ 
+ 		/* mainline: cookie assigned by cfg80211, see remain_on_channel */
+@@ -1196,6 +1201,7 @@ int mtk_p2p_cfg80211_connect(struct wiphy *wiphy, struct net_device *dev, struct
+ 		DBGLOG(P2P, INFO, "mtk_p2p_cfg80211_connect.\n");
+ 
+ 		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
++		GLUE_REG_SYNC_RETURN(prGlueInfo, "P2P connect", -EPERM);	/* port: regulatory gate */
+ 
+ 		prConnReqMsg =
+ 		    (P_MSG_P2P_CONNECTION_REQUEST_T) cnmMemAlloc(prGlueInfo->prAdapter, RAM_TYPE_MSG,
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index 3adc6f5c60cc787600b741c5d152ee5a30b2317d..0abafea1c295553fc6619fb8206691806058966e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -793,6 +793,14 @@ BOOLEAN glNvramStartAllowed(P_GLUE_INFO_T prGlueInfo);
+ 
+ VOID glRegApplyCfg80211Domain(P_GLUE_INFO_T prGlueInfo);
+ 
++/* port: regulatory gate, see glRegSync() in gl_init.c */
++#define GL_REG_SYNC_PENDING	0
++#define GL_REG_SYNC_OK		1
++#define GL_REG_SYNC_FAILED	2
++BOOLEAN glRegRefuse(P_GLUE_INFO_T prGlueInfo, const char *pcWhat);
++#define GLUE_REG_SYNC_RETURN(_prGlueInfo, _pcWhat, _ret) \
++	do { if (glRegRefuse((_prGlueInfo), (_pcWhat))) return _ret; } while (0)
++
+ INT_32 kalRequestCfgFile(IN P_GLUE_INFO_T prGlueInfo, IN const char *pcName, OUT PUINT_8 pucData,
+ 			 IN UINT_32 u4Size, OUT PUINT_32 pu4ReadSize);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 78e10b183b5ed5b2fa8dd0a45b26b6f47afd2477..24994fa20029cb50eb80edbe275f57125ae7cb4e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -532,6 +532,14 @@ struct _GLUE_INFO_T {
+ 	/* port: alpha2 of cfg80211's current regulatory domain (mtk_reg_notifier) */
+ 	UINT_8 aucRegAlpha2[2];
+ 
++	/*
++	 * port: regulatory push state, see glRegSync(): GL_REG_SYNC_PENDING (0,
++	 * the zeroed glue of a new instance) until the first push confirmed by
++	 * the firmware path, GL_REG_SYNC_OK, or GL_REG_SYNC_FAILED. Anything but
++	 * OK blocks scan, connect, AP start, off-channel TX and data TX.
++	 */
++	UINT_8 ucRegSync;
++
+ 	BOOLEAN fgMcrAccessAllowed;
+ 
+ 	/* MAC Address Overridden by IOCTL */

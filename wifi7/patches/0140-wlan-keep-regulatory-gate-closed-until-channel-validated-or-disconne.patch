@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 00:37:32 +0100
+Subject: [PATCH] wlan: keep regulatory gate closed until channel validated or
+ disconnect completes
+
+In glRegSync(), validate the current associated channel before calling
+glRegSetSync(TRUE). If the channel is disallowed under the new domain, keep
+the gate closed (carrier off), check wlanoidSetDisassociate() return status,
+and wait bounded (2000 ms) for AIS BSS disconnect and host indication to
+complete (eConnectionState == DISCONNECTED && prStaRecOfAP == NULL). Leave
+the gate GL_REG_SYNC_FAILED if disassociation fails or times out.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index da9e1599abec7cfed15dbf8fef9efa3f636ddd08..d383286bec05c9b938ab423dc6d8430eaa6cfb0b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2110,33 +2110,78 @@ static VOID glRegSync(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgTakeRtnl)
+ 		}
+ 		goto out;
+ 	}
+-	glRegSetSync(prGlueInfo, TRUE, NULL);
+-
+ 	/*
+-	 * port: if currently associated on a channel that the new regulatory
+-	 * domain disables, disconnect so the radio does not stay on a
+-	 * disallowed channel.
++	 * port: keep the regulatory gate CLOSED (GL_REG_SYNC_PENDING) until
++	 * the current associated channel has been validated under the new
++	 * domain, and if disallowed, until disassociation completes. If
++	 * disassociation fails or times out, leave the gate GL_REG_SYNC_FAILED
++	 * (carrier off, TX/scan/connect refused).
+ 	 */
+-	if (prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED) {
++	{
+ 		P_BSS_INFO_T prBss = GET_BSS_INFO_BY_INDEX(prGlueInfo->prAdapter,
+ 							   NETWORK_TYPE_AIS_INDEX);
+-		if (prBss && prBss->ucPrimaryChannel) {
+-			enum nl80211_band eBand = (prBss->eBand == BAND_5G) ?
++		BOOLEAN fgConnected =
++			(prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED) ||
++			(prBss && prBss->eConnectionState == PARAM_MEDIA_STATE_CONNECTED);
++
++		if (fgConnected) {
++			enum nl80211_band eBand = (prBss && prBss->eBand == BAND_5G) ?
+ 				NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
+-			int freq = ieee80211_channel_to_frequency(prBss->ucPrimaryChannel, eBand);
++			int freq = (prBss && prBss->ucPrimaryChannel) ?
++				ieee80211_channel_to_frequency(prBss->ucPrimaryChannel, eBand) : 0;
+ 			struct ieee80211_channel *prChan = freq ?
+ 				ieee80211_get_channel(priv_to_wiphy(prGlueInfo), freq) : NULL;
+ 
+-			if (!prChan || (prChan->flags & IEEE80211_CHAN_DISABLED)) {
++			if (!prBss || !prBss->ucPrimaryChannel || !prChan ||
++			    (prChan->flags & IEEE80211_CHAN_DISABLED)) {
++				WLAN_STATUS rDisStatus;
++				unsigned long ulDeadline;
++
+ 				DBGLOG(RLM, WARN,
+-				       "current channel %u (freq %d) disallowed under domain %c%c: disassociating\n",
+-				       prBss->ucPrimaryChannel, freq,
++				       "current channel %u (freq %d) disallowed under domain %c%c: disassociating before reopening gate\n",
++				       prBss ? prBss->ucPrimaryChannel : 0, freq,
+ 				       prGlueInfo->aucRegAlpha2[0], prGlueInfo->aucRegAlpha2[1]);
+-				kalIoctl(prGlueInfo, wlanoidSetDisassociate, NULL, 0,
+-					 FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen);
++				if (prGlueInfo->prDevHandler)
++					netif_carrier_off(prGlueInfo->prDevHandler);
++
++				rDisStatus = kalIoctl(prGlueInfo, wlanoidSetDisassociate, NULL, 0,
++						      FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen);
++				if (rDisStatus == WLAN_STATUS_ADAPTER_NOT_READY && kalIsHalted())
++					goto out;
++				if (rDisStatus != WLAN_STATUS_SUCCESS) {
++					glRegSetSync(prGlueInfo, FALSE,
++						     "disassociate on disallowed channel failed");
++					goto out;
++				}
++
++				/*
++				 * Wait bounded for tx_thread to process the
++				 * queued AIS abort and transition AIS BSS +
++				 * host indication to DISCONNECTED. Neither
++				 * tx_thread nor aisFsmDisconnect takes RTNL.
++				 */
++				ulDeadline = jiffies + msecs_to_jiffies(2000);
++				while (!kalIsHalted()) {
++					if (READ_ONCE(prGlueInfo->eParamMediaStateIndicated) !=
++					    PARAM_MEDIA_STATE_CONNECTED &&
++					    (!prBss ||
++					     (READ_ONCE(prBss->eConnectionState) ==
++					      PARAM_MEDIA_STATE_DISCONNECTED &&
++					      READ_ONCE(prBss->prStaRecOfAP) == NULL)))
++						break;
++					if (time_after_eq(jiffies, ulDeadline)) {
++						glRegSetSync(prGlueInfo, FALSE,
++							     "disassociate on disallowed channel timed out");
++						goto out;
++					}
++					msleep(10);
++				}
++				if (kalIsHalted())
++					goto out;
+ 			}
+ 		}
+ 	}
++	glRegSetSync(prGlueInfo, TRUE, NULL);
+ out:
+ 	if (fgTakeRtnl)
+ 		rtnl_unlock();

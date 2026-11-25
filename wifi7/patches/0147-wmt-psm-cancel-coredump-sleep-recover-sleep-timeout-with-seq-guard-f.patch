@@ -1,0 +1,596 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 08:44:00 +0100
+Subject: [PATCH] wmt: psm: cancel coredump sleep, recover sleep timeout with
+ seq guard, fix failed-wake dedup
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+index 83a1c1d5cc3fe206581832b9b630a0ef22fec5ae..cd550c81f4bfb70c95730a5c3ae23563e940169a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+@@ -155,6 +155,8 @@ typedef struct mtk_stp_psm {
+ 	/* OSAL_OP                 current_active_op; */
+ 	/* P_OSAL_OP               current_active_op; */
+ 	UINT32 last_active_opId;
++	UINT32 wait_seq;
++	UINT32 pending_seq;
+ 	MTKSTP_PSM_STATE_T work_state;	/*working state */
+ 	OSAL_BIT_OP_VAR flag;
+ 
+@@ -236,6 +238,8 @@ INT32 stp_psm_disable_by_tx_rx_density(MTKSTP_PSM_T *stp_psm, INT32 dir, INT32 l
+ */
+ /*stp-psm external function*/
+ INT32 stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action);
++INT32 stp_psm_notify_stp_seq(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action, UINT32 seq);
++UINT32 stp_psm_get_pending_seq(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_notify_wmt_wakeup(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_notify_wmt_sleep(MTKSTP_PSM_T *stp_psm);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/stp_core.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/stp_core.h
+index cf0a6cdbf5c6fb463ba0566e047166a706204935..82a40d60de645bce7bdacf78447ee8ed72f314d2 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/stp_core.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/stp_core.h
+@@ -546,6 +546,8 @@ extern VOID mtk_wcn_stp_set_auto_rst(MTK_WCN_BOOL auto_rst);
+ *  0: Sccuess  Negative value: Fail
+ *****************************************************************************/
+ extern INT32 mtk_wcn_stp_psm_notify_stp(const UINT32 action);
++extern INT32 mtk_wcn_stp_psm_notify_stp_seq(const MTKSTP_PSM_ACTION_T action, UINT32 seq);
++extern UINT32 mtk_wcn_stp_psm_get_pending_seq(VOID);
+ 
+ extern INT32 mtk_wcn_stp_set_psm_state(MTKSTP_PSM_STATE_T state);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index ca16105cdd7cb1f4addf0d103c8908c4c5a2ef39..5d13fc70c5c35d5d70658f429542eb2a165068b8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -279,51 +279,39 @@ static INT32 _stp_psm_is_redundant_active_op(P_OSAL_OP pOp, P_OSAL_OP_Q pOpQ)
+ 	UINT32 opId = 0;
+ 	UINT32 prev_opId = 0;
+ 
+-	/* if((pOpQ == &stp_psm->rActiveOpQ) && (NULL != stp_psm->current_active_op)) */
+-	if ((pOpQ == &stp_psm->rActiveOpQ) && (stp_psm->last_active_opId != STP_OPID_PSM_INALID)) {
+-		opId = pOp->op.opId;
++	/*
++	 * mainline port: only deduplicate against operations still pending in
++	 * rActiveOpQ. Suppressing against an already-dequeued last_active_opId
++	 * when rActiveOpQ is empty silently drops the next WAKEUP/HOST_AWAKE
++	 * after a failed wake (which rolled back to INACT) and prevents normal
++	 * Wi-Fi power-off from waking the chip. When the previous op succeeded,
++	 * _stp_psm_notify_wmt() already treats a duplicate op in ACT/INACT as
++	 * a clean no-op.
++	 */
++	if ((pOpQ != &stp_psm->rActiveOpQ) || RB_EMPTY(pOpQ))
++		return 0;
+ 
+-		if (opId == STP_OPID_PSM_SLEEP) {
+-			if (RB_EMPTY(pOpQ)) {
+-				/* prev_opId = stp_psm->current_active_op->op.opId; */
+-				prev_opId = stp_psm->last_active_opId;
+-			} else {
+-				prev_opId = pOpQ->queue[(pOpQ->write - 1) & RB_MASK(pOpQ)]->op.opId;
+-			}
++	opId = pOp->op.opId;
++	prev_opId = pOpQ->queue[(pOpQ->write - 1) & RB_MASK(pOpQ)]->op.opId;
+ 
+-			if (prev_opId == STP_OPID_PSM_SLEEP) {
+-				STP_PSM_DBG_FUNC("redundant sleep opId found\n");
+-				return 1;
+-			} else {
+-				return 0;
+-			}
+-		} else {
+-			if (RB_EMPTY(pOpQ)) {
+-				/* prev_opId = stp_psm->current_active_op->op.opId; */
+-				prev_opId = stp_psm->last_active_opId;
+-			} else {
+-				prev_opId = pOpQ->queue[(pOpQ->write - 1) & RB_MASK(pOpQ)]->op.opId;
+-			}
+-
+-			if (((opId == STP_OPID_PSM_WAKEUP) && (prev_opId == STP_OPID_PSM_WAKEUP)) ||
+-			    ((opId == STP_OPID_PSM_HOST_AWAKE)
+-			     && (prev_opId == STP_OPID_PSM_WAKEUP))
+-			    || ((opId == STP_OPID_PSM_HOST_AWAKE)
+-				&& (prev_opId == STP_OPID_PSM_HOST_AWAKE))
+-			    || ((opId == STP_OPID_PSM_WAKEUP)
+-				&& (prev_opId == STP_OPID_PSM_HOST_AWAKE))
+-			    ) {
+-				STP_PSM_DBG_FUNC("redundant opId found, opId(%d), preOpid(%d)\n",
+-						 opId, prev_opId);
+-				return 1;
+-			} else {
+-				return 0;
+-			}
++	if (opId == STP_OPID_PSM_SLEEP) {
++		if (prev_opId == STP_OPID_PSM_SLEEP) {
++			STP_PSM_DBG_FUNC("redundant sleep opId found\n");
++			return 1;
+ 		}
+-	} else {
+ 		return 0;
+ 	}
+ 
++	if (((opId == STP_OPID_PSM_WAKEUP) && (prev_opId == STP_OPID_PSM_WAKEUP)) ||
++	    ((opId == STP_OPID_PSM_HOST_AWAKE) && (prev_opId == STP_OPID_PSM_WAKEUP)) ||
++	    ((opId == STP_OPID_PSM_HOST_AWAKE) && (prev_opId == STP_OPID_PSM_HOST_AWAKE)) ||
++	    ((opId == STP_OPID_PSM_WAKEUP) && (prev_opId == STP_OPID_PSM_HOST_AWAKE))) {
++		STP_PSM_DBG_FUNC("redundant opId found, opId(%d), preOpid(%d)\n",
++				 opId, prev_opId);
++		return 1;
++	}
++
++	return 0;
+ }
+ 
+ static INT32 _stp_psm_clean_up_redundant_active_op(P_OSAL_OP_Q pOpQ)
+@@ -589,9 +577,13 @@ static INT32 _stp_psm_proc(PVOID pvData)
+ 
+ handler_done:
+ 
+-		if (result)
++		if (result) {
++			osal_lock_unsleepable_lock(&(stp_psm->wq_spinlock));
++			stp_psm->last_active_opId = STP_OPID_PSM_INALID;
++			osal_unlock_unsleepable_lock(&(stp_psm->wq_spinlock));
+ 			STP_PSM_WARN_FUNC("opid id(0x%x)(%s) error(%d)\n", id,
+ 					(id >= 4) ? ("???") : (g_psm_op_name[id]), result);
++		}
+ 
+ 		if (osal_op_is_wait_for_signal(pOp))
+ 			osal_op_raise_signal(pOp, result);
+@@ -881,6 +873,9 @@ static inline INT32 _stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ 	RB_INIT(&stp_psm->rActiveOpQ, STP_OP_BUF_SIZE);
+ 	/* stp_psm->current_active_op = NULL; */
+ 	stp_psm->last_active_opId = STP_OPID_PSM_INALID;
++	stp_psm->pending_seq = 0;
++	if (!++stp_psm->wait_seq)
++		stp_psm->wait_seq = 1;
+ 	pOpQ = &stp_psm->rFreeOpQ;
+ 	for (i = 0; i < STP_OP_BUF_SIZE; i++) {
+ 		if (!RB_FULL(pOpQ)) {
+@@ -932,19 +927,36 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		return STP_PSM_OPERATION_FAIL;
+ 	wait_ret = osal_wait_for_event_timeout(&stp_psm->wait_wmt_q, _stp_psm_wait_wmt_event, (PVOID) stp_psm);
+ 	if (wait_ret <= 0) {
++		MTKSTP_PSM_STATE_T prev_state;
++
+ 		/*
+ 		 * mainline port: timeout (0) or interruption (< 0) means no
+-		 * valid firmware acknowledgment was observed. Keep traffic
+-		 * blocked (STP_PSM_BLOCK_DATA_EN stays set) and fail.
++		 * valid firmware acknowledgment was observed. Disarm any late
++		 * completion (pending_seq = 0 and clear stale event bits), keep
++		 * traffic blocked, and move out of ACT_INACT/INACT_ACT to INACT
++		 * so PSM is never stranded and a subsequent wake can recover.
+ 		 */
+-		STP_PSM_ERR_FUNC("wait_wmt_q %s(%d), state=%d flag=%ld: keeping traffic blocked\n",
+-				 wait_ret == 0 ? "timed out" : "interrupted",
+-				 wait_ret, _stp_psm_get_state(stp_psm), stp_psm->flag.data);
++		osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++		prev_state = _stp_psm_get_state(stp_psm);
++		stp_psm->pending_seq = 0;
++		osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++		osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++		osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+-		if (_stp_psm_get_state(stp_psm) == INACT_ACT) {
++		if (prev_state == ACT_INACT) {
++			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
++			_stp_psm_set_state(stp_psm, INACT);
++		} else if (prev_state == INACT_ACT) {
+ 			_stp_psm_set_state(stp_psm, INACT);
+-			osal_wake_unlock(&stp_psm->wake_lock);
+ 		}
++		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++		STP_PSM_ERR_FUNC("wait_wmt_q %s(%d), prev_state=%d flag=%ld: moving to INACT with traffic blocked\n",
++				 wait_ret == 0 ? "timed out" : "interrupted",
++				 wait_ret, prev_state, stp_psm->flag.data);
++		if (prev_state == ACT_INACT)
++			_stp_psm_stop_monitor(stp_psm);
++		else if (prev_state == INACT_ACT)
++			osal_wake_unlock(&stp_psm->wake_lock);
+ 		return STP_PSM_OPERATION_FAIL;
+ 	}
+ 	if (osal_test_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag)) {
+@@ -1032,10 +1044,17 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		}
+ 		retval = STP_PSM_OPERATION_FAIL;
+ 	} else if (osal_test_bit(STP_PSM_RESET_EN, &stp_psm->flag)) {
++		osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++		stp_psm->pending_seq = 0;
++		osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++		osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+ 		osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
++		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 		_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+ 		retval = STP_PSM_OPERATION_FAIL;
+ 	} else {
++		MTKSTP_PSM_STATE_T prev_state;
++
+ 		STP_PSM_ERR_FUNC("flag = %ld<== Abnormal flag be set!!\n\r", stp_psm->flag.data);
+ 		STP_PSM_ERR_FUNC("state = %d, flag = %ld\n", stp_psm->work_state, stp_psm->flag.data);
+ 		mtk_wcn_wmt_dump_wmtd_backtrace();
+@@ -1044,26 +1063,48 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		len = osal_strlen(pbuf);
+ 		stp_dbg_trigger_collect_ftrace(pbuf, len);
+ 		_stp_psm_dbg_out_printk(g_stp_psm_dbg);
++		osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++		prev_state = _stp_psm_get_state(stp_psm);
++		stp_psm->pending_seq = 0;
++		osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++		osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++		osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+-		if (_stp_psm_get_state(stp_psm) == INACT_ACT) {
++		if (prev_state == ACT_INACT) {
++			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
++			_stp_psm_set_state(stp_psm, INACT);
++		} else if (prev_state == INACT_ACT) {
+ 			_stp_psm_set_state(stp_psm, INACT);
+-			osal_wake_unlock(&stp_psm->wake_lock);
+ 		}
++		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++		if (prev_state == ACT_INACT)
++			_stp_psm_stop_monitor(stp_psm);
++		else if (prev_state == INACT_ACT)
++			osal_wake_unlock(&stp_psm->wake_lock);
+ 		retval = STP_PSM_OPERATION_FAIL;
+ 	}
+ 	return retval;
+ }
+ 
+-static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action)
++static inline INT32 _stp_psm_notify_stp_seq(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action, UINT32 seq)
+ {
+ 
+ 	INT32 retval = STP_PSM_OPERATION_SUCCESS;
+ 
++	if (stp_psm == NULL)
++		return STP_PSM_OPERATION_FAIL;
+ 	if (action == EIRQ) {
+ 		STP_PSM_DBG_FUNC("Call _stp_psm_notify_wmt_host_awake_wq\n\r");
+ 		_stp_psm_notify_wmt_host_awake_wq(stp_psm);
+ 		return STP_PSM_OPERATION_FAIL;
+ 	}
++	osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++	if (stp_psm->pending_seq == 0 || (seq != 0 && seq != stp_psm->pending_seq)) {
++		STP_PSM_WARN_FUNC("drop stale/unsolicited PSM completion action=%d seq=%u pending_seq=%u state=%d\n",
++				  action, seq, stp_psm->pending_seq, _stp_psm_get_state(stp_psm));
++		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++		return STP_PSM_OPERATION_FAIL;
++	}
+ 	if ((_stp_psm_get_state(stp_psm) < STP_PSM_MAX_STATE) && (_stp_psm_get_state(stp_psm) >= 0)) {
+ 		STP_PSM_DBG_FUNC("state = %s, action=%s\n\r",
+ 				 g_psm_state[_stp_psm_get_state(stp_psm)], g_psm_action[action]);
+@@ -1075,6 +1116,7 @@ static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		if (action == SLEEP) {
+ 			STP_PSM_LOUD_FUNC("Action = %s, ACT_INACT state, ready to INACT\n\r",
+ 					  g_psm_action[action]);
++			stp_psm->pending_seq = 0;
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+ 			_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+@@ -1084,6 +1126,7 @@ static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		} else if (action == ROLL_BACK) {
+ 			STP_PSM_LOUD_FUNC("Action = %s, ACT_INACT state, back to ACT\n\r",
+ 					  g_psm_action[action]);
++			stp_psm->pending_seq = 0;
+ 			/* stp_psm->flag &= ~STP_PSM_WMT_EVENT_ROLL_BACK_EN; */
+ 			osal_set_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 			_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+@@ -1107,6 +1150,7 @@ static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		if (action == WAKEUP) {
+ 			STP_PSM_LOUD_FUNC("Action = %s, INACT_ACT state, ready to ACT\n\r",
+ 					  g_psm_action[action]);
++			stp_psm->pending_seq = 0;
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 			_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+@@ -1116,6 +1160,7 @@ static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		} else if (action == HOST_AWAKE) {
+ 			STP_PSM_LOUD_FUNC("Action = %s, INACT_ACT state, ready to ACT\n\r",
+ 					  g_psm_action[action]);
++			stp_psm->pending_seq = 0;
+ 			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 			_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
+@@ -1125,6 +1170,7 @@ static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		} else if (action == ROLL_BACK) {
+ 			STP_PSM_LOUD_FUNC("Action = %s, INACT_ACT state, back to INACT\n\r",
+ 					  g_psm_action[action]);
++			stp_psm->pending_seq = 0;
+ 			/* stp_psm->flag &= ~STP_PSM_WMT_EVENT_ROLL_BACK_EN; */
+ 			osal_set_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 			_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+@@ -1179,9 +1225,15 @@ static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		retval = STP_PSM_OPERATION_FAIL;
+ 		break;
+ 	}
++	osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 	return retval;
+ }
+ 
++static inline INT32 _stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action)
++{
++	return _stp_psm_notify_stp_seq(stp_psm, action, 0);
++}
++
+ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action)
+ {
+ 	INT32 ret = STP_PSM_OPERATION_SUCCESS;
+@@ -1205,7 +1257,15 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 				return STP_PSM_OPERATION_FAIL;
+ 			}
+ 
++			osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++			osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
++			if (!++stp_psm->wait_seq)
++				stp_psm->wait_seq = 1;
++			stp_psm->pending_seq = stp_psm->wait_seq;
+ 			_stp_psm_set_state(stp_psm, ACT_INACT);
++			osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 			osal_unlock_sleepable_lock(&stp_psm->user_lock);
+ 			_stp_psm_release_data(stp_psm);
+ 
+@@ -1213,16 +1273,35 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 				ret = stp_psm->wmt_notify(SLEEP);
+ 				if (!ret)
+ 					ret = _stp_psm_wait_wmt_event_wq(stp_psm);
+-				else {
++				else if (ret == -ECANCELED) {
++					STP_PSM_WARN_FUNC("SLEEP cancelled before submit (coredump): staying ACT with transport awake\n");
++					osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++					stp_psm->pending_seq = 0;
++					osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
++					_stp_psm_set_state(stp_psm, ACT);
++					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++					ret = STP_PSM_OPERATION_FAIL;
++				} else {
+ 					STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++					osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++					stp_psm->pending_seq = 0;
++					osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 					osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 					_stp_psm_set_state(stp_psm, INACT);
++					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 				}
+ 
+ 			} else {
+ 				STP_PSM_ERR_FUNC("stp_psm->wmt_notify = NULL\n");
++				osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++				stp_psm->pending_seq = 0;
+ 				osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 				_stp_psm_set_state(stp_psm, INACT);
++				osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 				ret = STP_PSM_OPERATION_FAIL;
+ 			}
+ 		} else if (action == WAKEUP || action == HOST_AWAKE) {
+@@ -1244,7 +1323,15 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 		if (action == WAKEUP) {
+ 			INT32 dpidle_ret = 0;
+ 
++			osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++			osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
++			if (!++stp_psm->wait_seq)
++				stp_psm->wait_seq = 1;
++			stp_psm->pending_seq = stp_psm->wait_seq;
+ 			_stp_psm_set_state(stp_psm, INACT_ACT);
++			osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 
+ 			if (stp_psm->wmt_notify) {
+ 				STP_PSM_DBG_FUNC("wakeup +wake_lock(%d)\n",
+@@ -1272,8 +1359,14 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 				if (dpidle_ret) {
+ 					STP_PSM_ERR_FUNC("exit deep idle failed(%d) on WAKEUP, rolling back to INACT\n",
+ 							 dpidle_ret);
++					osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++					stp_psm->pending_seq = 0;
++					osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 					osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 					_stp_psm_set_state(stp_psm, INACT);
++					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 					osal_wake_unlock(&stp_psm->wake_lock);
+ 					ret = STP_PSM_OPERATION_FAIL;
+ 				} else {
+@@ -1282,21 +1375,38 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 						ret = _stp_psm_wait_wmt_event_wq(stp_psm);
+ 					else {
+ 						STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++						osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++						stp_psm->pending_seq = 0;
++						osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++						osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++						osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 						osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 						_stp_psm_set_state(stp_psm, INACT);
++						osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 						osal_wake_unlock(&stp_psm->wake_lock);
+ 					}
+ 				}
+ 			} else {
+ 				STP_PSM_ERR_FUNC("stp_psm->wmt_notify = NULL\n");
++				osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++				stp_psm->pending_seq = 0;
+ 				osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 				_stp_psm_set_state(stp_psm, INACT);
++				osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 				ret = STP_PSM_OPERATION_FAIL;
+ 			}
+ 		} else if (action == HOST_AWAKE) {
+ 			INT32 dpidle_ret = 0;
+ 
++			osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++			osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++			osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++			osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
++			if (!++stp_psm->wait_seq)
++				stp_psm->wait_seq = 1;
++			stp_psm->pending_seq = stp_psm->wait_seq;
+ 			_stp_psm_set_state(stp_psm, INACT_ACT);
++			osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 
+ 			if (stp_psm->wmt_notify) {
+ 				STP_PSM_DBG_FUNC("host awake +wake_lock(%d)\n",
+@@ -1324,8 +1434,14 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 				if (dpidle_ret) {
+ 					STP_PSM_ERR_FUNC("exit deep idle failed(%d) on HOST_AWAKE, rolling back to INACT\n",
+ 							 dpidle_ret);
++					osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++					stp_psm->pending_seq = 0;
++					osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++					osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 					osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 					_stp_psm_set_state(stp_psm, INACT);
++					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 					osal_wake_unlock(&stp_psm->wake_lock);
+ 					ret = STP_PSM_OPERATION_FAIL;
+ 				} else {
+@@ -1334,15 +1450,24 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 						ret = _stp_psm_wait_wmt_event_wq(stp_psm);
+ 					else {
+ 						STP_PSM_ERR_FUNC("stp_psm->wmt_notify return fail\n");
++						osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++						stp_psm->pending_seq = 0;
++						osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
++						osal_clear_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag);
++						osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+ 						osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 						_stp_psm_set_state(stp_psm, INACT);
++						osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 						osal_wake_unlock(&stp_psm->wake_lock);
+ 					}
+ 				}
+ 			} else {
+ 				STP_PSM_ERR_FUNC("stp_psm->wmt_notify = NULL\n");
++				osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++				stp_psm->pending_seq = 0;
+ 				osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 				_stp_psm_set_state(stp_psm, INACT);
++				osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 				ret = STP_PSM_OPERATION_FAIL;
+ 			}
+ 		} else if (action == SLEEP) {
+@@ -1756,6 +1881,23 @@ INT32 stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action
+ 	return _stp_psm_notify_stp(stp_psm, action);
+ }
+ 
++INT32 stp_psm_notify_stp_seq(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action, UINT32 seq)
++{
++	return _stp_psm_notify_stp_seq(stp_psm, action, seq);
++}
++
++UINT32 stp_psm_get_pending_seq(MTKSTP_PSM_T *stp_psm)
++{
++	UINT32 seq;
++
++	if (stp_psm == NULL)
++		return 0;
++	osal_lock_unsleepable_lock(&stp_psm->wq_spinlock);
++	seq = stp_psm->pending_seq;
++	osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++	return seq;
++}
++
+ INT32 stp_psm_notify_wmt_wakeup(MTKSTP_PSM_T *stp_psm)
+ {
+ 	return _stp_psm_notify_wmt_wakeup_wq(stp_psm);
+@@ -2068,6 +2210,8 @@ MTKSTP_PSM_T *stp_psm_init(VOID)
+ 	}
+ 	/* stp_psm->current_active_op = NULL; */
+ 	stp_psm->last_active_opId = STP_OPID_PSM_INALID;
++	stp_psm->wait_seq = 0;
++	stp_psm->pending_seq = 0;
+ 	/*Generate BTM thread, to servie STP-CORE and WMT-CORE for sleeping, waking up and host awake */
+ 	stp_psm->PSMd.pThreadData = (PVOID) stp_psm;
+ 	stp_psm->PSMd.pThreadFunc = (PVOID) _stp_psm_proc;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 887db2496aeeee55d522e2ee8241d163447492b0..268b9583b075b26f080cfbbb4dcd556b52eeae92 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -1630,6 +1630,16 @@ INT32 mtk_wcn_stp_psm_notify_stp(const MTKSTP_PSM_ACTION_T action)
+ 	return stp_psm_notify_stp(STP_PSM_CORE(stp_core_ctx), action);
+ }
+ 
++INT32 mtk_wcn_stp_psm_notify_stp_seq(const MTKSTP_PSM_ACTION_T action, UINT32 seq)
++{
++	return stp_psm_notify_stp_seq(STP_PSM_CORE(stp_core_ctx), action, seq);
++}
++
++UINT32 mtk_wcn_stp_psm_get_pending_seq(VOID)
++{
++	return stp_psm_get_pending_seq(STP_PSM_CORE(stp_core_ctx));
++}
++
+ INT32 mtk_wcn_stp_set_psm_state(MTKSTP_PSM_STATE_T state)
+ {
+ 	return stp_psm_set_state(STP_PSM_CORE(stp_core_ctx), state);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index 6792b90398b3f071240371f631b38395d801627b..23119ee2b5ab1034eb743c2f7540c21a717fd2d8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -1541,6 +1541,11 @@ static INT32 opfunc_pwr_sv(P_WMT_OP pWmtOp)
+ 	STP_PSM_CB psm_cb = NULL;
+ 
+ 	if (pWmtOp->au4OpData[0] == SLEEP) {
++		if (mtk_wcn_stp_coredump_start_get() != 0) {
++			WMT_WARN_FUNC("wmt_core: coredump in progress, aborting SLEEP_CMD\n");
++			ret = -ECANCELED;
++			goto pwr_sv_done;
++		}
+ 		WMT_DBG_FUNC("**** Send sleep command\n");
+ 		/* mtk_wcn_stp_set_psm_state(ACT_INACT); */
+ 		/* (*kal_stp_flush_rx)(WMT_TASK_INDX); */
+@@ -1719,7 +1724,11 @@ static INT32 opfunc_pwr_sv(P_WMT_OP pWmtOp)
+ 			MTKSTP_PSM_ACTION_T cb_action = (ok == MTK_WCN_BOOL_TRUE) ?
+ 				(MTKSTP_PSM_ACTION_T)pWmtOp->au4OpData[0] : ROLL_BACK;
+ 
+-			psm_cb(cb_action);
++			if (pWmtOp->au4OpData[2] != 0 &&
++			    psm_cb == (STP_PSM_CB)mtk_wcn_stp_psm_notify_stp)
++				mtk_wcn_stp_psm_notify_stp_seq(cb_action, (UINT32)pWmtOp->au4OpData[2]);
++			else
++				psm_cb(cb_action);
+ 		} else {
+ 			WMT_ERR_FUNC
+ 			    ("fatal error !!!, psm_cb = %p, god, someone must have corrupted our memory.\n",
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index a74601ec9a8ea243c512d2f807d9f7195a106065..352b3dd27a9169e28463ac830e029ae2284a7532 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -582,6 +582,7 @@ static MTK_WCN_BOOL wmt_lib_ps_action(MTKSTP_PSM_ACTION_T action)
+ 	lxop->op.opId = WMT_OPID_PWR_SV;
+ 	lxop->op.au4OpData[0] = action;
+ 	lxop->op.au4OpData[1] = (SIZE_T) mtk_wcn_stp_psm_notify_stp;
++	lxop->op.au4OpData[2] = mtk_wcn_stp_psm_get_pending_seq();
+ 	u4Wait = 0;
+ 	bRet = wmt_lib_put_act_op(lxop);
+ 	return bRet;
+@@ -724,10 +725,14 @@ static INT32 wmt_lib_ps_handler(MTKSTP_PSM_ACTION_T action)
+ 	MTK_WCN_BOOL bRet = MTK_WCN_BOOL_FALSE;
+ 
+ 	ret = 0;		/* TODO:[FixMe][George] initial value or compile warning? */
+-	/* if(g_block_tx && (action == SLEEP)) */
++	/*
++	 * mainline port: if a firmware coredump started after PSM checked
++	 * sleep_en, cancel the pending SLEEP instead of synthesizing a SLEEP
++	 * acknowledgment that would put BTIF into deep idle during the dump.
++	 */
+ 	if ((mtk_wcn_stp_coredump_start_get() != 0) && (action == SLEEP)) {
+-		ret = mtk_wcn_stp_psm_notify_stp(SLEEP);
+-		return ret;
++		WMT_WARN_FUNC("coredump in progress: cancel SLEEP and keep host transport awake\n");
++		return -ECANCELED;
+ 	}
+ 
+ 	/*MT662x Not Ready */

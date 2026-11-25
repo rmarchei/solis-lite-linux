@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 16:29:13 +0100
+Subject: [PATCH] mmc: block: add default_ro_main boot parameter for read-only
+ bring-up
+
+---
+ drivers/mmc/core/block.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index e760d13ee..d2a2436d9 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -90,6 +90,10 @@ static DEFINE_MUTEX(block_mutex);
+  * or bootarg options.
+  */
+ static int perdev_minors = CONFIG_MMC_BLOCK_MINORS;
++static bool default_ro_main;
++module_param(default_ro_main, bool, 0444);
++MODULE_PARM_DESC(default_ro_main,
++		 "Expose main MMC/SD user area read-only by default");
+ 
+ /*
+  * We've only got one major, so number of mmcblk devices is
+@@ -2574,7 +2578,7 @@ static struct mmc_blk_data *mmc_blk_alloc_req(struct mmc_card *card,
+ 			cap_str, sizeof(cap_str));
+ 	pr_info("%s: %s %s %s%s\n",
+ 		md->disk->disk_name, mmc_card_id(card), mmc_card_name(card),
+-		cap_str, md->read_only ? " (ro)" : "");
++		cap_str, get_disk_ro(md->disk) ? " (ro)" : "");
+ 
+ 	/* used in ->open, must be set before add_disk: */
+ 	if (area_type == MMC_BLK_DATA_AREA_MAIN)
+@@ -2615,7 +2619,7 @@ static struct mmc_blk_data *mmc_blk_alloc(struct mmc_card *card)
+ 			<< (card->csd.read_blkbits - 9);
+ 	}
+ 
+-	return mmc_blk_alloc_req(card, &card->dev, size, false, NULL,
++	return mmc_blk_alloc_req(card, &card->dev, size, default_ro_main, NULL,
+ 					MMC_BLK_DATA_AREA_MAIN, 0);
+ }
+ 
+-- 
+2.56.0
+

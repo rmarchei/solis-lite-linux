@@ -1,0 +1,160 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 15:50:43 +0100
+Subject: [PATCH] wmt/btif: skip TX-retry BTIF diagnostics on abort and lock
+ BTIF user_list
+
+1. In stp_do_tx_timeout(), move osal_dump_thread_state() and
+   mtk_wcn_consys_stp_btif_logger_ctrl(BTIF_DUMP_BTIF_IRQ) after acquiring
+   stp_ctx_lock() and checking STP_FW_COREDUMP_FLAG and retry limits, so
+   aborted retries during coredump or lock failure never touch BTIF.
+2. Serialize g_btif[].user_list lookup in btif_exp_srh_id() against
+   list_add_tail() in mtk_wcn_btif_open() and list_del()/vfree() in
+   mtk_wcn_btif_close() via a leaf spinlock (g_btif_user_lock), closing the
+   concurrent list-traversal UAF during BTIF close.
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+index 5466fc32f2d8adc21ebaa40df74a7d392e85ea50..5b943ab3c9f1168a9486d1246c6c512d1856a53f 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif_exp.c
+@@ -21,6 +21,9 @@
+ 
+ /*---------------------------------Function----------------------------------*/
+ 
++/* mainline port: serialize user_list lookup against open/close unlink+vfree */
++static DEFINE_SPINLOCK(g_btif_user_lock);
++
+ p_mtk_btif btif_exp_srh_id(unsigned long u_id)
+ {
+ 	int index = 0;
+@@ -28,25 +31,28 @@ p_mtk_btif btif_exp_srh_id(unsigned long u_id)
+ 	struct list_head *p_list = NULL;
+ 	struct list_head *tmp = NULL;
+ 	p_mtk_btif_user p_user = NULL;
++	unsigned long flags;
+ 
+ 	/* mainline port: the user lists only exist after the BTIF probe */
+ 	if (!mtk_btif_ready())
+ 		return NULL;
+ 
++	spin_lock_irqsave(&g_btif_user_lock, flags);
+ 	for (index = 0; (index < BTIF_PORT_NR) && (p_btif == NULL); index++) {
+ 		p_list = &(g_btif[index].user_list);
+ 		list_for_each(tmp, p_list) {
+ 			p_user = container_of(tmp, mtk_btif_user, entry);
+ 			if (u_id == p_user->u_id) {
+ 				p_btif = p_user->p_btif;
+-				BTIF_DBG_FUNC
+-				    ("BTIF's user id(0x%p), p_btif(0x%p)\n",
+-				     p_user->u_id, p_btif);
+ 				break;
+ 			}
+ 		}
+ 	}
+-	if (p_btif == NULL) {
++	spin_unlock_irqrestore(&g_btif_user_lock, flags);
++	if (p_btif != NULL) {
++		BTIF_DBG_FUNC("BTIF's user id(0x%lx), p_btif(0x%p)\n",
++			      u_id, p_btif);
++	} else {
+ 		BTIF_INFO_FUNC
+ 		    ("no btif structure found for BTIF's user id(0x%lx)\n",
+ 		     u_id);
+@@ -147,7 +153,13 @@ int mtk_wcn_btif_open(char *p_owner, unsigned long *p_id)
+ /*mark enable flag to true*/
+ 			p_new_user->enable = true;
+ /*add to uer lsit*/
+-			list_add_tail(&(p_new_user->entry), p_user_list);
++			{
++				unsigned long flags;
++
++				spin_lock_irqsave(&g_btif_user_lock, flags);
++				list_add_tail(&(p_new_user->entry), p_user_list);
++				spin_unlock_irqrestore(&g_btif_user_lock, flags);
++			}
+ 		}
+ 	} else {
+ 		*p_id = 0;
+@@ -190,13 +202,25 @@ int mtk_wcn_btif_close(unsigned long u_id)
+ 		BTIF_ERR_FUNC("mutex_lock_killable return failed\n");
+ 		return E_BTIF_INTR;
+ 	}
+-	i_ret = E_BTIF_INVAL_PARAM;
+-	p_user_list = &(p_btif->user_list);
+-	list_for_each(pos, p_user_list) {
+-		p_mtk_btif_user p_user =
+-		    container_of(pos, mtk_btif_user, entry);
++	{
++		p_mtk_btif_user p_user = NULL;
++		unsigned long flags;
+ 
+-		if (p_user->u_id == u_id) {
++		i_ret = E_BTIF_INVAL_PARAM;
++		p_user_list = &(p_btif->user_list);
++		spin_lock_irqsave(&g_btif_user_lock, flags);
++		list_for_each(pos, p_user_list) {
++			p_mtk_btif_user cand =
++			    container_of(pos, mtk_btif_user, entry);
++
++			if (cand->u_id == u_id) {
++				p_user = cand;
++				break;
++			}
++		}
++		spin_unlock_irqrestore(&g_btif_user_lock, flags);
++
++		if (p_user != NULL) {
+ 			/*
+ 			 * mainline port: close the hardware first and keep the
+ 			 * user handle registered on error so STP's retained
+@@ -210,10 +234,11 @@ int mtk_wcn_btif_close(unsigned long u_id)
+ 				BTIF_INFO_FUNC
+ 				    ("user who's id is 0x%lx deleted from user list\n",
+ 				     u_id);
+-				list_del(pos);
++				spin_lock_irqsave(&g_btif_user_lock, flags);
++				list_del(&(p_user->entry));
++				spin_unlock_irqrestore(&g_btif_user_lock, flags);
+ 				vfree(p_user);
+ 			}
+-			break;
+ 		}
+ 	}
+ 	BTIF_MUTEX_UNLOCK(&(p_btif->ops_mtx));
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index e8c513f232633d6edacb2ac3ff00e29ce16a5b56..05818ac961dcc25c9635aef8634cf905eedef84b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -697,17 +697,12 @@ VOID stp_do_tx_timeout(VOID)
+ 	UINT32 ret;
+ 	UINT8 resync[4];
+ 
+-	STP_WARN_FUNC
+-	    ("==============================================================================\n");
+-	osal_dump_thread_state("btif_rxd");
+-	if (!mtk_wcn_stp_is_sdio_mode())
+-		mtk_wcn_consys_stp_btif_logger_ctrl(BTIF_DUMP_BTIF_IRQ);
+-
+ 	if (stp_ctx_lock(&stp_core_ctx))
+ 		return;
+ 	/*
+-	 * mainline port: never retransmit, emit resync, or rearm tx_timer once
+-	 * firmware coredump start has been published under stp_ctx_lock.
++	 * mainline port: never touch BTIF diagnostics, retransmit, emit
++	 * resync, or rearm tx_timer once firmware coredump start has been
++	 * published under stp_ctx_lock.
+ 	 */
+ 	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0) {
+ 		STP_WARN_FUNC("stp_do_tx_timeout aborted while coredump active\n");
+@@ -734,6 +729,11 @@ VOID stp_do_tx_timeout(VOID)
+ 		STP_DBG_FUNC("current TX timeout package has not received ACK yet,retry_times(%d)\n",
+ 		g_retry_times);
+ #endif
++	STP_WARN_FUNC
++	    ("==============================================================================\n");
++	osal_dump_thread_state("btif_rxd");
++	if (!mtk_wcn_stp_is_sdio_mode())
++		mtk_wcn_consys_stp_btif_logger_ctrl(BTIF_DUMP_BTIF_IRQ);
+ 	seq = stp_core_ctx.sequence.rxack;
+ 	INDEX_INC(seq);
+ 

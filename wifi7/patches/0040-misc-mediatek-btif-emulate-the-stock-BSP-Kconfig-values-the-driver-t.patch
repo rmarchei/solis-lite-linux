@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:45:08 +0100
+Subject: [PATCH] misc: mediatek: btif: emulate the stock BSP Kconfig values
+ the driver tests
+
+The BTIF sources test two BSP-only Kconfig symbols that were set in the
+stock MT6739 kernel and are not mainline symbols:
+ - CONFIG_MTK_GMO_RAM_OPTIMIZE=y selects BTIF_RX_BUFFER_SIZE = 32 KiB and
+   BTIF_LOG_ENTRY_NUM = 10 (64 KiB / 30 without it);
+ - CONFIG_MTK_GIC_V3_EXT=y adds mt_irq_dump_status() to the register dumps
+   (debug-only stub in the mtk_wcn_mainline shim).
+Define both with their stock values in btif/Makefile, as already done for
+wmt_drv, so the buffer sizes match the stock build.
+
+diff --git a/drivers/misc/mediatek/btif/Makefile b/drivers/misc/mediatek/btif/Makefile
+index 9cc9ea0e07f5ac91cdd7d391f20679b3734cffbf..b45f84432381a3f656f03fa1abb4b1893239f4d6 100644
+--- a/drivers/misc/mediatek/btif/Makefile
++++ b/drivers/misc/mediatek/btif/Makefile
+@@ -14,4 +14,14 @@ subdir-ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
+ # kernel had "# CONFIG_MTK_ENG_BUILD is not set", so the debug support is off.
+ subdir-ccflags-y += -DBTIF_DBG_SUPPORT=0
+ 
++# Vendor Kconfig emulation: BSP Kconfig symbols the BTIF sources test, with
++# their values in the stock MT6739 kernel (stock_kernel.config). Neither is a
++# mainline Kconfig symbol.
++#  - MTK_GMO_RAM_OPTIMIZE=y: BTIF_RX_BUFFER_SIZE 32 KiB and BTIF_LOG_ENTRY_NUM
++#    10 (mtk_btif.h) instead of 64 KiB / 30
++#  - MTK_GIC_V3_EXT=y: the register dumps also call mt_irq_dump_status()
++#    (a debug-only stub in the mtk_wcn_mainline shim)
++subdir-ccflags-y += -DCONFIG_MTK_GMO_RAM_OPTIMIZE=1
++subdir-ccflags-y += -DCONFIG_MTK_GIC_V3_EXT=1
++
+ obj-$(CONFIG_MTK_BTIF) += common/

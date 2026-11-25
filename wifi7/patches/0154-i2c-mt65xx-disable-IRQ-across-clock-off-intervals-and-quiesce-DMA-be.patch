@@ -1,0 +1,150 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 15:01:49 +0100
+Subject: [PATCH] i2c: mt65xx: disable IRQ across clock-off intervals and
+ quiesce DMA before unmap
+
+Close two remaining safety gaps in i2c-mt65xx:
+1. Request the I2C IRQ with IRQF_NO_AUTOEN, enable_irq() only after
+   clk_bulk_enable() has enabled peripheral clocks and cleared stale status,
+   and call disable_irq() (which both masks at the GIC and synchronizes any
+   running handler) before clk_bulk_disable() so mtk_i2c_irq() can never enter
+   with infra_i2c1 gated off.
+2. On timeout or ACK error in mtk_i2c_do_transfer(), mask interrupts,
+   synchronize_irq(), stop AP_DMA (OFFSET_EN=0) and reset the controller via
+   mtk_i2c_init_hw() while clocks and DMA mappings are still live, then unmap
+   DMA and release DMA-safe bounce buffers with xferred=false so failed reads
+   never copy back partial data and late DMA cannot access freed memory.
+
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 8e2a30d45201870871d223d8bbbfbd69e50388c5..d3adab0ef5241a4c4aafbab73e4ce058d66b84e3 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -615,6 +615,7 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
+ 	intr_stat_reg = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+ 	mtk_i2c_writew(i2c, intr_stat_reg, OFFSET_INTR_STAT);
+ 
++	writel(I2C_DMA_CLR_FLAG, i2c->pdmabase + OFFSET_EN);
+ 	if (i2c->dev_comp->apdma_sync) {
+ 		writel(I2C_DMA_WARM_RST, i2c->pdmabase + OFFSET_RST);
+ 		udelay(10);
+@@ -1066,6 +1067,7 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	u8 *dma_wr_buf = NULL;
+ 	dma_addr_t rpaddr = 0;
+ 	dma_addr_t wpaddr = 0;
++	bool xferred;
+ 	int ret;
+ 
+ 	i2c->irq_stat = 0;
+@@ -1259,42 +1261,55 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	ret = wait_for_completion_timeout(&i2c->msg_complete,
+ 					  i2c->adap.timeout);
+ 
+-	/* Disable all interrupts before unmapping DMA or gating clocks */
++	/* Disable all interrupts and wait for any in-flight ISR before cleanup */
+ 	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
+ 	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
++	synchronize_irq(i2c->irq);
++
++	/*
++	 * On timeout or ACK error, quiesce AP_DMA and reset the controller
++	 * while clocks and DMA mappings are still live, then unmap and release
++	 * DMA-safe buffers with xferred=false so failed reads are never copied
++	 * back and late DMA cannot touch freed memory.
++	 */
++	if (ret == 0) {
++		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
++		i2c_dump_register(i2c);
++		mtk_i2c_init_hw(i2c);
++		(void)readl(i2c->pdmabase + OFFSET_EN);
++	} else if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR)) {
++		dev_dbg(i2c->dev, "addr: %x, transfer ACK error\n", msgs->addr);
++		mtk_i2c_init_hw(i2c);
++		(void)readl(i2c->pdmabase + OFFSET_EN);
++	}
++
++	xferred = (ret != 0) && !(i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR));
+ 
+ 	if (i2c->op == I2C_MASTER_WR) {
+ 		dma_unmap_single(i2c->dev, wpaddr,
+ 				 msgs->len, DMA_TO_DEVICE);
+ 
+-		i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, true);
++		i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, xferred);
+ 	} else if (i2c->op == I2C_MASTER_RD) {
+ 		dma_unmap_single(i2c->dev, rpaddr,
+ 				 msgs->len, DMA_FROM_DEVICE);
+ 
+-		i2c_put_dma_safe_msg_buf(dma_rd_buf, msgs, true);
++		i2c_put_dma_safe_msg_buf(dma_rd_buf, msgs, xferred);
+ 	} else {
+ 		dma_unmap_single(i2c->dev, wpaddr, msgs->len,
+ 				 DMA_TO_DEVICE);
+ 		dma_unmap_single(i2c->dev, rpaddr, (msgs + 1)->len,
+ 				 DMA_FROM_DEVICE);
+ 
+-		i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, true);
+-		i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), true);
++		i2c_put_dma_safe_msg_buf(dma_wr_buf, msgs, xferred);
++		i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), xferred);
+ 	}
+ 
+-	if (ret == 0) {
+-		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
+-		i2c_dump_register(i2c);
+-		mtk_i2c_init_hw(i2c);
++	if (ret == 0)
+ 		return -ETIMEDOUT;
+-	}
+ 
+-	if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR)) {
+-		dev_dbg(i2c->dev, "addr: %x, transfer ACK error\n", msgs->addr);
+-		mtk_i2c_init_hw(i2c);
++	if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR))
+ 		return -ENXIO;
+-	}
+ 
+ 	return 0;
+ }
+@@ -1317,6 +1332,13 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
+ 	if (ret)
+ 		goto err_regulator;
+ 
++	/* Clear any stale status and enable Linux IRQ only while clocks are live */
++	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
++	mtk_i2c_writew(i2c, mtk_i2c_readw(i2c, OFFSET_INTR_STAT),
++		       OFFSET_INTR_STAT);
++	(void)mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
++	enable_irq(i2c->irq);
++
+ 	i2c->auto_restart = i2c->dev_comp->auto_restart;
+ 
+ 	/* checking if we can skip restart and optimize using WRRD mode */
+@@ -1371,7 +1393,7 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
+ err_exit:
+ 	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
+ 	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+-	synchronize_irq(i2c->irq);
++	disable_irq(i2c->irq);
+ 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ err_regulator:
+ 	if (i2c->adap.bus_regulator)
+@@ -1558,16 +1580,14 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 	mtk_i2c_init_hw(i2c);
+ 
+ 	ret = devm_request_irq(&pdev->dev, irq, mtk_i2c_irq,
+-			       IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE,
++			       IRQF_NO_SUSPEND | IRQF_NO_AUTOEN | IRQF_TRIGGER_NONE,
+ 			       dev_name(&pdev->dev), i2c);
++	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 	if (ret < 0) {
+-		clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 		dev_err(&pdev->dev,
+ 			"Request I2C IRQ %d fail\n", irq);
+ 		goto err_bulk_unprepare;
+ 	}
+-	synchronize_irq(i2c->irq);
+-	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 
+ 	i2c_set_adapdata(&i2c->adap, i2c);
+ 	ret = i2c_add_adapter(&i2c->adap);

@@ -1,0 +1,590 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:17:01 +0100
+Subject: [PATCH] wlan: convert adaptor and gen2 Makefiles to in-tree Kbuild
+
+Add drivers/misc/mediatek/connectivity/wlan/Makefile and replace the
+vendor out-of-tree Makefiles of adaptor/ and gen2/ with plain Kbuild
+that produces wmt_chrdev_wifi.ko and wlan_drv_gen2.ko when
+CONFIG_MTK_COMBO_WIFI is enabled.
+
+gen2 is built for the MT6739 platform only: HIF = AHB
+(os/linux/hif/ahb/{arm,ahb}.c + hif/ahb/mt6739/ahb_pdma.c) and
+os/linux/plat/mt6739/plat_priv.c. The object list is the vendor one with
+the two duplicated entries (swcr.o, wnm.o) listed once; wapi.o stays out
+because WAPI is off in the stock configuration.
+
+Feature macros reproduce the stock build. They come from the vendor
+Makefile (constant part, FW_CUSTOMIZATION=y, MET profiling hard-wired
+on, TARGET_BUILD_VARIANT=user as in the stock ro.build.type) and from the
+stock kernel config (MCC=1, AEE=1, WAPI/HS20/XLOG/TC1/TC10=0,
+SRAM option 2 for MACH_MT6739). The vendor _HIF_SDIO=1 quirk is kept on
+purpose because it selects the HAL access macros. As in the vendor
+Makefile, gen2 is NOT built with MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT: it
+carries its own copies of the WMT enums and takes only the non-abstract
+part of wmt_exp.h.
+
+The adaptor keeps its vendor macros (WMT_IDC_SUPPORT=1 because the stock
+config has CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y, the abstract WMT exports,
+CREATE_NODE_DYNAMIC=1).
+
+New, port-only switch: CFG_WLAN_ANDROID_DEBUG_IO=0 gates kernel-side
+file writes and Android-only debug hooks (default off).
+
+Not yet buildable: the API forward port follows.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/Makefile b/drivers/misc/mediatek/connectivity/wlan/Makefile
+new file mode 100644
+index 0000000000000000000000000000000000000000..44dfd079314d10cafd65fbab3aece09f857ce7d6
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/wlan/Makefile
+@@ -0,0 +1,8 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# MediaTek CONSYS Wi-Fi: the wmtWifi adaptor (wmt_chrdev_wifi.ko) and the
++# gen2 WLAN driver (wlan_drv_gen2.ko). Both are built when MTK_COMBO_WIFI
++# is enabled; wlan_drv_gen2 depends on symbols exported by wmt_chrdev_wifi.
++#
++obj-$(CONFIG_MTK_COMBO_WIFI)	+= adaptor/
++obj-$(CONFIG_MTK_COMBO_WIFI)	+= gen2/
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile b/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile
+index 476b707a3d8d6b460f05e1a68bd4e66de6932941..86e8dc5b76a693b7ea515ce1107b92b291c3ca02 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/Makefile
+@@ -1,29 +1,21 @@
+-###############################################################################
+-# Necessary Check
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# wmt_chrdev_wifi.ko: the /dev/wmtWifi character device that lets userspace
++# (and WMT) power the CONSYS Wi-Fi function on and off.
++#
++# Converted from the vendor out-of-tree Makefile (wlan-adaptor, alps-mp-o1.mp1).
++# The macros below are the ones the vendor Makefile passes for MT6739 with the
++# stock kernel config (CONFIG_MTK_CONN_LTE_IDC_SUPPORT=y -> WMT_IDC_SUPPORT=1).
++# They only select declarations in the WMT export headers, which must be seen
++# with the same values as when wmt_drv itself is compiled.
++#
++WMT_SRC := $(srctree)/drivers/misc/mediatek/connectivity/wmt/common_main
+ 
+-ifneq ($(KERNEL_OUT),)
+-    ccflags-y += -imacros $(KERNEL_OUT)/include/generated/autoconf.h
+-endif
++ccflags-y += -I$(WMT_SRC)/include
++ccflags-y += -I$(WMT_SRC)/linux/include
+ 
++ccflags-y += -DWMT_IDC_SUPPORT=1
++ccflags-y += -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
++ccflags-y += -DCREATE_NODE_DYNAMIC=1
+ 
+-# Force build fail on modpost warning
+-KBUILD_MODPOST_FAIL_ON_WARNINGS := y
+-
+-ccflags-y += \
+-    -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat \
+-    -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/common_main/include \
+-    -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/common_main/linux/include
+-
+-ifeq ($(CONFIG_MTK_CONN_LTE_IDC_SUPPORT),y)
+-    ccflags-y += -D WMT_IDC_SUPPORT=1
+-else
+-    ccflags-y += -D WMT_IDC_SUPPORT=0
+-endif
+-
+-ccflags-y += -D MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+-
+-ccflags-y += -D CREATE_NODE_DYNAMIC=1
+-
+-# Wi-Fi character device driver
+-obj-m += wmt_chrdev_wifi.o
+-
++obj-$(CONFIG_MTK_COMBO_WIFI) += wmt_chrdev_wifi.o
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+index 700e979ae5c2c0d68b428f8482f883718988876b..29f0150b6ef6aa02f4e08811031b5ec5202b0efc 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/Makefile
+@@ -1,356 +1,148 @@
+-###############################################################################
+-# Necessary Check
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# wlan_drv_gen2.ko: MediaTek wlan-core-gen2 driver (alps-mp-o1.mp1) for the
++# MT6739 integrated CONSYS (MT6625LN RF), host interface AHB.
++#
++# Converted from the vendor out-of-tree Makefile. Only the MT6739 / AHB
++# configuration is kept: HIF objects from os/linux/hif/ahb{,/mt6739} and the
++# platform object from os/linux/plat/mt6739.
++#
++# The feature macros reproduce the stock build (Android O, "user" variant,
++# stock kernel config: MTK_WIFI_MCC_SUPPORT=y, MTK_AEE_FEATURE=y,
++# MTK_WAPI_SUPPORT=n, MTK_PASSPOINT_R2_SUPPORT=n, no XLOG, no TC1/TC10,
++# MACH_MT6739 -> SRAM size option 2). They were cross-checked against the
++# symbols of the stock wlan_drv_gen2.ko; see wifi7/phase2/wlan-port-notes.md.
++#
+ 
+-ifneq ($(KERNEL_OUT),)
+-    ccflags-y += -imacros $(KERNEL_OUT)/include/generated/autoconf.h
+-endif
++WMT_SRC := $(srctree)/drivers/misc/mediatek/connectivity/wmt/common_main
+ 
+-ifeq ($(CONFIG_MTK_COMBO_CHIP),)
+-    $(error CONFIG_MTK_COMBO_CHIP not defined)
+-endif
++ccflags-y += -I$(src)/os -I$(src)/os/linux/include -I$(src)/os/linux/hif/ahb/include
++ccflags-y += -I$(src)/include -I$(src)/include/nic -I$(src)/include/mgmt
++ccflags-y += -I$(WMT_SRC)/include -I$(WMT_SRC)/linux/include
+ 
+-#Force to m
+-export CONFIG_MTK_COMBO_WIFI=m
+-
+-# Force build fail on modpost warning
+-KBUILD_MODPOST_FAIL_ON_WARNINGS := y
+-###############################################################################
+-
+-# Driver Configure
+-CONFIG_MTK_COMBO_WIFI_HIF=sdio
+-CONFIG_MTK_WIFI_ONLY=n
+-
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/$(MTK_PLATFORM)
+-# ---------------------------------------------------
+-# Compile Options
+-# ---------------------------------------------------
++# --- constant part of the vendor Makefile ----------------------------------
+ ccflags-y += -DLINUX -DMT6628
+-
+ ccflags-y += -DCFG_SUPPORT_WIFI_FW_LOG_UI=1
+-
+ ccflags-y += -DCFG_SUPPORT_AGPS_ASSIST=1
+ ccflags-y += -DCFG_SUPPORT_TSF_USING_BOOTTIME=1
+ ccflags-y += -DCFG_P2P_LEGACY_COEX_REVISE=1
+ ccflags-y += -DARP_MONITER_ENABLE=1
+-
+-ifeq ($(CONFIG_MTK_WAPI_SUPPORT), y)
+-    ccflags-y += -DCFG_SUPPORT_WAPI=1
+-else
+-    ccflags-y += -DCFG_SUPPORT_WAPI=0
+-endif
+-
+-ifeq ($(CONFIG_MTK_WIFI_MCC_SUPPORT), y)
+-    ccflags-y += -DCFG_SUPPORT_MCC=1
+-else
+-	ccflags-y += -DCFG_SUPPORT_MCC=0
+-endif
+-
+-ifeq ($(CONFIG_HAVE_XLOG_FEATURE), y)
+-    ccflags-y += -DCFG_SUPPORT_XLOG=1
+-else
+-    ccflags-y += -DCFG_SUPPORT_XLOG=0
+-endif
+-
+-ifeq ($(CONFIG_MTK_AEE_FEATURE), y)
+-    ccflags-y += -DCFG_SUPPORT_AEE=1
+-else
+-    ccflags-y += -DCFG_SUPPORT_AEE=0
+-endif
+-
+-#ifeq ($(CONFIG_MTK_COMBO_WIFI_HIF_SDIO1), y)
+-#    ccflags-y += -D_HIF_SDIO=1
+-#endif
+-
+-ifeq ($(CONFIG_MTK_PASSPOINT_R2_SUPPORT), y)
+-    ccflags-y += -DCFG_SUPPORT_HOTSPOT_2_0=1
+-    ccflags-y += -DCFG_HS20_DEBUG=1
+-    ccflags-y += -DCFG_ENABLE_GTK_FRAME_FILTER=1
+-else
+-    ccflags-y += -DCFG_SUPPORT_HOTSPOT_2_0=0
+-    ccflags-y += -DCFG_HS20_DEBUG=0
+-    ccflags-y += -DCFG_ENABLE_GTK_FRAME_FILTER=0
+-endif
+-
+-MTK_MET_PROFILING_SUPPORT = yes
+-ifeq ($(MTK_MET_PROFILING_SUPPORT), yes)
+-    ccflags-y += -DCFG_SUPPORT_MET_PROFILING=1
+-else
+-    ccflags-y += -DCFG_SUPPORT_MET_PROFILING=0
+-endif
+-
+-ifeq ($(CONFIG_MTK_TC1_FEATURE), y)
+-ifeq ($(CONFIG_MTK_GPT_SCHEME_SUPPORT), y)
+-    ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/tc1_interface/gpt
+-else
+-    ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/tc1_interface/pmt
+-endif
+-    ccflags-y += -DCFG_TC1_FEATURE=1
+-    ccflags-y += -DCFG_SUPPORT_CFG_FILE=1
+-else
+-    ccflags-y += -DCFG_TC1_FEATURE=0
+-endif
+-
+-ifeq ($(CONFIG_MTK_TC10_FEATURE), y)
+-    ccflags-y += -DCFG_TC10_FEATURE=1
+-    ccflags-y += -DCFG_SKIP_MAC_INFO_CHECK
+-else
+-    ccflags-y += -DCFG_TC10_FEATURE=0
+-endif
+-
+-MTK_SRAM_SIZE_OPTION=0
+-ifeq ($(CONFIG_ARCH_MT6755), y)
+-    MTK_SRAM_SIZE_OPTION=2
+-endif
+-ifeq ($(CONFIG_MACH_MT6757), y)
+-    MTK_SRAM_SIZE_OPTION=2
+-endif
+-ifeq ($(CONFIG_ARCH_MT6735), y)
+-    MTK_SRAM_SIZE_OPTION=1
+-endif
+-ifeq ($(CONFIG_ARCH_MT6735M), y)
+-    MTK_SRAM_SIZE_OPTION=1
+-endif
+-ifeq ($(CONFIG_MACH_MT6739), y)
+-    MTK_SRAM_SIZE_OPTION=2
+-endif
+-ifeq ($(CONFIG_ARCH_MT6753), y)
+-    MTK_SRAM_SIZE_OPTION=1
+-endif
+-ifeq ($(CONFIG_MACH_MT6763), y)
+-    MTK_SRAM_SIZE_OPTION=2
+-endif
+-ifeq ($(CONFIG_ARCH_MT6580), y)
+-    MTK_SRAM_SIZE_OPTION=1
+-endif
+-ifeq ($(CONFIG_ARCH_MT6570), y)
+-    MTK_SRAM_SIZE_OPTION=1
+-endif
+-ifeq ($(CONFIG_ARCH_MT8163), y)
+-    MTK_SRAM_SIZE_OPTION=1
+-endif
+-ifeq ($(CONFIG_ARCH_MT8167), y)
+-    MTK_SRAM_SIZE_OPTION=2
+-endif
+-ccflags-y += -DCFG_SRAM_SIZE_OPTION=$(MTK_SRAM_SIZE_OPTION)
+-
+-ifeq ($(strip $(TRUSTONIC_TEE_SUPPORT)),yes)
+-ifeq ($(strip $(MTK_TEE_CCCI_SECURE_SHARE_MEM_SUPPORT)),yes)
+-    ccflags-y += -DTRUSTONIC_TEE_SUPPORT
+-    ccflags-y += -DMTK_TEE_CCCI_SECURE_SHARE_MEM_SUPPORT
+-endif
+-endif
+-
++# the vendor Makefile defines _HIF_SDIO even for the AHB HIF; it selects the
++# HAL register-access macros in include/nic/hal.h, so it is kept.
+ ccflags-y += -D_HIF_SDIO=1
+-
+ ccflags-y += -DDBG=0
+-ccflags-y += -I$(src)/os -I$(src)/os/linux/include -I$(src)/os/linux/hif/ahb/include
+-ccflags-y += -I$(src)/include -I$(src)/include/nic -I$(src)/include/mgmt
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/include/
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/base/power/$(MTK_PLATFORM)/
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/emi/submodule
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/emi/$(MTK_PLATFORM)
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/connectivity/common
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat
+-ccflags-y += -I$(KERNEL_DIR)/drivers/misc/mediatek/include/mt-plat/$(MTK_PLATFORM)/include/mach/
+-ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/common_main/include
+-ccflags-y += -I$(TOP)/vendor/mediatek/kernel_modules/connectivity/common/common_main/linux/include
++# vendor: FW_CUSTOMIZATION = y (no $(MTK_PROJECT)/fw_config.c on MT6739)
++ccflags-y += -DFW_CFG_SUPPORT
++ccflags-y += -DENABLED_IN_ENGUSERDEBUG
++# vendor: TARGET_BUILD_VARIANT=user (stock ro.build.type=user)
++ccflags-y += -DWLAN_USER_LOAD
++# vendor: MTK_MET_PROFILING_SUPPORT = yes (hard-coded)
++ccflags-y += -DCFG_SUPPORT_MET_PROFILING=1
+ 
+-MODULE_NAME := wlan_drv_gen2
+-#obj-$(CONFIG_MTK_COMBO_WIFI) += $(MODULE_NAME).o
++# --- macros derived from the stock kernel config ---------------------------
++ccflags-y += -DCFG_SUPPORT_WAPI=0		# CONFIG_MTK_WAPI_SUPPORT is not set
++ccflags-y += -DCFG_SUPPORT_MCC=1		# CONFIG_MTK_WIFI_MCC_SUPPORT=y
++ccflags-y += -DCFG_SUPPORT_XLOG=0		# CONFIG_HAVE_XLOG_FEATURE is not set
++ccflags-y += -DCFG_SUPPORT_AEE=1		# CONFIG_MTK_AEE_FEATURE=y (shimmed)
++ccflags-y += -DCFG_SUPPORT_HOTSPOT_2_0=0	# CONFIG_MTK_PASSPOINT_R2_SUPPORT is not set
++ccflags-y += -DCFG_HS20_DEBUG=0
++ccflags-y += -DCFG_ENABLE_GTK_FRAME_FILTER=0
++ccflags-y += -DCFG_TC1_FEATURE=0		# CONFIG_MTK_TC1_FEATURE is not set
++ccflags-y += -DCFG_TC10_FEATURE=0		# CONFIG_MTK_TC10_FEATURE is not set
++ccflags-y += -DCFG_SRAM_SIZE_OPTION=2		# CONFIG_MACH_MT6739=y
++# NOTE: unlike wmt_drv and the adaptor, gen2 is built WITHOUT
++# MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT (as in the vendor Makefile): it carries
++# its own copies of the WMT enums (os/linux/include/gl_typedef.h,
++# include/typedef.h) and only takes the non-abstract part of wmt_exp.h.
+ 
+-#if CONFIG_MTK_COMBO_WIFI=m ==> obj-m means ko module, not build in obj-y
+-obj-m += $(MODULE_NAME).o 
++# --- mainline port switches (not in the vendor build) ----------------------
++# Kernel-side file writes and Android-only debug hooks. Default off; see
++# os/linux/include/gl_mainline_compat.h for the list of gated paths.
++ccflags-y += -DCFG_WLAN_ANDROID_DEBUG_IO=0
+ 
+-# ---------------------------------------------------
+-# Directory List
+-# ---------------------------------------------------
+-COMMON_DIR  := common/
+-OS_DIR      := os/linux/
+-HIF_DIR	    := os/linux/hif/ahb/
+-NIC_DIR     := nic/
+-MGMT_DIR    := mgmt/
+-FWCFG_DIR   := $(KERNEL_DIR)/drivers/misc/mediatek/connectivity/wlan/gen2/$(MTK_PROJECT)/
+-DMA_DIR     := ../../../../platform/$(call lc,$(MTK_PLATFORM))/kernel/drivers/wifi/
+-PLAT_DIR    := os/linux/plat/$(MTK_PLATFORM)/
+-HIF_AHB_PDMA := $(HIF_DIR)$(MTK_PLATFORM)/
+-#$(call lc,$(MTK_PLATFORM))
++obj-$(CONFIG_MTK_COMBO_WIFI) += wlan_drv_gen2.o
+ 
++wlan_drv_gen2-y := \
++	common/dump.o \
++	common/wlan_lib.o \
++	common/wlan_oid.o \
++	common/wlan_bow.o \
++	common/debug.o \
++	common/wlan_p2p.o \
++	common/fwcfg.o
+ 
+-# ---------------------------------------------------
+-# Objects List
+-# ---------------------------------------------------
++wlan_drv_gen2-y += \
++	nic/nic.o \
++	nic/nic_tx.o \
++	nic/nic_rx.o \
++	nic/nic_pwr_mgt.o \
++	nic/cmd_buf.o \
++	nic/que_mgt.o \
++	nic/nic_cmd_event.o \
++	nic/p2p_nic.o
+ 
+-COMMON_OBJS :=	$(COMMON_DIR)dump.o \
+-	       		$(COMMON_DIR)wlan_lib.o \
+-	       		$(COMMON_DIR)wlan_oid.o \
+-	       		$(COMMON_DIR)wlan_bow.o \
+-				$(COMMON_DIR)debug.o
++wlan_drv_gen2-y += \
++	os/linux/gl_init.o \
++	os/linux/gl_kal.o \
++	os/linux/gl_bow.o \
++	os/linux/gl_wext.o \
++	os/linux/gl_wext_priv.o \
++	os/linux/gl_rst.o \
++	os/linux/gl_cfg80211.o \
++	os/linux/gl_vendor.o \
++	os/linux/platform.o \
++	os/linux/gl_proc.o \
++	os/linux/gl_p2p.o \
++	os/linux/gl_p2p_cfg80211.o \
++	os/linux/gl_p2p_init.o \
++	os/linux/gl_p2p_kal.o
+ 
+-NIC_OBJS := $(NIC_DIR)nic.o \
+-			$(NIC_DIR)nic_tx.o \
+-			$(NIC_DIR)nic_rx.o \
+-			$(NIC_DIR)nic_pwr_mgt.o \
+-			$(NIC_DIR)cmd_buf.o \
+-			$(NIC_DIR)que_mgt.o \
+-			$(NIC_DIR)nic_cmd_event.o
++wlan_drv_gen2-y += \
++	mgmt/ais_fsm.o \
++	mgmt/aaa_fsm.o \
++	mgmt/assoc.o \
++	mgmt/auth.o \
++	mgmt/bss.o \
++	mgmt/cnm.o \
++	mgmt/cnm_timer.o \
++	mgmt/cnm_mem.o \
++	mgmt/hem_mbox.o \
++	mgmt/mib.o \
++	mgmt/privacy.o \
++	mgmt/rate.o \
++	mgmt/rlm.o \
++	mgmt/rlm_domain.o \
++	mgmt/rlm_obss.o \
++	mgmt/rlm_protection.o \
++	mgmt/rsn.o \
++	mgmt/saa_fsm.o \
++	mgmt/scan.o \
++	mgmt/scan_fsm.o \
++	mgmt/sec_fsm.o \
++	mgmt/swcr.o \
++	mgmt/roaming_fsm.o \
++	mgmt/hs20.o \
++	mgmt/wnm.o \
++	mgmt/qosmap.o \
++	mgmt/tdls.o \
++	mgmt/tdls_com.o \
++	mgmt/stats.o \
++	mgmt/p2p_assoc.o \
++	mgmt/p2p_bss.o \
++	mgmt/p2p_fsm.o \
++	mgmt/p2p_func.o \
++	mgmt/p2p_rlm.o \
++	mgmt/p2p_rlm_obss.o \
++	mgmt/p2p_scan.o \
++	mgmt/p2p_ie.o \
++	mgmt/p2p_state.o \
++	mgmt/wmm.o
+ 
+-OS_OBJS :=	$(OS_DIR)gl_init.o \
+-			$(OS_DIR)gl_kal.o  \
+-			$(OS_DIR)gl_bow.o \
+-			$(OS_DIR)gl_wext.o \
+-			$(OS_DIR)gl_wext_priv.o \
+-			$(OS_DIR)gl_rst.o \
+-			$(OS_DIR)gl_cfg80211.o \
+-			$(OS_DIR)gl_vendor.o \
+-			$(OS_DIR)platform.o		\
+-			$(OS_DIR)gl_proc.o
+-
+-MGMT_OBJS := $(MGMT_DIR)ais_fsm.o \
+-			 $(MGMT_DIR)aaa_fsm.o \
+-			 $(MGMT_DIR)assoc.o \
+-			 $(MGMT_DIR)auth.o \
+-			 $(MGMT_DIR)bss.o \
+-			 $(MGMT_DIR)cnm.o \
+-			 $(MGMT_DIR)cnm_timer.o \
+-			 $(MGMT_DIR)cnm_mem.o \
+-			 $(MGMT_DIR)hem_mbox.o \
+-			 $(MGMT_DIR)mib.o \
+-			 $(MGMT_DIR)privacy.o  \
+-			 $(MGMT_DIR)rate.o \
+-			 $(MGMT_DIR)rlm.o \
+-			 $(MGMT_DIR)rlm_domain.o \
+-			 $(MGMT_DIR)rlm_obss.o \
+-			 $(MGMT_DIR)rlm_protection.o \
+-			 $(MGMT_DIR)rsn.o \
+-			 $(MGMT_DIR)saa_fsm.o \
+-			 $(MGMT_DIR)scan.o \
+-			 $(MGMT_DIR)scan_fsm.o \
+-		 	 $(MGMT_DIR)sec_fsm.o \
+-             $(MGMT_DIR)swcr.o \
+- 			 $(MGMT_DIR)swcr.o \
+-			 $(MGMT_DIR)roaming_fsm.o \
+-			 $(MGMT_DIR)hs20.o \
+-			$(MGMT_DIR)wnm.o \
+-			$(MGMT_DIR)qosmap.o \
+-
+-# ---------------------------------------------------
+-# TDLS Objects List
+-# ---------------------------------------------------
+-MGMT_OBJS += $(MGMT_DIR)tdls.o \
+-			 $(MGMT_DIR)tdls_com.o
+-
+-# ---------------------------------------------------
+-# STATS Objects List
+-# ---------------------------------------------------
+-MGMT_OBJS += $(MGMT_DIR)stats.o
+-
+-# ---------------------------------------------------
+-# P2P Objects List
+-# ---------------------------------------------------
+-
+-COMMON_OBJS += $(COMMON_DIR)wlan_p2p.o
+-
+-NIC_OBJS += $(NIC_DIR)p2p_nic.o
+-
+-OS_OBJS += $(OS_DIR)gl_p2p.o \
+-           $(OS_DIR)gl_p2p_cfg80211.o \
+-           $(OS_DIR)gl_p2p_init.o \
+-           $(OS_DIR)gl_p2p_kal.o
+-
+-MGMT_OBJS += $(MGMT_DIR)p2p_assoc.o \
+-             $(MGMT_DIR)p2p_bss.o \
+-             $(MGMT_DIR)p2p_fsm.o \
+-             $(MGMT_DIR)p2p_func.o \
+-             $(MGMT_DIR)p2p_rlm.o \
+-             $(MGMT_DIR)p2p_rlm_obss.o \
+-             $(MGMT_DIR)p2p_scan.o \
+-             $(MGMT_DIR)p2p_ie.o \
+-             $(MGMT_DIR)p2p_state.o \
+-             $(MGMT_DIR)wnm.o \
+-             $(MGMT_DIR)wmm.o
+-
+-
+-ifeq ($(CONFIG_MTK_WAPI_SUPPORT), y)
+-MGMT_OBJS += $(MGMT_DIR)wapi.o
+-endif
+-
+-ifeq ($(WLAN_PROC), y)
+-OS_OBJS += gl_proc.o
+-endif
+-
+-ifeq ($(CONFIG_ARCH_MT7623), y)
+-HIF_AHB_PDMA = $(HIF_DIR)mt8127/
+-endif
+-HIF_OBJS :=  $(HIF_DIR)arm.o \
+-             $(HIF_DIR)ahb.o \
+-             $(HIF_AHB_PDMA)ahb_pdma.o
+-ifeq ($(CONFIG_ARCH_MT6755), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-ifeq ($(CONFIG_MACH_MT6757), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-ifeq ($(CONFIG_ARCH_MT6570), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-ifeq ($(CONFIG_ARCH_MT6735), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-ifeq ($(CONFIG_ARCH_MT6735M), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-ifeq ($(CONFIG_MACH_MT6763), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-ifeq ($(CONFIG_MACH_MT6739), y)
+-PLAT_OBJS := $(PLAT_DIR)plat_priv.o
+-$(MODULE_NAME)-objs  += $(PLAT_OBJS)
+-endif
+-
+-
+-# ---------------------------------------------------
+-# FW customization
+-# ---------------------------------------------------
+-FW_CUSTOMIZATION = y
+-ifeq ($(FW_CUSTOMIZATION), y)
+-    ifneq ($(wildcard $(FWCFG_DIR)fw_config.c),)
+-        COMMON_OBJS += $(MTK_PROJECT)/fw_config.o
+-    endif
+-    COMMON_OBJS += $(COMMON_DIR)fwcfg.o
+-    ccflags-y += -DFW_CFG_SUPPORT
+-    ccflags-y += -DENABLED_IN_ENGUSERDEBUG
+-endif
+-# ---------------------------------------------------
+-# WLAN Parse BUILD VARINAT
+-# ---------------------------------------------------
+-ifeq ($(TARGET_BUILD_VARIANT), eng)
+-    ccflags-y += -DWLAN_ENG_LOAD
+-endif
+-ifeq ($(TARGET_BUILD_VARIANT), userdebug)
+-    ccflags-y += -DWLAN_USERDEBUG_LOAD
+-endif
+-ifeq ($(TARGET_BUILD_VARIANT), user)
+-    ccflags-y += -DWLAN_USER_LOAD
+-endif
+-# ---------------------------------------------------
+-
+-$(MODULE_NAME)-objs  += $(COMMON_OBJS)
+-$(MODULE_NAME)-objs  += $(NIC_OBJS)
+-$(MODULE_NAME)-objs  += $(OS_OBJS)
+-$(MODULE_NAME)-objs  += $(HIF_OBJS)
+-$(MODULE_NAME)-objs  += $(MGMT_OBJS)
++# HIF: AHB with the MT6739 AP-DMA (PDMA) back end
++wlan_drv_gen2-y += \
++	os/linux/hif/ahb/arm.o \
++	os/linux/hif/ahb/ahb.o \
++	os/linux/hif/ahb/mt6739/ahb_pdma.o
+ 
++# platform: MT6739
++wlan_drv_gen2-y += os/linux/plat/mt6739/plat_priv.o

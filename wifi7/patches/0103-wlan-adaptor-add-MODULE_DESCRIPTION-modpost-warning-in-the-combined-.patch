@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:50:52 +0100
+Subject: [PATCH] wlan: adaptor: add MODULE_DESCRIPTION (modpost warning in the
+ combined build)
+
+modpost warns "wmt_chrdev_wifi.ko: missing MODULE_DESCRIPTION()" in the
+first full build of the stack; wlan_drv_gen2 already has one.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index 0cae7ac2409d8cb4cd7967ec19f6328f471e83ff..b8bc38fa2193a32d291e8d2a41b9375d96489eb8 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -34,6 +34,8 @@
+ #include "stp_exp.h"
+ 
+ MODULE_LICENSE("Dual BSD/GPL");
++/* mainline port: modpost requires a description */
++MODULE_DESCRIPTION("MediaTek CONSYS Wi-Fi power control (/dev/wmtWifi) for WMT");
+ 
+ #define WIFI_DRIVER_NAME "mtk_wmt_wifi_chrdev"
+ #define WIFI_DEV_MAJOR 153

@@ -1,0 +1,113 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:17:54 +0100
+Subject: [PATCH] misc: mediatek: enforce the CONSYS memory-region contract
+ before the EMI remap
+
+Finding (Codex audit IMPORTANT, mtk_wcn_mainline.c:283/:494,
+mtk_wcn_consys_hw.c:214 at 0edc2e997): the memory-region was accepted with
+any base and any non-zero size. The EMI remap register carries base >> 21
+in 13 bits, and the consys probe clears 0x55c00 bytes at base + 0x80000.
+Failing scenario: a DT with an unaligned base programs a remap window that
+starts below the region (CONSYS writes into memory the kernel owns), a
+small region makes memset_io()/the coredump readers run past it, a base
+above 16 GiB is silently truncated.
+
+Fix: the glue probe rejects (-EINVAL, message), before the remap write and
+before any clear inside the region,
+ - a base that is not 2 MiB aligned,
+ - a base whose >> 21 does not fit the 13-bit remap field,
+ - a size below MTK_WCN_CONSYS_EMI_MIN_SIZE = 0x80000 + 0x55c00 (854 KiB):
+   the first 512 KiB are the CONSYS (Wi-Fi) firmware's area used through
+   the remap window, and wmt_drv maps and clears CONSYS_EMI_MEM_SIZE
+   (343 KiB) at base + 512 KiB (probe and restore); all other EMI users
+   stay inside that mapping (range-checked helper of the previous commit).
+mtk_wcn_mainline_emi_remap() refuses a non-representable base itself, and
+the consys probe checks the size again (BUILD_BUG_ON ties the constant to
+CONSYS_EMI_MEM_SIZE). The board's region (0x77800000, 2 MiB) passes.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index 312e202208861062d66244dba79c93e65e6dba0a..d06e8ded3f66f836d0fe727f84fc7bf47055cbb5 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -200,6 +200,13 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
++	/* mainline port: the region must hold the 343 KiB window cleared below */
++	BUILD_BUG_ON(SZ_1M / 2 + CONSYS_EMI_MEM_SIZE > MTK_WCN_CONSYS_EMI_MIN_SIZE);
++	if (gConEmiPhyBase && gConEmiSize < MTK_WCN_CONSYS_EMI_MIN_SIZE) {
++		WMT_PLAT_ERR_FUNC("consys emi memory too small (0x%llx)\n", gConEmiSize);
++		iRet = -EINVAL;
++		goto err;
++	}
+ 	if (gConEmiPhyBase) {
+ 		if (wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection)
+ 			wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection();
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 19487c3b18031a3b62ae17eda4c6b495c2f26c3f..d8e4071545e219fb3e56795624aad9a0cebd79ba 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -190,6 +190,22 @@ bool rtc_gpio_32k_status(void);
+  */
+ extern phys_addr_t gConEmiPhyBase;
+ extern unsigned long long gConEmiSize;
++/*
++ * Mainline port: minimum size of the CONSYS memory-region. Every user maps
++ * or clears inside [base, base + this):
++ *  - the first 512 KiB: the CONSYS (Wi-Fi) firmware's own area, used through
++ *    the remap window (the wlan driver itself only logs the base);
++ *  - wmt_drv: ioremap() + memset_io() of CONSYS_EMI_MEM_SIZE = 343 KiB
++ *    (0x55c00) at base + 512 KiB (mtk_wcn_consys_hw.c probe and restore);
++ *    the paged dump/trace, control words and dynamic dump all stay inside
++ *    that mapping (mtk_wcn_consys_emi_range_get()).
++ * 0x80000 + 0x55c00 = 0xd5c00 (854 KiB). The remap register carries
++ * base >> 21 in 13 bits, so the base must be 2 MiB aligned and below 16 GiB.
++ */
++#define MTK_WCN_CONSYS_EMI_FW_SIZE	0x80000UL
++#define MTK_WCN_CONSYS_EMI_MIN_SIZE	(MTK_WCN_CONSYS_EMI_FW_SIZE + 0x55c00UL)
++#define MTK_WCN_CONSYS_EMI_REMAP_SHIFT	21
++#define MTK_WCN_CONSYS_EMI_REMAP_MAX	0x1fffULL
+ 
+ #define NO_PROTECTION	0
+ #define SEC_RW		1
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 0fbebe4c24a7a926aff959d5aa90267400363586..7b870a6c0fdce6d0b1e89e22dd24c11c3e15c885 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -324,6 +324,22 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 	of_node_put(child);
+ 	if (!rmem || !rmem->size)
+ 		return dev_err_probe(dev, -ENODEV, "memory-region is not a registered reserved-memory region\n");
++	/*
++	 * Reservation contract, checked before anything writes the EMI remap
++	 * register or clears memory inside the region (see
++	 * MTK_WCN_CONSYS_EMI_MIN_SIZE): 2 MiB aligned (the remap register holds
++	 * base >> 21), inside the 13-bit remap field, large enough for every
++	 * user.
++	 */
++	if (rmem->base & ((1ULL << MTK_WCN_CONSYS_EMI_REMAP_SHIFT) - 1))
++		return dev_err_probe(dev, -EINVAL, "memory-region base %pa is not 2 MiB aligned\n",
++				     &rmem->base);
++	if (((u64)rmem->base >> MTK_WCN_CONSYS_EMI_REMAP_SHIFT) > MTK_WCN_CONSYS_EMI_REMAP_MAX)
++		return dev_err_probe(dev, -EINVAL, "memory-region base %pa does not fit the EMI remap field\n",
++				     &rmem->base);
++	if (rmem->size < MTK_WCN_CONSYS_EMI_MIN_SIZE)
++		return dev_err_probe(dev, -EINVAL, "memory-region size %pa < 0x%lx needed by CONSYS\n",
++				     &rmem->size, MTK_WCN_CONSYS_EMI_MIN_SIZE);
+ 
+ 	/* CONN MCU reset (TOPRGU bit 12) */
+ 	glue.conn_rst = devm_reset_control_get_exclusive(dev, "conn");
+@@ -640,6 +656,12 @@ int mtk_wcn_mainline_emi_remap(phys_addr_t base)
+ 
+ 	if (!glue.infracfg)
+ 		return -ENODEV;
++	/* the probe rejected such a region already; never write a truncated base */
++	if ((base & ((1ULL << MTK_WCN_CONSYS_EMI_REMAP_SHIFT) - 1)) ||
++	    ((u64)base >> MTK_WCN_CONSYS_EMI_REMAP_SHIFT) > MTK_WCN_CONSYS_EMI_REMAP_MAX) {
++		pr_err("EMI remap: base %pa not representable, not written\n", &base);
++		return -EINVAL;
++	}
+ 	ret = regmap_read(glue.infracfg, MTK_WCN_INFRA_EMI_REMAP, &old);
+ 	if (ret)
+ 		return ret;

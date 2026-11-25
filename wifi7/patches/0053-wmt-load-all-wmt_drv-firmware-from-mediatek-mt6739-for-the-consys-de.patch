@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:52:34 +0100
+Subject: [PATCH] wmt: load all wmt_drv firmware from mediatek/mt6739/ for the
+ consys device
+
+One prefix macro, WMT_FW_PREFIX "mediatek/mt6739/", applied in the single
+request helper wmt_dev_fw_request() (used by wmt_dev_patch_get() and
+wmt_dev_is_file_exist()); callers and the patch info keep the vendor's bare
+names, so WMT_SOC.cfg, ROMv2_lm_patch_1_{0,1}_hdr.bin and the (MT6630 only)
+crystal-trimming file are looked up as /lib/firmware/mediatek/mt6739/<name>
+(01-stock-stack.md G.3 option 2; staged tree out/firmware/).
+
+Requests are made for the consys platform device (the in-kernel loader
+passes it; the vendor passed NULL) with firmware_request_nowarn(); the
+helper logs one clean error with the full path and errno for a missing
+file. -EAGAIN is retried at most 10 times, 100 ms apart (the vendor looped
+forever).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
+index a5a382778415806b92bfc9e359396437824e4725..4dbdd3748d3699dc266009511a897ccc8b40e291 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
+@@ -463,6 +463,8 @@ static int wmt_detect_driver_init(void)
+ 		WMT_DETECT_ERR_FUNC("no platform device for the consys node\n");
+ 		return -ENODEV;
+ 	}
++	/* firmware requests (WMT_SOC.cfg, ROM patches) are made for this device */
++	wmt_dev_set_fw_device(&wmt_consys_pdev->dev);
+ 
+ #ifdef MTK_WCN_COMBO_CHIP_SUPPORT
+ 	ret = platform_driver_register(&wmt_detect_driver);
+@@ -486,6 +488,7 @@ static int wmt_detect_driver_init(void)
+ #ifdef MTK_WCN_COMBO_CHIP_SUPPORT
+ 	platform_driver_unregister(&wmt_detect_driver);
+ #endif
++	wmt_dev_set_fw_device(NULL);
+ 	put_device(&wmt_consys_pdev->dev);
+ 	wmt_consys_pdev = NULL;
+ 	WMT_DETECT_ERR_FUNC("fail(%d)\n", ret);
+@@ -510,6 +513,7 @@ static void wmt_detect_driver_exit(void)
+ 	if (wmt_detect_driver.driver.p)
+ 		platform_driver_unregister(&wmt_detect_driver);
+ #endif
++	wmt_dev_set_fw_device(NULL);
+ 	put_device(&wmt_consys_pdev->dev);
+ 	wmt_consys_pdev = NULL;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
+index 9831610de3e289efa970c110b4e0f360d7ee13f8..7a7bf8dde0b43c0cbb611d51ec9855724f7cc2a1 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
+@@ -40,6 +40,7 @@ VOID mtk_wcn_common_drv_exit(VOID);
+ /* mainline port: in-kernel replacement of wmt_loader / wmt_launcher */
+ INT32 wmt_dev_set_stp_mode(ULONG arg);
+ INT32 wmt_dev_launcher_init(VOID);
++VOID wmt_dev_set_fw_device(struct device *dev);
+ 
+ int mtk_wcn_hif_sdio_drv_init(VOID);
+ int mtk_wcn_stp_uart_drv_init(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 1c17b0699278d6be8d4f9a7cbc36f23b94e8c546..59f0cdbbf82aa02dd355412ba5f51f6d55541a9c 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -418,33 +418,69 @@ INT32 wmt_dev_rx_timeout(P_OSAL_EVENT pEvent)
+ 	return lRet;
+ }
+ 
++/*
++ * Mainline port: firmware layout. Every wmt_drv firmware request (WMT_SOC.cfg,
++ * ROM patches, the in-kernel patch search) is made below WMT_FW_PREFIX, which
++ * is applied here, at the request call sites only; callers and the patch
++ * info keep the vendor's bare file names. The requests are made for the
++ * consys platform device (set by the in-kernel loader), without warning or
++ * user-helper fallback (CONFIG_FW_LOADER_USER_HELPER is off), and -EAGAIN is
++ * retried a bounded number of times (the vendor looped forever, with a NULL
++ * device).
++ */
++#define WMT_FW_PREFIX "mediatek/mt6739/"
++#define WMT_FW_EAGAIN_RETRIES 10
++
++static struct device *wmt_fw_dev;
++
++VOID wmt_dev_set_fw_device(struct device *dev)
++{
++	wmt_fw_dev = dev;
++}
++
++/* quiet: a missing file is an expected outcome (patch candidates) */
++static INT32 wmt_dev_fw_request(const char *name, const struct firmware **fw, MTK_WCN_BOOL quiet)
++{
++	char *path;
++	UINT32 retry = 0;
++	INT32 iRet;
++
++	*fw = NULL;
++	path = kasprintf(GFP_KERNEL, WMT_FW_PREFIX "%s", name);
++	if (!path)
++		return -ENOMEM;
++	for (;;) {
++		iRet = firmware_request_nowarn(fw, path, wmt_fw_dev);
++		if (iRet != -EAGAIN || ++retry >= WMT_FW_EAGAIN_RETRIES)
++			break;
++		WMT_ERR_FUNC("failed to open or read!(%s), retry again!\n", path);
++		osal_sleep_ms(100);
++	}
++	if (iRet == -ENOENT && quiet)
++		WMT_DBG_FUNC("%s not found\n", path);
++	else if (iRet)
++		WMT_ERR_FUNC("failed to open or read!(%s), error %d\n", path, iRet);
++	else
++		WMT_DBG_FUNC("loader firmware %s  ok!!\n", path);
++	kfree(path);
++	return iRet;
++}
++
+ /* TODO: [ChangeFeature][George] refine this function name for general filesystem read operation, not patch only. */
+ INT32 wmt_dev_patch_get(PUINT8 pPatchName, osal_firmware **ppPatch)
+ {
+-	INT32 iRet = -1;
+-	osal_firmware *fw = NULL;
++	const struct firmware *fw = NULL;
+ 
+ 	if (!ppPatch) {
+ 		WMT_ERR_FUNC("invalid ppBufptr!\n");
+ 		return -1;
+ 	}
+ 	*ppPatch = NULL;
+-	do {
+-		iRet = request_firmware((const struct firmware **)&fw, pPatchName, NULL);
+-		if (iRet == -EAGAIN) {
+-			WMT_ERR_FUNC("failed to open or read!(%s), retry again!\n", pPatchName);
+-			osal_sleep_ms(100);
+-		}
+-	} while (iRet == -EAGAIN);
+-	if (iRet != 0) {
+-		WMT_ERR_FUNC("failed to open or read!(%s)\n", pPatchName);
++	if (wmt_dev_fw_request(pPatchName, &fw, MTK_WCN_BOOL_FALSE))
+ 		return -1;
+-	}
+-	WMT_DBG_FUNC("loader firmware %s  ok!!\n", pPatchName);
+-	iRet = 0;
+-	*ppPatch = fw;
++	*ppPatch = (osal_firmware *)fw;
+ 
+-	return iRet;
++	return 0;
+ }
+ EXPORT_SYMBOL(wmt_dev_patch_get);
+ 
+@@ -478,12 +514,11 @@ MTK_WCN_BOOL wmt_dev_is_file_exist(PUINT8 pFileName)
+ 		return MTK_WCN_BOOL_FALSE;
+ 	}
+ 
+-	iRet = request_firmware((const struct firmware **)&fw, pFileName, NULL);
+-	if (iRet != 0) {
+-		WMT_ERR_FUNC("failed to open or read!(%s)\n", pFileName);
++	/* mainline port: through the common request path (prefix, device) */
++	iRet = wmt_dev_patch_get(pFileName, &fw);
++	if (iRet != 0)
+ 		return MTK_WCN_BOOL_FALSE;
+-	}
+-	release_firmware(fw);
++	wmt_dev_patch_put(&fw);
+ 	return true;
+ }
+ 

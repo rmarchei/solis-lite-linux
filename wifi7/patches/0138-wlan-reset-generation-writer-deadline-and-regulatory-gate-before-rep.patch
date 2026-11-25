@@ -1,0 +1,334 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 23:26:44 +0100
+Subject: [PATCH] wlan: reset generation/writer deadline and regulatory gate
+ before replacement push
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index 1ab8884cbfc7f2d858cc06ef2bb4a0dba6b17ce4..99deecedf3e92e58a7f0ce06c43dc618364474c6 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -130,10 +130,15 @@ typedef INT32(*set_p2p_mode) (struct net_device *netdev, PARAM_CUSTOM_P2P_SET_ST
+  */
+ VOID register_set_p2p_mode_handler(set_p2p_mode handler);
+ INT32 wifi_reset_start(VOID);
++INT32 wifi_reset_start_gen(UINT32 *gen);
+ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status);
++INT32 wifi_reset_end_gen(ENUM_RESET_STATUS_T status, UINT32 gen);
+ INT32 wifi_reset_abort(VOID);
+ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff_t *f_pos);
+ 
++/* port: monotonic reset generation under wifi_mtx so a stale deferred END cannot finish a newer START */
++static UINT32 wifi_rst_gen;
++
+ static set_p2p_mode pf_set_p2p_mode;
+ VOID register_set_p2p_mode_handler(set_p2p_mode handler)
+ {
+@@ -171,9 +176,9 @@ static VOID wifi_power_lost(const char *why)
+ }
+ 
+ /*
+- * port: take wifi_mtx for a writer, but only while no chip reset is pending.
+- * Returns 0 with wifi_mtx held, -EBUSY after WIFI_RST_WAIT_MS of pending
+- * reset, or -ERESTARTSYS on a signal.
++ * port: take wifi_mtx for a writer, only while no chip reset is pending, with
++ * the WIFI_RST_WAIT_MS deadline covering both reset waits and wifi_mtx contention.
++ * Returns 0 with wifi_mtx held, -EBUSY on deadline expiry, or -ERESTARTSYS on signal.
+  */
+ static INT32 wifi_lock_idle(VOID)
+ {
+@@ -181,18 +186,23 @@ static INT32 wifi_lock_idle(VOID)
+ 	long left;
+ 
+ 	for (;;) {
+-		if (mutex_lock_interruptible(&wifi_mtx))
+-			return -ERESTARTSYS;
+-		if (wifi_rst_state == WIFI_RST_IDLE)
+-			return 0;
+-		mutex_unlock(&wifi_mtx);
++		if (mutex_trylock(&wifi_mtx)) {
++			if (wifi_rst_state == WIFI_RST_IDLE)
++				return 0;
++			mutex_unlock(&wifi_mtx);
++		}
+ 
+ 		left = (long)(deadline - jiffies);
+ 		if (left <= 0) {
+-			WIFI_ERR_FUNC("chip reset still in progress after %d ms, write refused (-EBUSY)\n",
++			WIFI_ERR_FUNC("Wi-Fi adaptor busy or chip reset still in progress after %d ms, write refused (-EBUSY)\n",
+ 				      WIFI_RST_WAIT_MS);
+ 			return -EBUSY;
+ 		}
++		if (READ_ONCE(wifi_rst_state) == WIFI_RST_IDLE) {
++			if (msleep_interruptible(min_t(unsigned int, 20U, jiffies_to_msecs(left))))
++				return -ERESTARTSYS;
++			continue;
++		}
+ 		left = wait_event_interruptible_timeout(wifi_rst_wq,
+ 							READ_ONCE(wifi_rst_state) == WIFI_RST_IDLE, left);
+ 		if (left < 0)
+@@ -200,7 +210,7 @@ static INT32 wifi_lock_idle(VOID)
+ 	}
+ }
+ 
+-INT32 wifi_reset_start(VOID)
++INT32 wifi_reset_start_gen(UINT32 *gen)
+ {
+ 	struct net_device *netdev = NULL;
+ 	PARAM_CUSTOM_P2P_SET_STRUCT_T p2pmode;
+@@ -214,6 +224,10 @@ INT32 wifi_reset_start(VOID)
+ 	mutex_lock(&wifi_mtx);
+ 	if (wifi_rst_state == WIFI_RST_RESETTING)
+ 		WIFI_WARN_FUNC("RESET_START while a reset is already pending\n");
++	if (++wifi_rst_gen == 0)
++		wifi_rst_gen = 1;
++	if (gen)
++		*gen = wifi_rst_gen;
+ 	WRITE_ONCE(wifi_rst_state, WIFI_RST_RESETTING);
+ 
+ 	if (powered == 1) {
+@@ -240,6 +254,12 @@ INT32 wifi_reset_start(VOID)
+ 	mutex_unlock(&wifi_mtx);
+ 	return 0;
+ }
++EXPORT_SYMBOL(wifi_reset_start_gen);
++
++INT32 wifi_reset_start(VOID)
++{
++	return wifi_reset_start_gen(NULL);
++}
+ EXPORT_SYMBOL(wifi_reset_start);
+ 
+ /*-----------------------------------------------------------------*/
+@@ -247,7 +267,7 @@ EXPORT_SYMBOL(wifi_reset_start);
+  *  Receiving RESET_END/RESET_END_FAIL message
+  */
+ /*-----------------------------------------------------------------*/
+-INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
++INT32 wifi_reset_end_gen(ENUM_RESET_STATUS_T status, UINT32 gen)
+ {
+ 	struct net_device *netdev = NULL;
+ 	PARAM_CUSTOM_P2P_SET_STRUCT_T p2pmode;
+@@ -260,6 +280,12 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 		mutex_unlock(&wifi_mtx);
+ 		return -EINVAL;
+ 	}
++	if (gen && gen != wifi_rst_gen) {
++		WIFI_WARN_FUNC("stale RESET_END (gen %u != current %u), ignored\n",
++			       gen, wifi_rst_gen);
++		mutex_unlock(&wifi_mtx);
++		return -EINVAL;
++	}
+ 
+ 	if (status == RESET_FAIL) {
+ 		/* whole chip reset fail, donot recover WIFI */
+@@ -337,6 +363,12 @@ INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
+ 	wake_up_all(&wifi_rst_wq);
+ 	return ret;
+ }
++EXPORT_SYMBOL(wifi_reset_end_gen);
++
++INT32 wifi_reset_end(ENUM_RESET_STATUS_T status)
++{
++	return wifi_reset_end_gen(status, 0);
++}
+ EXPORT_SYMBOL(wifi_reset_end);
+ 
+ /*
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 3cbb8f9869122ba7ab587031e31f49b25caaac1d..da9e1599abec7cfed15dbf8fef9efa3f636ddd08 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2083,6 +2083,12 @@ static VOID glRegSync(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgTakeRtnl)
+ 
+ 	if (!prGlueInfo->prAdapter || kalIsHalted())
+ 		goto out;	/* applied at the next adapter start */
++	/*
++	 * port: close the host gate BEFORE pushing a replacement regulatory
++	 * domain so scan/connect/AP/TX cannot pass under the previous domain
++	 * while the update is in flight or if it fails.
++	 */
++	WRITE_ONCE(prGlueInfo->ucRegSync, GL_REG_SYNC_PENDING);
+ 	if (prGlueInfo->u4ReadyFlag == 0) {
+ 		glRegSetSync(prGlueInfo, FALSE, "card not ready");
+ 		goto out;
+@@ -2095,7 +2101,42 @@ static VOID glRegSync(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgTakeRtnl)
+ 			   FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen);
+ 	if (rStatus == WLAN_STATUS_ADAPTER_NOT_READY && kalIsHalted())
+ 		goto out;	/* teardown started meanwhile */
+-	glRegSetSync(prGlueInfo, rStatus == WLAN_STATUS_SUCCESS ? TRUE : FALSE, "command failed or timed out");
++	if (rStatus != WLAN_STATUS_SUCCESS) {
++		glRegSetSync(prGlueInfo, FALSE, "command failed or timed out");
++		if (prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED) {
++			DBGLOG(RLM, WARN, "regulatory push failed while connected: disassociating\n");
++			kalIoctl(prGlueInfo, wlanoidSetDisassociate, NULL, 0,
++				 FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen);
++		}
++		goto out;
++	}
++	glRegSetSync(prGlueInfo, TRUE, NULL);
++
++	/*
++	 * port: if currently associated on a channel that the new regulatory
++	 * domain disables, disconnect so the radio does not stay on a
++	 * disallowed channel.
++	 */
++	if (prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED) {
++		P_BSS_INFO_T prBss = GET_BSS_INFO_BY_INDEX(prGlueInfo->prAdapter,
++							   NETWORK_TYPE_AIS_INDEX);
++		if (prBss && prBss->ucPrimaryChannel) {
++			enum nl80211_band eBand = (prBss->eBand == BAND_5G) ?
++				NL80211_BAND_5GHZ : NL80211_BAND_2GHZ;
++			int freq = ieee80211_channel_to_frequency(prBss->ucPrimaryChannel, eBand);
++			struct ieee80211_channel *prChan = freq ?
++				ieee80211_get_channel(priv_to_wiphy(prGlueInfo), freq) : NULL;
++
++			if (!prChan || (prChan->flags & IEEE80211_CHAN_DISABLED)) {
++				DBGLOG(RLM, WARN,
++				       "current channel %u (freq %d) disallowed under domain %c%c: disassociating\n",
++				       prBss->ucPrimaryChannel, freq,
++				       prGlueInfo->aucRegAlpha2[0], prGlueInfo->aucRegAlpha2[1]);
++				kalIoctl(prGlueInfo, wlanoidSetDisassociate, NULL, 0,
++					 FALSE, FALSE, TRUE, FALSE, &u4SetInfoLen);
++			}
++		}
++	}
+ out:
+ 	if (fgTakeRtnl)
+ 		rtnl_unlock();
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
+index 228c0ddf33174e3c2e8b3a29253690c4db834b86..f3eb6c84306b41e4763ddb090598a68205e3817e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
+@@ -36,8 +36,13 @@ BOOLEAN fgIsResetting = FALSE;
+ /*
+  * port: set by glResetUninit() under rst_lock; once set, nothing schedules
+  * rst_work or rst_trigger_work again (both live in this module).
++ * u4ActiveRstGen / fgRstEndPending associate each deferred END work with the
++ * RESET_START generation it belongs to, so a delayed END cannot finish a newer
++ * START.
+  */
+ static BOOLEAN fgResetUninit;
++static UINT_32 u4ActiveRstGen;
++static BOOLEAN fgRstEndPending;
+ static DEFINE_SPINLOCK(rst_lock);
+ 
+ /*******************************************************************************
+@@ -101,6 +106,8 @@ VOID glResetInit(VOID)
+ 	 * reset message arriving in between scheduled an uninitialised work.
+ 	 */
+ 	fgResetUninit = FALSE;
++	u4ActiveRstGen = 0;
++	fgRstEndPending = FALSE;
+ 	INIT_WORK(&(wifi_rst.rst_work), mtk_wifi_reset);
+ 	INIT_WORK(&(wifi_rst.rst_trigger_work), mtk_wifi_trigger_reset);
+ 
+@@ -176,29 +183,53 @@ static VOID glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
+ 			P_ENUM_WMTRSTMSG_TYPE_T prRstMsg = (P_ENUM_WMTRSTMSG_TYPE_T) prMsgBody;
+ 
+ 			switch (*prRstMsg) {
+-			case WMTRSTMSG_RESET_START:
++			case WMTRSTMSG_RESET_START: {
++				unsigned long flags;
++				UINT_32 u4Gen = 0;
++
+ 				DBGLOG(INIT, WARN, "Whole chip reset start!\n");
+ 				fgIsResetting = TRUE;
+-				wifi_reset_start();
++				wifi_reset_start_gen(&u4Gen);
++				spin_lock_irqsave(&rst_lock, flags);
++				u4ActiveRstGen = u4Gen;
++				fgRstEndPending = FALSE;
++				spin_unlock_irqrestore(&rst_lock, flags);
+ 				break;
++			}
++
++			case WMTRSTMSG_RESET_END: {
++				unsigned long flags;
+ 
+-			case WMTRSTMSG_RESET_END:
+ 				DBGLOG(INIT, WARN, "Whole chip reset end!\n");
+ 				fgIsResetting = FALSE;
+ 				/* port: stock never cleared it - one wlan-triggered reset per load */
+ 				fgResetTriggered = FALSE;
++				spin_lock_irqsave(&rst_lock, flags);
+ 				wifi_rst.rst_data = RESET_SUCCESS;
+-				glResetQueueWork(&(wifi_rst.rst_work));
++				wifi_rst.rst_gen = u4ActiveRstGen;
++				fgRstEndPending = TRUE;
++				if (!fgResetUninit)
++					schedule_work(&(wifi_rst.rst_work));
++				spin_unlock_irqrestore(&rst_lock, flags);
+ 				break;
++			}
++
++			case WMTRSTMSG_RESET_END_FAIL: {
++				unsigned long flags;
+ 
+-			case WMTRSTMSG_RESET_END_FAIL:
+ 				DBGLOG(INIT, WARN, "Whole chip reset fail!\n");
+ 				fgIsResetting = FALSE;
+ 				fgResetTriggered = FALSE;
++				spin_lock_irqsave(&rst_lock, flags);
+ 				wifi_rst.rst_data = RESET_FAIL;
++				wifi_rst.rst_gen = u4ActiveRstGen;
++				fgRstEndPending = TRUE;
+ 				/* the adaptor ends the reset as failed (powered = 0) */
+-				glResetQueueWork(&(wifi_rst.rst_work));
++				if (!fgResetUninit)
++					schedule_work(&(wifi_rst.rst_work));
++				spin_unlock_irqrestore(&rst_lock, flags);
+ 				break;
++			}
+ 
+ 			default:
+ 				break;
+@@ -225,8 +256,24 @@ static VOID glResetCallback(ENUM_WMTDRV_TYPE_T eSrcType,
+ static void mtk_wifi_reset(struct work_struct *work)
+ {
+ 	RESET_STRUCT_T *rst = container_of(work, RESET_STRUCT_T, rst_work);
++	ENUM_RESET_STATUS_T data;
++	UINT_32 u4Gen;
++	BOOLEAN fgPending;
++	unsigned long flags;
+ 
+-	wifi_reset_end(rst->rst_data);
++	spin_lock_irqsave(&rst_lock, flags);
++	fgPending = fgRstEndPending && (rst->rst_gen == u4ActiveRstGen);
++	data = rst->rst_data;
++	u4Gen = rst->rst_gen;
++	if (fgPending)
++		fgRstEndPending = FALSE;
++	spin_unlock_irqrestore(&rst_lock, flags);
++
++	if (!fgPending) {
++		DBGLOG(INIT, WARN, "Ignoring stale deferred reset END (gen %u)\n", u4Gen);
++		return;
++	}
++	wifi_reset_end_gen(data, u4Gen);
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h
+index 316e0312066f5a07341088d3ca2ac453769dfc5e..0faf3472ddc1b3883d91e00a64d0b1645e07c27b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_rst.h
+@@ -44,6 +44,7 @@ typedef enum _ENUM_RESET_STATUS_T {
+ 
+ typedef struct _RESET_STRUCT_T {
+ 	ENUM_RESET_STATUS_T rst_data;
++	UINT_32 rst_gen;
+ 	struct work_struct rst_work;
+ 	struct work_struct rst_trigger_work;
+ 	UINT_32 rst_trigger_flag;
+@@ -63,7 +64,9 @@ typedef void (*PF_WMT_CB) (ENUM_WMTDRV_TYPE_T,	/* Source driver type */
+ */
+ #if CFG_CHIP_RESET_SUPPORT
+ extern int wifi_reset_start(void);
++extern int wifi_reset_start_gen(unsigned int *gen);
+ extern int wifi_reset_end(ENUM_RESET_STATUS_T);
++extern int wifi_reset_end_gen(ENUM_RESET_STATUS_T, unsigned int gen);
+ extern int wifi_reset_abort(void);	/* port: adaptor, ends a pending reset as failed */
+ #endif
+ 

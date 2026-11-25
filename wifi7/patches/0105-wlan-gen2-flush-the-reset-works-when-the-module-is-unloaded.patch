@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:51:52 +0100
+Subject: [PATCH] wlan: gen2: flush the reset works when the module is unloaded
+
+glResetUninit() (from exitWlan()) only unregistered the WMT reset
+callback. A RESET_END/RESET_END_FAIL received shortly before the unload
+leaves rst_work queued; it would run wifi_reset_end() from freed module
+text, and the adaptor's write lock taken at RESET_START would never be
+released. The reset work is flushed (so the lock is released) and a
+pending reset trigger is cancelled. Wi-Fi itself cannot be up at this
+point (the module holds a reference while it is).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
+index 4223526617c31791f2eb8dbf995632ce59646bcf..f439d17203b15449c2a9e05df432542459c77455 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_rst.c
+@@ -103,7 +103,15 @@ VOID glResetUninit(VOID)
+ 	/* 1. Deregister reset callback */
+ 	mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_WIFI);
+ #endif /* MTK_WCN_SINGLE_MODULE */
+-
++	/*
++	 * port: called from exitWlan(); the works below live in this module.
++	 * A RESET_END/END_FAIL that arrived just before the unload has queued
++	 * rst_work, whose wifi_reset_end() also releases the adaptor's write
++	 * lock taken at RESET_START: run it now instead of after the module
++	 * text is gone. A pending reset trigger is dropped.
++	 */
++	flush_work(&wifi_rst.rst_work);
++	cancel_work_sync(&wifi_rst.rst_trigger_work);
+ }
+ 
+ /*----------------------------------------------------------------------------*/

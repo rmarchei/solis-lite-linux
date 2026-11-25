@@ -1,0 +1,16 @@
+c6a90ef35dd48a42f3b341c4162f6c62acc8f050435269a36812d39780f2eeb0  0001-clk-mediatek-add-MT6739-apmixedsys-topckgen-and-infr.patch
+2a04aeb8e739845f2f02f9cdacda7866b9409e505dfde707e9050724ca8db648  0002-pinctrl-mediatek-add-MT6739-pin-controller.patch
+9160735342cecc9ae0dd84544a95b7b32f947de49b8ce95d6df02a946f110ba2  0003-soc-mediatek-pwrap-add-MT6739.patch
+67adfcfcf718e55fb274bf0b5bcb3277ba6a9955e70674bacecc5a7649df8b28  0004-i2c-mt65xx-add-MT6739.patch
+3a486cb8b338c45045de77f2381363198455e78064df891ad711070a40e43aaa  0005-Input-mtk-pmic-keys-fix-MT6357-long-press-reset-bit-.patch
+3fe925df201976a22fc29ad9a694549b0e873c5181f4bb1993ee9b3e77991103  0006-leds-add-driver-for-the-Etek-ET6034A-15-channel-I2C-.patch
+7f1f133340267970540df31a5230fdd4139a9ea21b4c6a067226b63f5594f06e  0007-ARM-mediatek-add-MACH_MT6739-GICv3-architected-timer.patch
+8396b02083bc97ae1c280cc068f2304dd4883525c2a54913e900f8d8135efac8  0008-ARM-dts-mediatek-add-MT6739-and-the-Skyroam-Solis-Li.patch
+8ca6942e1f1a7b09cd5bb3f3d1e15c039e50bb1cd04039f97d0fdfa5e9804b42  0009-ARM-configs-add-solis_defconfig-for-the-Skyroam-Soli.patch
+91913ff1abad9684de89f2eacc1f348613463809d8e6e603364df9e39ac54d0f  0010-watchdog-mtk_wdt-reset-through-TOPRGU-before-PSCI-on.patch
+269d1399dee265070c36b099e02c03a8fc0a2ca9df623ff826162960b4233bd8  0011-watchdog-mtk_wdt-log-TOPRGU-state-around-reloads-bri.patch
+794caeb3ec11050074f689e81ce83f9702a1b94ca1e6c4478c07b81c3ceafc9c  0012-soc-mediatek-pwrap-preserve-bootloader-config-on-MT6.patch
+12590a55e9401f3970dc0c45762f9db9129eb0f2189e1580e1d6f9f285976c78  0013-Input-mtk-pmic-keys-enable-MT6357-release-IRQ-and-ha.patch
+49ba3a5236eb29d2c059691e63a97cd9efcd2f52b5e51dca78ebe68cc59f04aa  0014-mmc-block-add-default_ro_main-boot-parameter-for-rea.patch
+33bc28c300efd835b29014f388271dcfa61f966359a4c090d3026039842f53d5  0015-ARM-dts-mediatek-solis-lite-stage2-add-empty-mmc0-pi.patch
+aabe06a430e40bcbc84f6d1c5a93b35fedf5e4de280a4e8255cc9fa60a1e6034  0016-ARM-configs-solis_defconfig-Stage-2-eMMC-read-only-g.patch

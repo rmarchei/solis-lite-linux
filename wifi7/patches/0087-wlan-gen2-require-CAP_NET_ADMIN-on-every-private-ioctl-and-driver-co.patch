@@ -1,0 +1,205 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:56:04 +0100
+Subject: [PATCH] wlan: gen2: require CAP_NET_ADMIN on every private ioctl and
+ driver command
+
+Stock relied on Android's SELinux policy to keep unprivileged processes
+away from the driver's private interfaces; on a normal distribution any
+local user can open a socket and issue them. The wext core checks
+CAP_NET_ADMIN only for even ("set") ioctl numbers, and dev_ioctl() checks
+nothing for SIOCDEVPRIVATE, while this driver has state-changing
+operations on odd numbers (IOCTL_SET_STRUCT_FOR_EM, the OID tunnels in
+IOCTL_GET_STRUCT/GET_INT) and in the "driver" commands.
+
+The check is done once at the single dispatch entry of each path:
+- wlan0 private wext ioctls: every registered slot points to
+  wext_priv_gate(), which checks capable(CAP_NET_ADMIN) and dispatches
+  through the unchanged implementation table (rIwPrivHandlerImpl).
+- p2p0 private wext ioctls: the same with mtk_p2p_wext_priv_gate().
+- SIOCDEVPRIVATE+1 driver commands: wlanDoSiocDevPrivate() and
+  p2pDoSiocDevPrivate().
+All return -EPERM without the capability.
+
+p2p0's handler tables, which the port registers because 7.3 has no
+ndo_do_ioctl fallback, are reduced to what stock actually reached through
+p2pDoIOCTL(): SIOCSIWESSID, SIOCSIWPOWER, SIOCGIWPOWER, SIOCSIWTXPOW and
+IOC_P2P_SET_INT are no longer registered.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 2d776135c5b5fb977ab25ed7eef3b200d202d4bb..6babebd1ca50a2b91011c2db677037d1d4aec927 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1088,10 +1088,14 @@ int wlanDoIOCTL(struct net_device *prDev, struct ifreq *prIfReq, int i4Cmd)
+  * SIOCDEVPRIVATE command wlanDoIOCTL() handles is SIOCDEVPRIVATE + 1
+  * (Android "driver" commands, priv_support_driver_cmd()). On 32-bit ARM
+  * ifr->ifr_data and @data are the same user pointer.
++ * port (hardening): this is the only entry of the "driver" commands on
++ * wlan0; the core does not check any capability for SIOCDEVPRIVATE.
+  */
+ static int wlanDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
+ 				void __user *data, int i4Cmd)
+ {
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	return wlanDoIOCTL(prDev, prIfReq, i4Cmd);
+ }
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 35eee1e17b77775d68b45368824a8df28322b2fd..280049f5ee93b7cd85f36695047b8f4f0ba5ea91 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -208,22 +208,31 @@ static const struct ieee80211_iface_combination mtk_p2p_iface_combos[] = {
+ #endif
+ 
+ /* the legacy wireless extension stuff */
++/*
++ * port: these tables were not registered on stock (the assignment to
++ * wireless_handlers is commented out below); p2p0's wext ioctls reached
++ * p2pDoIOCTL() through the 4.4 ndo_do_ioctl fallback, which handled only
++ * SIOCSIWENCODEEXT, SIOCSIWMLME, SIOCGIWPRIV, SIOCGIWSCAN, SIOCSIWAUTH,
++ * (SIOCGIWSTATS with CFG_SUPPORT_P2P_RSSI_QUERY), IOC_P2P_* except
++ * IOC_P2P_SET_INT, and the SIOCDEVPRIVATE+1 driver commands. 7.3 has no such
++ * fallback, so the tables are registered, reduced to exactly that set:
++ * SIOCSIWESSID, SIOCSIWPOWER, SIOCGIWPOWER, SIOCSIWTXPOW and IOC_P2P_SET_INT
++ * are left out because stock never reached them. SIOCGIWPRIV is answered by
++ * the core from rP2PIwPrivTable (stock: mtk_p2p_wext_get_priv, same table).
++ */
+ static const iw_handler rP2PIwStandardHandler[] = {
+ 	[SIOCGIWPRIV - SIOCIWFIRST] = mtk_p2p_wext_get_priv,
+ 	[SIOCGIWSCAN - SIOCIWFIRST] = mtk_p2p_wext_discovery_results,
+-	[SIOCSIWESSID - SIOCIWFIRST] = mtk_p2p_wext_reconnect,
+ 	[SIOCSIWAUTH - SIOCIWFIRST] = mtk_p2p_wext_set_auth,
+ 	[SIOCSIWENCODEEXT - SIOCIWFIRST] = mtk_p2p_wext_set_key,
+-	[SIOCSIWPOWER - SIOCIWFIRST] = mtk_p2p_wext_set_powermode,
+-	[SIOCGIWPOWER - SIOCIWFIRST] = mtk_p2p_wext_get_powermode,
+-	[SIOCSIWTXPOW - SIOCIWFIRST] = mtk_p2p_wext_set_txpow,
+ #if CFG_SUPPORT_P2P_RSSI_QUERY
+ 	[SIOCGIWSTATS - SIOCIWFIRST] = mtk_p2p_wext_get_rssi,
+ #endif
+ 	[SIOCSIWMLME - SIOCIWFIRST] = mtk_p2p_wext_mlme_handler,
+ };
+ 
+-static const iw_handler rP2PIwPrivHandler[] = {
++/* implementations; registered only through mtk_p2p_wext_priv_gate() */
++static const iw_handler rP2PIwPrivHandlerImpl[] = {
+ 	[IOC_P2P_CFG_DEVICE - SIOCIWFIRSTPRIV] = mtk_p2p_wext_set_local_dev_info,
+ 	[IOC_P2P_PROVISION_COMPLETE - SIOCIWFIRSTPRIV] = mtk_p2p_wext_set_provision_complete,
+ 	[IOC_P2P_START_STOP_DISCOVERY - SIOCIWFIRSTPRIV] = mtk_p2p_wext_start_stop_discovery,
+@@ -232,12 +241,42 @@ static const iw_handler rP2PIwPrivHandler[] = {
+ 	[IOC_P2P_CONNECT_DISCONNECT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_connect_disconnect,
+ 	[IOC_P2P_PASSWORD_READY - SIOCIWFIRSTPRIV] = mtk_p2p_wext_password_ready,
+ /* [IOC_P2P_SET_PWR_MGMT_PARAM         - SIOCIWFIRSTPRIV]  = mtk_p2p_wext_set_pm_param, */
+-	[IOC_P2P_SET_INT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_set_int,
++	/* port: IOC_P2P_SET_INT (mtk_p2p_wext_set_int) left out, see above */
+ 	[IOC_P2P_GET_STRUCT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_get_struct,
+ 	[IOC_P2P_SET_STRUCT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_set_struct,
+ 	[IOC_P2P_GET_REQ_DEVICE_INFO - SIOCIWFIRSTPRIV] = mtk_p2p_wext_request_dev_info,
+ };
+ 
++/*
++ * port (hardening): single entry of every private ioctl on p2p0. The core
++ * checks CAP_NET_ADMIN only for even numbers; several odd ones change state
++ * (IOC_P2P_GET_STRUCT tunnels P2P OIDs).
++ */
++static int mtk_p2p_wext_priv_gate(struct net_device *prDev, struct iw_request_info *info,
++				  union iwreq_data *wrqu, char *extra)
++{
++	UINT_32 u4Idx = info->cmd - SIOCIWFIRSTPRIV;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (u4Idx >= ARRAY_SIZE(rP2PIwPrivHandlerImpl) || !rP2PIwPrivHandlerImpl[u4Idx])
++		return -EOPNOTSUPP;
++	return rP2PIwPrivHandlerImpl[u4Idx](prDev, info, wrqu, extra);
++}
++
++static const iw_handler rP2PIwPrivHandler[] = {
++	[IOC_P2P_CFG_DEVICE - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_PROVISION_COMPLETE - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_START_STOP_DISCOVERY - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_DISCOVERY_RESULTS - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_WSC_BEACON_PROBE_RSP_IE - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_CONNECT_DISCONNECT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_PASSWORD_READY - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_GET_STRUCT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_SET_STRUCT - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++	[IOC_P2P_GET_REQ_DEVICE_INFO - SIOCIWFIRSTPRIV] = mtk_p2p_wext_priv_gate,
++};
++
+ static const struct iw_priv_args rP2PIwPrivTable[] = {
+ 	{
+ 	 .cmd = IOC_P2P_CFG_DEVICE,
+@@ -369,6 +408,9 @@ static int p2pDoIOCTL(struct net_device *prDev, struct ifreq *prIfReq, int i4Cmd
+ static int p2pDoSiocDevPrivate(struct net_device *prDev, struct ifreq *prIfReq,
+ 			       void __user *data, int i4Cmd)
+ {
++	/* port (hardening): only entry of the "driver" commands on p2p0 */
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
+ 	return p2pDoIOCTL(prDev, prIfReq, i4Cmd);
+ }
+ 
+@@ -1554,7 +1596,7 @@ int p2pDoIOCTL(struct net_device *prDev, struct ifreq *prIfReq, int i4Cmd)
+ 	case IOC_P2P_SET_STRUCT:
+ 	case IOC_P2P_GET_REQ_DEVICE_INFO:
+ 		ret =
+-		    rP2PIwPrivHandler[i4Cmd - SIOCIWFIRSTPRIV] (prDev, &rIwReqInfo, &(prIwReq->u),
++		    rP2PIwPrivHandlerImpl[i4Cmd - SIOCIWFIRSTPRIV] (prDev, &rIwReqInfo, &(prIwReq->u),
+ 								(char *)&(prIwReq->u));
+ 		break;
+ #if CFG_SUPPORT_P2P_RSSI_QUERY
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+index 1be3b37c0580eb3bc5020c68bd091fcdb080e2a8..173a3a22c6d5c489f9fc7c2ce70adc6dc5cad882 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+@@ -143,7 +143,16 @@ static const struct iw_priv_args rIwPrivTable[] = {
+ 	{PRIV_CMD_WFD_DEBUG_CODE, IW_PRIV_TYPE_INT | IW_PRIV_SIZE_FIXED | 2, 0, "set_wfd_dbg_code"},
+ };
+ 
+-static const iw_handler rIwPrivHandler[] = {
++/*
++ * port (hardening): the implementations of the private ioctls. They are not
++ * registered directly: every private ioctl on wlan0 enters through
++ * wext_priv_gate() below, which requires CAP_NET_ADMIN before dispatching
++ * here. The wext core itself checks CAP_NET_ADMIN only for even ("set")
++ * numbers, but this table has set operations on odd numbers too
++ * (IOCTL_SET_STRUCT_FOR_EM; IOCTL_GET_STRUCT/GET_INT tunnel OIDs that
++ * change state). Stock relied on Android's SELinux policy instead.
++ */
++static const iw_handler rIwPrivHandlerImpl[] = {
+ 	[IOCTL_SET_INT - SIOCIWFIRSTPRIV] = priv_set_int,
+ 	[IOCTL_GET_INT - SIOCIWFIRSTPRIV] = priv_get_int,
+ 	[IOCTL_SET_ADDRESS - SIOCIWFIRSTPRIV] = NULL,
+@@ -161,6 +170,31 @@ static const iw_handler rIwPrivHandler[] = {
+ 	[IOCTL_GET_STRING - SIOCIWFIRSTPRIV] = priv_get_string,
+ };
+ 
++static int wext_priv_gate(struct net_device *prNetDev, struct iw_request_info *prIwReqInfo,
++			  union iwreq_data *prIwReqData, char *pcExtra)
++{
++	UINT_32 u4Idx = prIwReqInfo->cmd - SIOCIWFIRSTPRIV;
++
++	if (!capable(CAP_NET_ADMIN))
++		return -EPERM;
++	if (u4Idx >= ARRAY_SIZE(rIwPrivHandlerImpl) || !rIwPrivHandlerImpl[u4Idx])
++		return -EOPNOTSUPP;
++	return rIwPrivHandlerImpl[u4Idx](prNetDev, prIwReqInfo, prIwReqData, pcExtra);
++}
++
++/* registered table: same slots as rIwPrivHandlerImpl, all through the gate */
++static const iw_handler rIwPrivHandler[] = {
++	[IOCTL_SET_INT - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_GET_INT - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_SET_STRUCT - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_GET_STRUCT - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_SET_STRUCT_FOR_EM - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_SET_INTS - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_GET_INTS - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_SET_STRING - SIOCIWFIRSTPRIV] = wext_priv_gate,
++	[IOCTL_GET_STRING - SIOCIWFIRSTPRIV] = wext_priv_gate,
++};
++
+ /*
+  * mainline: standard wireless-extension ioctls.
+  *

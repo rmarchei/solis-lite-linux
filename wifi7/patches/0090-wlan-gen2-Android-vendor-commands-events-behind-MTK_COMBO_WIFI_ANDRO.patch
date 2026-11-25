@@ -1,0 +1,438 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:03:47 +0100
+Subject: [PATCH] wlan: gen2: Android vendor commands/events behind
+ MTK_COMBO_WIFI_ANDROID_VENDOR
+
+The nl80211 vendor commands and events serve only the Android Wi-Fi HAL.
+With CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR=n (default) neither wiphy
+registers a vendor command or vendor event table, and the event emitters
+in gl_vendor.c (rssi_beyond_range, which runs on every beacon timeout,
+significant_change_results, hotlist_ap_found/lost) return before calling
+cfg80211_vendor_event_alloc(), which would WARN for an unregistered index.
+
+Unconditionally:
+- GSCAN_SUBCMD_SET_SIGNIFICANT_CHANGE_CONFIG and GSCAN_SUBCMD_SET_HOTLIST
+  are absent from the stock binary; their table entries and handlers
+  move under CFG_SUPPORT_GSCN (= 0) with the rest of gscan.
+- The P2P wiphy no longer registers vendor commands. Stock registered
+  four there, but the handlers used wiphy_priv() as the glue structure
+  whenever the interface was not an AP, while the P2P wiphy's private
+  area only holds a pointer to it (type confusion/out-of-bounds access
+  from P2P client/GO interfaces). The handlers now always take the
+  station wiphy's glue.
+
+With the option on, every handler validates the raw (VENDOR_CMD_RAW_DATA)
+payload before reading from it: first-attribute presence and minimum
+length (get_channel_list, set_country_code, enable_roaming,
+keep_alive_stop, set_band, set_roaming_policy), well-formed attribute
+list with minimum lengths for config_roaming, and minimum ETH_ALEN in the
+keep-alive policy for the MAC attributes (the IP packet copy was already
+bounded by nla_len()).
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 9cccb392537aa8231137862d96c766a2461bf243..d70ca7dc8e9c6b180c44cc2e75869f8c95264ff2 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -285,6 +285,12 @@ static struct cfg80211_ops mtk_wlan_ops = {
+ };
+ 
+ 
++/*
++ * port: Android Wi-Fi HAL vendor commands/events, registered only with
++ * CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR (CFG_WLAN_ANDROID_VENDOR). The event
++ * emitters in gl_vendor.c return early without it.
++ */
++#if CFG_WLAN_ANDROID_VENDOR
+ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 	{
+ 		{
+@@ -387,7 +393,7 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 		.doit = mtk_cfg80211_vendor_get_gscan_result,
+ 		.policy = VENDOR_CMD_RAW_DATA
+ 	},
+-#endif
++	/* port: absent from the stock table; with the rest of gscan now */
+ 	{
+ 		{
+ 			.vendor_id = GOOGLE_OUI,
+@@ -406,6 +412,7 @@ static const struct wiphy_vendor_command mtk_wlan_vendor_ops[] = {
+ 		.doit = mtk_cfg80211_vendor_set_hotlist,
+ 		.policy = VENDOR_CMD_RAW_DATA
+ 	},
++#endif
+ 	/* RTT */
+ 	{
+ 		{
+@@ -509,6 +516,7 @@ static const struct nl80211_vendor_cmd_info mtk_wlan_vendor_events[] = {
+ 		.subcmd = WIFI_EVENT_RSSI_MONITOR
+ 	},
+ };
++#endif /* CFG_WLAN_ANDROID_VENDOR */
+ 
+ /* There isn't a lot of sense in it, but you can transmit anything you like */
+ static const struct ieee80211_txrx_stypes
+@@ -1180,10 +1188,12 @@ static void createWirelessDevice(void)
+ #endif /* CFG_SUPPORT_TDLS */
+ 	prWiphy->max_remain_on_channel_duration = 500;
+ 	prWiphy->mgmt_stypes = mtk_cfg80211_ais_default_mgmt_stypes;
++#if CFG_WLAN_ANDROID_VENDOR
+ 	prWiphy->vendor_commands = mtk_wlan_vendor_ops;
+ 	prWiphy->n_vendor_commands = sizeof(mtk_wlan_vendor_ops) / sizeof(struct wiphy_vendor_command);
+ 	prWiphy->vendor_events = mtk_wlan_vendor_events;
+ 	prWiphy->n_vendor_events = ARRAY_SIZE(mtk_wlan_vendor_events);
++#endif
+ 
+ 	/* <1.4> wowlan support */
+ #ifdef CONFIG_PM
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 280049f5ee93b7cd85f36695047b8f4f0ba5ea91..44d2320206b7ef3cf6c24ff98b942a5c3c19454f 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -100,44 +100,14 @@ static struct cfg80211_ops mtk_p2p_ops = {
+ 
+ };
+ 
+-static const struct wiphy_vendor_command mtk_p2p_vendor_ops[] = {
+-	{
+-		{
+-			.vendor_id = GOOGLE_OUI,
+-			.subcmd = WIFI_SUBCMD_GET_CHANNEL_LIST
+-		},
+-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_channel_list,
+-		.policy = VENDOR_CMD_RAW_DATA
+-	},
+-	{
+-		{
+-			.vendor_id = GOOGLE_OUI,
+-			.subcmd = WIFI_SUBCMD_SET_COUNTRY_CODE
+-		},
+-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_set_country_code,
+-		.policy = VENDOR_CMD_RAW_DATA
+-	},
+-	{
+-		{
+-			.vendor_id = GOOGLE_OUI,
+-			.subcmd = WIFI_SUBCMD_GET_ROAMING_CAPABILITIES
+-		},
+-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_get_roaming_capabilities,
+-		.policy = VENDOR_CMD_RAW_DATA
+-	},
+-	{
+-		{
+-			.vendor_id = GOOGLE_OUI,
+-			.subcmd = WIFI_SUBCMD_CONFIG_ROAMING
+-		},
+-		.flags = WIPHY_VENDOR_CMD_NEED_WDEV | WIPHY_VENDOR_CMD_NEED_NETDEV,
+-		.doit = mtk_cfg80211_vendor_config_roaming,
+-		.policy = VENDOR_CMD_RAW_DATA
+-	},
+-};
++/*
++ * port: stock also registered get_channel_list, set_country_code,
++ * get_roaming_capabilities and config_roaming on the P2P wiphy. The handlers
++ * treat wiphy_priv() as the glue structure, but the P2P wiphy's private area
++ * only holds a pointer to it (type confusion, out-of-bounds access for P2P
++ * client/GO interfaces). The P2P wiphy registers no vendor commands now; the
++ * station wiphy still offers them with CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR.
++ */
+ 
+ /* There isn't a lot of sense in it, but you can transmit anything you like */
+ static const struct ieee80211_txrx_stypes
+@@ -773,8 +743,6 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ 	prWiphy->max_scan_ssids = MAX_SCAN_LIST_NUM;
+ 	prWiphy->max_scan_ie_len = MAX_SCAN_IE_LEN;
+ 	prWiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+-	prWiphy->vendor_commands = mtk_p2p_vendor_ops;
+-	prWiphy->n_vendor_commands = sizeof(mtk_p2p_vendor_ops) / sizeof(struct wiphy_vendor_command);
+ 
+ #ifdef CONFIG_PM
+ 	prWiphy->wowlan = &p2p_wowlan_support;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+index 7dabee327ef81de3f0c200dc758a01eb56906551..76abda202020e1c5203af797479dc6fd5c4e232e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_vendor.c
+@@ -67,6 +67,7 @@ static struct nla_policy nla_parse_wifi_policy[WIFI_ATTRIBUTE_ROAMING_STATE + 1]
+ 	[WIFI_ATTRIBUTE_ROAMING_STATE] = {.type = NLA_U32},
+ };
+ 
++#if CFG_SUPPORT_GSCN	/* port: only the gscan handlers use it */
+ static struct nla_policy nla_parse_gscan_policy[GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH + 1] = {
+ 	[GSCAN_ATTRIBUTE_NUM_BUCKETS] = {.type = NLA_U32},
+ 	[GSCAN_ATTRIBUTE_BASE_PERIOD] = {.type = NLA_U32},
+@@ -91,13 +92,15 @@ static struct nla_policy nla_parse_gscan_policy[GSCAN_ATTRIBUTE_SIGNIFICANT_CHAN
+ 	[GSCAN_ATTRIBUTE_HOTLIST_FLUSH] = {.type = NLA_U8},
+ 	[GSCAN_ATTRIBUTE_SIGNIFICANT_CHANGE_FLUSH] = {.type = NLA_U8},
+ };
++#endif
+ 
+ static struct nla_policy nla_parse_offloading_policy[MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC + 1] = {
+ 	[MKEEP_ALIVE_ATTRIBUTE_ID] = {.type = NLA_U8},
+ 	[MKEEP_ALIVE_ATTRIBUTE_IP_PKT] = {.type = NLA_UNSPEC},
+ 	[MKEEP_ALIVE_ATTRIBUTE_IP_PKT_LEN] = {.type = NLA_U16},
+-	[MKEEP_ALIVE_ATTRIBUTE_SRC_MAC_ADDR] = {.type = NLA_UNSPEC},
+-	[MKEEP_ALIVE_ATTRIBUTE_DST_MAC_ADDR] = {.type = NLA_UNSPEC},
++	/* port (hardening): .len = minimum payload, the handler copies ETH_ALEN bytes */
++	[MKEEP_ALIVE_ATTRIBUTE_SRC_MAC_ADDR] = {.type = NLA_UNSPEC, .len = ETH_ALEN},
++	[MKEEP_ALIVE_ATTRIBUTE_DST_MAC_ADDR] = {.type = NLA_UNSPEC, .len = ETH_ALEN},
+ 	[MKEEP_ALIVE_ATTRIBUTE_PERIOD_MSEC] = {.type = NLA_U32},
+ };
+ 
+@@ -121,6 +124,41 @@ static struct nla_policy nla_parse_offloading_policy[MKEEP_ALIVE_ATTRIBUTE_PERIO
+ ********************************************************************************
+ */
+ 
++/*
++ * port (hardening): the vendor commands are registered with
++ * VENDOR_CMD_RAW_DATA (as 4.4 passed them), so nl80211 hands over the
++ * NL80211_ATTR_VENDOR_DATA payload unparsed and data may be NULL. The
++ * handlers read attributes from it directly; these helpers check them first.
++ *
++ * mtkVendorFirstAttr(): the first attribute of the payload if it lies
++ * completely inside it and carries at least i4MinLen bytes, else NULL.
++ * mtkVendorAttrsValid(): every attribute of the payload lies inside it.
++ */
++static struct nlattr *mtkVendorFirstAttr(const void *data, int data_len, int i4MinLen)
++{
++	struct nlattr *attr = (struct nlattr *)data;
++
++	if (!data || data_len < NLA_HDRLEN)
++		return NULL;
++	if (attr->nla_len < NLA_HDRLEN || attr->nla_len > data_len)
++		return NULL;
++	if (nla_len(attr) < i4MinLen)
++		return NULL;
++	return attr;
++}
++
++static BOOLEAN mtkVendorAttrsValid(const void *data, int data_len)
++{
++	const struct nlattr *attr;
++	int rem;
++
++	if (!data || data_len < NLA_HDRLEN)
++		return FALSE;
++	nla_for_each_attr(attr, data, data_len, rem)
++		;
++	return rem <= 0;	/* < 0: last attribute without padding */
++}
++
+ int mtk_cfg80211_vendor_get_channel_list(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 					 const void *data, int data_len)
+ {
+@@ -134,17 +172,24 @@ int mtk_cfg80211_vendor_get_channel_list(struct wiphy *wiphy, struct wireless_de
+ 	struct sk_buff *skb;
+ 
+ 	ASSERT(wiphy && wdev);
+-	if ((data == NULL) || !data_len)
++	attr = mtkVendorFirstAttr(data, data_len, 0);	/* port (hardening) */
++	if (!attr)
+ 		return -EINVAL;
+ 
+-	attr = (struct nlattr *)data;
+-	if (attr->nla_type == WIFI_ATTRIBUTE_BAND)
++	if (attr->nla_type == WIFI_ATTRIBUTE_BAND) {
++		if (nla_len(attr) < sizeof(UINT_32))	/* port (hardening) */
++			return -EINVAL;
+ 		band = nla_get_u32(attr);
++	}
+ 
+-	if (wdev->iftype == NL80211_IFTYPE_AP)
+-		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+-	else
+-		prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	/*
++	 * port: the vendor commands are only registered on the station wiphy,
++	 * whose private area is the glue structure itself. Stock also
++	 * registered four of them on the P2P wiphy, whose private area only
++	 * holds a pointer to it, and picked the representation by iftype,
++	 * which was wrong for P2P client/GO interfaces.
++	 */
++	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	if (!prGlueInfo)
+ 		return -EFAULT;
+ 
+@@ -209,21 +254,20 @@ int mtk_cfg80211_vendor_set_country_code(struct wiphy *wiphy, struct wireless_de
+ 	UINT_8 country[2] = {0, 0};
+ 
+ 	ASSERT(wiphy && wdev);
+-	if ((data == NULL) || (data_len == 0))
++	attr = mtkVendorFirstAttr(data, data_len, 0);	/* port (hardening) */
++	if (!attr)
+ 		return -EINVAL;
+ 
+-	attr = (struct nlattr *)data;
+ 	if (attr->nla_type == WIFI_ATTRIBUTE_COUNTRY_CODE) {
++		if (nla_len(attr) < 2)	/* port (hardening) */
++			return -EINVAL;
+ 		country[0] = *((PUINT_8)nla_data(attr));
+ 		country[1] = *((PUINT_8)nla_data(attr) + 1);
+ 	}
+ 
+ 	DBGLOG(REQ, INFO, "Set country code: %c%c, iftype=%d\n", country[0], country[1], wdev->iftype);
+ 
+-	if (wdev->iftype == NL80211_IFTYPE_AP)
+-		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+-	else
+-		prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);	/* port: station wiphy only */
+ 	if (!prGlueInfo)
+ 		return -EFAULT;
+ 
+@@ -277,10 +321,26 @@ int mtk_cfg80211_vendor_config_roaming(struct wiphy *wiphy,
+ 	if ((data == NULL) || (data_len == 0))
+ 		return -EINVAL;
+ 
+-	if (wdev->iftype == NL80211_IFTYPE_AP)
+-		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+-	else
+-		prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	/*
++	 * port (hardening): wlanoidConfigRoaming() walks the attributes and
++	 * reads a u32 from BLACKLIST_NUM and a MAC address from each
++	 * BLACKLIST_BSSID; make sure they are all inside the payload.
++	 */
++	{
++		const struct nlattr *attr;
++		int rem;
++
++		if (!mtkVendorAttrsValid(data, data_len))
++			return -EINVAL;
++		nla_for_each_attr(attr, data, data_len, rem) {
++			if (nla_type(attr) == WIFI_ATTRIBUTE_ROAMING_BLACKLIST_NUM && nla_len(attr) < sizeof(UINT_32))
++				return -EINVAL;
++			if (nla_type(attr) == WIFI_ATTRIBUTE_ROAMING_BLACKLIST_BSSID && nla_len(attr) < ETH_ALEN)
++				return -EINVAL;
++		}
++	}
++
++	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);	/* port: station wiphy only */
+ 	if (!prGlueInfo)
+ 		return -EINVAL;
+ 
+@@ -309,14 +369,13 @@ int mtk_cfg80211_vendor_enable_roaming(struct wiphy *wiphy,
+ 	ASSERT(wiphy);	/* change to if (wiphy == NULL) then return? */
+ 	ASSERT(wdev);	/* change to if (wiphy == NULL) then return? */
+ 
+-	if (wdev->iftype == NL80211_IFTYPE_AP)
+-		prGlueInfo = *((P_GLUE_INFO_T *) wiphy_priv(wiphy));
+-	else
+-		prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
++	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);	/* port: station wiphy only */
+ 	if (!prGlueInfo)
+ 		return -EFAULT;
+ 
+-	attr = (struct nlattr *)data;
++	attr = mtkVendorFirstAttr(data, data_len, sizeof(UINT_32));	/* port (hardening) */
++	if (!attr)
++		return -EINVAL;
+ 	if (attr->nla_type == WIFI_ATTRIBUTE_ROAMING_STATE)
+ 		prGlueInfo->u4FWRoamingEnable = nla_get_u32(attr);
+ 
+@@ -596,8 +655,13 @@ int mtk_cfg80211_vendor_set_scan_config(struct wiphy *wiphy, struct wireless_dev
+ 		kalMemFree(prWifiScanCmd, VIR_MEM_TYPE, sizeof(PARAM_WIFI_GSCAN_CMD_PARAMS));
+ 	return i4Status;
+ }
+-#endif
+ 
++/*
++ * port: set_significant_change/set_hotlist were outside CFG_SUPPORT_GSCN in
++ * this source snapshot but are absent from the stock binary (and from its
++ * vendor command table); they are now under CFG_SUPPORT_GSCN (= 0) with the
++ * rest of gscan.
++ */
+ int mtk_cfg80211_vendor_set_significant_change(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 					       const void *data, int data_len)
+ {
+@@ -839,7 +903,6 @@ int mtk_cfg80211_vendor_set_hotlist(struct wiphy *wiphy, struct wireless_dev *wd
+ 	return i4Status;
+ }
+ 
+-#if CFG_SUPPORT_GSCN
+ int mtk_cfg80211_vendor_enable_scan(struct wiphy *wiphy, struct wireless_dev *wdev, const void *data, int data_len)
+ {
+ 	WLAN_STATUS rStatus = WLAN_STATUS_SUCCESS;
+@@ -1353,7 +1416,9 @@ int mtk_cfg80211_vendor_packet_keep_alive_stop(struct wiphy *wiphy, struct wirel
+ 	kalMemZero(prPkt, sizeof(PARAM_PACKET_KEEPALIVE_T));
+ 
+ 	prPkt->enable = FALSE;  /*stop packet keep alive*/
+-	attr = (struct nlattr *)data;
++	attr = mtkVendorFirstAttr(data, data_len, sizeof(UINT_8));	/* port (hardening) */
++	if (!attr)
++		goto nla_put_failure;
+ 	if (attr->nla_type == MKEEP_ALIVE_ATTRIBUTE_ID)
+ 		prPkt->index = nla_get_u8(attr);
+ 
+@@ -1484,6 +1549,10 @@ int mtk_cfg80211_vendor_event_significant_change_results(struct wiphy *wiphy, st
+ 	struct sk_buff *skb;
+ 	PARAM_WIFI_CHANGE_RESULT result[2], *presult;
+ 
++	/* port: vendor events are only registered with CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR */
++	if (!CFG_WLAN_ANDROID_VENDOR)
++		return -EOPNOTSUPP;
++
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	DBGLOG(REQ, TRACE, "vendor command\r\n");
+@@ -1531,6 +1600,10 @@ int mtk_cfg80211_vendor_event_hotlist_ap_found(struct wiphy *wiphy, struct wirel
+ 	struct sk_buff *skb;
+ 	PARAM_WIFI_GSCAN_RESULT result[2], *presult;
+ 
++	/* port: vendor events are only registered with CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR */
++	if (!CFG_WLAN_ANDROID_VENDOR)
++		return -EOPNOTSUPP;
++
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	DBGLOG(REQ, TRACE, "vendor command\r\n");
+@@ -1575,6 +1648,10 @@ int mtk_cfg80211_vendor_event_hotlist_ap_lost(struct wiphy *wiphy, struct wirele
+ 	struct sk_buff *skb;
+ 	PARAM_WIFI_GSCAN_RESULT result[2], *presult;
+ 
++	/* port: vendor events are only registered with CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR */
++	if (!CFG_WLAN_ANDROID_VENDOR)
++		return -EOPNOTSUPP;
++
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 	DBGLOG(REQ, TRACE, "vendor command\r\n");
+@@ -1620,6 +1697,10 @@ int mtk_cfg80211_vendor_event_rssi_beyond_range(struct wiphy *wiphy, struct wire
+ 	P_BSS_INFO_T prAisBssInfo;
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 
++	/* port: vendor events are only registered with CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR */
++	if (!CFG_WLAN_ANDROID_VENDOR)
++		return -EOPNOTSUPP;
++
+ 	ASSERT(wiphy);
+ 	ASSERT(wdev);
+ 
+@@ -1687,10 +1768,13 @@ int mtk_cfg80211_vendor_set_band(struct wiphy *wiphy, struct wireless_dev *wdev,
+ 	if ((data == NULL) || !data_len)
+ 		goto nla_put_failure;
+ 
++	attr = mtkVendorFirstAttr(data, data_len, sizeof(UINT_32));	/* port (hardening) */
++	if (!attr)
++		goto nla_put_failure;
++
+ 	DBGLOG(REQ, TRACE, "vendor command: data_len=%d, data=0x%x 0x%x\r\n",
+ 		data_len, *((UINT_32 *) data), *((UINT_32 *) data + 1));
+ 
+-	attr = (struct nlattr *)data;
+ 	setBand = nla_get_u32(attr);
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);
+@@ -1729,7 +1813,9 @@ int mtk_cfg80211_vendor_set_roaming_policy(struct wiphy *wiphy, struct wireless_
+ 	if ((data == NULL) || !data_len)
+ 		goto nla_put_failure;
+ 
+-	attr = (struct nlattr *)data;
++	attr = mtkVendorFirstAttr(data, data_len, sizeof(UINT_32));	/* port (hardening) */
++	if (!attr)
++		goto nla_put_failure;
+ 	setRoaming = nla_get_u32(attr);
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+ 	ASSERT(prGlueInfo);

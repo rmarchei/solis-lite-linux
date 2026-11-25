@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:11:07 +0100
+Subject: [PATCH] wlan: gen2: MAC address precedence DT > NVRAM > efuse >
+ random; no MAC in default logs
+
+The station MAC address is chosen in kalRetrieveNetworkAddress() and
+wlanUpdateNetworkAddress() (sent to the firmware with CMD_BASIC_CONFIG,
+echoed back by nicCmdEventQueryAddress(), from which wlan0's dev_addr and
+the P2P/BoW addresses are derived as before):
+ (1) device tree: of_get_mac_address() on the HIF platform device's
+     mediatek,wifi node (mac-address, local-mac-address, nvmem cell);
+ (2) NVRAM bytes 4..9 if they are a valid unicast address (stock: any
+     non-zero value);
+ (3) the efuse address reported by the firmware, unchanged;
+ (4) a random locally administered address (eth_random_addr()) with a
+     warning. The stock fallback, 00:08:22 (a MediaTek OUI) plus three
+     bytes of the uptime counter, is removed.
+A device-tree address is also stored in rRegInfo.aucMacAddr, so the NVRAM
+sanity check behind the "NVRAM WARNING" pseudo-BSS sees the address in use.
+
+The device's own MAC address and NVRAM contents are no longer printed at
+the default log level: the "MAC address:" probe message and the NVRAM-read
+OID trace move to TRACE, and the scan-done INFO message drops the address.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index 996fe56b4d7700fcd305a7f428ff7030f50ae61c..d3ae74d135632734d0560bc22ccb65a7c6677c90 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -2682,7 +2682,6 @@ WLAN_STATUS wlanUpdateNetworkAddress(IN P_ADAPTER_T prAdapter)
+ 	P_CMD_INFO_T prCmdInfo;
+ 	P_WIFI_CMD_T prWifiCmd;
+ 	P_CMD_BASIC_CONFIG prCmdBasicConfig;
+-	UINT_32 u4SysTime;
+ 
+ 	DEBUGFUNC("wlanUpdateNetworkAddress");
+ 
+@@ -2700,16 +2699,12 @@ WLAN_STATUS wlanUpdateNetworkAddress(IN P_ADAPTER_T prAdapter)
+ #if CFG_SHOW_MACADDR_SOURCE
+ 		DBGLOG(INIT, TRACE, "Using dynamically generated MAC address");
+ #endif
+-		/* dynamic generate */
+-		u4SysTime = kalGetTimeTick();
+-		/* mainline: make the stock fallback visible (it changes on every boot) */
+-		pr_warn("wlan_gen2: no MAC address in NVRAM and no valid efuse MAC, using a generated one (changes on every boot)\n");
+-
+-		rMacAddr[0] = 0x00;
+-		rMacAddr[1] = 0x08;
+-		rMacAddr[2] = 0x22;
+-
+-		kalMemCopy(&rMacAddr[3], &u4SysTime, 3);
++		/*
++		 * port: (4) random locally administered address. Stock made up
++		 * 00:08:22 (a MediaTek OUI) + 3 bytes of the uptime counter.
++		 */
++		pr_warn("wlan_gen2: no MAC address in the device tree, NVRAM or efuse: using a random locally administered address (changes on every start)\n");
++		eth_random_addr(rMacAddr);
+ 	} else {
+ #if CFG_SHOW_MACADDR_SOURCE
+ 		DBGLOG(INIT, INFO, "Using host-supplied MAC address");
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index 4e689ff3623683ea5bbd8ccfee61e1a8401a7339..79d88d820004480962abd641cde083c09b11914b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -8399,7 +8399,8 @@ wlanoidQueryNvramRead(IN P_ADAPTER_T prAdapter,
+ 
+ 		if (fgStatus) {
+ 			prNvramRwInfo->u2EepromData = u2Data;
+-			DBGLOG(OID, INFO, "NVRAM Read: index=%#X, data=%#02X\r\n",
++			/* port: NVRAM contents are not logged at the default level */
++			DBGLOG(OID, TRACE, "NVRAM Read: index=%#X, data=%#02X\r\n",
+ 					   prNvramRwInfo->ucEepromIndex, u2Data);
+ 		} else {
+ 			DBGLOG(OID, ERROR, "NVRAM Read Failed: index=%#x.\r\n", prNvramRwInfo->ucEepromIndex);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan_fsm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan_fsm.c
+index a288429c55f0ed6917aaf517e6ffe8ec77dfe4b8..2106b749970db9d316112e904776cfec115d9b54 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/scan_fsm.c
+@@ -1185,10 +1185,10 @@ scnFsmGenerateScanDoneMsg(IN P_ADAPTER_T prAdapter,
+ 	prScanInfo = &(prAdapter->rWifiVar.rScanInfo);
+ 	prScanParam = &prScanInfo->rScanParam;
+ 
++	/* port: own MAC address dropped from this default-level message */
+ 	DBGLOG(SCN, INFO,
+-		"Rcv Scan Done, NetIdx %d, Obss %d, Status %d, Seq %d ,STA MAC:[%pM] FwVer: 0x%x.%x DriVer:%s\n",
++		"Rcv Scan Done, NetIdx %d, Obss %d, Status %d, Seq %d FwVer: 0x%x.%x DriVer:%s\n",
+ 				  ucNetTypeIndex, prScanParam->fgIsObssScan, eScanStatus, ucSeqNum,
+-				  prAdapter->rWifiVar.aucMacAddress,
+ 				  prAdapter->rVerInfo.u2FwOwnVersion,
+ 				  prAdapter->rVerInfo.u2FwOwnVersionExtend,
+ 				  WIFI_DRIVER_VERSION);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index bf7015e1f411ec353f94e1164ff50903e58c47d1..92a8bd6497ef0687b565124c55ef20eb5fd93b9b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2933,7 +2933,8 @@ static INT_32 wlanProbe(PVOID pvData)
+ 				/* card is ready */
+ 				prGlueInfo->u4ReadyFlag = 1;
+ #if CFG_SHOW_MACADDR_SOURCE
+-				DBGLOG(INIT, INFO, "MAC address: %pM ", (&MacAddr.sa_data));
++				/* port: the device's MAC is not logged at the default level */
++				DBGLOG(INIT, TRACE, "MAC address: %pM ", (&MacAddr.sa_data));
+ #endif
+ 			}
+ 		}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index bb43513eff3e4f5e1791a6a1382912b08f062bd9..9dca5bbbb8b3e2094ddde32ea46c0827d0975888 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -21,6 +21,7 @@
+ #include "gl_os.h"
+ #include "gl_wext.h"
+ #include "precomp.h"
++#include <linux/of_net.h>	/* port: of_get_mac_address() */
+ #if CFG_TC1_FEATURE
+ #include <tc1_partition.h>
+ #endif
+@@ -2676,10 +2677,6 @@ BOOLEAN kalRetrieveNetworkAddress(IN P_GLUE_INFO_T prGlueInfo, PARAM_MAC_ADDRESS
+ 
+ 	if (prGlueInfo->fgIsMacAddrOverride == FALSE) {
+ #if !defined(CONFIG_X86)
+-
+-#if !(CFG_TC1_FEATURE || CFG_TC10_FEATURE)
+-		UINT_32 i;
+-#endif
+ 		BOOLEAN fgIsReadError = FALSE;
+ 
+ #if CFG_TC1_FEATURE
+@@ -2687,19 +2684,33 @@ BOOLEAN kalRetrieveNetworkAddress(IN P_GLUE_INFO_T prGlueInfo, PARAM_MAC_ADDRESS
+ #elif CFG_TC10_FEATURE
+ 		COPY_MAC_ADDR(prMacAddr, prGlueInfo->rRegInfo.aucMacAddr);
+ #else
+-		if (!EQUAL_MAC_ADDR(&prGlueInfo->rRegInfo.aucMacAddr, "\x00\x00\x00\x00\x00\x00")) {
++		/*
++		 * port: MAC address precedence
++		 *  (1) device tree: of_get_mac_address() on the HIF platform
++		 *      device's node (mediatek,wifi: mac-address,
++		 *      local-mac-address, nvmem cell "mac-address");
++		 *  (2) NVRAM bytes 4..9 (rRegInfo.aucMacAddr, loaded by
++		 *      glLoadNvram()) if a valid unicast address;
++		 * otherwise FALSE, and wlanUpdateNetworkAddress() keeps (3) the
++		 * efuse address or uses (4) a random one. Stock used the NVRAM
++		 * bytes whenever they were non-zero.
++		 */
++		struct device *prDev = prGlueInfo->rHifInfo.Dev;
++		u8 aucDtMac[ETH_ALEN];
++
++		if (prDev && prDev->of_node && of_get_mac_address(prDev->of_node, aucDtMac) == 0) {
++			DBGLOG(INIT, INFO, "MAC address from the device tree\n");
++			COPY_MAC_ADDR(prMacAddr, aucDtMac);
++			/* the NVRAM sanity check (wlanCheckSystemConfiguration) looks here */
++			COPY_MAC_ADDR(prGlueInfo->rRegInfo.aucMacAddr, aucDtMac);
++			return TRUE;
++		}
++		if (is_valid_ether_addr(prGlueInfo->rRegInfo.aucMacAddr)) {
++			DBGLOG(INIT, INFO, "MAC address from NVRAM\n");
+ 			COPY_MAC_ADDR(prMacAddr, &prGlueInfo->rRegInfo.aucMacAddr);
+ 			return TRUE;
+ 		}
+-		for (i = 0; i < MAC_ADDR_LEN; i += 2) {
+-			if (kalCfgDataRead16(prGlueInfo,
+-					     OFFSET_OF(WIFI_CFG_PARAM_STRUCT, aucMacAddress) + i,
+-					     (PUINT_16) (((PUINT_8) prMacAddr) + i)) == FALSE) {
+-				fgIsReadError = TRUE;
+-				break;
+-			}
+-		}
+-
++		fgIsReadError = TRUE;
+ #endif
+ 
+ 		if (fgIsReadError == TRUE)

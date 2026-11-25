@@ -1,0 +1,166 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Tue, 24 Nov 2026 15:43:36 +0100
+Subject: [PATCH] watchdog: mtk_wdt: log TOPRGU state around reloads (bring-up
+ diagnostics)
+
+The MT6739 boot chain hands the watchdog over running in dual-stage mode
+with its interrupt routed to the secure world.  On the Skyroam Solis Lite
+a watchdog reset was seen about 62 s after what must have been the last
+effective reload, while user space was supposed to be reloading it every
+two seconds, and the saved log gave no clue as to which side stopped.
+
+Print the inherited MODE/LENGTH/STATUS at probe.  Around the first five
+reloads and then at most once every 10 s, print who reloads, MODE,
+LENGTH and the free-running counter at offset 0x514 (the register the
+vendor kernel and ATF both dump) before the reload, right after it and
+250 us later.  The counter is only read when the reg property covers it.
+
+This is a diagnostic for the bring-up image, not something to send
+upstream as is.
+---
+ drivers/watchdog/mtk_wdt.c | 64 +++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index cb3abda54..843951645 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -22,12 +22,14 @@
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
+ #include <linux/platform_device.h>
+ #include <linux/reset-controller.h>
++#include <linux/sched.h>
+ #include <linux/types.h>
+ #include <linux/watchdog.h>
+ #include <linux/interrupt.h>
+@@ -53,6 +55,7 @@
+ #define WDT_MODE_CNT_SEL	(1 << 8)
+ #define WDT_MODE_KEY		0x22000000
+ 
++#define WDT_STA			0x0c
+ #define WDT_SWRST		0x14
+ #define WDT_SWRST_KEY		0x1209
+ 
+@@ -61,6 +64,9 @@
+ 
+ #define WDT_SWSYSRST_EN		0xfc
+ 
++/* Free-running count, read by the vendor kernel's and ATF's register dumps */
++#define WDT_COUNTER		0x514
++
+ #define DRV_NAME		"mtk-wdt"
+ #define DRV_VERSION		"1.0"
+ 
+@@ -77,6 +83,10 @@ struct mtk_wdt_dev {
+ 	bool disable_wdt_extrst;
+ 	bool reset_by_toprgu;
+ 	bool has_swsysrst_en;
++	/* bring-up diagnostics, see mtk_wdt_ping() */
++	bool has_counter;
++	unsigned int dbg_pings;
++	unsigned long dbg_last;
+ };
+ 
+ struct mtk_wdt_data {
+@@ -260,13 +270,56 @@ static int mtk_wdt_restart(struct watchdog_device *wdt_dev,
+ 	return 0;
+ }
+ 
++/*
++ * Bring-up diagnostics.  The vendor boot chain hands the watchdog over running
++ * in dual-stage mode, and a device has been seen to take a watchdog reset while
++ * user space believed it was servicing it.  Log what the hardware reports
++ * around the first few reloads and then once every 10 s, so that the log saved
++ * across such a reset shows who reloaded last and whether the reload reached
++ * the counter.
++ */
++static u32 mtk_wdt_dbg_counter(struct mtk_wdt_dev *mtk_wdt)
++{
++	return mtk_wdt->has_counter ? readl(mtk_wdt->wdt_base + WDT_COUNTER) : 0;
++}
++
++static bool mtk_wdt_dbg_due(struct mtk_wdt_dev *mtk_wdt)
++{
++	if (++mtk_wdt->dbg_pings > 5 &&
++	    !time_after(jiffies, mtk_wdt->dbg_last + 10 * HZ))
++		return false;
++
++	mtk_wdt->dbg_last = jiffies;
++	return true;
++}
++
+ static int mtk_wdt_ping(struct watchdog_device *wdt_dev)
+ {
+ 	struct mtk_wdt_dev *mtk_wdt = watchdog_get_drvdata(wdt_dev);
+ 	void __iomem *wdt_base = mtk_wdt->wdt_base;
++	bool dbg = mtk_wdt_dbg_due(mtk_wdt);
++	u32 before = 0;
++
++	if (dbg)
++		before = mtk_wdt_dbg_counter(mtk_wdt);
+ 
+ 	iowrite32(WDT_RST_RELOAD, wdt_base + WDT_RST);
+ 
++	if (dbg) {
++		u32 mode = readl(wdt_base + WDT_MODE);
++		u32 length = readl(wdt_base + WDT_LENGTH);
++		u32 now = mtk_wdt_dbg_counter(mtk_wdt);
++		u32 later;
++
++		/* the counter is clocked at 32 kHz: give a reload time to show */
++		udelay(250);
++		later = mtk_wdt_dbg_counter(mtk_wdt);
++		dev_info(wdt_dev->parent,
++			 "ping #%u by %s[%d]: mode %#x length %#x counter %#x -> %#x -> %#x\n",
++			 mtk_wdt->dbg_pings, current->comm, task_pid_nr(current),
++			 mode, length, before, now, later);
++	}
++
+ 	return 0;
+ }
+ 
+@@ -413,6 +466,7 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 	struct device *dev = &pdev->dev;
+ 	struct mtk_wdt_dev *mtk_wdt;
+ 	const struct mtk_wdt_data *wdt_data;
++	struct resource *res;
+ 	int err, irq;
+ 
+ 	mtk_wdt = devm_kzalloc(dev, sizeof(*mtk_wdt), GFP_KERNEL);
+@@ -421,9 +475,10 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, mtk_wdt);
+ 
+-	mtk_wdt->wdt_base = devm_platform_ioremap_resource(pdev, 0);
++	mtk_wdt->wdt_base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+ 	if (IS_ERR(mtk_wdt->wdt_base))
+ 		return PTR_ERR(mtk_wdt->wdt_base);
++	mtk_wdt->has_counter = resource_size(res) >= WDT_COUNTER + sizeof(u32);
+ 
+ 	irq = platform_get_irq_optional(pdev, 0);
+ 	if (irq > 0) {
+@@ -456,6 +511,13 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 
+ 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
+ 
++	dev_info(dev, "inherited: mode %#x length %#x status %#x counter %#x%s\n",
++		 readl(mtk_wdt->wdt_base + WDT_MODE),
++		 readl(mtk_wdt->wdt_base + WDT_LENGTH),
++		 readl(mtk_wdt->wdt_base + WDT_STA),
++		 mtk_wdt_dbg_counter(mtk_wdt),
++		 mtk_wdt->has_counter ? "" : " (not mapped)");
++
+ 	mtk_wdt_init(&mtk_wdt->wdt_dev);
+ 
+ 	watchdog_stop_on_reboot(&mtk_wdt->wdt_dev);
+-- 
+2.56.0
+

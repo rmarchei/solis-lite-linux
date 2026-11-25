@@ -1,0 +1,104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:09:15 +0100
+Subject: [PATCH] wmt: bound firmware-supplied lengths in the STP/WMT/IDC
+ parsers
+
+Data from CONSYS (over BTIF and in the EMI area) is parsed with lengths
+taken from the data itself; four places used them unchecked (found in the
+port's security review, B7/B9/B11 and a stp_dbg_soc item; the
+stp_parser_dmp_num() stack overflow was fixed earlier):
+ - wmt_parser_data(): the 4-byte WMT header and packet_length + 4 must lie
+   inside the STP payload (copied up to 16 KiB past it into the WMT/COEX rx
+   ring otherwise);
+ - wmt_idc_msg_to_lte_handing(): the 5-byte header and msg_len must lie
+   inside the data read from the COEX queue (read up to 64 KiB past the
+   1 KiB buffer otherwise);
+ - stp_parser_data_in_mand_mode coredump-end check: no read before rx_buf
+   for packets shorter than 14 bytes;
+ - stp_dbg_soc paged dump: the copy is clamped to the 32 KiB buffer (the
+   vendor checked dump_len only after copying).
+Reachable only from the CONSYS firmware now that the N_MTKSTP line
+discipline is gone; contained one-line checks, no behaviour change for
+well-formed data.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index 6daf289a45212c622763fc71738effa6f0e3c7b3..400dd8602db1e21a42d666a7535c242861b949dd 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -414,7 +414,9 @@ static VOID stp_sdio_trace32_dump(VOID)
+ 		else if (stp_core_ctx.assert_info_cnt < 20)
+ 			osal_err_print("[len=%d][type=%d]counter[%d]\n%s\n", stp_core_ctx.rx_counter,
+ 					stp_core_ctx.parser.type, stp_core_ctx.assert_info_cnt, stp_core_ctx.rx_buf);
+-		if (osal_strncmp("coredump end", stp_core_ctx.rx_buf + stp_core_ctx.rx_counter -
++		/* mainline port: no read before rx_buf for short packets */
++		if (stp_core_ctx.rx_counter >= osal_strlen("coredump end") + 2 &&
++		    osal_strncmp("coredump end", stp_core_ctx.rx_buf + stp_core_ctx.rx_counter -
+ 				osal_strlen("coredump end") - 2, osal_strlen("coredump end")) == 0) {
+ 			STP_INFO_FUNC("%d coredump packets received\n", stp_core_ctx.assert_info_cnt);
+ 			STP_ERR_FUNC("coredump end\n");
+@@ -990,9 +992,17 @@ static INT32 wmt_parser_data(PUINT8 buffer, UINT32 length, UINT8 type)
+ 	UINT32 packet_length = 0;
+ 
+ 	while (parser_length < length) {
++		/* mainline port: header and payload must lie inside the STP packet */
++		if (parser_length + 4 > length)
++			break;
+ 		wmtsubtype = buffer[parser_length + 1];
+ 		packet_length = buffer[parser_length + 3] << 8;
+ 		packet_length += buffer[parser_length + 2];
++		if (packet_length + 4 > length - parser_length) {
++			STP_ERR_FUNC("WMT packet length %u beyond STP payload (%u/%u)\n",
++				     packet_length, parser_length, length);
++			break;
++		}
+ 		STP_DBG_FUNC("wmt sub type (%d)\n", wmtsubtype);
+ 		if (wmtsubtype == WMT_LTE_COEX_FLAG) {
+ #if CFG_WMT_LTE_COEX_HANDLING
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
+index fbd23ccd5b0b6d84835f47dcfdc7408d78dd73b4..fd11ee0f1d2c8aa0e6f9203f44a402758c35b645 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg_soc.c
+@@ -236,8 +236,13 @@ static _osal_inline_ INT32 stp_dbg_soc_paged_dump(INT32 dump_sink)
+ 		if (dump_len < 0)
+ 			dump_len = 0;
+ 
+-		/*move dump info according to dump_addr & dump_len */
+-		osal_memcpy_fromio(&g_paged_dump_buffer[0], dump_vir_addr, dump_len);
++		/*
++		 * move dump info according to dump_addr & dump_len. Mainline port:
++		 * dump_len comes from the firmware's EMI area; the vendor checked
++		 * it against the 32 KiB buffer only after the copy.
++		 */
++		osal_memcpy_fromio(&g_paged_dump_buffer[0], dump_vir_addr,
++				   min_t(INT32, dump_len, sizeof(g_paged_dump_buffer)));
+ 		/*stp_dbg_soc_emi_dump_buffer(&g_paged_dump_buffer[0], dump_len);*/
+ 
+ 		if (dump_len <= 32 * 1024) {
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_idc.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_idc.c
+index e5b129e50f4fe93296346e69225e6a44330758b1..9f15712d6f4713a8153e51ebf810640eb46d738e 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_idc.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_idc.c
+@@ -120,6 +120,9 @@ INT32 wmt_idc_msg_to_lte_handing(VOID)
+ 		p_data = &gWmtIdcInfo.buffer[0];
+ 
+ 		while (handle_len < readlen) {
++			/* mainline port: the 5-byte header must be inside the data read */
++			if (handle_len + 5 > readlen)
++				break;
+ 			p_data += 2;	/*omit direction & opcode 2 bytes */
+ 			osal_memcpy(&msg_len, p_data, 2);
+ 			if (msg_len > 0)
+@@ -127,6 +130,12 @@ INT32 wmt_idc_msg_to_lte_handing(VOID)
+ 			else
+ 				WMT_ERR_FUNC("msg_len is ERROR!");
+ 			WMT_DBG_FUNC("current raw data len(%d) from connsys firmware\n", msg_len);
++			/* mainline port: so must the message (firmware-supplied length) */
++			if (handle_len + 5 + msg_len > readlen) {
++				WMT_ERR_FUNC("msg_len %u beyond data read (%u/%u)\n",
++					     msg_len, handle_len, readlen);
++				break;
++			}
+ 
+ 			p_data += 2;	/*length: 2 bytes */
+ 

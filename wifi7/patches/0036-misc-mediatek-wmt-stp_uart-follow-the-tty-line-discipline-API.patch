@@ -1,0 +1,193 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:37:40 +0100
+Subject: [PATCH] misc: mediatek: wmt: stp_uart: follow the tty line-discipline
+ API
+
+STP over a UART line discipline ("n_mtkstp", ldisc 16) is part of the stock
+wmt_drv (external combo chips). Forward-ported following MediaTek's own
+5.10/5.15/6.1 ports of this file:
+ - struct tty_ldisc_ops: no .magic, the ldisc number moved into .num;
+   tty_register_ldisc(ops), tty_unregister_ldisc(ops) returns void; the ops
+   are at file scope for the unregister.
+ - receive_buf(tty, const u8 *cp, const u8 *fp, size_t count); the three
+   vendor receive variants convert count to the INT32 they used before.
+ - read() uses the kernel-buffer cookie/offset API, write() takes const u8 *,
+   poll() returns __poll_t, ioctl() lost its struct file argument (also for
+   n_tty_ioctl_helper()).
+ - tty_port.low_latency is gone (removed in 5.15); the two writes are
+   dropped.
+ - local MAX()/MIN() removed (now in <linux/minmax.h>, unused here).
+The ldisc number 16 is N_GIGASET_M101 in mainline numbering; it is kept for
+the vendor userspace (noted in the source).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c
+index 3dad5e6b694476fefd7bf2658166caa81a582fb6..c560616da56b6bc10608bca2349e8312a0f7b3b9 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_uart.c
+@@ -41,11 +41,15 @@
+ #include "stp_exp.h"
+ 
+ #define N_MTKSTP              (15 + 1)	/* refer to linux tty.h use N_HCI. */
++/*
++ * Mainline port note: ldisc number 16 is N_GIGASET_M101 in mainline
++ * <uapi/linux/tty.h>; the vendor number is kept for the vendor userspace
++ * (TIOCSETD 16). Registration fails if the Gigaset M101 ldisc is loaded.
++ */
+ 
+ #define HCIUARTSETPROTO        _IOW('U', 200, int)
+ 
+-#define MAX(a, b)        ((a) > (b) ? (a) : (b))
+-#define MIN(a, b)        ((a) < (b) ? (a) : (b))
++/* Mainline port: local MAX()/MIN() dropped, <linux/minmax.h> defines them (unused here) */
+ 
+ #define PFX                         "[UART] "
+ #define UART_LOG_LOUD                 4
+@@ -122,6 +126,8 @@ INT32 wr_idx;
+ /* struct semaphore buf_mtx; */
+ spinlock_t buf_lock;
+ static INT32 mtk_wcn_uart_tx(const PUINT8 data, const UINT32 size, PUINT32 written_size);
++/* mainline: registered by pointer and unregistered later, so file scope */
++static struct tty_ldisc_ops stp_uart_ldisc;
+ 
+ 
+ static _osal_inline_ INT32 stp_uart_tx_wakeup(struct tty_struct *tty)
+@@ -210,7 +216,7 @@ static INT32 stp_uart_tty_open(struct tty_struct *tty)
+ 	UART_DBG_FUNC("stp_uart_tty_opentty: %p\n", tty);
+ 
+ 	tty->receive_room = 65536;
+-	tty->port->low_latency = 1;
++	/* mainline: tty_port.low_latency was removed in 5.15 (as in MediaTek's 5.15 port) */
+ 
+ 	/* Flush any pending characters in the driver and line discipline. */
+ 
+@@ -345,8 +351,10 @@ static VOID stp_uart_rx_handling(ULONG func_data)
+ 		UART_INFO_FUNC("finish, fifolen(%d)\n", kfifo_len(g_stp_uart_rx_fifo));
+ }
+ 
+-static VOID stp_uart_tty_receive(struct tty_struct *tty, const unsigned char *data, PINT8 flags, INT32 count)
++/* mainline: receive_buf takes (const u8 *cp, const u8 *fp, size_t count) */
++static VOID stp_uart_tty_receive(struct tty_struct *tty, const u8 *data, const u8 *flags, size_t size)
+ {
++	INT32 count = (INT32)size;
+ 	UINT32 fifo_avail_len = LDISC_RX_FIFO_SIZE - kfifo_len(g_stp_uart_rx_fifo);
+ 	UINT32 how_much_put = 0;
+ #if 0
+@@ -494,8 +502,10 @@ static VOID stp_uart_rx_worker(struct work_struct *work)
+  *
+  * Return Value:    None
+  */
+-static VOID stp_uart_tty_receive(struct tty_struct *tty, const PUINT8 data, PINT8 flags, INT32 count)
++/* mainline: receive_buf takes (const u8 *cp, const u8 *fp, size_t count) */
++static VOID stp_uart_tty_receive(struct tty_struct *tty, const u8 *data, const u8 *flags, size_t size)
+ {
++	INT32 count = (INT32)size;
+ 	UINT32 written;
+ 
+ 	/* UART_LOUD_FUNC("URX:%d\n", count); */
+@@ -524,8 +534,10 @@ static VOID stp_uart_tty_receive(struct tty_struct *tty, const PUINT8 data, PINT
+ 
+ #else
+ 
+-static VOID stp_uart_tty_receive(struct tty_struct *tty, const PUINT8 data, PINT8 flags, INT32 count)
++/* mainline: receive_buf takes (const u8 *cp, const u8 *fp, size_t count) */
++static VOID stp_uart_tty_receive(struct tty_struct *tty, const u8 *data, const u8 *flags, size_t size)
+ {
++	INT32 count = (INT32)size;
+ 
+ #if 0
+ 	mtk_wcn_stp_debug_gpio_assert(IDX_STP_RX_PROC, DBG_TIE_LOW);
+@@ -583,7 +595,8 @@ static VOID stp_uart_tty_receive(struct tty_struct *tty, const PUINT8 data, PINT
+  *
+  * Return Value:    Command dependent
+  */
+-static INT32 stp_uart_tty_ioctl(struct tty_struct *tty, struct file *file, UINT32 cmd, ULONG arg)
++/* mainline: ldisc ioctl lost its struct file argument */
++static INT32 stp_uart_tty_ioctl(struct tty_struct *tty, UINT32 cmd, ULONG arg)
+ {
+ 	INT32 err = 0;
+ 
+@@ -591,13 +604,12 @@ static INT32 stp_uart_tty_ioctl(struct tty_struct *tty, struct file *file, UINT3
+ 
+ 	switch (cmd) {
+ 	case HCIUARTSETPROTO:
++		/* mainline: tty_port.low_latency was removed in 5.15 */
+ 		UART_DBG_FUNC("<!!> Set low_latency to TRUE <!!>\n");
+-		tty->port->low_latency = 1;
+-
+ 		break;
+ 	default:
+ 		UART_DBG_FUNC("<!!> n_tty_ioctl_helper <!!>\n");
+-		err = n_tty_ioctl_helper(tty, file, cmd, arg);
++		err = n_tty_ioctl_helper(tty, cmd, arg);
+ 		break;
+ 	};
+ 	UART_DBG_FUNC("%s <=\n", __func__);
+@@ -608,19 +620,20 @@ static INT32 stp_uart_tty_ioctl(struct tty_struct *tty, struct file *file, UINT3
+ /*
+  * We don't provide read/write/poll interface for user space.
+  */
++/* mainline: ldisc read() copies into a kernel buffer (cookie/offset API, 5.10+) */
+ static ssize_t stp_uart_tty_read(struct tty_struct *tty, struct file *file,
+-				 unsigned char __user *buf, size_t nr)
++				 u8 *buf, size_t nr, void **cookie, unsigned long offset)
+ {
+ 	return 0;
+ }
+ 
+ static ssize_t stp_uart_tty_write(struct tty_struct *tty, struct file *file,
+-				  const unsigned char *data, size_t count)
++				  const u8 *data, size_t count)
+ {
+ 	return 0;
+ }
+ 
+-static UINT32 stp_uart_tty_poll(struct tty_struct *tty, struct file *filp, poll_table *wait)
++static __poll_t stp_uart_tty_poll(struct tty_struct *tty, struct file *filp, poll_table *wait)
+ {
+ 	return 0;
+ }
+@@ -724,7 +737,6 @@ INT32 mtk_wcn_uart_tx(const PUINT8 data, const UINT32 size, PUINT32 written_size
+ 
+ static INT32 mtk_wcn_stp_uart_init(VOID)
+ {
+-	static struct tty_ldisc_ops stp_uart_ldisc;
+ 	INT32 err;
+ 	INT32 fifo_init_done = 0;
+ 
+@@ -769,7 +781,8 @@ static INT32 mtk_wcn_stp_uart_init(VOID)
+ 
+ 	/* Register the tty discipline */
+ 	memset(&stp_uart_ldisc, 0, sizeof(stp_uart_ldisc));
+-	stp_uart_ldisc.magic = TTY_LDISC_MAGIC;
++	/* mainline: no ldisc magic; the ldisc number moved into the ops */
++	stp_uart_ldisc.num = N_MTKSTP;
+ 	stp_uart_ldisc.name = "n_mtkstp";
+ 	stp_uart_ldisc.open = stp_uart_tty_open;
+ 	stp_uart_ldisc.close = stp_uart_tty_close;
+@@ -781,7 +794,7 @@ static INT32 mtk_wcn_stp_uart_init(VOID)
+ 	stp_uart_ldisc.write_wakeup = stp_uart_tty_wakeup;
+ 	stp_uart_ldisc.owner = THIS_MODULE;
+ 
+-	err = tty_register_ldisc(N_MTKSTP, &stp_uart_ldisc);
++	err = tty_register_ldisc(&stp_uart_ldisc);
+ 	if (err) {
+ 		UART_ERR_FUNC("MTK STP line discipline registration failed. (%d)\n", err);
+ 		goto init_err;
+@@ -818,14 +831,10 @@ static INT32 mtk_wcn_stp_uart_init(VOID)
+ 
+ static VOID mtk_wcn_stp_uart_exit(VOID)
+ {
+-	INT32 err;
+-
+ 	mtk_wcn_stp_register_if_tx(STP_UART_IF_TX, NULL);	/* unregister if_tx function */
+ 
+-	/* Release tty registration of line discipline */
+-	err = tty_unregister_ldisc(N_MTKSTP);
+-	if (err)
+-		UART_ERR_FUNC("Can't unregister MTK STP line discipline (%d)\n", err);
++	/* Release tty registration of line discipline (mainline: returns void) */
++	tty_unregister_ldisc(&stp_uart_ldisc);
+ 
+ #if (LDISC_RX == LDISC_RX_TASKLET)
+ 	tasklet_kill(&g_stp_uart_rx_fifo_tasklet);

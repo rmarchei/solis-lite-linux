@@ -1,0 +1,237 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:09:35 +0100
+Subject: [PATCH] wlan: gen2: firmware names under mediatek/mt6739/; NVRAM
+ record required
+
+Firmware-loader names (one prefix, WLAN_FW_NAME_PREFIX, all requests
+pass the HIF platform device as before):
+  mediatek/mt6739/WIFI_RAM_CODE_6755  (was WIFI_RAM_CODE_6755)
+  mediatek/mt6739/nvram/WIFI          (was WIFI)
+  mediatek/mt6739/wifi.cfg            (optional, was wifi.cfg)
+  mediatek/mt6739/wifi_fw.cfg         (optional, was wifi_fw.cfg)
+kalFirmwareImageMapping()'s name buffer grows from 32 to 64 bytes for the
+longer name.
+
+NVRAM record policy:
+- the file must be 1024 bytes (bare WIFI_CFG_PARAM_STRUCT, checked with
+  BUILD_BUG_ON) or 1026 bytes (the device's nvdata file with its 2
+  trailing bytes); only the first 1024 bytes are served to the driver.
+  Any other size is rejected with an error.
+- a missing or rejected record makes the Wi-Fi start (wlanProbe) fail
+  with -ENOENT and an error naming /lib/firmware/mediatek/mt6739/nvram/WIFI.
+  The vendor behaviour (start with firmware/efuse TX power, band edge and
+  channel defaults) would leave the radio settings unknown; it is kept
+  behind the read-only module parameter allow_missing_nvram (default 0),
+  which prints a warning on every start.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h
+index 860a490536750f59a354f311dd32bf1d48dbe15d..08376d62d56d41291aed88dfb1d19fe875df2f96 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/fwcfg.h
+@@ -48,7 +48,7 @@
+ #define FW_CFG_FILE_2 "/vendor/firmware/wifi_fw.cfg"
+ #define FW_CFG_FILE_3 "/data/misc/wifi/wifi_fw.cfg"
+ /* mainline: name looked up with the firmware loader instead of the paths above */
+-#define FW_CFG_FW_NAME "wifi_fw.cfg"
++#define FW_CFG_FW_NAME WLAN_FW_NAME_PREFIX "wifi_fw.cfg"
+ 
+ /*******************************************************************************
+ *                             D A T A   T Y P E S
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index d70ca7dc8e9c6b180c44cc2e75869f8c95264ff2..bf7015e1f411ec353f94e1164ff50903e58c47d1 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2750,9 +2750,10 @@ static INT_32 wlanProbe(PVOID pvData)
+ 				/*
+ 				 * mainline: /data/misc/wifi.cfg, /data/misc/wifi/wifi.cfg
+ 				 * and /etc/firmware/wifi.cfg (tried in that order) become
+-				 * one optional firmware-loader file "wifi.cfg".
++				 * one optional firmware-loader file
++				 * WLAN_FW_NAME_PREFIX "wifi.cfg".
+ 				 */
+-				if (kalRequestCfgFile(prGlueInfo, "wifi.cfg",
++				if (kalRequestCfgFile(prGlueInfo, WLAN_FW_NAME_PREFIX "wifi.cfg",
+ 						pucConfigBuf, WLAN_CFG_FILE_BUF_SIZE, &u4ConfigReadLen) == 0) {
+ 					DBGLOG(INIT, LOUD, "CFG_FILE: Read wifi.cfg\n");
+ 				}
+@@ -2796,6 +2797,12 @@ static INT_32 wlanProbe(PVOID pvData)
+ #endif
+ 			/* Load NVRAM content to REG_INFO_T */
+ 			glLoadNvram(prGlueInfo, prRegInfo);
++			/* port: no start without a valid NVRAM record, see platform.c */
++			if (!glNvramStartAllowed(prGlueInfo)) {
++				i4Status = -ENOENT;
++				eFailReason = ADAPTER_START_FAIL;
++				break;
++			}
+ #if CFG_SUPPORT_CFG_FILE
+ #ifdef ENABLED_IN_ENGUSERDEBUG
+ 			wlanCfgApply(prAdapter);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 8e63cdd6f8ce6f22df1411d5b3eb8ee83e30042f..bb43513eff3e4f5e1791a6a1382912b08f062bd9 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -133,7 +133,7 @@ PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFile
+ {
+ 	GL_HIF_INFO_T *prHifInfo = &prGlueInfo->rHifInfo;
+ 	INT_32 i4Ret = 0;
+-	UINT_8 aucFilePath[32];
++	UINT_8 aucFilePath[64];	/* port: 32 -> 64 for WLAN_FW_NAME_PREFIX */
+ 
+ 	DEBUGFUNC("kalFirmwareImageMapping");
+ 
+@@ -165,9 +165,10 @@ PVOID kalFirmwareImageMapping(IN P_GLUE_INFO_T prGlueInfo, OUT PPVOID ppvMapFile
+ 	kalMemCopy(aucFilePath, CFG_FW_FILENAME "_AD",
+ 		strlen(CFG_FW_FILENAME "_AD"));
+ #endif
+-	kalMemCopy(aucFilePath, CFG_FW_FILENAME "_",
+-		strlen(CFG_FW_FILENAME "_"));
+-	glGetChipInfo(prGlueInfo, &aucFilePath[strlen(CFG_FW_FILENAME "_")]);
++	/* port: WLAN_FW_NAME_PREFIX "WIFI_RAM_CODE_" + chip id ("6755") */
++	kalMemCopy(aucFilePath, WLAN_FW_NAME_PREFIX CFG_FW_FILENAME "_",
++		strlen(WLAN_FW_NAME_PREFIX CFG_FW_FILENAME "_"));
++	glGetChipInfo(prGlueInfo, &aucFilePath[strlen(WLAN_FW_NAME_PREFIX CFG_FW_FILENAME "_")]);
+ #else
+ 	kalMemCopy(aucFilePath, CFG_FW_FILENAME,
+ 		strlen(CFG_FW_FILENAME));
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+index d2106c66c4d0d765d2923c92669355138f599a0b..050eb2b1bf74a01848300005d551e012e01f9958 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_kal.h
+@@ -789,6 +789,8 @@ BOOLEAN kalCfgDataWrite16(IN P_GLUE_INFO_T prGlueInfo, IN UINT_32 u4Offset, IN U
+ 
+ VOID glNvramRelease(P_GLUE_INFO_T prGlueInfo);
+ 
++BOOLEAN glNvramStartAllowed(P_GLUE_INFO_T prGlueInfo);
++
+ INT_32 kalRequestCfgFile(IN P_GLUE_INFO_T prGlueInfo, IN const char *pcName, OUT PUINT_8 pucData,
+ 			 IN UINT_32 u4Size, OUT PUINT_32 pu4ReadSize);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index 6702f679097c7185c2927ff023f4e651869c6283..82e4543e3a9c7383d349b21ded1b3321fa34d336 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -65,6 +65,17 @@
+ #define CFG_WLAN_ANDROID_VENDOR 0
+ #endif
+ 
++/*
++ * Prefix of every firmware-loader request of the Wi-Fi driver:
++ *   WLAN_FW_NAME_PREFIX "WIFI_RAM_CODE_6755"   firmware (vendor-built name)
++ *   WLAN_FW_NAME_PREFIX "nvram/WIFI"           NVRAM record (platform.c)
++ *   WLAN_FW_NAME_PREFIX "wifi.cfg"             optional driver config
++ *   WLAN_FW_NAME_PREFIX "wifi_fw.cfg"          optional firmware config
++ * i.e. /lib/firmware/mediatek/mt6739/... All requests pass the HIF
++ * platform device.
++ */
++#define WLAN_FW_NAME_PREFIX	"mediatek/mt6739/"
++
+ /* ------------------------------------------------------------------------ */
+ /* AEE (Android Exception Engine, mt-plat/aee.h)                              */
+ /* ------------------------------------------------------------------------ */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c
+index e7ea377841637d3207c4af1966f549df6cdb6bd5..5be3b94e44870d0552042ca197defddd190bba24 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/platform.c
+@@ -318,39 +318,72 @@ void wlanUnregisterNotifier(void)
+  *    Offsets/lengths requested by the driver are honoured byte for byte;
+  *    a read past the end of the image is a short read, like a read past
+  *    EOF of the stock file.
+- *  - name: WIFI_NVRAM_FW_NAME = "WIFI", the vendor's own basename (its
+- *    TC10 variant read it as /vendor/firmware/WIFI), looked up on the
+- *    firmware search path (e.g. /lib/firmware/WIFI).
+- *  - missing blob: exactly the stock behaviour for a missing file, but
+- *    announced: the first read fails, so glLoadNvram() leaves the
+- *    REG_INFO_T empty (fgNvramAvailable = FALSE), no NVRAM record is sent
+- *    to the firmware (CMD 0xEF), firmware/efuse TX power and band defaults
+- *    apply, the driver's built-in country default is used, the "NVRAM
+- *    WARNING" pseudo-BSS is reported, and the MAC address comes from efuse
+- *    if valid, otherwise a 00:08:22:xx:xx:xx address derived from the
+- *    uptime (different on every boot). See also wlanUpdateNetworkAddress().
++ *  - name: WIFI_NVRAM_FW_NAME = WLAN_FW_NAME_PREFIX "nvram/WIFI", i.e.
++ *    /lib/firmware/mediatek/mt6739/nvram/WIFI.
++ *  - size: exactly 1024 bytes (bare WIFI_CFG_PARAM_STRUCT) or 1026 bytes
++ *    (the device's own nvdata file with its 2 trailing bytes); only the
++ *    first 1024 bytes are used. Any other size is rejected.
++ *  - missing or rejected record: Wi-Fi does not start (glNvramStartAllowed(),
++ *    called from wlanProbe()), with a message naming the expected file. The
++ *    vendor behaviour (start with firmware/efuse TX power and band defaults,
++ *    the driver's default country, the "NVRAM WARNING" pseudo-BSS, MAC from
++ *    the remaining sources of wlanUpdateNetworkAddress()) is only available
++ *    with the module parameter allow_missing_nvram=1, for bring-up.
+  *  - writes (kalCfgDataWrite16, used by the "NVRAM write" OID) are kernel
+  *    file writes and are compiled out unless CFG_WLAN_ANDROID_DEBUG_IO=1:
+  *    by default they fail and leave the cached image untouched.
+  */
+-#define WIFI_NVRAM_FW_NAME	"WIFI"
++#define WIFI_NVRAM_FW_NAME	WLAN_FW_NAME_PREFIX "nvram/WIFI"
++#define WIFI_NVRAM_RECORD_SIZE	EXTEND_NVRAM_SIZE	/* 1024 = sizeof(WIFI_CFG_PARAM_STRUCT) */
++
++static bool allow_missing_nvram;
++module_param(allow_missing_nvram, bool, 0444);
++MODULE_PARM_DESC(allow_missing_nvram,
++		 "Start Wi-Fi without a valid NVRAM record, with firmware/efuse TX power and channel defaults (vendor behaviour, bring-up only)");
+ 
+ static const struct firmware *glNvramGetBlob(P_GLUE_INFO_T prGlueInfo)
+ {
++	BUILD_BUG_ON(sizeof(WIFI_CFG_PARAM_STRUCT) != WIFI_NVRAM_RECORD_SIZE);
++
+ 	if (!prGlueInfo->fgNvramBlobRequested) {
+ 		prGlueInfo->fgNvramBlobRequested = TRUE;
+ 		if (request_firmware(&prGlueInfo->prNvramBlob, WIFI_NVRAM_FW_NAME, prGlueInfo->rHifInfo.Dev)) {
+ 			prGlueInfo->prNvramBlob = NULL;
+-			pr_warn("wlan_gen2: NVRAM blob \"%s\" not found: running without NVRAM (firmware/efuse TX power defaults, default country, MAC from efuse or a random 00:08:22:xx:xx:xx per boot)\n",
+-				WIFI_NVRAM_FW_NAME);
++			pr_err("wlan_gen2: NVRAM record %s not found\n", WIFI_NVRAM_FW_NAME);
++		} else if (prGlueInfo->prNvramBlob->size != WIFI_NVRAM_RECORD_SIZE &&
++			   prGlueInfo->prNvramBlob->size != WIFI_NVRAM_RECORD_SIZE + 2) {
++			pr_err("wlan_gen2: NVRAM record %s has %zu bytes, expected %d or %d\n",
++			       WIFI_NVRAM_FW_NAME, prGlueInfo->prNvramBlob->size,
++			       WIFI_NVRAM_RECORD_SIZE, WIFI_NVRAM_RECORD_SIZE + 2);
++			release_firmware(prGlueInfo->prNvramBlob);
++			prGlueInfo->prNvramBlob = NULL;
+ 		} else {
+-			DBGLOG(INIT, INFO, "NVRAM blob %s: %zu bytes\n", WIFI_NVRAM_FW_NAME,
++			DBGLOG(INIT, INFO, "NVRAM record %s: %zu bytes\n", WIFI_NVRAM_FW_NAME,
+ 			       prGlueInfo->prNvramBlob->size);
+ 		}
+ 	}
+ 	return prGlueInfo->prNvramBlob;
+ }
+ 
++/*
++ * port: called by wlanProbe() after glLoadNvram(). Without a valid NVRAM
++ * record the TX power table, band edge limits and channel plan the
++ * firmware would use are unknown, so Wi-Fi is not started unless the
++ * allow_missing_nvram module parameter asks for the vendor behaviour.
++ */
++BOOLEAN glNvramStartAllowed(P_GLUE_INFO_T prGlueInfo)
++{
++	if (prGlueInfo->fgNvramAvailable)
++		return TRUE;
++	if (allow_missing_nvram) {
++		pr_warn("wlan_gen2: allow_missing_nvram=1: starting Wi-Fi WITHOUT an NVRAM record; TX power, band edge and channel settings are firmware/efuse defaults and may not be compliant. Bring-up only.\n");
++		return TRUE;
++	}
++	pr_err("wlan_gen2: no valid NVRAM record (expected /lib/firmware/%s, 1024 or 1026 bytes): Wi-Fi not started (module parameter allow_missing_nvram=1 starts it with firmware defaults, for bring-up only)\n",
++	       WIFI_NVRAM_FW_NAME);
++	return FALSE;
++}
++
+ /* drop the cached NVRAM image (adapter teardown) */
+ VOID glNvramRelease(P_GLUE_INFO_T prGlueInfo)
+ {
+@@ -370,9 +403,10 @@ static int glNvramReadBlob(P_GLUE_INFO_T prGlueInfo, char *buf, ssize_t len, int
+ 		return -1;
+ 	if (offset < 0 || len < 0)
+ 		return -EINVAL;
+-	if ((size_t)offset >= prBlob->size)
++	/* port: only the 1024-byte record, not the 2 trailing bytes of the nvdata file */
++	if ((size_t)offset >= WIFI_NVRAM_RECORD_SIZE)
+ 		return 0;
+-	n = min_t(size_t, len, prBlob->size - offset);
++	n = min_t(size_t, len, WIFI_NVRAM_RECORD_SIZE - offset);
+ 	memcpy(buf, prBlob->data + offset, n);
+ 	return n;
+ #else /* !CFG_SUPPORT_NVRAM */

@@ -1,0 +1,164 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 17:01:03 +0100
+Subject: [PATCH] misc: mediatek: accept cold-boot MT6739 CONN bus-protect 0/0
+ and hardware-driven SRCLKEN_IN3
+
+
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index d334e58c8340989b3d2781af880a77555eb1f3d9..9d2ffffe58bf955633544b9e4417f74c86c6d181 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -88,6 +88,7 @@ static struct mtk_wcn_consys_glue {
+  * could still be outstanding.
+  */
+ static bool conn_fault;
++static bool conn_ever_powered;
+ static bool transport_fault;
+ /*
+  * Quarantined genpd consumer and conn-power child kept alive until reboot when
+@@ -308,14 +309,23 @@ static int mtk_wcn_conn_wait_acks(bool on, u32 *acks)
+  *  - both SPM power-ack bits clear (0x180 and 0x184 bit 1)
+  *  - CONN_PWR_CON bits[4:0] == 0x12 (RST_B=0, ISO=1, PWR_ON=0, PWR_ON_2ND=0,
+  *    CLK_DIS=1): power requests deasserted, isolated, clock disabled, in reset
+- *  - INFRACFG_AO TOPAXI_PROTECTSTA1 (0x228) readable with bits 13/14 both set
++ *  - INFRACFG_AO TOPAXI_PROTECTSTA1 (0x228) readable with:
++ *      - bits 13/14 both set once CONN has ever been powered on in this boot
++ *        (require_prot = true; scpsys_power_off sets TOPAXI_PROTECTEN_SET), or
++ *      - bits 13/14 either both clear (0/0, MT6739 cold-boot POR reset default
++ *        measured live on Solis Lite: 0xfe1f99b8) or both set (1/1) at initial
++ *        cold-boot probe before CONN has ever been powered on (require_prot = false).
++ *        Half-set (0/1 or 1/0) is always rejected.
+  */
+-static bool mtk_wcn_conn_hw_safe_off(u32 *acks_out, u32 *pwr_con_out,
++static bool mtk_wcn_conn_hw_safe_off(bool require_prot,
++				     u32 *acks_out, u32 *pwr_con_out,
+ 				     unsigned int *prot_out, int *prot_ret_out)
+ {
+ 	u32 acks = mtk_wcn_conn_acks();
+ 	u32 pwr_con = readl(glue.spm + MTK_WCN_SPM_CONN_PWR_CON);
+ 	unsigned int prot = 0;
++	unsigned int prot_bits;
++	bool prot_ok;
+ 	int r_prot = glue.infracfg ?
+ 		regmap_read(glue.infracfg, MTK_WCN_INFRA_PROT_STA1, &prot) : -ENODEV;
+ 
+@@ -328,10 +338,15 @@ static bool mtk_wcn_conn_hw_safe_off(u32 *acks_out, u32 *pwr_con_out,
+ 	if (prot_ret_out)
+ 		*prot_ret_out = r_prot;
+ 
++	prot_bits = prot & MTK_WCN_INFRA_PROT_CONN;
++	if (require_prot)
++		prot_ok = (prot_bits == MTK_WCN_INFRA_PROT_CONN);
++	else
++		prot_ok = (prot_bits == 0 || prot_bits == MTK_WCN_INFRA_PROT_CONN);
++
+ 	return acks == 0 &&
+ 	       (pwr_con & MTK_WCN_SPM_CONN_PWR_CON_MASK) == MTK_WCN_SPM_CONN_PWR_CON_OFF &&
+-	       r_prot == 0 &&
+-	       (prot & MTK_WCN_INFRA_PROT_CONN) == MTK_WCN_INFRA_PROT_CONN;
++	       r_prot == 0 && prot_ok;
+ }
+ 
+ static void mtk_wcn_set_conn_confirmed_on(bool on)
+@@ -536,7 +551,8 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 		if (READ_ONCE(transport_fault)) {
+ 			mtk_wcn_set_conn_fault(true);
+ 			dev_err(dev, "transport fault latched by earlier binding: CONN remains quarantined until reboot\n");
+-		} else if (!mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot)) {
++		} else if (!mtk_wcn_conn_hw_safe_off(READ_ONCE(conn_ever_powered),
++						     &acks, &pwr_con, &prot, &r_prot)) {
+ 			mtk_wcn_set_conn_fault(true);
+ 			dev_err(dev, "CONN domain not in safe OFF state at probe (acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): fault latched\n",
+ 				acks, pwr_con, r_prot, prot);
+@@ -700,12 +716,17 @@ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rail
+ 	}
+ 	dev_info(dev, MTK_WCN_PF "---- end ----\n");
+ 
+-	/* assumptions of the stock analysis (phase1/02-soc-dependencies.md) */
++	/* assumptions of the stock analysis (phase1/02-soc-dependencies.md) + live MT6739 cold-boot calibration */
+ 	if (!r_cw00 && ((cw00 >> 3) & 0x3) != 0x3)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: XO_WCN expected on from the preloader, XO_EXTBUF2_MODE [4:3] = 3 (02 sections 4.3 and 12 item 8, inferred); read %u: CONSYS may have no 26 MHz clock\n",
+ 			 (cw00 >> 3) & 0x3);
+-	if (!r_srclken && !(srclken & 1))
+-		dev_warn(dev, MTK_WCN_PF "MISMATCH: RG_SRCLKEN_IN3_EN expected 1 (02 sections 4.3 and 12 item 8, inferred); read 0\n");
++	/*
++	 * On MT6739/MT6357, preloader configures PWRAP hardware DCXO control
++	 * (DCXO_CONN_ADR0/WDATA0 = 0x44a/0, ADR1/WDATA1 = 0x44a/1, DCXO_EN=0x2):
++	 * PMIC 0x44a (RG_SRCLKEN_IN3_EN) is 0 while CONN is powered off and is
++	 * driven to 1 automatically by PWRAP hardware when CONN powers on and
++	 * asserts SRCLKEN (verified live on Solis Lite cold boot + stock Android).
++	 */
+ 	if (!(poweron & 1))
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: SPM POWERON_CONFIG_EN bit 0 expected set by the boot firmware (02 sections 4.3 and 12 item 1, inferred); read 0x%08x: SPM power-control writes may be ignored\n",
+ 			 poweron);
+@@ -715,9 +736,18 @@ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rail
+ 	if ((pwr_con & 0x1f) != 0x12)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN_PWR_CON bits[4:0] expected 0x12 (ISO + CLK_DIS, the stock powered-down state, 02 section 12 item 2; inferred for cold boot); read 0x%02x\n",
+ 			 pwr_con & 0x1f);
+-	if (!r_prot && (prot & MTK_WCN_INFRA_PROT_CONN) != MTK_WCN_INFRA_PROT_CONN)
+-		dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN bus protect (0x228 bits 13/14) expected set as in the stock powered-down state (02 sections 4.2 and 12 item 4; inferred for cold boot); read 0x%08x\n",
+-			 prot);
++	if (!r_prot) {
++		unsigned int prot_bits = prot & MTK_WCN_INFRA_PROT_CONN;
++
++		if (READ_ONCE(conn_ever_powered)) {
++			if (prot_bits != MTK_WCN_INFRA_PROT_CONN)
++				dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN bus protect (0x228 bits 13/14) expected 1/1 after prior CONN power-off; read 0x%08x\n",
++					 prot);
++		} else if (prot_bits != 0 && prot_bits != MTK_WCN_INFRA_PROT_CONN) {
++			dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN bus protect (0x228 bits 13/14) expected 0/0 (cold boot) or 1/1 (post power-off); read half-set 0x%08x\n",
++				 prot);
++		}
++	}
+ 	remap_expected = ((u32)(gConEmiPhyBase >> MTK_WCN_CONSYS_EMI_REMAP_SHIFT) & 0x1fff) | BIT(13);
+ 	if (!r_remap && remap != 0 && remap != remap_expected)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI remap expected 0 or 0x%08x for this memory-region (02 section 12 item 3); read 0x%08x (the remap write refuses an old value with bits outside the expected one)\n",
+@@ -764,7 +794,7 @@ static int mtk_wcn_conn_off_locked(void)
+ 
+ 	ret = mtk_wcn_conn_wait_acks(false, &acks);
+ 	event = READ_ONCE(glue.conn_genpd_event);
+-	safe_off = mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot);
++	safe_off = mtk_wcn_conn_hw_safe_off(true, &acks, &pwr_con, &prot, &r_prot);
+ 	if (ret || event != GENPD_NOTIFY_OFF || !safe_off) {
+ 		mtk_wcn_set_conn_fault(true);
+ 		dev_err(dev, "CONN power-off NOT confirmed (genpd event %d, acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x after %u us): fault latched, rails kept\n",
+@@ -793,9 +823,10 @@ static int mtk_wcn_conn_retry_off_locked(void)
+ 	int ret;
+ 
+ 	dev_warn(dev, "CONN fault latched: retrying the power-off\n");
++	WRITE_ONCE(conn_ever_powered, true);
+ 	ret = pm_runtime_resume_and_get(glue.conn_pd);
+ 	if (ret) {
+-		mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot);
++		mtk_wcn_conn_hw_safe_off(true, &acks, &pwr_con, &prot, &r_prot);
+ 		mtk_wcn_set_conn_fault(true);
+ 		dev_err(dev, "CONN fault: power-off retry failed (get %d, acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): keeping fault and rails\n",
+ 			ret, acks, pwr_con, r_prot, prot);
+@@ -844,6 +875,7 @@ int mtk_wcn_mainline_conn_pwr_on(void)
+ 			goto out;
+ 		}
+ 	}
++	WRITE_ONCE(conn_ever_powered, true);
+ 	ret = pm_runtime_resume_and_get(glue.conn_pd);
+ 	if (ret) {
+ 		/*
+@@ -855,7 +887,7 @@ int mtk_wcn_mainline_conn_pwr_on(void)
+ 		unsigned int prot = 0;
+ 		int r_prot = 0;
+ 
+-		if (!mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot)) {
++		if (!mtk_wcn_conn_hw_safe_off(true, &acks, &pwr_con, &prot, &r_prot)) {
+ 			mtk_wcn_set_conn_fault(true);
+ 			dev_err(dev, "CONN power-on failed (%d) and hardware not in safe OFF state (acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): fault latched, rails kept\n",
+ 				ret, acks, pwr_con, r_prot, prot);
+@@ -911,7 +943,8 @@ int mtk_wcn_mainline_conn_pwr_off(void)
+ 		unsigned int prot = 0;
+ 		int r_prot = 0;
+ 
+-		if (!mtk_wcn_conn_hw_safe_off(&acks, &pwr_con, &prot, &r_prot)) {
++		if (!mtk_wcn_conn_hw_safe_off(READ_ONCE(conn_ever_powered),
++					      &acks, &pwr_con, &prot, &r_prot)) {
+ 			mtk_wcn_set_conn_fault(true);
+ 			dev_err(&glue.pdev->dev, "CONN power-off while unheld found unsafe HW state (acks=0x%x, CONN_PWR_CON=0x%08x, prot_ret=%d prot=0x%08x): retrying off\n",
+ 				acks, pwr_con, r_prot, prot);

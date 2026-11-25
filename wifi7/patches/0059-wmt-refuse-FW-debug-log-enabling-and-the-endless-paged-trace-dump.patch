@@ -1,0 +1,65 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:06:01 +0100
+Subject: [PATCH] wmt: refuse FW debug-log enabling and the endless paged-trace
+ dump
+
+WMT_IOCTL_FW_DBGLOG_CTRL with a non-zero argument set the FW log mode and
+then called wmt_dbg_fwinfor_from_emi(0, 1, 0). With offset 1 that function
+loops forever ("isBreak" never changes) in the caller's context, copying
+cur_idx - prev_idx bytes, where cur_idx is read from the firmware's EMI
+area (up to 0x7fff), into the 8 KiB gEmiBuf, and it leaked buf_emi on its
+error return. The ioctl now returns -EOPNOTSUPP for a non-zero argument
+(0, what the stock launcher sent, works as before) and
+wmt_dbg_fwinfor_from_emi() refuses offset 1 (also reachable as wmt_dbg
+command 0x19 in builds with WMT_DBG_SUPPORT).
+
+Neither path is reachable in the default configuration (/dev/stpwmt needs
+MTK_COMBO_LEGACY_UAPI; wmt_dbg accepts only command 0x15 here).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c
+index 147b3f2c2428ccfbdf43e66f806d270a3a2e5f01..b6cd37b11dcdd4ebb370bac2abdf40b18e4d7991 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dbg.c
+@@ -536,6 +536,17 @@ INT32 wmt_dbg_fwinfor_from_emi(INT32 par1, INT32 par2, INT32 par3)
+ 	offset = par2;
+ 	len = par3;
+ 
++	/*
++	 * Mainline port: offset 1 selected an endless "follow the paged trace"
++	 * loop (isBreak never changes) whose copy length came from the firmware
++	 * index in EMI (up to 0x7fff bytes into the 8 KiB gEmiBuf). Refused.
++	 * Other requests are clamped to the buffer as before (4 KiB).
++	 */
++	if (offset == 1) {
++		WMT_ERR_FUNC("paged trace follow mode not supported\n");
++		return -EOPNOTSUPP;
++	}
++
+ 	buf_emi = kmalloc(sizeof(UINT8) * BUF_LEN_MAX, GFP_KERNEL);
+ 	if (!buf_emi) {
+ 		WMT_ERR_FUNC("buf kmalloc memory fail\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 38b3583fc8514da632b3984c39498736af31240a..5c4daa21325fe973a777c4937e4365db4fdcdc00 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -1443,9 +1443,17 @@ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ 		} while (0);
+ 		break;
+ 	case WMT_IOCTL_FW_DBGLOG_CTRL:
++		/*
++		 * Mainline port: enabling (arg != 0) went on to
++		 * wmt_dbg_fwinfor_from_emi(0, 1, 0), an endless paged-trace loop in
++		 * the ioctl caller's context with firmware-controlled copy lengths.
++		 * Only disabling, what the stock launcher did, is supported.
++		 */
++		if (arg) {
++			iRet = -EOPNOTSUPP;
++			break;
++		}
+ 		iRet = wmt_plat_set_dbg_mode(arg);
+-		if (iRet == 0)
+-			wmt_dbg_fwinfor_from_emi(0, 1, 0);
+ 		break;
+ 	case WMT_IOCTL_DYNAMIC_DUMP_CTRL:
+ 		do {

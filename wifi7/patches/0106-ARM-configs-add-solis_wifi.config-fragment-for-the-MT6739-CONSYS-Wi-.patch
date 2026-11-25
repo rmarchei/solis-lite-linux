@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 18:59:52 +0100
+Subject: [PATCH] ARM: configs: add solis_wifi.config fragment for the MT6739
+ CONSYS Wi-Fi stack
+
+The union of the four Wi-Fi port config fragments (base, SoC glue,
+MediaTek connectivity stack, gen2 Wi-Fi driver) so that
+'make solis_defconfig solis_wifi.config' yields the Wi-Fi configuration.
+Options that are deliberately off are kept as '# CONFIG_FOO is not set'
+with their rationale.
+
+It also gives the build its own kernel release, 7.3.6-solis-wifi7
+(CONFIG_LOCALVERSION="-solis-wifi7", LOCALVERSION_AUTO off), distinct
+from the board-port kernel's 7.3.6-solis, and keeps MODVERSIONS off
+explicitly: the kernel, the DTBs and all modules of one build are meant
+to be used together only.
+
+diff --git a/arch/arm/configs/solis_wifi.config b/arch/arm/configs/solis_wifi.config
+new file mode 100644
+index 0000000000000000000000000000000000000000..9b3097c80f9ae52941b36cca7e6b28634b4c9b4a
+--- /dev/null
++++ b/arch/arm/configs/solis_wifi.config
+@@ -0,0 +1,86 @@
++# Config fragment for the Skyroam Solis Lite MT6739 CONSYS / MT6625LN Wi-Fi stack.
++# Use:  make solis_defconfig solis_wifi.config
++# (merged on top of solis_defconfig; equals the four out-of-tree fragments
++# wifi-base, wifi-soc, wifi-mtk, wifi-wlan merged in that order, plus the
++# release name below.)
++
++#
++# Release name: kernel, DTBs and modules of this build belong together
++#
++# The Wi-Fi build has its own kernel release so that its modules can never be
++# mixed up with the board-port kernel built from plain solis_defconfig (release
++# 7.3.6-solis, CONFIG_LOCALVERSION="-solis").  This one is 7.3.6-solis-wifi7
++# (build with LOCALVERSION= in the environment, otherwise the kernel's
++# setlocalversion appends "+").  Without MODVERSIONS the module loader checks
++# nothing but this vermagic string, so install the zImage, the DTB and all
++# modules (lib/modules/7.3.6-solis-wifi7) from one and the same build, never
++# separately.
++CONFIG_LOCALVERSION="-solis-wifi7"
++# CONFIG_LOCALVERSION_AUTO is not set
++
++#
++# Base: modules and the wireless core
++#
++# MODULES / MODULE_UNLOAD: the vendor-derived Wi-Fi/CONSYS drivers are built and reloaded as modules.
++CONFIG_MODULES=y
++CONFIG_MODULE_UNLOAD=y
++# MODVERSIONS stays off: no symbol CRCs are generated or checked; modules are
++# only valid for the exact kernel they were built with (see the release name above).
++# CONFIG_MODVERSIONS is not set
++# WIRELESS: gates the whole wireless Kconfig menu.
++CONFIG_WIRELESS=y
++# CFG80211: core wireless configuration API (built in).
++CONFIG_CFG80211=y
++# CFG80211_WEXT: wireless-extensions compat (iwconfig, wext ioctls); selects WEXT_CORE.
++CONFIG_CFG80211_WEXT=y
++# WLAN: enables the drivers/net/wireless menu.
++CONFIG_WLAN=y
++# FW_LOADER: Wi-Fi/CONSYS firmware is loaded via request_firmware().
++CONFIG_FW_LOADER=y
++# RFKILL: rfkill switch support expected by cfg80211 drivers.
++CONFIG_RFKILL=y
++# PACKET: AF_PACKET sockets for wpa_supplicant/DHCP clients.
++CONFIG_PACKET=y
++
++#
++# SoC-side glue for CONSYS
++#
++# MTK_SCPSYS_PM_DOMAINS: mtk-pm-domains genpd provider for the MT6739 CONN domain (selects PM_GENERIC_DOMAINS).
++CONFIG_MTK_SCPSYS_PM_DOMAINS=y
++# REGULATOR_MT6357: MT6357 LDO driver for vcn18/vcn28/vcn33_bt/vcn33_wifi (built in, the CONSYS supplies).
++CONFIG_REGULATOR_MT6357=y
++# RESET_CONTROLLER: mtk_wdt exposes the TOPRGU CONN MCU reset through it (already y in solis_defconfig; stated for clarity).
++CONFIG_RESET_CONTROLLER=y
++
++#
++# MediaTek connectivity stack (BTIF + WMT common + CONSYS Wi-Fi)
++#
++# MTK_BTIF: vendor BTIF UART+APDMA transport driver (btif.ko, vendor module name), the STP link to CONSYS.
++CONFIG_MTK_BTIF=m
++# MTK_COMBO: WMT/STP common driver (wmt_drv.ko): CONSYS power, firmware patch download, STP mux.
++CONFIG_MTK_COMBO=m
++# MTK_COMBO_CHIP_CONSYS_6739: build the MT6739 CONSYS platform file (platform/mt6739.c) into wmt_drv.
++CONFIG_MTK_COMBO_CHIP_CONSYS_6739=y
++# MTK_COMBO_WIFI: gen2 Wi-Fi driver + wmtWifi adaptor.
++CONFIG_MTK_COMBO_WIFI=m
++# MTK_COMBO_LEGACY_UAPI: Android loader/launcher/test interfaces (/dev/wmtdetect, /dev/stpwmt, /dev/btif,
++# BGW netlink, STP_DBG genl, /proc/driver/wmt_aee). Off: the kernel does the loader and launcher work itself.
++# CONFIG_MTK_COMBO_LEGACY_UAPI is not set
++# MTK_COMBO_DEBUG_PROC: vendor debug command files (/proc/driver/wmt_dbg, stp_sdio_*, BTIF "flag"), root-only
++# when on. Off: debugging only.
++# CONFIG_MTK_COMBO_DEBUG_PROC is not set
++# Selected automatically, listed for reference: MTK_WCN_MAINLINE (shim module), ZLIB_DEFLATE
++# (STP coredump compression), CRC32. MTK_COMBO depends on MMC, TTY and NET (all =y in solis_defconfig).
++
++#
++# gen2 Wi-Fi driver options (wlan_drv_gen2.ko + wmt_chrdev_wifi.ko)
++#
++# Engineering-mode operations (MCR/EEPROM/efuse/NVRAM read/write, sw-ctrl, RF
++# test mode, firmware memory dump, TDLS unit tests, /dev/ampc0): factory/RF tools
++# only, can change chip state irreversibly. Off.
++# CONFIG_MTK_COMBO_WIFI_ENG_MODE is not set
++# Android Wi-Fi HAL nl80211 vendor commands and events: unused by standard Linux
++# user space (wpa_supplicant, hostapd, iw). Off.
++# CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR is not set
++# nl80211 testmode (MediaTek tools, AGPS events, sw-ctrl tunnel): off.
++# CONFIG_NL80211_TESTMODE is not set

@@ -1,0 +1,50 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 13:14:21 +0100
+Subject: [PATCH] Input: mtk-pmic-keys - fix MT6357 long-press reset bit
+ positions
+
+On MT6357 TOP_RST_MISC has PWRKEY_RST_EN at bit 9, HOMEKEY_RST_EN at bit 8
+and RST_TD at bits 13:12, like MT6331 (vendor accessors
+mt6357_upmu_set_rg_pwrkey_rst_en/_td, homekey_rst_en).  The MT6397 masks
+used so far clear the real enable bits, which switches the power-key
+hardware reset off, and the home key entry used an index as its mask.
+---
+ drivers/input/keyboard/mtk-pmic-keys.c | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
+index c78d9f6d9..d33972b70 100644
+--- a/drivers/input/keyboard/mtk-pmic-keys.c
++++ b/drivers/input/keyboard/mtk-pmic-keys.c
+@@ -93,17 +93,24 @@ static const struct mtk_pmic_regs mt6331_regs = {
+ 	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+ };
+ 
++/*
++ * MT6357 TOP_RST_MISC has the long-press reset controls where the MT6331 has
++ * them: PWRKEY_RST_EN is bit 9, HOMEKEY_RST_EN bit 8 and RST_TD bits 13:12
++ * (checked against the register accessors of a vendor MT6357 kernel).  Using
++ * the MT6397 positions here would clear the real enable bits, i.e. silently
++ * switch the power-key hardware reset off.
++ */
+ static const struct mtk_pmic_regs mt6357_regs = {
+ 	.keys_regs[MTK_PMIC_PWRKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
+ 				   0x2, MT6357_PSC_TOP_INT_CON0, 0x5,
+-				   MTK_PMIC_PWRKEY_RST),
++				   MTK_PMIC_MT6331_PWRKEY_RST),
+ 	.keys_regs[MTK_PMIC_HOMEKEY_INDEX] =
+ 		MTK_PMIC_KEYS_REGS(MT6357_TOPSTATUS,
+ 				   0x8, MT6357_PSC_TOP_INT_CON0, 0xa,
+-				   MTK_PMIC_HOMEKEY_INDEX),
++				   MTK_PMIC_MT6331_HOMEKEY_RST),
+ 	.pmic_rst_reg = MT6357_TOP_RST_MISC,
+-	.rst_lprst_mask = MTK_PMIC_RST_DU_MASK,
++	.rst_lprst_mask = MTK_PMIC_MT6331_RST_DU_MASK,
+ };
+ 
+ static const struct mtk_pmic_regs mt6358_regs = {
+-- 
+2.56.0
+

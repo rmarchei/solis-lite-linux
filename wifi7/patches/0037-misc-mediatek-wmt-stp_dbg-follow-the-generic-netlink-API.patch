@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:37:41 +0100
+Subject: [PATCH] misc: mediatek: wmt: stp_dbg: follow the generic netlink API
+
+genl_register_family_with_ops() and GENL_ID_GENERATE are gone. The ops,
+policy (moved from the ops to the family, as in MediaTek's 5.4 port),
+maxattr and owner now live in struct genl_family, registered with
+genl_register_family(). Family name, version, commands and attribute policy
+are unchanged. Both commands are older than strict netlink validation and
+are marked as legacy (resv_start_op past them, GENL_DONT_VALIDATE_STRICT |
+GENL_DONT_VALIDATE_DUMP) so userspace sees the 4.4 parsing behaviour.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index 335d9df9b34a9af433076ae4ba8489383b3a25cd..e740536a0461a0b9c79447ab5b166a51193a44b9 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -78,16 +78,11 @@ enum {
+ };
+ #define MTK_WIFI_COMMAND_MAX    (__STP_DBG_COMMAND_MAX - 1)
+ 
+-static struct genl_family stp_dbg_gnl_family = {
+-	.id = GENL_ID_GENERATE,
+-	.hdrsize = 0,
+-	.name = STP_DBG_FAMILY_NAME,
+-	.version = 1,
+-	.maxattr = STP_DBG_ATTR_MAX,
+-};
++/* mainline: the family carries its ops and policy; defined after the ops below */
++static struct genl_family stp_dbg_gnl_family;
+ 
+ /* attribute policy */
+-static struct nla_policy stp_dbg_genl_policy[STP_DBG_ATTR_MAX + 1] = {
++static const struct nla_policy stp_dbg_genl_policy[STP_DBG_ATTR_MAX + 1] = {
+ 	[STP_DBG_ATTR_MSG] = {.type = NLA_NUL_STRING},
+ };
+ 
+@@ -138,24 +133,45 @@ INT32 __weak mtk_btif_rxd_be_blocked_flag_get(VOID)
+ 	return 0;
+ }
+ 
+-/* operation definition */
+-static struct genl_ops stp_dbg_gnl_ops_array[] = {
++/*
++ * operation definition
++ *
++ * Mainline port: genl_register_family_with_ops() and GENL_ID_GENERATE are
++ * gone; ops, policy and maxattr now live in struct genl_family (the policy
++ * moves from the ops to the family as in MediaTek's 5.4 port). Both commands
++ * predate strict netlink validation, so they are marked as legacy
++ * (below resv_start_op, GENL_DONT_VALIDATE_*): attributes are parsed as
++ * leniently as on the 4.4 kernel the vendor userspace was written for.
++ */
++static const struct genl_ops stp_dbg_gnl_ops_array[] = {
+ 	{
+ 		.cmd = STP_DBG_COMMAND_BIND,
+ 		.flags = 0,
+-		.policy = stp_dbg_genl_policy,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = stp_dbg_nl_bind,
+ 		.dumpit = NULL,
+ 	},
+ 	{
+ 		.cmd = STP_DBG_COMMAND_RESET,
+ 		.flags = 0,
+-		.policy = stp_dbg_genl_policy,
++		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		.doit = stp_dbg_nl_reset,
+ 		.dumpit = NULL,
+ 	},
+ };
+ 
++static struct genl_family stp_dbg_gnl_family = {
++	.hdrsize = 0,
++	.name = STP_DBG_FAMILY_NAME,
++	.version = 1,
++	.maxattr = STP_DBG_ATTR_MAX,
++	.policy = stp_dbg_genl_policy,
++	.module = THIS_MODULE,
++	.ops = stp_dbg_gnl_ops_array,
++	.n_ops = ARRAY_SIZE(stp_dbg_gnl_ops_array),
++	.resv_start_op = __STP_DBG_COMMAND_MAX,
++};
++
+ /* stp_dbg_core_dump_timeout_handler - handler of coredump timeout
+  * @ data - core dump object's pointer
+  *
+@@ -1472,7 +1488,7 @@ VOID stp_dbg_nl_init(VOID)
+ 
+ 	}
+ #endif
+-	if (genl_register_family_with_ops(&stp_dbg_gnl_family, stp_dbg_gnl_ops_array) != 0)
++	if (genl_register_family(&stp_dbg_gnl_family) != 0)
+ 		STP_DBG_ERR_FUNC("%s(): GE_NELINK family registration fail\n", __func__);
+ }
+ 

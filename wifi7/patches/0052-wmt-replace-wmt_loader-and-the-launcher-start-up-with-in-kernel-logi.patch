@@ -1,0 +1,510 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 17:51:55 +0100
+Subject: [PATCH] wmt: replace wmt_loader and the launcher start-up with
+ in-kernel logic
+
+The stock stack needed two Android programs to bring WMT up
+(phase1/01-stock-stack.md B.1/B.2). Their effect on this SoC is now done
+at wmt_drv module init, only when an available "mediatek,mt6739-consys"
+node exists; without one the module loads and does nothing (no char
+device, no platform driver, no SDIO driver).
+
+wmt_loader (same order):
+  GET_SOC_CHIP_ID  -> wmt_plat_get_soc_chipid(), must be 0x6739
+  SET_CHIP_ID      -> mtk_wcn_wmt_set_chipid() + wmt_detect_set_chip_type()
+  MODULE_CLEANUP   -> nothing: sdio_detect is no longer registered at
+                      module init only to be removed again by the loader
+  DO_MODULE_INIT   -> mtk_wcn_common_drv_init() (reads WMT_SOC.cfg, registers
+                      the consys platform driver, starts mtk_wmtd)
+wmt_launcher start-up (wmt_dev_launcher_init()):
+  SET_STP_MODE(0x23)   -> wmt_dev_set_stp_mode(), the ioctl body factored out
+  SET_LAUNCHER_KILL(0) -> wmt_lib_set_stp_wmt_last_close(0)
+  FW_DBGLOG_CTRL(0)    -> wmt_plat_set_dbg_mode(0) once (needs the consys probe)
+The launcher's runtime "srh_patch" duty follows in a separate commit.
+
+Module exit undoes it (mtk_wcn_common_drv_exit() only if it ran). The
+consys platform device is looked up (of_find_device_by_node) and kept for
+the firmware requests.
+
+DO_MODULE_INIT via the legacy /dev/wmtdetect ioctl is now idempotent (the
+vendor re-ran WMT_init() on every call, registering everything twice), and
+SET_CHIP_ID is refused once WMT is initialised. MODULE_CLEANUP is a no-op.
+A failed SET_STP_MODE op allocation returns -ENOMEM (vendor: 0).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
+index 460b22f612653b6127c4afa2e56778a956fac62a..a5a382778415806b92bfc9e359396437824e4725 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_detect/wmt_detect.c
+@@ -14,6 +14,9 @@
+ 
+ #include <mtk_wcn_cmb_stub.h>
+ #include <linux/platform_device.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/of_platform.h>
+ 
+ #ifdef DFT_TAG
+ #undef DFT_TAG
+@@ -43,6 +46,17 @@ static struct cdev gWmtDetectCdev;
+ unsigned int gWmtDetectDbgLvl = WMT_DETECT_LOG_INFO;
+ static ENUM_WMT_CHIP_TYPE g_chip_type = WMT_CHIP_TYPE_INVALID;
+ 
++/*
++ * Mainline port: state of the in-kernel loader (see wmt_detect_driver_init()).
++ * wmt_common_drv_done: mtk_wcn_common_drv_init() has run (by the loader or by
++ * the legacy DO_MODULE_INIT ioctl); it must run once only (the vendor ioctl
++ * re-ran it on every call and registered everything twice).
++ */
++static DEFINE_MUTEX(wmt_loader_lock);
++static bool wmt_common_drv_done;
++static bool wmt_detect_cdev_done;
++static struct platform_device *wmt_consys_pdev;
++
+ static int wmt_detect_open(struct inode *inode, struct file *file)
+ {
+ 	WMT_DETECT_INFO_FUNC("open major %d minor %d (pid %d)\n", imajor(inode), iminor(inode), current->pid);
+@@ -90,8 +104,15 @@ static long wmt_detect_unlocked_ioctl(struct file *filp, unsigned int cmd, unsig
+ 
+ 	case COMBO_IOCTL_SET_CHIP_ID:
+ 		WMT_DETECT_INFO_FUNC("chipid(%ld)\n", arg);
+-		mtk_wcn_wmt_set_chipid(arg);
+-		wmt_detect_set_chip_type(arg);
++		/* mainline port: the chip id is fixed once WMT is initialised */
++		mutex_lock(&wmt_loader_lock);
++		if (wmt_common_drv_done) {
++			retval = -EBUSY;
++		} else {
++			mtk_wcn_wmt_set_chipid(arg);
++			wmt_detect_set_chip_type(arg);
++		}
++		mutex_unlock(&wmt_loader_lock);
+ 		break;
+ 
+ 	case COMBO_IOCTL_EXT_CHIP_PWR_ON:
+@@ -116,18 +137,28 @@ static long wmt_detect_unlocked_ioctl(struct file *filp, unsigned int cmd, unsig
+ 		break;
+ 
+ 	case COMBO_IOCTL_MODULE_CLEANUP:
+-		retval = sdio_detect_exit();
++		/* mainline port: sdio_detect is not initialised on a CONSYS SoC */
++		retval = 0;
+ 		break;
+ 
+ 	case COMBO_IOCTL_DO_MODULE_INIT:
++		/* mainline port: once only; the in-kernel loader normally did it */
++		mutex_lock(&wmt_loader_lock);
++		if (wmt_common_drv_done) {
++			WMT_DETECT_INFO_FUNC("WMT already initialised\n");
++			retval = 0;
++		} else {
+ #if (MTK_WCN_REMOVE_KO)
+-		/*deinit SDIO-DETECT module */
+-		WMT_DETECT_INFO_FUNC("built-in mode\n");
+-		retval = do_connectivity_driver_init(arg);
++			/*deinit SDIO-DETECT module */
++			WMT_DETECT_INFO_FUNC("built-in mode\n");
++			retval = do_connectivity_driver_init(arg);
+ #else
+-		WMT_DETECT_INFO_FUNC("kernel object mode\n");
+-		retval = mtk_wcn_common_drv_init();
++			WMT_DETECT_INFO_FUNC("kernel object mode\n");
++			retval = mtk_wcn_common_drv_init();
+ #endif
++			wmt_common_drv_done = (retval == 0);
++		}
++		mutex_unlock(&wmt_loader_lock);
+ 		break;
+ 
+ 	default:
+@@ -288,25 +319,18 @@ static struct platform_driver wmt_detect_driver = {
+ #endif
+ 
+ /*module_platform_driver(wmt_detect_driver);*/
+-static int wmt_detect_driver_init(void)
++
++/* mainline port: the vendor module-init char device setup, unchanged */
++static int wmt_detect_cdev_init(void)
+ {
+ 	dev_t devID = MKDEV(gWmtDetectMajor, 0);
+ 	int cdevErr = -1;
+ 	int ret = -1;
+ 
+-	/*init SDIO-DETECT module */
+-	sdio_detect_init();
+-
+-#ifdef MTK_WCN_COMBO_CHIP_SUPPORT
+-	ret = platform_driver_register(&wmt_detect_driver);
+-	if (ret)
+-		WMT_DETECT_ERR_FUNC("platform driver register fail ret:%d\n", ret);
+-#endif
+-
+ 	ret = register_chrdev_region(devID, WMT_DETECT_DEV_NUM, WMT_DETECT_DRVIER_NAME);
+ 	if (ret) {
+ 		WMT_DETECT_ERR_FUNC("fail to register chrdev\n");
+-		goto err0;
++		return ret;
+ 	}
+ 
+ 	cdev_init(&gWmtDetectCdev, &gWmtDetectFops);
+@@ -321,73 +345,173 @@ static int wmt_detect_driver_init(void)
+ 	pDetectClass = class_create(WMT_DETECT_DEVICE_NAME);
+ 	if (IS_ERR(pDetectClass)) {
+ 		WMT_DETECT_ERR_FUNC("class create fail, error code(%ld)\n", PTR_ERR(pDetectClass));
++		ret = PTR_ERR(pDetectClass);
++		pDetectClass = NULL;
+ 		goto err1;
+ 	}
+ 
+ 	pDetectDev = device_create(pDetectClass, NULL, devID, NULL, WMT_DETECT_DEVICE_NAME);
+ 	if (IS_ERR(pDetectDev)) {
+ 		WMT_DETECT_ERR_FUNC("device create fail, error code(%ld)\n", PTR_ERR(pDetectDev));
++		ret = PTR_ERR(pDetectDev);
++		pDetectDev = NULL;
+ 		goto err2;
+ 	}
+ 
+ 	WMT_DETECT_INFO_FUNC("driver(major %d) installed success\n", gWmtDetectMajor);
+-
++	wmt_detect_cdev_done = true;
+ 	return 0;
+ 
+ err2:
+-
+-	if (pDetectClass) {
+-		class_destroy(pDetectClass);
+-		pDetectClass = NULL;
+-	}
+-
++	class_destroy(pDetectClass);
++	pDetectClass = NULL;
+ err1:
+-
+ 	if (cdevErr == 0)
+ 		cdev_del(&gWmtDetectCdev);
+-
+-	if (ret == 0) {
+-		unregister_chrdev_region(devID, WMT_DETECT_DEV_NUM);
+-		gWmtDetectMajor = -1;
+-	}
+-
+-err0:
+-	sdio_detect_exit();
+-
+-#ifdef MTK_WCN_COMBO_CHIP_SUPPORT
+-	platform_driver_unregister(&wmt_detect_driver);
+-#endif
+-
+-	WMT_DETECT_ERR_FUNC("fail\n");
+-
+-	return ret ? ret : -1;
++	unregister_chrdev_region(devID, WMT_DETECT_DEV_NUM);
++	return ret ? ret : -EINVAL;
+ }
+ 
+-static void wmt_detect_driver_exit(void)
++static void wmt_detect_cdev_exit(void)
+ {
+ 	dev_t dev = MKDEV(gWmtDetectMajor, 0);
+ 
+-	mtk_wcn_common_drv_exit();
+-
++	if (!wmt_detect_cdev_done)
++		return;
+ 	if (pDetectDev) {
+ 		device_destroy(pDetectClass, dev);
+ 		pDetectDev = NULL;
+ 	}
+-
+ 	if (pDetectClass) {
+ 		class_destroy(pDetectClass);
+ 		pDetectClass = NULL;
+ 	}
+-
+ 	cdev_del(&gWmtDetectCdev);
+ 	unregister_chrdev_region(dev, WMT_DETECT_DEV_NUM);
++	wmt_detect_cdev_done = false;
++}
+ 
+-	sdio_detect_exit();
++/*
++ * Mainline port: in-kernel replacement of the Android wmt_loader
++ * (phase1/01-stock-stack.md B.1), followed by the start-up part of
++ * wmt_launcher (wmt_dev_launcher_init()). Stock loader steps on this SoC:
++ *  5. GET_SOC_CHIP_ID      -> wmt_plat_get_soc_chipid() (0x6739)
++ *  6. SET_CHIP_ID          -> mtk_wcn_wmt_set_chipid() + wmt_detect_set_chip_type()
++ *  7. MODULE_CLEANUP       -> sdio_detect_exit(): nothing to do, sdio_detect is
++ *                             not initialised here (the vendor module init
++ *                             registered it only for the loader to remove it)
++ *     DO_MODULE_INIT       -> mtk_wcn_common_drv_init() (WMT_SOC.cfg is read
++ *                             there, as on stock)
++ * Steps 1-4 (property gate, /dev/wmtdetect retries, persist chip id, external
++ * combo chip power-on) and 8-9 (chown, property) have no kernel counterpart.
++ */
++static int wmt_detect_in_kernel_loader(void)
++{
++	unsigned int chipid;
++	int ret;
++
++	chipid = wmt_plat_get_soc_chipid();
++	if (chipid != 0x6739) {
++		WMT_DETECT_ERR_FUNC("unexpected SoC chip id 0x%x\n", chipid);
++		return -ENODEV;
++	}
++
++	mutex_lock(&wmt_loader_lock);
++	mtk_wcn_wmt_set_chipid(chipid);
++	wmt_detect_set_chip_type(chipid);
++	ret = mtk_wcn_common_drv_init();
++	if (ret) {
++		WMT_DETECT_ERR_FUNC("mtk_wcn_common_drv_init failed(%d)\n", ret);
++		mutex_unlock(&wmt_loader_lock);
++		return -EIO;
++	}
++	wmt_common_drv_done = true;
++	mutex_unlock(&wmt_loader_lock);
++
++	ret = wmt_dev_launcher_init();
++	if (ret) {
++		mutex_lock(&wmt_loader_lock);
++		mtk_wcn_common_drv_exit();
++		wmt_common_drv_done = false;
++		mutex_unlock(&wmt_loader_lock);
++		return ret;
++	}
++	WMT_DETECT_INFO_FUNC("in-kernel loader: chip 0x%x, WMT initialised\n", chipid);
++	return 0;
++}
++
++/*
++ * Mainline port: module init. Without an available "mediatek,mt6739-consys"
++ * node the module loads and does nothing (no char device, no platform
++ * driver, no SDIO driver). With it, the in-kernel loader runs once.
++ */
++static int wmt_detect_driver_init(void)
++{
++	struct device_node *np;
++	int ret;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,mt6739-consys");
++	if (!np || !of_device_is_available(np)) {
++		of_node_put(np);
++		WMT_DETECT_INFO_FUNC("no available mediatek,mt6739-consys node, nothing to do\n");
++		return 0;
++	}
++	/* the consys platform device (created from DT at boot, bound or not) */
++	wmt_consys_pdev = of_find_device_by_node(np);
++	of_node_put(np);
++	if (!wmt_consys_pdev) {
++		WMT_DETECT_ERR_FUNC("no platform device for the consys node\n");
++		return -ENODEV;
++	}
++
++#ifdef MTK_WCN_COMBO_CHIP_SUPPORT
++	ret = platform_driver_register(&wmt_detect_driver);
++	if (ret)
++		WMT_DETECT_ERR_FUNC("platform driver register fail ret:%d\n", ret);
++#endif
++
++	ret = wmt_detect_cdev_init();
++	if (ret)
++		goto err_pdev;
++
++	ret = wmt_detect_in_kernel_loader();
++	if (ret)
++		goto err_cdev;
++
++	return 0;
++
++err_cdev:
++	wmt_detect_cdev_exit();
++err_pdev:
++#ifdef MTK_WCN_COMBO_CHIP_SUPPORT
++	platform_driver_unregister(&wmt_detect_driver);
++#endif
++	put_device(&wmt_consys_pdev->dev);
++	wmt_consys_pdev = NULL;
++	WMT_DETECT_ERR_FUNC("fail(%d)\n", ret);
++	return ret;
++}
++
++static void wmt_detect_driver_exit(void)
++{
++	if (!wmt_consys_pdev)
++		return;		/* nothing was set up */
++
++	mutex_lock(&wmt_loader_lock);
++	if (wmt_common_drv_done) {
++		mtk_wcn_common_drv_exit();
++		wmt_common_drv_done = false;
++	}
++	mutex_unlock(&wmt_loader_lock);
++
++	wmt_detect_cdev_exit();
+ 
+ #ifdef MTK_WCN_COMBO_CHIP_SUPPORT
+ 	if (wmt_detect_driver.driver.p)
+ 		platform_driver_unregister(&wmt_detect_driver);
+ #endif
++	put_device(&wmt_consys_pdev->dev);
++	wmt_consys_pdev = NULL;
+ 
+ 	WMT_DETECT_INFO_FUNC("done\n");
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
+index 10f6d25d585113c11a5320ca74049c00cfadfb19..9831610de3e289efa970c110b4e0f360d7ee13f8 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/wmt_dev.h
+@@ -37,6 +37,9 @@ typedef INT32(*WMT_DEV_DBG_FUNC) (INT32 par1, INT32 par2, INT32 par3);
+ 
+ INT32 mtk_wcn_common_drv_init(VOID);
+ VOID mtk_wcn_common_drv_exit(VOID);
++/* mainline port: in-kernel replacement of wmt_loader / wmt_launcher */
++INT32 wmt_dev_set_stp_mode(ULONG arg);
++INT32 wmt_dev_launcher_init(VOID);
+ 
+ int mtk_wcn_hif_sdio_drv_init(VOID);
+ int mtk_wcn_stp_uart_drv_init(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+index 707f1d9d5030c4aedfc6f64c8e495e0abaad4fbb..1c17b0699278d6be8d4f9a7cbc36f23b94e8c546 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/wmt_dev.c
+@@ -66,6 +66,8 @@
+ #include "wmt_idc.h"
+ #include "wmt_detect.h"
+ #include "hif_sdio.h"
++#include "wmt_plat.h"
++#include <mtk_wcn_mainline.h>
+ 
+ #ifdef CONFIG_COMPAT
+ #define COMPAT_WMT_IOCTL_SET_PATCH_NAME		_IOW(WMT_IOC_MAGIC, 4, compat_uptr_t)
+@@ -810,6 +812,85 @@ UINT32 WMT_poll(struct file *filp, poll_table *wait)
+ 	return mask;
+ }
+ 
++/*
++ * Mainline port: body of the vendor WMT_IOCTL_SET_STP_MODE handler, shared by
++ * the ioctl and the in-kernel launcher replacement below. One change: a
++ * missing free op now returns -ENOMEM (the vendor handler returned 0 without
++ * queueing the HIF configuration).
++ */
++INT32 wmt_dev_set_stp_mode(ULONG arg)
++{
++	INT32 iRet;
++	P_OSAL_OP pOp;
++	MTK_WCN_BOOL bRet;
++	P_OSAL_SIGNAL pSignal = NULL;
++	P_WMT_HIF_CONF pHif = NULL;
++
++	iRet = wmt_lib_set_hif(arg);
++	if (iRet != 0) {
++		WMT_INFO_FUNC("wmt_lib_set_hif fail (%lu)\n", arg);
++		return iRet;
++	}
++
++	pOp = wmt_lib_get_free_op();
++	if (!pOp) {
++		WMT_INFO_FUNC("get_free_lxop fail\n");
++		return -ENOMEM;
++	}
++	pSignal = &pOp->signal;
++	pOp->op.opId = WMT_OPID_HIF_CONF;
++
++	pHif = wmt_lib_get_hif();
++
++	osal_memcpy(&pOp->op.au4OpData[0], pHif, sizeof(WMT_HIF_CONF));
++	pOp->op.u4InfoBit = WMT_OP_HIF_BIT;
++	pSignal->timeoutValue = 0;
++
++	bRet = wmt_lib_put_act_op(pOp);
++	WMT_DBG_FUNC("WMT_OPID_HIF_CONF result(%d)\n", bRet);
++	iRet = (bRet == MTK_WCN_BOOL_FALSE) ? -EFAULT : 0;
++	if (iRet == 0) {
++		WMT_INFO_FUNC("luncher set STP mode success!\n");
++		hif_info = 1;
++	}
++	return iRet;
++}
++
++/*
++ * Mainline port: start-up duties of the Android wmt_launcher on a BTIF SoC
++ * (phase1/01-stock-stack.md B.2), run once by the in-kernel loader
++ * (wmt_detect.c) right after mtk_wcn_common_drv_init():
++ *  - step 5, SET_STP_MODE(0x23): STP over BTIF (3), FM over the common
++ *    interface (2);
++ *  - step 6, SET_LAUNCHER_KILL(0);
++ *  - main loop, FW_DBGLOG_CTRL(0) (persist.mtk.wcn.fwlog.status unset): FW
++ *    debug-log mode word in the CONSYS EMI area = 0. Needs the EMI mapping of
++ *    the consys probe; skipped (logged) if the probe has not happened yet.
++ * The launcher's only runtime duty on this SoC, answering "srh_patch", is done
++ * in the kernel (wmt_ctrl_patch_search()). LPBK_POWER_CTRL(1) is a no-op here
++ * (always_pwr_on_flag is 0) and is not reproduced.
++ */
++INT32 wmt_dev_launcher_init(VOID)
++{
++	INT32 iRet;
++
++	iRet = wmt_dev_set_stp_mode(0x23);
++	if (iRet) {
++		WMT_ERR_FUNC("in-kernel launcher: SET_STP_MODE(0x23) failed(%d)\n", iRet);
++		return iRet < -2 ? iRet : -EINVAL;
++	}
++
++	wmt_lib_set_stp_wmt_last_close(0);
++
++	if (mtk_wcn_mainline_consys_dev())
++		wmt_plat_set_dbg_mode(0);	/* returns -1 for flag 0 (vendor) */
++	else
++		WMT_INFO_FUNC("in-kernel launcher: consys not probed, FW log mode word untouched\n");
++
++	WMT_INFO_FUNC("in-kernel launcher: STP mode 0x23 set\n");
++	return 0;
++}
++
+ /* INT32 WMT_ioctl(struct inode *inode, struct file *filp, UINT32 cmd, unsigned long arg) */
+ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ {
+@@ -836,41 +917,8 @@ LONG WMT_unlocked_ioctl(struct file *filp, UINT32 cmd, ULONG arg)
+ 		}
+ 		break;
+ 	case WMT_IOCTL_SET_STP_MODE:	/* stp/hif/fm mode */
+-		/* set hif conf */
+-		do {
+-			P_OSAL_OP pOp;
+-			MTK_WCN_BOOL bRet;
+-			P_OSAL_SIGNAL pSignal = NULL;
+-			P_WMT_HIF_CONF pHif = NULL;
+-
+-			iRet = wmt_lib_set_hif(arg);
+-			if (iRet != 0) {
+-				WMT_INFO_FUNC("wmt_lib_set_hif fail (%lu)\n", arg);
+-				break;
+-			}
+-
+-			pOp = wmt_lib_get_free_op();
+-			if (!pOp) {
+-				WMT_INFO_FUNC("get_free_lxop fail\n");
+-				break;
+-			}
+-			pSignal = &pOp->signal;
+-			pOp->op.opId = WMT_OPID_HIF_CONF;
+-
+-			pHif = wmt_lib_get_hif();
+-
+-			osal_memcpy(&pOp->op.au4OpData[0], pHif, sizeof(WMT_HIF_CONF));
+-			pOp->op.u4InfoBit = WMT_OP_HIF_BIT;
+-			pSignal->timeoutValue = 0;
+-
+-			bRet = wmt_lib_put_act_op(pOp);
+-			WMT_DBG_FUNC("WMT_OPID_HIF_CONF result(%d)\n", bRet);
+-			iRet = (bRet == MTK_WCN_BOOL_FALSE) ? -EFAULT : 0;
+-			if (iRet == 0) {
+-				WMT_INFO_FUNC("luncher set STP mode success!\n");
+-				hif_info = 1;
+-			}
+-		} while (0);
++		/* set hif conf (mainline port: body moved to wmt_dev_set_stp_mode()) */
++		iRet = wmt_dev_set_stp_mode(arg);
+ 		break;
+ 	case WMT_IOCTL_FUNC_ONOFF_CTRL:	/* test turn on/off func */
+ 		do {

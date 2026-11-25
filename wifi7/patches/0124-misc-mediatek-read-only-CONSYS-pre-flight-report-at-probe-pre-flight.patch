@@ -1,0 +1,555 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 21:38:39 +0100
+Subject: [PATCH] misc: mediatek: read-only CONSYS pre-flight report at probe,
+ pre-flight-only mode
+
+Item 5 (auditor request): before the first CONN access, report the
+boot-chain state CONSYS depends on, and provide a mode in which the stack
+provably writes nothing to CONSYS-related hardware for a first live trial.
+
+Report: mtk_wcn_mainline_consys_preflight(), called from the consys probe
+through a new ic op (mt6739.c consys_preflight()) after every provider is
+acquired (glue, reg[] mappings, regulators) and before the probe's first
+write (EMI remap, EMI clear). One block of dev_info lines prefixed
+"[CONSYS preflight]": PMIC 0x788 DCXO_CW00 (raw; XO_EXTBUF2_MODE decoded
+as [4:3] and as [5:3], bit 5 EN_M), PMIC 0x44a (raw, RG_SRCLKEN_IN3_EN),
+SPM POWERON_CONFIG_EN (raw, bit 0), SPM 0x180/0x184 (raw, CONN ack bits),
+SPM 0x32c CONN_PWR_CON (raw, decoded), TOPRGU 0x18 SWSYSRST (raw, bit 12),
+INFRACFG_AO 0x380 (EMI remap) and 0x228 (TOPAXI protect status, bits
+13/14), the six PMIC op-mode fields, regulator_is_enabled() and
+regulator_get_voltage() of vcn18/vcn28/vcn33_bt/vcn33_wifi. Then one
+dev_warn "MISMATCH" line per assumption of the stock analysis that does
+not hold (XO_WCN mode 3 and SRCLKEN_IN3_EN 1, 02 sections 4.3/12.8; SPM
+write-enable bit 0, 4.3/12.1; CONN acks clear, 4.2/12.2; CONN_PWR_CON
+[4:0] = 0x12 and protect bits 13/14 set as in the stock powered-down
+state, 12.2/12.4, inferred for cold boot; EMI remap 0 or the value for
+this region, 12.3). A mismatch does not fail the probe; CONN acks already
+set latch the CONN fault (already done in the glue probe), so the first
+power-on goes through the confirmed-off path. Every read is one the stock
+kernel or a mainline driver performs in normal operation (evidence per
+register in the comment above the function; SPM POWERON_CONFIG_EN only by
+the stock CCCI debug dump string, call site not traced). TOPRGU is read
+through the consys driver's existing reg[1] mapping, SPM through the
+glue's reg[3] mapping, INFRACFG_AO and the PMIC through their regmaps; no
+new mapping.
+
+Pre-flight mode: module parameter mtk_wcn_mainline.preflight_only (bool,
+0444). It lives in the shim because btif.ko loads before wmt_drv.ko and
+both depend on the shim. When set:
+ - consys probe: report, then return 0 before the EMI remap and clear,
+   pinctrl and reset-control setup;
+ - BTIF probe: returns -ENODEV before clk_get/clk_prepare, register and
+   IRQ mapping (device stays unbound, every BTIF entry point fails);
+ - every glue write entry point refuses with -EPERM (CONN power-on/off,
+   MCU reset, EMI remap, PMIC op-mode write, INFRACFG write); rail votes
+   refuse to switch on; reg_ctrl() refuses power-on, power-off is a no-op;
+   mtk_wcn_wmt_func_on() fails with "pre-flight mode is active",
+   func_off() returns success (nothing can be on); consys remove() and the
+   glue remove do no power operation (a fault latched at probe stays).
+Writes that still happen are those of the generic providers at their own
+probe/initcalls, before and independent of these modules (listed in the
+port notes).
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index 97fe08a80c72e66a2deb9c7282337d2ed1ea86c9..32e1b19a002a33bcad90a7839e9f5f8d52240f65 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -267,6 +267,16 @@ static int mtk_btif_probe(struct platform_device *pdev)
+ 
+ /*register IRQ for BTIF and Tx Rx DMA and disable them by default*/
+ 	BTIF_INFO_FUNC("DO BTIF PROBE\n");
++	/*
++	 * mainline port: pre-flight mode - no clock prepare, no register
++	 * mapping, no IRQ mapping: the device stays unbound (-ENODEV is not
++	 * reported as a probe failure), every BTIF entry point then fails
++	 * (btif_probed stays false).
++	 */
++	if (mtk_wcn_mainline_preflight_only()) {
++		dev_info(&pdev->dev, "pre-flight mode (mtk_wcn_mainline.preflight_only=1): BTIF not set up\n");
++		return -ENODEV;
++	}
+ 	if (g_btif[0].private_data) {
+ 		/* g_btif[] is a single static instance */
+ 		dev_err(&pdev->dev, "only one BTIF device is supported\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
+index 2837c996e9072f70aee65a8471de95c7e44582f4..7c0e98a04036ea8e8046352d3a7b5672b2c35218 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_exp.c
+@@ -91,6 +91,15 @@ static MTK_WCN_BOOL mtk_wcn_wmt_func_ctrl(ENUM_WMTDRV_TYPE_T type, ENUM_WMT_OPID
+ 	PUINT8 pbuf = NULL;
+ 	INT32 len = 0;
+ 
++	/* mainline port: pre-flight mode (mtk_wcn_mainline.preflight_only=1) */
++	if (wmt_plat_preflight_only() == MTK_WCN_BOOL_TRUE) {
++		if (opId == WMT_OPID_FUNC_OFF)
++			return MTK_WCN_BOOL_TRUE;	/* nothing can be on */
++		WMT_ERR_FUNC("pre-flight mode is active (mtk_wcn_mainline.preflight_only=1): function on (type %d) refused\n",
++			     type);
++		return MTK_WCN_BOOL_FALSE;
++	}
++
+ 	pOp = wmt_lib_get_free_op();
+ 	if (!pOp) {
+ 		WMT_DBG_FUNC("get_free_lxop fail\n");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
+index 65dc91fdf59c6126c83ddeb4888626441442426c..cf8a59aa7cca4da71a5afe034946646f0c5203c9 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/wmt_plat.h
+@@ -354,6 +354,8 @@ INT32 wmt_plat_set_dbg_mode(UINT32 flag);
+  */
+ MTK_WCN_BOOL wmt_plat_consys_may_be_on(VOID);
+ MTK_WCN_BOOL wmt_plat_consys_fault(VOID);
++/* mainline port: pre-flight mode (mtk_wcn_mainline.preflight_only=1) active */
++MTK_WCN_BOOL wmt_plat_preflight_only(VOID);
+ INT32 wmt_plat_set_dynamic_dumpmem(PUINT32 buf);
+ #if CFG_WMT_LTE_COEX_HANDLING
+ INT32 wmt_plat_get_tdm_antsel_index(VOID);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+index 84c7223a309b50e765d43e3d9a7002ce046ebc85..955bc8dfb53a9598b473cf243b4bb18feb86ec5d 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/include/mtk_wcn_consys_hw.h
+@@ -130,6 +130,8 @@ typedef INT32(*CONSYS_IC_EMI_SET_REMAPPING_REG) (VOID);	/* mainline port: was UI
+ typedef INT32(*IC_BT_WIFI_SHARE_V33_SPIN_LOCK_INIT) (VOID);
+ typedef INT32(*CONSYS_IC_CLK_GET_FROM_DTS) (struct platform_device *pdev);
+ typedef INT32(*CONSYS_IC_PMIC_GET_FROM_DTS) (struct platform_device *pdev);
++/* mainline port: read-only pre-flight report (mtk_wcn_mainline_consys_preflight()) */
++typedef VOID(*CONSYS_IC_PREFLIGHT) (VOID);
+ typedef INT32(*CONSYS_IC_READ_IRQ_INFO_FROM_DTS) (struct platform_device *pdev, PINT32 irq_num, PUINT32 irq_flag);
+ typedef INT32(*CONSYS_IC_READ_REG_FROM_DTS) (struct platform_device *pdev);
+ typedef UINT32(*CONSYS_IC_READ_CPUPCR) (VOID);
+@@ -175,6 +177,7 @@ typedef struct _WMT_CONSYS_IC_OPS_ {
+ 	CONSYS_IC_STORE_RESET_CONTROL consys_ic_store_reset_control;
+ 	CONSYS_IC_NEED_GPS consys_ic_need_gps;
+ 	CONSYS_IC_SET_IF_PINMUX consys_ic_set_if_pinmux;
++	CONSYS_IC_PREFLIGHT consys_ic_preflight;
+ } WMT_CONSYS_IC_OPS, *P_WMT_CONSYS_IC_OPS;
+ /*******************************************************************************
+ *                            P U B L I C   D A T A
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index d64ae39c568a2231380c088b5923f9868c4d12a3..993be1d8fae99e207eaf98e770f5c7eecac87b75 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -97,6 +97,7 @@ static INT32 consys_emi_set_remapping_reg(VOID);
+ static INT32 bt_wifi_share_v33_spin_lock_init(VOID);
+ static INT32 consys_clk_get_from_dts(struct platform_device *pdev);
+ static INT32 consys_pmic_get_from_dts(struct platform_device *pdev);
++static VOID consys_preflight(VOID);
+ static INT32 consys_read_irq_info_from_dts(struct platform_device *pdev, PINT32 irq_num, PUINT32 irq_flag);
+ static INT32 consys_read_reg_from_dts(struct platform_device *pdev);
+ static UINT32 consys_read_cpupcr(VOID);
+@@ -174,6 +175,7 @@ WMT_CONSYS_IC_OPS consys_ic_ops = {
+ 	.ic_bt_wifi_share_v33_spin_lock_init = bt_wifi_share_v33_spin_lock_init,
+ 	.consys_ic_clk_get_from_dts = consys_clk_get_from_dts,
+ 	.consys_ic_pmic_get_from_dts = consys_pmic_get_from_dts,
++	.consys_ic_preflight = consys_preflight,
+ 	.consys_ic_read_irq_info_from_dts = consys_read_irq_info_from_dts,
+ 	.consys_ic_read_reg_from_dts = consys_read_reg_from_dts,
+ 	.consys_ic_read_cpupcr = consys_read_cpupcr,
+@@ -426,6 +428,25 @@ static void consys_pmic_put(void *data)
+ 	}
+ }
+ 
++/*
++ * mainline port: read-only pre-flight report, after the regulators and the
++ * reg[] mappings are acquired and before the first write. TOPRGU is read
++ * through the existing reg[1] mapping (0x100 bytes).
++ */
++static VOID consys_preflight(VOID)
++{
++	struct mtk_wcn_preflight_rail rails[CONSYS_REG_NR];
++	INT32 i;
++
++	for (i = 0; i < CONSYS_REG_NR; i++) {
++		rails[i].name = consys_reg_name[i];
++		rails[i].reg = *consys_reg_handle(i);
++	}
++	mtk_wcn_mainline_consys_preflight(rails, CONSYS_REG_NR,
++					  (void __iomem *)conn_reg.ap_rgu_base,
++					  conn_reg.ap_rgu_base ? 0x100 : 0);
++}
++
+ static INT32 consys_pmic_get_from_dts(struct platform_device *pdev)
+ {
+ #ifdef CONFIG_OF		/*use DT */
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index d06e8ded3f66f836d0fe727f84fc7bf47055cbb5..d21e84b93daf6878e64278ea5f6e68811e96e24d 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -200,6 +200,18 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 			goto err;
+ 	}
+ 
++	/*
++	 * mainline port: read-only pre-flight report, before the first write of
++	 * the probe (EMI remap, EMI clear). In pre-flight mode the probe ends
++	 * here: nothing is written, every power-on is refused.
++	 */
++	if (wmt_consys_ic_ops->consys_ic_preflight)
++		wmt_consys_ic_ops->consys_ic_preflight();
++	if (mtk_wcn_mainline_preflight_only()) {
++		WMT_PLAT_ERR_FUNC("pre-flight mode (mtk_wcn_mainline.preflight_only=1): consys probe stops after the report, nothing written; Wi-Fi cannot be switched on\n");
++		return 0;
++	}
++
+ 	/* mainline port: the region must hold the 343 KiB window cleared below */
+ 	BUILD_BUG_ON(SZ_1M / 2 + CONSYS_EMI_MEM_SIZE > MTK_WCN_CONSYS_EMI_MIN_SIZE);
+ 	if (gConEmiPhyBase && gConEmiSize < MTK_WCN_CONSYS_EMI_MIN_SIZE) {
+@@ -327,11 +339,15 @@ static void mtk_wmt_remove(struct platform_device *pdev)
+ 	 * rails) before the platform glue detaches the power domain and devres
+ 	 * releases the regulators (soc-glue-notes.md section 5a, teardown).
+ 	 */
+-	if (mtk_wcn_mainline_conn_may_be_on()) {
++	if (mtk_wcn_mainline_preflight_only()) {
++		/* nothing was switched on or written; a fault latched at probe stays */
++	} else if (mtk_wcn_mainline_conn_may_be_on()) {
+ 		WMT_PLAT_ERR_FUNC("CONSYS may still be powered at remove, powering off\n");
+ 		mtk_wcn_consys_hw_pwr_off(gCoClockFlag);
+ 	}
+-	if (mtk_wcn_mainline_conn_may_be_on()) {
++	if (mtk_wcn_mainline_preflight_only()) {
++		/* no vote was ever taken (consys_rail_vote() refuses) */
++	} else if (mtk_wcn_mainline_conn_may_be_on()) {
+ 		/*
+ 		 * CONN not confirmed off (fault latched): release only the rails
+ 		 * stock switches off while CONSYS is powered; CORE (vcn18,
+@@ -431,6 +447,10 @@ static INT32 consys_rail_vote(enum consys_rail_vote v, UINT32 enable)
+ 				  consys_rail_vote_name[v], enable ? "on" : "off");
+ 		return enable ? -ENODEV : 0;
+ 	}
++	if (enable && mtk_wcn_mainline_preflight_only()) {
++		WMT_PLAT_ERR_FUNC("pre-flight mode: rail %s not switched on\n", consys_rail_vote_name[v]);
++		return -EPERM;
++	}
+ 	mutex_lock(&consys_rail_lock);
+ 	if (enable) {
+ 		if (test_bit(v, &consys_rail_on_votes)) {
+@@ -496,6 +516,13 @@ INT32 mtk_wcn_consys_hw_reg_ctrl(UINT32 on, UINT32 co_clock_type)
+ 
+ 	WMT_PLAT_WARN_FUNC("CONSYS-HW-REG-CTRL(0x%08x),start\n", on);
+ 
++	/* mainline port: pre-flight mode never switched anything on */
++	if (mtk_wcn_mainline_preflight_only()) {
++		WMT_PLAT_ERR_FUNC("pre-flight mode (mtk_wcn_mainline.preflight_only=1): CONSYS power %s refused\n",
++				  on ? "on" : "off");
++		return on ? -EPERM : 0;
++	}
++
+ 	if (on) {
+ 		/*
+ 		 * Mainline port (deliberate deviation): the vendor ignored every
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+index 34a30050e08a9baf8e1439ce57a4790411314ba8..6166a1d049168a13b47b63b8c8ee65e487e233fc 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/wmt_plat_alps.c
+@@ -1801,6 +1801,11 @@ MTK_WCN_BOOL wmt_plat_consys_fault(VOID)
+ 	return mtk_wcn_mainline_conn_fault() ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
+ }
+ 
++MTK_WCN_BOOL wmt_plat_preflight_only(VOID)
++{
++	return mtk_wcn_mainline_preflight_only() ? MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
++
+ INT32 wmt_plat_set_dbg_mode(UINT32 flag)
+ {
+ 	INT32 ret = -1;
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index d8e4071545e219fb3e56795624aad9a0cebd79ba..2165d696d1b9ed333649302c30169d45678bfc77 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -292,6 +292,28 @@ bool mtk_wcn_mainline_conn_fault(void);
+ bool mtk_wcn_mainline_conn_may_be_on(void);
+ bool mtk_wcn_mainline_conn_confirmed_on(void);
+ 
++/*
++ * Pre-flight mode (module parameter mtk_wcn_mainline.preflight_only, read
++ * only): the consys probe logs the read-only report below and stops before
++ * its first write; the BTIF probe does nothing; every CONSYS power-on and
++ * WMT function-on is refused. For a first live trial that provably writes
++ * nothing to CONSYS-related hardware.
++ */
++bool mtk_wcn_mainline_preflight_only(void);
++struct regulator;
++struct mtk_wcn_preflight_rail {
++	const char *name;
++	struct regulator *reg;
++};
++/*
++ * Read-only report of the boot-chain state CONSYS depends on, logged as one
++ * "[CONSYS preflight]" block, then one dev_warn per assumption that does not
++ * hold. Call after every provider is acquired and before the first write.
++ * toprgu: the consys driver's existing mapping of reg[1] (only read here).
++ */
++void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
++				       void __iomem *toprgu, size_t toprgu_size);
++
+ /*
+  * [HW] CONN MCU software reset (stock: TOPRGU 0x10007018 bit 12, key 0x88,
+  * written through an alias of the watchdog block); now
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 7b870a6c0fdce6d0b1e89e22dd24c11c3e15c885..6a6d12029ebcb39dd5aef13e3f11adc2638b8fe9 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -30,6 +30,7 @@
+ #include <linux/pm_domain.h>
+ #include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
++#include <linux/regulator/consumer.h>
+ #include <linux/reset.h>
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+@@ -88,6 +89,22 @@ static bool conn_fault;
+ #define MTK_WCN_CONN_ACK_POLL_US	10
+ #define MTK_WCN_CONN_ACK_TIMEOUT_US	1000000U	/* 1 s */
+ 
++/* see mtk_wcn_mainline_preflight_only() in the header */
++static bool preflight_only;
++module_param(preflight_only, bool, 0444);
++MODULE_PARM_DESC(preflight_only,
++		 "log the read-only CONSYS pre-flight report at the consys probe and write nothing: no EMI remap or clear, no reset, regulator, power-domain or BTIF hardware operation; every Wi-Fi/CONSYS power-on is refused");
++
++/* pre-flight mode: every glue entry point that writes hardware refuses */
++static int mtk_wcn_preflight_refuse(const char *what)
++{
++	if (!preflight_only)
++		return 0;
++	pr_err_ratelimited("mtk_wcn_mainline: pre-flight mode (preflight_only=1): %s refused, nothing written\n",
++			   what);
++	return -EPERM;
++}
++
+ /* -------------------------------------------------------------------------
+  * B. PMIC
+  * ---------------------------------------------------------------------- */
+@@ -116,6 +133,10 @@ int connectivity_export_pmic_set_register_value(int flagname, unsigned int val)
+ 	unsigned int i;
+ 	int ret;
+ 
++	ret = mtk_wcn_preflight_refuse("PMIC op-mode write");
++	if (ret)
++		return ret;
++
+ 	for (i = 0; i < ARRAY_SIZE(mtk_wcn_pmic_fields); i++) {
+ 		if (mtk_wcn_pmic_fields[i].id == flagname) {
+ 			f = &mtk_wcn_pmic_fields[i];
+@@ -436,7 +457,7 @@ void mtk_wcn_mainline_consys_remove(struct platform_device *pdev)
+ 	if (glue.pdev != pdev)
+ 		return;
+ 	/* teardown step 1: CONN must be off before detach (5a "Teardown") */
+-	if (glue.conn_held || conn_fault) {
++	if ((glue.conn_held || conn_fault) && !preflight_only) {
+ 		dev_err(&pdev->dev, "CONN may still be powered at remove, switching it off\n");
+ 		mtk_wcn_mainline_conn_pwr_off();
+ 	}
+@@ -446,6 +467,161 @@ void mtk_wcn_mainline_consys_remove(struct platform_device *pdev)
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_consys_remove);
+ 
++bool mtk_wcn_mainline_preflight_only(void)
++{
++	return preflight_only;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
++
++/*
++ * Pre-flight report (read only). Every register below is read the way the
++ * stock kernel or a mainline driver reads it in normal operation, so the
++ * read itself has no side effect (none is a read-to-clear status or FIFO
++ * register):
++ *  - PMIC 0x788 DCXO_CW00: stock pmic_clk_buf_ctrl() reads it with
++ *    pmic_read_interface() (phase1/analysis-soc/stock_clkbuf_misc.dis.txt
++ *    @c04d7f10); writes go to its SET/CLR aliases 0x78a/0x78c.
++ *  - PMIC 0x44a (RG_SRCLKEN_IN3_EN at bit 0): stock pmic_clk_buf_ctrl_wcn()
++ *    read-modify-writes it with pmic_config_interface() (stock_clkbuf.dis.txt
++ *    @c04d7b3c).
++ *  - PMIC 0x1a58, 0x1a5a, 0x1b1e, 0x1b24, 0x1b8a, 0x1b90 (the six op-mode
++ *    fields): stock pmic_config_interface() and our regmap_update_bits()
++ *    read them before every write.
++ *  - SPM 0x180/0x184 (PWR_STATUS/_2ND) and 0x32c (CONN_PWR_CON): polled /
++ *    read-modify-written by stock spm_mtcmos_ctrl_conn() and by
++ *    mtk-pm-domains.
++ *  - SPM 0x000 POWERON_CONFIG_EN: the stock kernel prints it in its CCCI
++ *    debug dump ("[ccci%d/cif]AP_POWERON_CONFIG_EN = 0x%x" in the stock
++ *    image strings; the call site was not traced); a key-protected
++ *    configuration register (writes carry the 0x0b16 key), not a status one.
++ *  - TOPRGU 0x18 SWSYSRST: read-modify-written by stock
++ *    consys_hw_reset_bit_set() and by mtk_wdt's reset controller.
++ *  - INFRACFG_AO 0x380 (EMI remap): read-modify-written by stock
++ *    consys_emi_set_remapping_reg() and read by mtk_wcn_mainline_emi_remap().
++ *  - INFRACFG_AO 0x228 (TOPAXI_PROTECTSTA1): polled by stock
++ *    spm_topaxi_protect_ready1() and by mtk-pm-domains
++ *    (INFRA_TOPAXI_PROTECTSTA1).
++ *  - regulator_is_enabled()/regulator_get_voltage(): mt6357-regulator reads
++ *    the enable / vsel registers through the same pwrap regmap.
++ * TOPRGU is read through the consys driver's existing reg[1] mapping, SPM
++ * through the glue's reg[3] mapping, INFRACFG_AO and the PMIC through their
++ * regmaps; no new mapping is created.
++ */
++#define MTK_WCN_PF		"[CONSYS preflight] "
++#define MTK_WCN_PMIC_DCXO_CW00	0x788
++#define MTK_WCN_PMIC_SRCLKEN3	0x44a
++#define MTK_WCN_SPM_POWERON_CFG	0x000
++#define MTK_WCN_SPM_CONN_PWR_CON 0x32c
++#define MTK_WCN_TOPRGU_SWSYSRST	0x18
++#define MTK_WCN_INFRA_PROT_STA1	0x228
++#define MTK_WCN_INFRA_PROT_CONN	(BIT(13) | BIT(14))
++#define MTK_WCN_PF_INFRA_EMI_REMAP 0x380	/* = MTK_WCN_INFRA_EMI_REMAP below */
++
++void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
++				       void __iomem *toprgu, size_t toprgu_size)
++{
++	struct device *dev;
++	u32 poweron = 0, ack = 0, ack_s = 0, pwr_con = 0, swsysrst = 0;
++	unsigned int cw00 = 0, srclken = 0, remap = 0, prot = 0, v;
++	int r_cw00, r_srclken, r_remap, r_prot, ret, i;
++	bool have_rgu = toprgu && toprgu_size >= MTK_WCN_TOPRGU_SWSYSRST + 4;
++	u32 remap_expected;
++
++	if (!glue.pdev || !glue.spm || !glue.pmic || !glue.infracfg)
++		return;
++	dev = &glue.pdev->dev;
++
++	r_cw00 = regmap_read(glue.pmic, MTK_WCN_PMIC_DCXO_CW00, &cw00);
++	r_srclken = regmap_read(glue.pmic, MTK_WCN_PMIC_SRCLKEN3, &srclken);
++	poweron = readl(glue.spm + MTK_WCN_SPM_POWERON_CFG);
++	ack = readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK);
++	ack_s = readl(glue.spm + MTK_WCN_SPM_PWR_CONN_ACK_S);
++	pwr_con = readl(glue.spm + MTK_WCN_SPM_CONN_PWR_CON);
++	if (have_rgu)
++		swsysrst = readl(toprgu + MTK_WCN_TOPRGU_SWSYSRST);
++	r_remap = regmap_read(glue.infracfg, MTK_WCN_PF_INFRA_EMI_REMAP, &remap);
++	r_prot = regmap_read(glue.infracfg, MTK_WCN_INFRA_PROT_STA1, &prot);
++
++	dev_info(dev, MTK_WCN_PF "---- begin (read only, before the first CONSYS write)%s ----\n",
++		 preflight_only ? "; pre-flight mode: nothing will be written" : "");
++	if (r_cw00)
++		dev_info(dev, MTK_WCN_PF "PMIC 0x788 DCXO_CW00: read failed (%d)\n", r_cw00);
++	else
++		dev_info(dev, MTK_WCN_PF "PMIC 0x788 DCXO_CW00 = 0x%04x: XO_EXTBUF2_MODE as [4:3] = %u, as [5:3] = %u; bit 5 (XO_EXTBUF2_EN_M) = %u\n",
++			 cw00, (cw00 >> 3) & 0x3, (cw00 >> 3) & 0x7, (cw00 >> 5) & 1);
++	if (r_srclken)
++		dev_info(dev, MTK_WCN_PF "PMIC 0x44a: read failed (%d)\n", r_srclken);
++	else
++		dev_info(dev, MTK_WCN_PF "PMIC 0x44a = 0x%04x: RG_SRCLKEN_IN3_EN (bit 0) = %u\n",
++			 srclken, srclken & 1);
++	dev_info(dev, MTK_WCN_PF "SPM 0x000 POWERON_CONFIG_EN = 0x%08x: bit 0 = %u\n",
++		 poweron, poweron & 1);
++	dev_info(dev, MTK_WCN_PF "SPM 0x180 = 0x%08x, 0x184 = 0x%08x: CONN ack bit 1 = %u / %u\n",
++		 ack, ack_s, !!(ack & MTK_WCN_SPM_PWR_CONN_ACK_BIT),
++		 !!(ack_s & MTK_WCN_SPM_PWR_CONN_ACK_BIT));
++	dev_info(dev, MTK_WCN_PF "SPM 0x32c CONN_PWR_CON = 0x%08x: bits[4:0] = 0x%02x (RST_B %u, ISO %u, PWR_ON %u, PWR_ON_2ND %u, CLK_DIS %u), bits[15:8] = 0x%02x\n",
++		 pwr_con, pwr_con & 0x1f, pwr_con & 1, (pwr_con >> 1) & 1, (pwr_con >> 2) & 1,
++		 (pwr_con >> 3) & 1, (pwr_con >> 4) & 1, (pwr_con >> 8) & 0xff);
++	if (have_rgu)
++		dev_info(dev, MTK_WCN_PF "TOPRGU 0x18 SWSYSRST = 0x%08x: bit 12 (CONN MCU reset) = %u\n",
++			 swsysrst, (swsysrst >> 12) & 1);
++	else
++		dev_info(dev, MTK_WCN_PF "TOPRGU 0x18 SWSYSRST: not read (no reg[1] mapping)\n");
++	if (r_remap)
++		dev_info(dev, MTK_WCN_PF "INFRACFG_AO 0x380 EMI remap: read failed (%d)\n", r_remap);
++	else
++		dev_info(dev, MTK_WCN_PF "INFRACFG_AO 0x380 EMI remap = 0x%08x\n", remap);
++	if (r_prot)
++		dev_info(dev, MTK_WCN_PF "INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1: read failed (%d)\n", r_prot);
++	else
++		dev_info(dev, MTK_WCN_PF "INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0x%08x: CONN bits 13/14 = %u/%u\n",
++			 prot, (prot >> 13) & 1, (prot >> 14) & 1);
++	for (i = 0; i < ARRAY_SIZE(mtk_wcn_pmic_fields); i++) {
++		const struct mtk_wcn_pmic_field *f = &mtk_wcn_pmic_fields[i];
++
++		ret = regmap_read(glue.pmic, f->reg, &v);
++		if (ret)
++			dev_info(dev, MTK_WCN_PF "PMIC 0x%04x %s: read failed (%d)\n", f->reg, f->name, ret);
++		else
++			dev_info(dev, MTK_WCN_PF "PMIC 0x%04x = 0x%04x: %s (bit %u) = %u\n",
++				 f->reg, v, f->name, f->shift, (v >> f->shift) & 1);
++	}
++	for (i = 0; i < nr_rails; i++) {
++		if (IS_ERR_OR_NULL(rails[i].reg)) {
++			dev_info(dev, MTK_WCN_PF "regulator %s: no handle\n", rails[i].name);
++			continue;
++		}
++		dev_info(dev, MTK_WCN_PF "regulator %s: enabled %d, %d uV\n", rails[i].name,
++			 regulator_is_enabled(rails[i].reg), regulator_get_voltage(rails[i].reg));
++	}
++	dev_info(dev, MTK_WCN_PF "---- end ----\n");
++
++	/* assumptions of the stock analysis (phase1/02-soc-dependencies.md) */
++	if (!r_cw00 && ((cw00 >> 3) & 0x3) != 0x3)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: XO_WCN expected on from the preloader, XO_EXTBUF2_MODE [4:3] = 3 (02 sections 4.3 and 12 item 8, inferred); read %u: CONSYS may have no 26 MHz clock\n",
++			 (cw00 >> 3) & 0x3);
++	if (!r_srclken && !(srclken & 1))
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: RG_SRCLKEN_IN3_EN expected 1 (02 sections 4.3 and 12 item 8, inferred); read 0\n");
++	if (!(poweron & 1))
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: SPM POWERON_CONFIG_EN bit 0 expected set by the boot firmware (02 sections 4.3 and 12 item 1, inferred); read 0x%08x: SPM power-control writes may be ignored\n",
++			 poweron);
++	if ((ack | ack_s) & MTK_WCN_SPM_PWR_CONN_ACK_BIT)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN acks expected clear before the first power-on (02 sections 4.2 and 12 item 2; KEEP_DEFAULT_OFF domain); read 0x%08x/0x%08x: CONN fault latched, the first power-on needs a confirmed power-off\n",
++			 ack, ack_s);
++	if ((pwr_con & 0x1f) != 0x12)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN_PWR_CON bits[4:0] expected 0x12 (ISO + CLK_DIS, the stock powered-down state, 02 section 12 item 2; inferred for cold boot); read 0x%02x\n",
++			 pwr_con & 0x1f);
++	if (!r_prot && (prot & MTK_WCN_INFRA_PROT_CONN) != MTK_WCN_INFRA_PROT_CONN)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN bus protect (0x228 bits 13/14) expected set as in the stock powered-down state (02 sections 4.2 and 12 item 4; inferred for cold boot); read 0x%08x\n",
++			 prot);
++	remap_expected = ((u32)(gConEmiPhyBase >> MTK_WCN_CONSYS_EMI_REMAP_SHIFT) & 0x1fff) | BIT(13);
++	if (!r_remap && remap != 0 && remap != remap_expected)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI remap expected 0 or 0x%08x for this memory-region (02 section 12 item 3); read 0x%08x (the remap write refuses an old value with bits outside the expected one)\n",
++			 remap_expected, remap);
++	/* acks set: mtk_wcn_mainline_consys_probe() has latched the CONN fault already */
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_consys_preflight);
++
+ struct device *mtk_wcn_mainline_consys_dev(void)
+ {
+ 	return glue.pdev ? &glue.pdev->dev : NULL;
+@@ -534,6 +710,9 @@ int mtk_wcn_mainline_conn_pwr_on(void)
+ 	u32 acks = 0;
+ 	int ret;
+ 
++	ret = mtk_wcn_preflight_refuse("CONN power-on");
++	if (ret)
++		return ret;
+ 	if (!glue.conn_pd)
+ 		return -ENODEV;
+ 	dev = &glue.pdev->dev;
+@@ -590,6 +769,10 @@ int mtk_wcn_mainline_conn_pwr_off(void)
+ {
+ 	int ret = 0;
+ 
++	/* nothing was powered by us; a fault latched at probe stays latched */
++	ret = mtk_wcn_preflight_refuse("CONN power-off");
++	if (ret)
++		return ret;
+ 	if (!glue.conn_pd)
+ 		return -ENODEV;
+ 	mutex_lock(&glue.lock);
+@@ -632,6 +815,9 @@ int mtk_wcn_mainline_conn_mcu_reset(bool assert)
+ {
+ 	int ret;
+ 
++	ret = mtk_wcn_preflight_refuse("CONN MCU reset");
++	if (ret)
++		return ret;
+ 	if (!glue.conn_rst)
+ 		return -ENODEV;
+ 	ret = assert ? reset_control_assert(glue.conn_rst) : reset_control_deassert(glue.conn_rst);
+@@ -654,6 +840,8 @@ int mtk_wcn_mainline_emi_remap(phys_addr_t base)
+ 	u32 old, now;
+ 	int ret;
+ 
++	if (mtk_wcn_preflight_refuse("EMI remap write"))
++		return -EPERM;
+ 	if (!glue.infracfg)
+ 		return -ENODEV;
+ 	/* the probe rejected such a region already; never write a truncated base */
+@@ -687,6 +875,8 @@ EXPORT_SYMBOL(mtk_wcn_mainline_emi_remap);
+ 
+ int mtk_wcn_mainline_infracfg_update_bits(unsigned int reg, unsigned int mask, unsigned int val)
+ {
++	if (mtk_wcn_preflight_refuse("INFRACFG write"))
++		return -EPERM;
+ 	if (!glue.infracfg)
+ 		return -ENODEV;
+ 	return regmap_update_bits(glue.infracfg, reg, mask, val);

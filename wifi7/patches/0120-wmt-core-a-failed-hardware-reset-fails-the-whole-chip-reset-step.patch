@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 20:46:14 +0100
+Subject: [PATCH] wmt: core: a failed hardware reset fails the whole-chip reset
+ step
+
+Finding (BLOCKER 2c follow-up, found while re-deriving the reset
+sequence for the notes): opfunc_hw_rst() overwrote the result of
+WMT_CTRL_HW_RST with the result of the following WMT_CTRL_STP_CLOSE and
+returned 0.  With the port's confirmed power transitions
+mtk_wcn_consys_hw_rst() can now fail - power-off not confirmed (CONN
+fault latched, CONSYS possibly powered, no power cycle happened) or the
+power-on half failed (CONSYS off, sequence undone).  wmt_lib_cmb_rst()
+saw success and went on to wmt_lib_sw_rst(): STP/BTIF open, ROM patch
+download, sw_init with CONN register accesses - on a CONSYS that was not
+reset, or not powered at all.
+
+Fix: keep the HW_RST result; after the STP close (unchanged) return -1
+if the hardware reset failed.  wmt_lib_cmb_rst() then counts a failed
+attempt and retries the hardware reset (RETRYTIMES): with a fault
+latched, eDrvStatus[WMT] is POWER_ON and WMT_STAT_PWR set (e13eb8362),
+so the retry goes straight to mtk_wcn_consys_hw_rst(), whose power-off
+first obtains a confirmed CONN power-off (runtime-PM get/put cycle in
+the shim) or fails again; after a failed power-on half, eDrvStatus[WMT]
+is POWER_OFF and the retry powers on first.  After the last failure the
+reset ends with RESET_END_FAIL instead of a software reset on unknown
+hardware.
+
+Stock difference: none when the hardware reset succeeds (stock's
+HW_RST could not fail).
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index 5cf157229eb4a89d5748fc057c7ab778ace4768c..f5e7e6825a87f7c46c1a258bd8ae85a2ea8df8ca 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -1980,6 +1980,7 @@ static INT32 opfunc_hw_rst(P_WMT_OP pWmtOp)
+ {
+ 
+ 	INT32 iRet = -1;
++	INT32 rstRet;
+ 	ULONG ctrlPa1;
+ 	ULONG ctrlPa2;
+ 
+@@ -2106,7 +2107,8 @@ static INT32 opfunc_hw_rst(P_WMT_OP pWmtOp)
+ 	gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] = DRV_STS_POWER_OFF;
+ 
+     /*-->PesetCombo chip*/
+-	iRet = wmt_core_ctrl(WMT_CTRL_HW_RST, &ctrlPa1, &ctrlPa2);
++	rstRet = wmt_core_ctrl(WMT_CTRL_HW_RST, &ctrlPa1, &ctrlPa2);
++	iRet = rstRet;
+ 	if (iRet) {
+ 		WMT_ERR_FUNC("WMT-CORE: -->[HW RST] fail iRet(%d)\n", iRet);
+ 		/*
+@@ -2130,6 +2132,17 @@ static INT32 opfunc_hw_rst(P_WMT_OP pWmtOp)
+ 	}
+ 
+ 	wmt_core_dump_func_state("AF HW RST");
++	/*
++	 * mainline port: the vendor returned the STP close result here, so a
++	 * failed hardware reset still reported success and wmt_lib_cmb_rst()
++	 * went on to the software reset (STP init, patch download, CONN
++	 * register access) on a CONSYS that was not power cycled - possibly not
++	 * powered at all, or not confirmed off. Report it; the reset loop then
++	 * retries the hardware reset (which first obtains a confirmed power-off
++	 * if a CONN fault is latched) and finally sends RESET_END_FAIL.
++	 */
++	if (rstRet)
++		return -1;
+ 	return iRet;
+ }
+ 

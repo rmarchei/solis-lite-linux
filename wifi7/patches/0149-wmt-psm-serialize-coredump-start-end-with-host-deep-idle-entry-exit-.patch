@@ -1,0 +1,434 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 10:52:57 +0100
+Subject: [PATCH] wmt: psm: serialize coredump start/end with host deep-idle
+ entry/exit and wake_lock
+
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+index cd550c81f4bfb70c95730a5c3ae23563e940169a..b6ce9c7338063b1cb38fab3d2d70f82af4489ff2 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+@@ -178,6 +178,9 @@ typedef struct mtk_stp_psm {
+ 	OSAL_UNSLEEPABLE_LOCK wq_spinlock;
+ 	OSAL_SLEEPABLE_LOCK user_lock;
+ 	OSAL_SLEEPABLE_LOCK stp_psm_lock;
++	struct mutex dpidle_lock;
++	MTK_WCN_BOOL host_in_dpidle;
++	MTK_WCN_BOOL coredump_wake_held;
+ 	INT32 (*wmt_notify)(MTKSTP_PSM_ACTION_T action);
+ 	INT32 (*stp_tx_cb)(PUINT8 buffer, UINT32 length, UINT8 type);
+ 	MTK_WCN_BOOL (*is_wmt_quick_ps_support)(VOID);
+@@ -240,6 +243,7 @@ INT32 stp_psm_disable_by_tx_rx_density(MTKSTP_PSM_T *stp_psm, INT32 dir, INT32 l
+ INT32 stp_psm_notify_stp(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action);
+ INT32 stp_psm_notify_stp_seq(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_ACTION_T action, UINT32 seq);
+ UINT32 stp_psm_get_pending_seq(MTKSTP_PSM_T *stp_psm);
++INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value);
+ INT32 stp_psm_notify_wmt_wakeup(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_notify_wmt_sleep(MTKSTP_PSM_T *stp_psm);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index 8fb029b972d8d77a326ae6298bc7244fc226f327..de0d4913ad6f0f311299b4cde4581b517b8e6201 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -844,6 +844,100 @@ static inline INT32 _stp_psm_notify_wmt_sleep_wq(MTKSTP_PSM_T *stp_psm)
+ 
+ /*internal function*/
+ 
++static INT32 _stp_psm_enter_deep_idle_hw(VOID)
++{
++	INT32 dpidle_ret = 0;
++
++	STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle++\n");
++	if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
++		dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_BTIF);
++	else {
++		switch (wmt_plat_get_comm_if_type()) {
++		case STP_UART_IF_TX:
++			dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_UART);
++			break;
++		case STP_SDIO_IF_TX:
++			dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_MSDC);
++			break;
++		default:
++			break;
++		}
++	}
++	STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle--\n");
++	return dpidle_ret;
++}
++
++static INT32 _stp_psm_exit_deep_idle_hw(VOID)
++{
++	INT32 dpidle_ret = 0;
++
++	STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle++\n");
++	if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
++		dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
++	else {
++		switch (wmt_plat_get_comm_if_type()) {
++		case STP_UART_IF_TX:
++			dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
++			break;
++		case STP_SDIO_IF_TX:
++			dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
++			break;
++		default:
++			break;
++		}
++	}
++	STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle--\n");
++	return dpidle_ret;
++}
++
++static VOID _stp_psm_wake_unlock_safe(MTKSTP_PSM_T *stp_psm)
++{
++	if (!stp_psm)
++		return;
++	mutex_lock(&stp_psm->dpidle_lock);
++	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_FALSE &&
++	    mtk_wcn_stp_coredump_start_get() == 0 &&
++	    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
++		osal_wake_unlock(&stp_psm->wake_lock);
++	mutex_unlock(&stp_psm->dpidle_lock);
++}
++
++INT32 stp_psm_coredump_notify(MTKSTP_PSM_T *stp_psm, UINT32 value)
++{
++	INT32 exit_ret = 0;
++
++	(void)value;
++	if (!stp_psm)
++		return 0;
++
++	mutex_lock(&stp_psm->dpidle_lock);
++	if (mtk_wcn_stp_coredump_start_get() != 0) {
++		osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++		osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
++		osal_wake_lock(&stp_psm->wake_lock);
++		stp_psm->coredump_wake_held = MTK_WCN_BOOL_TRUE;
++		if (stp_psm->host_in_dpidle == MTK_WCN_BOOL_TRUE) {
++			STP_PSM_WARN_FUNC("coredump announced while host in deep idle: exiting deep idle and holding wake_lock\n");
++			exit_ret = _stp_psm_exit_deep_idle_hw();
++			if (exit_ret == 0)
++				stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
++			else
++				wmt_plat_latch_transport_fault("BTIF deep-idle exit failed on coredump start");
++		}
++		mutex_unlock(&stp_psm->dpidle_lock);
++		_stp_psm_stop_monitor(stp_psm);
++		return exit_ret;
++	}
++	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_TRUE) {
++		stp_psm->coredump_wake_held = MTK_WCN_BOOL_FALSE;
++		if (_stp_psm_get_state(stp_psm) == INACT &&
++		    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
++			osal_wake_unlock(&stp_psm->wake_lock);
++	}
++	mutex_unlock(&stp_psm->dpidle_lock);
++	return 0;
++}
++
+ static inline INT32 _stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ {
+ 	INT32 i = 0;
+@@ -854,7 +948,17 @@ static inline INT32 _stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ 	STP_PSM_DBG_FUNC("PSM MODE RESET=============================>\n\r");
+ 	STP_PSM_DBG_FUNC("_stp_psm_reset\n");
+ 	STP_PSM_DBG_FUNC("reset-wake_lock(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+-	osal_wake_unlock(&stp_psm->wake_lock);
++	mutex_lock(&stp_psm->dpidle_lock);
++	if (stp_psm->host_in_dpidle == MTK_WCN_BOOL_TRUE) {
++		if (_stp_psm_exit_deep_idle_hw() == 0)
++			stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
++		else
++			wmt_plat_latch_transport_fault("BTIF deep-idle exit failed on PSM reset");
++	}
++	if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_FALSE &&
++	    mtk_wcn_stp_coredump_start_get() == 0)
++		osal_wake_unlock(&stp_psm->wake_lock);
++	mutex_unlock(&stp_psm->dpidle_lock);
+ 	STP_PSM_DBG_FUNC("reset-wake_lock(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+ 	/* --> serialized the request from wmt <--// */
+ 	ret = osal_lock_sleepable_lock(&stp_psm->user_lock);
+@@ -956,7 +1060,7 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		if (prev_state == ACT_INACT)
+ 			_stp_psm_stop_monitor(stp_psm);
+ 		else if (prev_state == INACT_ACT)
+-			osal_wake_unlock(&stp_psm->wake_lock);
++			_stp_psm_wake_unlock_safe(stp_psm);
+ 		return STP_PSM_OPERATION_FAIL;
+ 	}
+ 	if (osal_test_bit(STP_PSM_WMT_EVENT_WAKEUP_EN, &stp_psm->flag)) {
+@@ -965,7 +1069,7 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		if (wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE) {
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			_stp_psm_set_state(stp_psm, INACT);
+-			osal_wake_unlock(&stp_psm->wake_lock);
++			_stp_psm_wake_unlock_safe(stp_psm);
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+ 		/* osal_lock_unsleepable_lock(&stp_psm->flagSpinlock); */
+@@ -988,36 +1092,23 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		osal_clear_bit(STP_PSM_WMT_EVENT_SLEEP_EN, &stp_psm->flag);
+ 		_stp_psm_dbg_dmp_in(g_stp_psm_dbg, stp_psm->flag.data, __LINE__);
+ 		/*
+-		 * mainline port: never gate BTIF/RX DMA clocks if a firmware
+-		 * coredump began after the SLEEP ack arrived. Keep host
+-		 * transport awake for the dump, keep traffic blocked and
+-		 * wake_lock held, and disable PSM monitor.
++		 * mainline port: serialize host deep-idle entry against
++		 * stp_psm_coredump_notify() via dpidle_lock so an active dump
++		 * prevents clock gating and any dump announced after gating
++		 * immediately wakes BTIF and holds the wake_lock.
+ 		 */
++		mutex_lock(&stp_psm->dpidle_lock);
+ 		smp_mb();
+ 		if (mtk_wcn_stp_coredump_start_get() != 0) {
+ 			STP_PSM_WARN_FUNC("coredump active before host deep-idle entry: skipping enter_deep_idle, keeping BTIF awake and traffic blocked\n");
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+-			_stp_psm_stop_monitor(stp_psm);
+ 			_stp_psm_set_state(stp_psm, INACT);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			_stp_psm_stop_monitor(stp_psm);
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+-		STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle++\n");
+-		if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-			dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_BTIF);
+-		else {
+-			switch (wmt_plat_get_comm_if_type()) {
+-			case STP_UART_IF_TX:
+-				dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_UART);
+-				break;
+-			case STP_SDIO_IF_TX:
+-				dpidle_ret = mt_combo_plt_enter_deep_idle(COMBO_IF_MSDC);
+-				break;
+-			default:
+-				break;
+-			}
+-		}
+-		STP_PSM_DBG_FUNC("mt_combo_plt_enter_deep_idle--\n");
++		dpidle_ret = _stp_psm_enter_deep_idle_hw();
+ 		if (dpidle_ret) {
+ 			/*
+ 			 * mainline port: firmware already acknowledged SLEEP
+@@ -1031,8 +1122,9 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 			wmt_plat_latch_transport_fault("BTIF deep-idle entry failed after firmware sleep ack");
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+-			_stp_psm_stop_monitor(stp_psm);
+ 			_stp_psm_set_state(stp_psm, INACT);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			_stp_psm_stop_monitor(stp_psm);
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
+ 		/*
+@@ -1044,32 +1136,24 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 			INT32 exit_ret = 0;
+ 
+ 			STP_PSM_WARN_FUNC("coredump raced with host deep-idle entry: exiting deep idle immediately to keep BTIF awake\n");
+-			if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-				exit_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
+-			else {
+-				switch (wmt_plat_get_comm_if_type()) {
+-				case STP_UART_IF_TX:
+-					exit_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
+-					break;
+-				case STP_SDIO_IF_TX:
+-					exit_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
+-					break;
+-				default:
+-					break;
+-				}
+-			}
++			exit_ret = _stp_psm_exit_deep_idle_hw();
+ 			if (exit_ret)
+ 				wmt_plat_latch_transport_fault("BTIF deep-idle exit failed after coredump race");
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+-			_stp_psm_stop_monitor(stp_psm);
+ 			_stp_psm_set_state(stp_psm, INACT);
++			mutex_unlock(&stp_psm->dpidle_lock);
++			_stp_psm_stop_monitor(stp_psm);
+ 			return STP_PSM_OPERATION_FAIL;
+ 		}
++		stp_psm->host_in_dpidle = MTK_WCN_BOOL_TRUE;
+ 		_stp_psm_set_state(stp_psm, INACT);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
+-		osal_wake_unlock(&stp_psm->wake_lock);
++		if (stp_psm->coredump_wake_held == MTK_WCN_BOOL_FALSE &&
++		    mtk_wcn_stp_coredump_start_get() == 0)
++			osal_wake_unlock(&stp_psm->wake_lock);
+ 		STP_PSM_DBG_FUNC("sleep-wake_lock#(%d)\n", osal_wake_lock_count(&stp_psm->wake_lock));
++		mutex_unlock(&stp_psm->dpidle_lock);
+ 		retval = STP_PSM_OPERATION_SUCCESS;
+ 	} else if (osal_test_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag)) {
+ 		osal_clear_bit(STP_PSM_WMT_EVENT_ROLL_BACK_EN, &stp_psm->flag);
+@@ -1085,7 +1169,7 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 			_stp_psm_set_state(stp_psm, INACT);
+ 		} else if (_stp_psm_get_state(stp_psm) == INACT_ACT) {
+ 			_stp_psm_set_state(stp_psm, INACT);
+-			osal_wake_unlock(&stp_psm->wake_lock);
++			_stp_psm_wake_unlock_safe(stp_psm);
+ 			STP_PSM_INFO_FUNC("[WARNING]PSM state rollback due to wakeup fail: keeping traffic blocked\n");
+ 		}
+ 		retval = STP_PSM_OPERATION_FAIL;
+@@ -1126,7 +1210,7 @@ static inline INT32 _stp_psm_wait_wmt_event_wq(MTKSTP_PSM_T *stp_psm)
+ 		if (prev_state == ACT_INACT)
+ 			_stp_psm_stop_monitor(stp_psm);
+ 		else if (prev_state == INACT_ACT)
+-			osal_wake_unlock(&stp_psm->wake_lock);
++			_stp_psm_wake_unlock_safe(stp_psm);
+ 		retval = STP_PSM_OPERATION_FAIL;
+ 	}
+ 	return retval;
+@@ -1382,28 +1466,17 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 
+ 			if (stp_psm->wmt_notify) {
++				mutex_lock(&stp_psm->dpidle_lock);
+ 				STP_PSM_DBG_FUNC("wakeup +wake_lock(%d)\n",
+ 						 osal_wake_lock_count(&stp_psm->wake_lock));
+ 				osal_wake_lock(&stp_psm->wake_lock);
+ 				STP_PSM_DBG_FUNC("wakeup +wake_lock(%d)#\n",
+ 						 osal_wake_lock_count(&stp_psm->wake_lock));
+ 
+-				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle++\n");
+-				if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-					dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
+-				else {
+-					switch (wmt_plat_get_comm_if_type()) {
+-					case STP_UART_IF_TX:
+-						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
+-						break;
+-					case STP_SDIO_IF_TX:
+-						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
+-						break;
+-					default:
+-						break;
+-					}
+-				}
+-				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle--\n");
++				dpidle_ret = _stp_psm_exit_deep_idle_hw();
++				if (dpidle_ret == 0)
++					stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
++				mutex_unlock(&stp_psm->dpidle_lock);
+ 				if (dpidle_ret) {
+ 					STP_PSM_ERR_FUNC("exit deep idle failed(%d) on WAKEUP, rolling back to INACT\n",
+ 							 dpidle_ret);
+@@ -1415,7 +1488,7 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 					osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 					_stp_psm_set_state(stp_psm, INACT);
+ 					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+-					osal_wake_unlock(&stp_psm->wake_lock);
++					_stp_psm_wake_unlock_safe(stp_psm);
+ 					ret = STP_PSM_OPERATION_FAIL;
+ 				} else {
+ 					ret = stp_psm->wmt_notify(WAKEUP);
+@@ -1431,7 +1504,7 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 						osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 						_stp_psm_set_state(stp_psm, INACT);
+ 						osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+-						osal_wake_unlock(&stp_psm->wake_lock);
++						_stp_psm_wake_unlock_safe(stp_psm);
+ 					}
+ 				}
+ 			} else {
+@@ -1457,28 +1530,17 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+ 
+ 			if (stp_psm->wmt_notify) {
++				mutex_lock(&stp_psm->dpidle_lock);
+ 				STP_PSM_DBG_FUNC("host awake +wake_lock(%d)\n",
+ 						 osal_wake_lock_count(&stp_psm->wake_lock));
+ 				osal_wake_lock(&stp_psm->wake_lock);
+ 				STP_PSM_DBG_FUNC("host awake +wake_lock(%d)#\n",
+ 						 osal_wake_lock_count(&stp_psm->wake_lock));
+ 
+-				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle++\n");
+-				if (wmt_detect_get_chip_type() == WMT_CHIP_TYPE_SOC)
+-					dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_BTIF);
+-				else {
+-					switch (wmt_plat_get_comm_if_type()) {
+-					case STP_UART_IF_TX:
+-						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_UART);
+-						break;
+-					case STP_SDIO_IF_TX:
+-						dpidle_ret = mt_combo_plt_exit_deep_idle(COMBO_IF_MSDC);
+-						break;
+-					default:
+-						break;
+-					}
+-				}
+-				STP_PSM_DBG_FUNC("mt_combo_plt_exit_deep_idle--\n");
++				dpidle_ret = _stp_psm_exit_deep_idle_hw();
++				if (dpidle_ret == 0)
++					stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
++				mutex_unlock(&stp_psm->dpidle_lock);
+ 				if (dpidle_ret) {
+ 					STP_PSM_ERR_FUNC("exit deep idle failed(%d) on HOST_AWAKE, rolling back to INACT\n",
+ 							 dpidle_ret);
+@@ -1490,7 +1552,7 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 					osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 					_stp_psm_set_state(stp_psm, INACT);
+ 					osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+-					osal_wake_unlock(&stp_psm->wake_lock);
++					_stp_psm_wake_unlock_safe(stp_psm);
+ 					ret = STP_PSM_OPERATION_FAIL;
+ 				} else {
+ 					ret = stp_psm->wmt_notify(HOST_AWAKE);
+@@ -1506,7 +1568,7 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 						osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 						_stp_psm_set_state(stp_psm, INACT);
+ 						osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
+-						osal_wake_unlock(&stp_psm->wake_lock);
++						_stp_psm_wake_unlock_safe(stp_psm);
+ 					}
+ 				}
+ 			} else {
+@@ -2242,6 +2304,9 @@ MTKSTP_PSM_T *stp_psm_init(VOID)
+ 	osal_sleepable_lock_init(&stp_psm->hold_fifo_spinlock_global);
+ 	osal_unsleepable_lock_init(&stp_psm->wq_spinlock);
+ 	osal_sleepable_lock_init(&stp_psm->stp_psm_lock);
++	mutex_init(&stp_psm->dpidle_lock);
++	stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
++	stp_psm->coredump_wake_held = MTK_WCN_BOOL_FALSE;
+ 
+ /* osal_unsleepable_lock_init(&stp_psm->flagSpinlock); */
+ 
+@@ -2347,6 +2412,7 @@ INT32 stp_psm_deinit(MTKSTP_PSM_T *stp_psm)
+ 	osal_sleepable_lock_deinit(&stp_psm->hold_fifo_spinlock_global);
+ 	osal_unsleepable_lock_deinit(&stp_psm->wq_spinlock);
+ 	osal_sleepable_lock_deinit(&stp_psm->stp_psm_lock);
++	mutex_destroy(&stp_psm->dpidle_lock);
+ /* osal_unsleepable_lock_deinit(&stp_psm->flagSpinlock); */
+ 
+ 	return STP_PSM_OPERATION_SUCCESS;
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index aac73fa55722600832fce9bede5ee54837f987b4..a134206af2ebc77357cb6bc7ca6447b3541c3f3a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -2478,11 +2478,20 @@ INT32 mtk_wcn_stp_ready(INT32 value)
+ *****************************************************************************/
+ INT32 mtk_wcn_stp_coredump_start_ctrl(UINT32 value)
+ {
+-	if (value != STP_FW_COREDUMP_FLAG(stp_core_ctx)) {
++	UINT32 prev = STP_FW_COREDUMP_FLAG(stp_core_ctx);
++
++	if (value != prev) {
+ 		STP_INFO_FUNC("set f/w assert (%d)\n", value);
+ 		STP_SET_FW_COREDUMP_FLAG(stp_core_ctx, value);
+ 		smp_mb();
+ 	}
++	/*
++	 * mainline port: coordinate coredump start/end with PSM host deep-idle
++	 * so an active dump prevents clock gating and a dump announced after
++	 * gating immediately wakes BTIF and holds the wake_lock.
++	 */
++	if (value != 0 || prev != 0)
++		stp_psm_coredump_notify(STP_PSM_CORE(stp_core_ctx), value);
+ 	return 0;
+ }
+ 
