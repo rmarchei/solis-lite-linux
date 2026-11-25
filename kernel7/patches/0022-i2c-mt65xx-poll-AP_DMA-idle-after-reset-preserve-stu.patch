@@ -1,0 +1,124 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Wed, 25 Nov 2026 15:00:00 +0100
+Subject: [PATCH] i2c: mt65xx: poll AP_DMA idle after reset, preserve stuck
+ buffers, handle ARB_LOST
+
+Close the remaining two I2C DMA error-path gaps:
+1. After stopping/resetting AP_DMA (and on normal completion before unmap),
+   poll OFFSET_EN == 0 with readl_poll_timeout_atomic() (up to 1 ms). If
+   AP_DMA still reports active after reset, log an error and return
+   -ETIMEDOUT/-EIO without unmapping or releasing DMA buffers so live DMA
+   cannot corrupt freed memory.
+2. Treat I2C_ARB_LOST as a failed transfer alongside timeout and ACK error:
+   reset the controller, suppress read copy-back (xferred=false), and return
+   -EAGAIN.
+
+Backported unchanged from the wifi7 series (commit d8247eede5f0, patch
+0156 there): the file is byte-identical to that tree.
+---
+ drivers/i2c/busses/i2c-mt65xx.c | 62 ++++++++++++++++++++++++++-------
+ 1 file changed, 49 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index d3adab0ef..02f8b75c9 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1067,7 +1067,9 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	u8 *dma_wr_buf = NULL;
+ 	dma_addr_t rpaddr = 0;
+ 	dma_addr_t wpaddr = 0;
+-	bool xferred;
++	bool timed_out, ack_err, arb_lost, xferred;
++	u32 dma_en = 0;
++	int dma_busy;
+ 	int ret;
+ 
+ 	i2c->irq_stat = 0;
+@@ -1266,24 +1268,52 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+ 	synchronize_irq(i2c->irq);
+ 
++	timed_out = (ret == 0);
++	ack_err = !timed_out && (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR));
++	arb_lost = !timed_out && !ack_err && (i2c->irq_stat & I2C_ARB_LOST);
++	xferred = !timed_out && !ack_err && !arb_lost;
++
+ 	/*
+-	 * On timeout or ACK error, quiesce AP_DMA and reset the controller
+-	 * while clocks and DMA mappings are still live, then unmap and release
+-	 * DMA-safe buffers with xferred=false so failed reads are never copied
+-	 * back and late DMA cannot touch freed memory.
++	 * Quiesce AP_DMA and confirm OFFSET_EN == 0 before unmapping or
++	 * releasing DMA buffers. On timeout, ACK error, or arbitration loss,
++	 * reset the controller while clocks and mappings are still live and
++	 * suppress read copy-back (xferred=false). If AP_DMA still reports
++	 * active after reset, retain DMA buffer ownership rather than risking
++	 * live DMA into freed memory.
+ 	 */
+-	if (ret == 0) {
++	if (timed_out) {
+ 		dev_dbg(i2c->dev, "addr: %x, transfer timeout\n", msgs->addr);
+ 		i2c_dump_register(i2c);
+ 		mtk_i2c_init_hw(i2c);
+-		(void)readl(i2c->pdmabase + OFFSET_EN);
+-	} else if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR)) {
+-		dev_dbg(i2c->dev, "addr: %x, transfer ACK error\n", msgs->addr);
++		dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
++						     dma_en, dma_en == 0,
++						     10, 1000);
++	} else if (ack_err || arb_lost) {
++		dev_dbg(i2c->dev, "addr: %x, transfer %s\n", msgs->addr,
++			ack_err ? "ACK error" : "arbitration lost");
+ 		mtk_i2c_init_hw(i2c);
+-		(void)readl(i2c->pdmabase + OFFSET_EN);
++		dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
++						     dma_en, dma_en == 0,
++						     10, 1000);
++	} else {
++		dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
++						     dma_en, dma_en == 0,
++						     10, 1000);
++		if (dma_busy) {
++			xferred = false;
++			mtk_i2c_init_hw(i2c);
++			dma_busy = readl_poll_timeout_atomic(i2c->pdmabase + OFFSET_EN,
++							     dma_en, dma_en == 0,
++							     10, 1000);
++		}
+ 	}
+ 
+-	xferred = (ret != 0) && !(i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR));
++	if (dma_busy) {
++		dev_err(i2c->dev,
++			"addr: %x, AP_DMA still active (EN=0x%x) after reset; preserving DMA buffers\n",
++			msgs->addr, dma_en);
++		return timed_out ? -ETIMEDOUT : -EIO;
++	}
+ 
+ 	if (i2c->op == I2C_MASTER_WR) {
+ 		dma_unmap_single(i2c->dev, wpaddr,
+@@ -1305,12 +1335,18 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 		i2c_put_dma_safe_msg_buf(dma_rd_buf, (msgs + 1), xferred);
+ 	}
+ 
+-	if (ret == 0)
++	if (timed_out)
+ 		return -ETIMEDOUT;
+ 
+-	if (i2c->irq_stat & (I2C_HS_NACKERR | I2C_ACKERR))
++	if (ack_err)
+ 		return -ENXIO;
+ 
++	if (arb_lost)
++		return -EAGAIN;
++
++	if (!xferred)
++		return -EIO;
++
+ 	return 0;
+ }
+ 
+-- 
+2.56.0
+

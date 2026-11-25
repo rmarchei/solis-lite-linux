@@ -202,8 +202,12 @@ def test_rescue():
               "reason: .disable-debian is present" in o and "force_ro=1 write_window=none" in o, o[-300:])
 
         # --- the USB serial shell says nothing until the host asks
+        # "USB services ready" is the gadget side.  The emulated machine's own
+        # host controller creates /dev/ttyACM0 about 0.2 s later, so wait for
+        # the node (up to 10 s): on an idle build host this step used to start
+        # before it existed and then failed with an empty device name.
         rc, o = m.rscript("""
-A=$(ls /dev/ttyACM* | head -n1)
+for i in $(seq 50); do A=$(ls /dev/ttyACM* 2>/dev/null | head -n1); [ -n "$A" ] && break; sleep 0.2; done
 stty -F $A raw -echo 115200
 echo before=$(timeout 5 cat $A | wc -c)
 { sleep 1; printf '\\r'; sleep 8; printf 'echo via-acm-$((6*7))\\r'; sleep 4; } > $A &

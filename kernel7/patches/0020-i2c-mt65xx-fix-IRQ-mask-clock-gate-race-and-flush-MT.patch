@@ -1,0 +1,213 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Wed, 25 Nov 2026 15:00:00 +0100
+Subject: [PATCH] i2c: mt65xx: fix IRQ mask/clock-gate race and flush MTK
+ clk-gate MMIO writes
+
+Live MT6739 (Solis Lite) boots hit intermittent non-NMI-responsive CPU hard
+lockups inside mtk_i2c_transfer() / mtk_i2c_irq() (including at 0.072s during
+et6034a_probe and later during LED timer updates):
+
+1. i2c-mt65xx.c wrote ~(restart_flag | ... | I2C_TRANSAC_COMP) = 0xffe0 to
+   OFFSET_INTR_MASK at the end of every transfer, unmasking upper interrupt
+   bits right before clk_bulk_disable() gated off infra_i2c1. Write 0 to
+   OFFSET_INTR_MASK (matching stock MT6739 mt_i2c_irq/transfer) and read it
+   back, mask OFFSET_INTR_MASK on completion and flush OFFSET_INTR_STAT in
+   mtk_i2c_irq() before complete(), call synchronize_irq(i2c->irq) before
+   clk_bulk_disable(), keep clocks enabled across devm_request_irq() during
+   probe, and read back AP_DMA OFFSET_EN before starting the I2C transaction.
+2. drivers/clk/mediatek/clk-gate.c issued posted regmap_write() calls to
+   INFRACFG_AO CG_CLR/CG_SET with no readback barrier before callers accessed
+   downstream APB/AXI peripherals (I2C1, AP_DMA, BTIF). Read back sta_ofs
+   after gate writes so ungating completes on the bus before peripheral MMIO.
+
+Backported unchanged from the wifi7 series (commit 78d3bb064683, patch
+0152 there): both files are byte-identical to that tree.
+---
+ drivers/clk/mediatek/clk-gate.c | 10 +++++++
+ drivers/i2c/busses/i2c-mt65xx.c | 46 +++++++++++++++++++++++----------
+ 2 files changed, 43 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/clk/mediatek/clk-gate.c b/drivers/clk/mediatek/clk-gate.c
+index bd2fcd489..dfec28598 100644
+--- a/drivers/clk/mediatek/clk-gate.c
++++ b/drivers/clk/mediatek/clk-gate.c
+@@ -51,31 +51,41 @@ static int mtk_cg_bit_is_set(struct clk_hw *hw)
+ static void mtk_cg_set_bit(struct clk_hw *hw)
+ {
+ 	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
++	u32 val;
+ 
+ 	regmap_write(cg->regmap, cg->gate->regs->set_ofs, BIT(cg->gate->shift));
++	/* Flush posted clock-gate write before peripheral MMIO accesses */
++	regmap_read(cg->regmap, cg->gate->regs->sta_ofs, &val);
+ }
+ 
+ static void mtk_cg_clr_bit(struct clk_hw *hw)
+ {
+ 	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
++	u32 val;
+ 
+ 	regmap_write(cg->regmap, cg->gate->regs->clr_ofs, BIT(cg->gate->shift));
++	/* Flush posted clock-gate write before peripheral MMIO accesses */
++	regmap_read(cg->regmap, cg->gate->regs->sta_ofs, &val);
+ }
+ 
+ static void mtk_cg_set_bit_no_setclr(struct clk_hw *hw)
+ {
+ 	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
++	u32 val;
+ 
+ 	regmap_set_bits(cg->regmap, cg->gate->regs->sta_ofs,
+ 			BIT(cg->gate->shift));
++	regmap_read(cg->regmap, cg->gate->regs->sta_ofs, &val);
+ }
+ 
+ static void mtk_cg_clr_bit_no_setclr(struct clk_hw *hw)
+ {
+ 	struct mtk_clk_gate *cg = to_mtk_clk_gate(hw);
++	u32 val;
+ 
+ 	regmap_clear_bits(cg->regmap, cg->gate->regs->sta_ofs,
+ 			  BIT(cg->gate->shift));
++	regmap_read(cg->regmap, cg->gate->regs->sta_ofs, &val);
+ }
+ 
+ static int mtk_cg_enable(struct clk_hw *hw)
+diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+index 3c1bb7ae7..8e2a30d45 100644
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -335,6 +335,7 @@ struct mtk_i2c {
+ 	struct clk_bulk_data clocks[I2C_MT65XX_CLK_MAX]; /* clocks for i2c */
+ 	bool have_pmic;			/* can use i2c pins from PMIC */
+ 	bool use_push_pull;		/* IO config push-pull mode */
++	int irq;
+ 
+ 	u16 irq_stat;			/* interrupt status */
+ 	unsigned int clk_src_div;
+@@ -609,6 +610,7 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
+ 	u16 intr_stat_reg;
+ 	u16 ext_conf_val;
+ 
++	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
+ 	mtk_i2c_writew(i2c, I2C_CHN_CLR_FLAG, OFFSET_START);
+ 	intr_stat_reg = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+ 	mtk_i2c_writew(i2c, intr_stat_reg, OFFSET_INTR_STAT);
+@@ -690,6 +692,11 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
+ 
+ 	mtk_i2c_writew(i2c, control_reg, OFFSET_CONTROL);
+ 	mtk_i2c_writew(i2c, I2C_DELAY_LEN, OFFSET_DELAY_LEN);
++	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
++	intr_stat_reg = mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
++	if (intr_stat_reg)
++		mtk_i2c_writew(i2c, intr_stat_reg, OFFSET_INTR_STAT);
++	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+ }
+ 
+ static const struct i2c_spec_values *mtk_i2c_get_spec(unsigned int speed)
+@@ -1103,16 +1110,13 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	addr_reg = i2c_8bit_addr_from_msg(msgs);
+ 	mtk_i2c_writew(i2c, addr_reg, OFFSET_SLAVE_ADDR);
+ 
+-	/* Clear interrupt status */
+-	mtk_i2c_writew(i2c, restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
+-			    I2C_ARB_LOST | I2C_TRANSAC_COMP, OFFSET_INTR_STAT);
++	/* Clear all pending interrupt status and keep interrupts masked until DMA setup succeeds */
++	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
++	mtk_i2c_writew(i2c, mtk_i2c_readw(i2c, OFFSET_INTR_STAT),
++		       OFFSET_INTR_STAT);
+ 
+ 	mtk_i2c_writew(i2c, I2C_FIFO_ADDR_CLR, OFFSET_FIFO_ADDR_CLR);
+ 
+-	/* Enable interrupt */
+-	mtk_i2c_writew(i2c, restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
+-			    I2C_ARB_LOST | I2C_TRANSAC_COMP, OFFSET_INTR_MASK);
+-
+ 	/* Set transfer and transaction len */
+ 	if (i2c->op == I2C_MASTER_WRRD) {
+ 		if (i2c->dev_comp->aux_len_reg) {
+@@ -1235,7 +1239,13 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 		writel((msgs + 1)->len, i2c->pdmabase + OFFSET_RX_LEN);
+ 	}
+ 
++	/* Enable interrupt after DMA setup succeeds */
++	mtk_i2c_writew(i2c, restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
++			    I2C_ARB_LOST | I2C_TRANSAC_COMP, OFFSET_INTR_MASK);
++	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
++
+ 	writel(I2C_DMA_START_EN, i2c->pdmabase + OFFSET_EN);
++	(void)readl(i2c->pdmabase + OFFSET_EN);
+ 
+ 	if (!i2c->auto_restart) {
+ 		start_reg = I2C_TRANSAC_START;
+@@ -1249,9 +1259,9 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
+ 	ret = wait_for_completion_timeout(&i2c->msg_complete,
+ 					  i2c->adap.timeout);
+ 
+-	/* Clear interrupt mask */
+-	mtk_i2c_writew(i2c, ~(restart_flag | I2C_HS_NACKERR | I2C_ACKERR |
+-			    I2C_ARB_LOST | I2C_TRANSAC_COMP), OFFSET_INTR_MASK);
++	/* Disable all interrupts before unmapping DMA or gating clocks */
++	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
++	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
+ 
+ 	if (i2c->op == I2C_MASTER_WR) {
+ 		dma_unmap_single(i2c->dev, wpaddr,
+@@ -1359,6 +1369,9 @@ static int mtk_i2c_transfer(struct i2c_adapter *adap,
+ 	ret = num;
+ 
+ err_exit:
++	mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
++	(void)mtk_i2c_readw(i2c, OFFSET_INTR_MASK);
++	synchronize_irq(i2c->irq);
+ 	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ err_regulator:
+ 	if (i2c->adap.bus_regulator)
+@@ -1388,9 +1401,13 @@ static irqreturn_t mtk_i2c_irq(int irqno, void *dev_id)
+ 		i2c->irq_stat = 0;
+ 		mtk_i2c_writew(i2c, I2C_RS_MUL_CNFG | I2C_RS_MUL_TRIG |
+ 				    I2C_TRANSAC_START, OFFSET_START);
++		(void)mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
++	} else if (i2c->irq_stat & (I2C_TRANSAC_COMP | restart_flag)) {
++		mtk_i2c_writew(i2c, 0, OFFSET_INTR_MASK);
++		(void)mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
++		complete(&i2c->msg_complete);
+ 	} else {
+-		if (i2c->irq_stat & (I2C_TRANSAC_COMP | restart_flag))
+-			complete(&i2c->msg_complete);
++		(void)mtk_i2c_readw(i2c, OFFSET_INTR_STAT);
+ 	}
+ 
+ 	return IRQ_HANDLED;
+@@ -1455,6 +1472,7 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 	irq = platform_get_irq(pdev, 0);
+ 	if (irq < 0)
+ 		return irq;
++	i2c->irq = irq;
+ 
+ 	init_completion(&i2c->msg_complete);
+ 
+@@ -1538,16 +1556,18 @@ static int mtk_i2c_probe(struct platform_device *pdev)
+ 		return ret;
+ 	}
+ 	mtk_i2c_init_hw(i2c);
+-	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 
+ 	ret = devm_request_irq(&pdev->dev, irq, mtk_i2c_irq,
+ 			       IRQF_NO_SUSPEND | IRQF_TRIGGER_NONE,
+ 			       dev_name(&pdev->dev), i2c);
+ 	if (ret < 0) {
++		clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 		dev_err(&pdev->dev,
+ 			"Request I2C IRQ %d fail\n", irq);
+ 		goto err_bulk_unprepare;
+ 	}
++	synchronize_irq(i2c->irq);
++	clk_bulk_disable(I2C_MT65XX_CLK_MAX, i2c->clocks);
+ 
+ 	i2c_set_adapdata(&i2c->adap, i2c);
+ 	ret = i2c_add_adapter(&i2c->adap);
+-- 
+2.56.0
+
