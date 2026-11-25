@@ -52,10 +52,10 @@ Verified across FCC filings (`GVQS018L`, `GVQS018`, `2A9UPS018L`), `mtkclient` h
 ## 3. Why Not OpenWrt / postmarketOS Out of the Box?
 
 - **Stock `4.4.95+` kernel is EOL** (security patch level `2020-02-05`).
-- **`MT6625LN` Wi-Fi/BT/GPS** (`wmt_drv` + `wlan_drv_gen2`) and the **`MT6739` CCCI LTE modem** have no mainline Linux drivers.
+- **`MT6739` CCCI LTE modem** has no mainline Linux driver, while **`MT6625LN` Wi-Fi** is now forward-ported to mainline `7.3.6` in [`wifi7/`](wifi7/WIFI_PORT_NOTES.md) and integrated into our reproducible **Debian 13.8 `armhf`** image in [`kernel7/`](kernel7/PORT_NOTES.md).
 - **Practical options:**
-  1. **Keep stock `4.4.95+` kernel + stop Android/Skyroam bloat + Alpine `armv7` userspace** (fast, retains Wi-Fi/BT/GPS/LEDs/battery gauge; keep on USB-only or an isolated LAN/IoT VLAN — do not expose to the public internet).
-  2. **Port a modern mainline Linux 7.3 kernel** (or `6.18.y` LTS — viable for CPU/RAM/eMMC/`MT6357` PMIC/`ET6034A` LEDs/USB RNDIS Ethernet, without built-in Wi-Fi/LTE; see [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md)).
+  1. **Keep stock `4.4.95+` kernel + stop Android/Skyroam bloat + Alpine `armv7` userspace** (retains stock LTE modem, BT/GPS, battery gauge; keep on USB-only or an isolated LAN/IoT VLAN).
+  2. **Boot mainline Linux `7.3.6` + persistent Debian 13.8 `armhf` + dual-band Wi-Fi (STA & AP)** via Option B (`recovery` partition, leaving Stock Android intact on `boot` — see Section 8, [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md), and [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md)).
 
 ---
 
@@ -265,21 +265,33 @@ sudo ./venv/bin/python mtkclient/mtk.py w seccfg dump/seccfg.img
 
 ---
 
-## 8. Mainline Linux `7.3.6` Bring-Up (Verified Live!)
+## 8. Mainline Linux `7.3.6` + Persistent Debian 13.8 `armhf` + Dual-Band Wi-Fi (Verified Live!)
 
-In addition to rooting stock Android `4.4.95+`, we built and **live-booted a 32-bit ARM mainline Linux `7.3.6` kernel + Alpine `3.24.4` initramfs** in [`kernel7/`](kernel7/PORT_NOTES.md) via Option B (flashed to the `recovery` partition after backing up `recovery`, `para`, `tee1`, and `tee2`, leaving rooted stock Android untouched on `boot`):
+In addition to rooting stock Android `4.4.95+`, we built and **live-verified a reproducible 32-bit ARM mainline Linux `7.3.6` port** with **persistent Debian 13.8 `armhf`** and **dual-band 2.4 + 5 GHz Wi-Fi (STA + AP)** via Option B (flashed to the `recovery` partition, leaving rooted stock Android untouched on `boot` and booting Debian from `/data/debian.img` under a hardware eMMC write-window guard):
 
-```text
-Linux solis 7.3.6-solis+ #1 SMP 2026-11-24 00:00:00 UTC armv7l Linux
-Alpine 3.24.4
- 00:01:28 up 1 min,  0 users,  load average: 0.00, 0.00, 0.00
-              total        used        free      shared  buff/cache   available
-Mem:            994          16         970           6           7         958
-```
+| Deliverable | Status (Rev 14) | Artifact & Reproducible SHA-256 |
+| :--- | :--- | :--- |
+| **Stage 1 rescue** (`7.3.6-solis`) | Verified live (Trial #3); rebuilt Rev 14 | `kernel7/boot_mainline7.img` — `9243b22429a6e522fe95c04e14019d5dfb8af31ac1b4a47bbd8f8e538652cb62` |
+| **Stage 2 rescue** (`7.3.6-solis`) | Verified live (Trial #4); rebuilt Rev 14 | `kernel7/boot_mainline7_stage2.img` — `2f8feaaf48c28894ba9a8342d6fa24fb3ff062241647940b52c99760e12c2cf5` |
+| **Stage 3 Debian** (`7.3.6-solis`) | Verified live (Trial #5b); rebuilt Rev 14 | `kernel7/boot_mainline7_debian.img` — `71e77cf176f0ee27a2bc6976e26adfb3a85dbb887a8a3f68814a537b2866730e` |
+| **Stage 3 Debian + Wi-Fi** (`7.3.6-solis-wifi7`) | **Verified live (Rev 14: STA scan + AP `hostapd` + runtime firmware/MAC)** | `kernel7/boot_mainline7_debian_wifi.img` — `b674a9ae51b74e29b1d1a47d94af9bf2d84e13c89ab330d9a7d514d8bc36b064` |
+| **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 187 pkgs) | **Verified live (Rev 14)** + 73/73 QEMU `wifi` tests | `kernel7/out/debian/debian.img` — `851134be565c0e27162accb91647cb96dc67f7b660d1aec4edaf990db47c79ad` |
 
-- **16-patch series** ([`kernel7/patches/`](kernel7/patches/)) on pristine `linux-7.3.6`: `clk-mt6739`, `pinctrl-mt6739`, `mtk-pmic-wrap` (with MT6739 warm-handover preservation), `i2c-mt65xx`, upstream `mtk-pmic-keys` `MT6357` long-press reset fix (`TOP_RST_MISC` + release IRQ + verified readback), `leds-et6034a` (15-LED I2C driver), `MACH_MT6739` (GICv3 + arch timer), MT6739 + Solis Lite Stage 1 & Stage 2 DTS (with `/vendor-overlay-sink` so LK merges stock `odmdtbo` cleanly), `solis_defconfig`, TOPRGU restart priority (bypassing ATF's stubbed PSCI `SYSTEM_RESET`), watchdog counter telemetry, and `mmcblk.default_ro_main` read-only bring-up guard.
-- **Verified live in Trial #3 (Stage 1)** (`boot_mainline7.img`, `89a0cb7c...`) and **Trial #4 (Stage 2, Rev 7)** (`boot_mainline7_stage2.img`, `a019680a...`): all 4 Cortex-A53 cores in HYP mode, `958–970 MiB` free RAM, zero deferred probes, all 15 `ET6034A` LEDs, TOPRGU fast `reboot` (1.0 s) and hardware watchdog reloads (`0x10007514`), USB composite gadget (`1d6b:0104`: RNDIS `172.16.42.1` + DHCP `172.16.42.2`, `0.18–0.45 ms` RTT, HTTP `dmesg.txt`, telnet, ACM serial), **eMMC (`11230000.mmc` / `H8G4a2` 7.28 GiB, 8-bit HS 48 MHz, all 34 GPT partitions + bit-exact 9.4 MiB DMA read verification)**, `pinctrl-mt6739` (`gpiochip0`, 169 GPIOs + EINT 182), `pwrap` warm handover, `MT6357` power button (`TOP_RST_MISC` `0x1225 -> 0x225` + press/release IRQs), and advancing `MT6357` RTC (`rtc0`).
-- See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) for the complete disassembly, bring-up log, hardware trials, and persistent Debian / Wi-Fi roadmap.
+### Highlights (Rev 14)
+- **Unified, 100% reproducible patch stack & builds:**
+  - `kernel7/patches/` (`0001`–`0031`, including MT6739 I2C stock parity `0025` which eliminated the early-boot freeze across **12/12 consecutive boots**, read-only CPU/WDT telemetry `0026`, and CONN pmdomain/reset/DTS `0027`–`0031`) + `kernel7/patches/wifi.series` (`144` Wi-Fi patches from `wifi7/patches/`, including Patch `0172` MAC log redaction).
+  - `kernel7/tools/apply_patches.sh` reproduces the exact git trees (`TREE_SHA`) from pristine `linux-7.3.6.tar.xz`.
+  - All 4 boot images (`kernel7/build.sh`) and `debian.img` (`kernel7/debian/build.sh`) are **byte-identical across differing host umasks (`000`, `022`, `077`), `TZ`, and `LANG`** (`CONFIG_PAHOLE_VERSION=0`, `LOCALVERSION=`, `gen_initramfs.sh -u squash -g squash`, pinned `mke2fs.conf`, and `0` `/home/…` leaks).
+- **Blob-free, key-free, MAC-free packaging:**
+  - Kernel modules (`6` `.ko` files for `7.3.6-solis-wifi7`) travel in a concatenated initramfs cpio inside `boot_mainline7_debian_wifi.img` and hand over to `/run/solis-modules`, keeping `debian.img` kernel-independent.
+  - Zero MediaTek firmware blobs, zero personal SSH keys, and zero globally administered MAC addresses are embedded in `debian.img` or any boot image.
+  - At run time, `solis-wifi` reads the 4 pinned vendor firmware files + `libcustom_nvram.so` from the unit's own `vendor` partition (`mmcblk0p30`, read-only `debugfs`) and the unit's NVRAM/MAC from `nvram` (`mmcblk0p20`, NUL-terminated MTK BinRegion) into RAM (`/run/solis-wifi/firmware`, mode `0600`) without writing the MAC to disk or logging it (`0` MAC occurrences in `dmesg`/`journalctl`).
+- **Fail-safe Debian Wi-Fi lifecycle (`/etc/solis/wifi.conf`, `solis-wifi`):**
+  - Ships `WIFI_MODE=off` by default; `solis-wifi.timer` runs 90 s after boot and skips cleanly (`0` failed units).
+  - Supports off switches (`/etc/solis/wifi-disable`, Android `/data/.disable-debian-wifi`, kernel cmdline `solis.nowifi`), a persistent eMMC attempt stamp that auto-disables Wi-Fi after any crash/hang during bring-up or unconfirmed power-off, strict read-only `[CONSYS preflight]` validation, `regulatory.db-upstream` alternative (`sforshee`/`wens` keys), and `num_users == 0` + `conn off-` rail/domain confirmation.
+  - **Live Rev 14 silicon verification (physical Solis Lite):** booted Debian 13.8 cleanly (`running`, `0` failed units, `0` kernel warnings, `Not tainted`), verified `WIFI_MODE=off` timer skip at 90 s, live runtime `vendor`/`nvram` extraction (`mode 600`, global unicast MAC, `0` leaks), **STA mode (`WIFI_MODE=sta WIFI_COUNTRY=DE`)** with unit's real MAC and dual-band scan (**16 APs: 12 on 2.4 GHz, 4 on 5 GHz**), clean STA teardown (`CONN off-0`, all 4 VCN `num_users=0`), **AP mode (`WIFI_MODE=ap WIFI_COUNTRY=DE`, ch 6 / 2437 MHz)** with udev-triggered `solis-wifi-ap.service` (`hostapd` `AP-ENABLED`, `ap0` at `172.16.43.1/24` + DHCP server), clean AP teardown, and graceful reboot back to Stock Android 8.1 (`para` clean).
+- **Default credentials & safety note:** Debian ships with default admin user `solis` (password `solis`, SSH password login restricted strictly to USB RNDIS `172.16.42.0/24`), passwordless root on USB CDC ACM `/dev/ttyACM0`, and a 600 s auto-reboot failsafe back to Android (`touch /run/stay-up` or `touch /etc/solis/disable-failsafe`). The rescue initramfs runs telnetd/httpd on USB `172.16.42.1`.
+- See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) and [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md) for complete technical notes, rebuild commands, and hardware trial logs.
 
 ---
 
@@ -287,11 +299,13 @@ Mem:            994          16         970           6           7         958
 
 | Path | Tracked in Git? | Description |
 | :--- | :--- | :--- |
-| `README.md` | Yes | This write-up and command reference |
+| `README.md` | Yes | This write-up, deliverable hashes, and command reference |
 | `patch_solis.py` | Yes | Reproducible binary patcher (`boot.img` + 3 ext4 blocks in `system.img`) |
 | `solis_adb.py` | Yes | Standalone zero-dependency Linux USBDEVFS ADB client (`shell`, `push`, `pull`) |
-| `kernel7/` | Sources/patches/notes only | Mainline Linux `7.3.6` port (`PORT_NOTES.md`, `patches/`, `config/`, `initramfs/`, `tools/`, `build.sh`, `SHA256SUMS`) |
+| `kernel7/` | Sources/patches/notes only | Unified mainline Linux `7.3.6` port (`PORT_NOTES.md`, `patches/` `0001`–`0031` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/`, `build.sh`, `SHA256SUMS`) |
+| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi port (`WIFI_PORT_NOTES.md`, `patches/` `0017`–`0172`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST,RELEASE,SHA256SUMS}`) |
 | `dump/` | **No (private)** | Untouched factory partition backups (`boot`, `lk`, `seccfg`, `proinfo`, `nvram`, `odmdtbo`, `vendor`, `system`, `recovery`, `para`, `tee1`, `tee2`, `SHA256SUMS`) |
 | `work/` & `ramdisk/` | **No (generated/vendor)** | Generated root-patch artifacts and unpacked vendor ramdisk |
 | `mtkclient/` & `venv/` | **No (external/venv)** | Local `bkerler/mtkclient` checkout (`a1e1b4d8c68e`) and Python dependencies |
 | `hwparam.json` | **No (private)** | Unit-unique `ME_ID`, `SOC_ID`, and eMMC `CID` |
+| `**/logs_trial*/` | **No (private)** | Live hardware trial captures (dmesg, pstore, Wi-Fi scans — never commit) |

@@ -1,32 +1,18 @@
 # Mainline Linux 7.3.6 on the Skyroam Solis Lite (S018L / MT6739) — port notes
 
-**Status (revision 12 — Stage 3 LIVE PASS).** Stages 1, 2, and 3 have all run
-and passed on the real device: trial 3 (stage 1, revision 5) and trial 4 (stage
-2, revision 7) came up and stayed up (§13), trial 5a (stage 3 read-only look on
-real F2FS userdata) passed cleanly (§14.0), and **trial 5b (live persistent
-Debian 13.8 `armhf` from `/data/debian.img` on Revision 12 `b9d45f66…`) passed
-all criteria end-to-end (§14.9)**: clean `deb_f2fs_clean()` acceptance of Stock
-Android's `cp_status=0x44` checkpoint, write-window confinement (`mmcblk0p33`
-only; 35 other block devices `ro=1`), `e2fsck -p` clean, systemd `running` with
-0 failed units in 12.88 s, USB RNDIS DHCP `172.16.42.2` + key-free `solis` SSH
-+ `sudo`, hardware watchdog `mtk-wdt` at 15 s, `solis-rtc-clock` decoded
-correctly without writing RTC, 600 s failsafe + synchronous `solis-shutdown`
-(`mmcblk0p33 unmounted cleanly`, `force_ro=1`, zero `NOT CLEAN`), and Stock
-Android 8.1 (Linux 4.4) cleanly remounted `/data` with `/data/debian.img` still
-fully allocated (`3,221,225,472` bytes, 0 holes). The stage 1 and stage 2 images
-of this revision share stage 3's kernel (patches 0001–0019); the images that ran
-in trials 3 and 4 are kept in `trial_images/`.
+**Status (Revision 14 — Unified Reproducible Debian 13.8 + Dual-Band Wi-Fi LIVE PASS).**
+Revision 14 reconciles `kernel7/` (Rev 13 `0001`–`0024`) and `wifi7/` (`0017`–`0172`, minus the 5 duplicate I2C patches) into one reproducible Linux `7.3.6` source tree (`patches/0001`–`0031` + `patches/wifi.series` 144 patches, `TREE_SHA`: `base=40d2652d…`, `wifi=d509d027…`), fixes all cross-umask/host-tool reproducibility issues (`umask 022`, `LOCALVERSION=`, `PAHOLE=/nonexistent/pahole`, `gen_initramfs.sh -u squash -g squash`, pinned `debian/mke2fs.conf`, normalized overlay modes), builds both `7.3.6-solis` (rescue) and `7.3.6-solis-wifi7` (Debian+Wi-Fi, carrying Patch `0018` eMMC write-window + 6 `.ko` modules in concatenated cpio -> `/run/solis-modules`), and packages blob-free, key-free, MAC-free Wi-Fi orchestration into `debian.img` (`hostapd`, `rfkill`, `regulatory.db-upstream`, `solis-wifi.timer` / `solis-wifi.service` / `solis-wifi-ap.service`, runtime read-only `vendor`/`nvram` extraction into `/run/solis-wifi/firmware` mode `0600`).
 
-**Revision 13 (built and emulator-tested, not booted on the device).** Revision
-12 plus five kernel patches, 0020 to 0024 (the I2C interrupt-mask / clock-gate
-fix and its four follow-ups, backported unchanged from the `wifi7` series,
-§4.1, so that `i2c-mt65xx.c` and `clk-gate.c` are byte-identical to that tree at
-its commit `cb45bdc631c8`). Nothing else changed: both
-initramfs archives are byte-identical to revision 12's, so the three boot images
-differ from revision 12 only in the kernel. The emulator suite passes 133 of 133
-(§14.7); it does not exercise the two changed drivers, which have no hardware in
-`qemu -M virt`. The images on disk and in `SHA256SUMS` are now revision 13; the
-image verified live in trial 5b is revision 12 (`b9d45f66…`).
+- **Reproducibility verified:** All 4 boot images (`SHA256SUMS`) and `debian.img` / `debian.img.gz` verified byte-identical across host umasks `000`, `022`, `077`, varying `TZ`/`LANG`, and separate output paths; `tools/apply_patches.sh` reproduces `TREE_SHA` from pristine `linux-7.3.6.tar.xz`; `0` `/home/…` leaks; `debian/verify.sh` ALL CHECKS PASSED; QEMU `debian/qemu/test.py wifi` **73/73 checks passed**.
+- **Early-boot freeze stability verified:** Patch `0025` (`wifi7` `0169`, MT6739 stock I2C `CLOCK_DIV=0x0404`, `dma_sync=1`, `dma->main` clock order) passed **12/12 consecutive clean boots (0 freezes)** across the 10-boot recovery stability run (`wifi7/logs_trial_stability/`) + Step 2 + Rev 14 Debian+Wi-Fi live boot.
+- **Live Rev 14 hardware pass (physical Solis Lite, Codex explicit `GO` on `b674a9ae…` + `851134be…`, `logs_trial_r14_wifi/`):**
+  - Clean Debian 13.8 boot on `7.3.6-solis-wifi7` (`running`, `0` failed units, `6` modules in `/run/solis-modules`, `regulatory.db-upstream`, `write_window=3948544 11288543`, `0` taints/warnings, `CONN off-0`, all 4 VCN `num_users=0`).
+  - `solis-wifi.timer` fired at 90.7 s and skipped cleanly under default `WIFI_MODE=off` (`exec-condition`, `0` failed).
+  - `solis-wifi firmware` extracted all 4 pinned blobs from live `vendor` (`mmcblk0p30`, read-only `debugfs`) + unit NVRAM/MAC from live `nvram` (`mmcblk0p20`, NUL-terminated BinRegion) into RAM (`mode 600`, `1024 B`, global unicast MAC, `0` MAC leaks in `dmesg`/`journalctl`).
+  - **STA mode (`WIFI_MODE=sta WIFI_COUNTRY=DE`):** strict `[CONSYS preflight]` passed (`preflight-ok`), `country DE: DFS-ETSI`, `wlan0` came up with the unit's real factory MAC (`0` MAC leaks in `dmesg`/`journalctl` with Patch `0172`), dual-band scan found **16 APs (12 on 2.4 GHz, 4 on 5 GHz)**, clean teardown confirmed (`wlan0` gone, `WMT turn off WIFI OK!`, `CONN off-0`, all 4 VCN `num_users=0`).
+  - **AP mode (`WIFI_MODE=ap WIFI_COUNTRY=DE`, temporary `solis-ap0.conf` ch 6):** `solis-wifi.service` created `ap0` (`172.16.43.1/24` + networkd DHCP server), udev auto-started `solis-wifi-ap.service` (`hostapd` reached `AP-ENABLED`, kernel `freq: 2437` ch 6, `0` warnings), clean teardown stopped `hostapd`, removed `ap0`, confirmed `CONN off-0` + VCN `num_users=0`, restored defaults, and `systemctl reboot` returned cleanly to Stock Android 8.1 (`para = 75d35621…`).
+
+**Earlier revisions (Rev 12–13):** Stages 1, 2, and 3 passed live in Trials 3 (Rev 5), 4 (Rev 7), 5a, and 5b (Rev 12 `b9d45f66…`, §14.9); Rev 13 added backported I2C hardening `0020`–`0024` (133/133 emulator pass).
 
 Flashing and all trials were done by the user and the reviewing agent, not by
 me; I have not written anything to the device. For revision 8 the device was not
@@ -44,25 +30,25 @@ nothing was written to it.
 
 | Path | What |
 | :--- | :--- |
-| `boot_mainline7.img` | **Stage 1** boot image, revision 13 (9,607,168 bytes). sha256 `42f35523cfc682c0a25b653d801f784d6e82fa217f2c102b014e2f12eb59231b`. Not booted in this revision; trial 3 ran `89a0cb7c…` (revision 12 was `b4215616…`) |
-| `boot_mainline7_stage2.img` | **Stage 2** boot image, revision 13 (adds eMMC read-only, pinctrl, PMIC wrapper, power key, RTC; 9,609,216 bytes). sha256 `26c45ed9c46f0f95eb77486e946c55c26bd359ef8ed787484865911ed070ccb9`. Not booted in this revision; trial 4 ran `a019680a…` (revision 12 was `3b959a37…`) |
-| `boot_mainline7_debian.img` | **Stage 3** boot image, revision 13 (10,160,128 bytes): the stage 2 hardware, an initramfs that boots Debian from userdata (`DEB_F2FS_CLEAN=checkpoint`) and falls back to the rescue system (§14). sha256 `995371b9541f5b5b5715fc29bb4ca4d480a183ce83ff48ac0e4497f8d75ea758`. **Not booted.** Same initramfs as revision 12 (`9f97063b…`), kernel with patches 0020 to 0024 (zImage `31dbe1cb…`). Revision 12 (`b9d45f66…`) is the image **verified live in Trial 5b Boot 3 (PASS, §14.9)** |
-| `out/debian/debian.img` | Debian 13.8 armhf root filesystem, 3072 MiB ext4, 185 packages incl. `sudo`, 0 embedded SSH keys (§14.5). sha256 `3e8775bed166f98cc7d823dd43831d763c589b7dbcda06fa21a724a802c9f88f` |
-| `out/debian/debian.img.gz` | The same, compressed for transfer (94 MiB). sha256 `7b0bb96444fae00ab10ff611b451bdca469693a229d25be6a3d2feec57af3ff3` |
-| `SHA256SUMS` | Hashes of the three boot images, rewritten by every build |
-| `patches/0001…0024-*.patch` | The whole kernel port as a series on top of pristine 7.3.6 |
-| `initramfs/overlay-debian/` | What stage 3's initramfs adds to the rescue system (§14.6) |
-| `debian/` | Builder, checks and emulator tests of the Debian image (§14.6) |
-| `config/solis.fragment` | Kernel configuration source (allnoconfig + this = `solis_defconfig`) |
+| `boot_mainline7.img` | **Stage 1** boot image, revision 14 (9,611,264 bytes, `7.3.6-solis`). sha256 `9243b22429a6e522fe95c04e14019d5dfb8af31ac1b4a47bbd8f8e538652cb62` |
+| `boot_mainline7_stage2.img` | **Stage 2** boot image, revision 14 (9,611,264 bytes, `7.3.6-solis`). sha256 `2f8feaaf48c28894ba9a8342d6fa24fb3ff062241647940b52c99760e12c2cf5` |
+| `boot_mainline7_debian.img` | **Stage 3** Debian boot image (non-Wi-Fi), revision 14 (10,162,176 bytes, `7.3.6-solis`, `-stage2.dtb`). sha256 `71e77cf176f0ee27a2bc6976e26adfb3a85dbb887a8a3f68814a537b2866730e` |
+| `boot_mainline7_debian_wifi.img` | **Stage 3 Debian + Wi-Fi** boot image, revision 14 (11,399,168 bytes, `7.3.6-solis-wifi7`, `-wifi.dtb`, stage 3 initramfs + concatenated `modules_wifi.cpio.gz` with 6 `.ko` modules, blob-free). sha256 `b674a9ae51b74e29b1d1a47d94af9bf2d84e13c89ab330d9a7d514d8bc36b064`. **Verified live (Rev 14: Debian boot + runtime firmware/MAC + STA scan + AP `hostapd`)** |
+| `out/debian/debian.img` | Debian 13.8 armhf root filesystem, 3072 MiB ext4, 187 packages incl. `sudo`, `hostapd`, `rfkill`, `regulatory.db-upstream`, 0 embedded SSH keys, 0 vendor firmware blobs, 0 global MACs. sha256 `851134be565c0e27162accb91647cb96dc67f7b660d1aec4edaf990db47c79ad` |
+| `out/debian/debian.img.gz` | The same, compressed for transfer (95 MiB). sha256 `8eb9d45fbfc3d5b667cfd43ee8cb2a78e81a0130806f775cf9e393a852add014` |
+| `SHA256SUMS` | Hashes of all four boot images, rewritten by every build |
+| `patches/0001…0031-*.patch`, `series`, `wifi.series`, `TREE_SHA`, `SHA256SUMS` | Canonical 31 base patches + 144 Wi-Fi series references (`../wifi7/patches/`) on top of pristine 7.3.6; reproduced by `tools/apply_patches.sh` |
+| `initramfs/overlay-debian/` | Stage 3 initramfs additions incl. `deb_modules_export()` handover to `/run/solis-modules` |
+| `debian/` | Builder, pinned `mke2fs.conf`, Wi-Fi overlay units/helper (`/usr/local/lib/solis/wifi`), offline checks (`verify.sh`), and QEMU tests (`test.py` incl. `wifi` group `W1`–`W14`) |
+| `config/solis.fragment` | Kernel configuration source (allnoconfig + this = `solis_defconfig`; Wi-Fi kernel adds `solis_wifi.config`) |
 | `initramfs/overlay/`, `initramfs/nodes.list` | Init scripts of the bring-up image |
-| `build.sh`, `env.sh`, `tools/` | Build and analysis tooling (see §9) |
-| `phase1/` | Everything extracted from the dumps and the live device (see §10 for privacy) |
-| `logs_trial1/` | pstore contents collected after trial 1 (written by the user; device data, see §10) |
-| `logs_trial2/` | Trial 2: `console-ramoops-2.txt` (written by the user), `host_kernel_usb.txt` (this host's kernel log for the device's USB port), `stock_pl_lk_after_reset.txt` (preloader/LK log of the stock boot that followed). Device data, see §10 |
-| `trial_images/` | The exact revision 4 image that ran in trial 2, with its `vmlinux`, `System.map` and `.config`, so addresses in that log can still be resolved |
+| `build.sh`, `env.sh`, `tools/` | Build, patch export/apply, and analysis tooling (`export_patches.sh`, `apply_patches.sh`) |
+| `phase1/` | Everything extracted from the dumps and the live device (gitignored, see §10 for privacy) |
+| `logs_trial*/` | Hardware trial captures (gitignored; device data, see §10) |
+| `trial_images/` | Historical trial artifacts (gitignored) |
 | `config/solis.defaults-off` | Reviewed list of default-on kernel options that are deliberately off (§4.4) |
-| `out/merged_stage{1,2}.dtb/.dts` | Packaged DTB + stock ODM overlay, i.e. what LK should end up with; regenerated by every build |
-| `src/linux-7.3.6/` | Kernel tree with a local git history (tag `v7.3.6-pristine` + 24 commits, branch `solis-mt6739`, tip `909782c3c6ac`) |
+| `out/merged_stage{1,2}.dtb/.dts`, `out/merged_wifi.dtb/.dts` | Packaged DTB + stock ODM overlay (skipped gracefully if `phase1/stock_odmdtbo_0.dtbo` is absent on clean clones) |
+| `src/linux-7.3.6/` | Local kernel git tree (tag `v7.3.6-pristine` + 31 base commits `solis-base-r14` + 144 Wi-Fi commits `solis-wifi-r14`) |
 
 Image name: the brief asked for `boot_mainline6.img`; since the kernel is 7.3.6 the
 file is called `boot_mainline7.img`.
@@ -70,28 +56,25 @@ file is called `boot_mainline7.img`.
 ### Rebuild
 
 ```sh
-cd kernel7 && ./build.sh            # kernel + DTBs + both initramfs variants + three boot images + checks
+cd kernel7
+./tools/apply_patches.sh            # reproduce src/linux-7.3.6 from dl/linux-7.3.6.tar.xz and verify TREE_SHA
+./build.sh                          # both kernels (7.3.6-solis + 7.3.6-solis-wifi7) + 4 boot images + checks
 ./build.sh defconfig                # same, regenerating solis_defconfig first
-debian/build.sh                     # the Debian image (out/debian/debian.img), no root needed
-debian/verify.sh                    # offline checks of it
-debian/qemu/test.py all             # emulator tests (helper.sh, build-kernel.sh, mkdisk.sh first)
+debian/build.sh                     # Debian 13.8 image (out/debian/debian.img), no root needed
+debian/verify.sh                    # offline checks (incl. blob-free & zero-global-MAC assertions)
+debian/qemu/test.py wifi            # 73/73 Wi-Fi packaging/fail-safe/runtime-firmware emulator tests
+debian/qemu/test.py all             # full emulator suite (helper.sh, build-kernel.sh, mkdisk.sh first)
 ```
 
-The build is reproducible: fixed timestamp/user/host (`env.sh`), fixed initramfs
-mtimes. For revision 8 the kernel output was cleaned and everything rebuilt from
-scratch; the three boot images came out identical. `patches/` applied to the
-pristine tarball gives exactly the tree that was built (git tree
-`0c85ad63915be1d04eb7acd6b7aa27d3cf5241b2` both ways). The Debian image is reproducible as well (§14.7).
-For revision 13, `patches/0001…0024` applied to the pristine tag give git tree
-`8787287f6c7f3a159044f1fd9367feb14fcfde5a`, the tree of commit `909782c3c6ac`.
-
-**The stage 3 initramfs depends on the builder's umask.** `tools/make_initramfs.sh
-debian` creates `/mnt/userdata` and `/mnt/newroot` with `mkdir -p`, so their mode
-in the archive is `0777 & ~umask`; the rescue variant has no such directory and
-is not affected. Revisions 12 and 13 were built with umask 000 (both mount
-points are mode 0777); under umask 022 the same inputs give a different archive
-(`5658c3c7…` instead of `9f97063b…`). Run `(umask 000; ./build.sh)` to reproduce
-the published hashes, or pin the mode in the script, which changes the image.
+The build is cross-umask reproducible (`env.sh` enforces `umask 022`, `LC_ALL=C`,
+`TZ=UTC`, `LOCALVERSION=`, `PAHOLE=/nonexistent/pahole`, `RUSTC=/nonexistent/rustc`,
+`BINDGEN=/nonexistent/bindgen`; `make_initramfs.sh` normalizes overlay modes and uses
+`gen_initramfs.sh -u squash -g squash`; `debian/image.sh` uses pinned `mke2fs.conf`,
+normalizes overlay modes, and checks for stray xattrs). All 4 boot images and `debian.img`
+were verified byte-identical across differing host umasks (`000`, `022`, `077`) and
+`TZ`/`LANG` values. In Rev 14, `tools/apply_patches.sh` reproduces `base` tree
+`40d2652d83e753fed545f0c3870edc7d3216fc6b` and `wifi` tree
+`d509d027b3b5c5e9ff54a9e527f676e64c76f0b8` cleanly from pristine `linux-7.3.6.tar.xz`.
 
 ### Inputs (all checksum-verified at download)
 
