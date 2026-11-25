@@ -76,10 +76,18 @@ def initrd_with(name, files):
     addition - used to put slow stand-ins for single commands in front of the
     real ones in /usr/local/bin, which comes first in the scripts' PATH."""
     out = b""
-    entries = [(n.lstrip("/"), 0o100755, t.encode()) for n, t in files.items()] + [("TRAILER!!!", 0, b"")]
+    dirs = set()
+    for n in files:
+        parts = n.lstrip("/").split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            dirs.add("/".join(parts[:i]))
+    entries = [(d, 0o040755, b"") for d in sorted(dirs)]
+    entries += [(n.lstrip("/"), 0o100755, t.encode() if isinstance(t, str) else t) for n, t in files.items()]
+    entries.append(("TRAILER!!!", 0, b""))
     for ino, (path, mode, data) in enumerate(entries, 1000):
         nm = path.encode() + b"\0"
-        fields = (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nm), 0)
+        nlink = 2 if (mode & 0o170000) == 0o040000 else 1
+        fields = (ino, mode, 0, 0, nlink, 0, len(data), 0, 0, 0, 0, len(nm), 0)
         out += ("070701" + "".join("%08X" % f for f in fields)).encode() + nm
         out += b"\0" * (-len(out) % 4) + data
         out += b"\0" * (-len(out) % 4)

@@ -932,6 +932,422 @@ def test_failsafe():
     fsck_card(img, "failsafe")
 
 
+# ------------------------------------------------------------------------- wifi
+def test_wifi():
+    import base64 as _b64
+    from pathlib import Path as _Path
+    from qemu import OUT as _QOUT
+
+    rel_path = _QOUT.parent.parent / "build-virt" / "include" / "config" / "kernel.release"
+    virt_rel = rel_path.read_text().strip()
+    ko_rel = f"lib/modules/{virt_rel}/kernel/drivers/misc/mediatek/connectivity/wlan/gen2/wlan_drv_gen2.ko"
+
+    print("== wifi: W1-W8, W13, W14a (packaging, regdb, timer/skip, off switches, pre-seeded stamp)", flush=True)
+    img = work_copy("normal", "wifi1")
+    pristine = outside_userdata(img)
+    m, ok = boot_debian(img, "wifi-1")
+    try:
+        if not ok:
+            return
+        sh = m.sh
+        # W4: boot not held by Wi-Fi (must reach 'running' well before 90s)
+        rc, o = sh("systemctl is-system-running --wait && cut -d. -f1 /proc/uptime && systemctl show -P NextElapseUSecMonotonic solis-wifi.timer", 300)
+        lines = o.splitlines()
+        up_s = int(lines[1]) if len(lines) >= 2 and lines[1].isdigit() else 999
+        check("W4: system reaches running before 90 s and solis-wifi.timer is scheduled",
+              len(lines) >= 3 and lines[0] == "running" and up_s < 90 and bool(lines[2].strip()), o)
+
+        # W1: packages installed
+        rc, o = sh("dpkg-query -W -f '${Package}=${db:Status-Abbrev}\\n' iw wpasupplicant wireless-regdb hostapd rfkill kmod | sort")
+        want_pkgs = ["hostapd=ii", "iw=ii", "kmod=ii", "rfkill=ii", "wireless-regdb=ii", "wpasupplicant=ii"]
+        check("W1: all 6 Wi-Fi packages installed", rc == 0 and [l.strip() for l in o.splitlines()] == want_pkgs, o)
+
+        # W2: regdb alternative
+        rc, o = sh("readlink -f /lib/firmware/regulatory.db /lib/firmware/regulatory.db.p7s")
+        rl = o.splitlines()
+        check("W2: regulatory.db and .p7s point to upstream-signed copies",
+              len(rl) == 2 and rl[0].endswith("/regulatory.db-upstream") and rl[1].endswith("/regulatory.db.p7s-upstream"), o)
+
+        # W3: units enabled/static/masked + systemd-analyze verify
+        rc, o = sh("for u in solis-wifi.timer solis-wifi.service hostapd.service solis-wifi-ap.service; do systemctl is-enabled $u 2>/dev/null || true; done")
+        check("W3a: unit enable states (timer enabled, service static, hostapd masked, ap static)",
+              o.splitlines() == ["enabled", "static", "masked", "static"], o)
+        rc, o = sh("systemd-analyze verify --man=no /etc/systemd/system/solis-wifi*.service /etc/systemd/system/solis-wifi.timer 2>&1 | grep -v -e 'Failed to connect' -e 'proceeding' -e 'not found' -e '^$' || true")
+        check("W3b: systemd-analyze verify clean for solis-wifi units", o == "", o)
+
+        # W13: default image is blob-free
+        rc, o = sh("find / -xdev -path '*mediatek/mt6739*'; grep -c '^wifi firmware: none$' /etc/solis/release")
+        check("W13: default image has no mediatek/mt6739 files and release says 'wifi firmware: none'",
+              o.splitlines() == ["1"], o)
+
+        # W5: wait past 90 s timer -> clean skip under default WIFI_MODE=off
+        rc, o = sh("while [ $(cut -d. -f1 /proc/uptime) -lt 95 ]; do sleep 1; done; "
+                   "systemctl show -P ActiveState -P Result solis-wifi.service; "
+                   "echo FAILED=$(systemctl --failed --no-legend --plain | wc -l); "
+                   "echo STATE=$(systemctl is-system-running); "
+                   "echo MODS=$(wc -l < /proc/modules); "
+                   "echo FWPATH=$(cat /sys/module/firmware_class/parameters/path); "
+                   "echo STATEDIR=$(ls -A /var/lib/solis/wifi | tr '\\n' ' '); "
+                   "dmesg | grep 'wifi: skipped' | tail -n1", 150)
+        check("W5: timer fires at 90 s and skips cleanly (WIFI_MODE=off, 0 failed, 0 mods, empty path, no stamp)",
+              "inactive" in o and "exec-condition" in o and "FAILED=0" in o and "STATE=running" in o
+              and "MODS=0" in o and "FWPATH=" in o and "STATEDIR=" in o and "skipped: WIFI_MODE=off" in o, o)
+
+        # W6: skip reasons in order (no modules for virt kernel; debugfs fails on non-ext4 vendor)
+        rc, o = sh("sed -i 's/^WIFI_MODE=off/WIFI_MODE=sta/; s/^WIFI_COUNTRY=/WIFI_COUNTRY=DE/' /etc/solis/wifi.conf; "
+                   "systemctl restart solis-wifi.service; "
+                   "echo LOG=$(dmesg | grep 'wifi: skipped' | tail -n1); "
+                   "echo FW=$(solis-wifi firmware 2>&1); echo FWRC=$?; "
+                   "echo FAILED=$(systemctl --failed --no-legend --plain | wc -l)")
+        check("W6: skip reason is missing modules; solis-wifi firmware rejects non-ext4 p30; 0 failed units",
+              f"this boot image brought no Wi-Fi modules for {virt_rel}" in o
+              and "cannot read /firmware/WMT_SOC.cfg from /dev/mmcblk0p30" in o and "FAILED=0" in o, o)
+
+        # W7a: /etc/solis/wifi-disable off switch
+        rc, o = sh("touch /etc/solis/wifi-disable; systemctl start solis-wifi.service; "
+                   "systemctl show -P ConditionResult solis-wifi.service; rm -f /etc/solis/wifi-disable")
+        check("W7a: /etc/solis/wifi-disable causes ConditionResult=no", o.splitlines() == ["no"], o)
+
+        # W7b: kernel command line condition solis.nowifi
+        rc, o = sh("grep -qx 'ConditionKernelCommandLine=!solis.nowifi' /etc/systemd/system/solis-wifi.service && echo HAS_COND; "
+                   "SYSTEMD_PROC_CMDLINE=\"$(cat /proc/cmdline) solis.nowifi\" systemd-analyze condition 'ConditionKernelCommandLine=!solis.nowifi' >/dev/null 2>&1; echo WITH=$?; "
+                   "systemd-analyze condition 'ConditionKernelCommandLine=!solis.nowifi' >/dev/null 2>&1; echo WITHOUT=$?")
+        check("W7b: ConditionKernelCommandLine=!solis.nowifi blocks when present and passes when absent",
+              "HAS_COND" in o and "WITH=1" in o and "WITHOUT=0" in o, o)
+
+        # W8: pre-seeded attempt stamp -> sticky disabled, stand-in modprobe never called, enable clears it
+        rc, o = m.script("""
+cat > /usr/local/sbin/modprobe <<'EOF'
+#!/bin/sh
+echo "$*" >> /run/standin-modprobe.calls
+exit 0
+EOF
+chmod +x /usr/local/sbin/modprobe
+printf 'phase=up boot=x uptime=95 kernel=k mode=sta\\n' > /var/lib/solis/wifi/attempt
+sync
+systemctl start solis-wifi.service || true
+echo RES=$(systemctl show -P Result solis-wifi.service)
+echo DIS_EXISTS=$([ -f /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+echo DIS_TXT=$(cat /var/lib/solis/wifi/disabled 2>/dev/null)
+echo ATT_EXISTS=$([ -e /var/lib/solis/wifi/attempt ] && echo yes || echo no)
+echo CALLED=$([ -e /run/standin-modprobe.calls ] && echo yes || echo no)
+systemctl start solis-wifi.service || true
+echo NEXT_COND=$(systemctl show -P ConditionResult solis-wifi.service)
+solis-wifi enable >/dev/null
+echo AFTER_EN=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+rm -f /usr/local/sbin/modprobe
+""")
+        check("W8: pre-seeded attempt stamp converts to disabled, modprobe not called, enable clears it",
+              "RES=exec-condition" in o and "DIS_EXISTS=yes" in o and "the up step of an earlier boot never finished" in o
+              and "ATT_EXISTS=no" in o and "CALLED=no" in o and "NEXT_COND=no" in o and "AFTER_EN=no" in o, o)
+
+        m.send("dmesg -n 7; systemctl reboot\n")
+        shutdown_checks(m, "wifi W14a")
+    finally:
+        m.kill()
+    check("wifi W14a: nothing outside userdata changed on the card", outside_userdata(img) == pristine)
+    fsck_card(img, "wifi1")
+
+    print("== wifi: W7c (Android-side /mnt/userdata/.disable-debian-wifi)", flush=True)
+    img_off = work_copy("wifioff", "wifioff")
+    pristine_off = outside_userdata(img_off)
+    m, ok = boot_debian(img_off, "wifi-off")
+    try:
+        if ok:
+            rc, o = m.sh("ls -a /mnt/userdata/.disable-debian-wifi && systemctl start solis-wifi.service; "
+                         "systemctl show -P ConditionResult solis-wifi.service")
+            check("W7c: /mnt/userdata/.disable-debian-wifi causes ConditionResult=no",
+                  ".disable-debian-wifi" in o and o.splitlines()[-1] == "no", o)
+            m.send("dmesg -n 7; systemctl reboot\n")
+            shutdown_checks(m, "wifi W7c")
+    finally:
+        m.kill()
+    check("wifi W7c: nothing outside userdata changed on the card", outside_userdata(img_off) == pristine_off)
+    fsck_card(img_off, "wifioff")
+
+    print("== wifi: W9 + W10 (module handover + real crash during bring-up -> auto-disabled)", flush=True)
+    img_cr = work_copy("normal", "wificrash")
+    pristine_cr = outside_userdata(img_cr)
+    rd = initrd_with("wifistamp", {ko_rel: "fake-ko\n"})
+    m, ok = boot_debian(img_cr, "wifi-crash1", initrd=rd)
+    try:
+        if ok:
+            # W10: module handover check
+            rc, o = m.sh("grep -c -e WARNING -e FAILED /run/solis-debian.log; "
+                         "grep 'kernel modules for' /run/solis-debian.log; "
+                         "ls /run/solis-modules/lib/modules/")
+            check("W10: stage 3 initramfs handed over fake module tree cleanly (0 warnings)",
+                  o.splitlines()[0] == "0"
+                  and f"kernel modules for {virt_rel} handed over in /run/solis-modules (1 modules)" in o
+                  and virt_rel in o.splitlines()[-1:], o)
+
+            # W9: configure embedded dummy firmware + hanging modprobe stand-in, trigger sysrq crash
+            pins_txt = (_QOUT / "wifisrc.pins").read_text()
+            def_b64 = _b64.b64encode((_QOUT / "wifisrc.default.rec").read_bytes()).decode()
+            # Write exact blobs matching wifisrc.pins via base64 from host so no python3 needed in guest
+            blobs_b64 = {
+                "WMT_SOC.cfg": _b64.b64encode(b"# synthetic WMT_SOC.cfg for QEMU W11\nco_clock_flag=0\n").decode(),
+                "ROMv2_lm_patch_1_0_hdr.bin": _b64.b64encode(b"SOLIS_TEST_PATCH_1_0" + bytes(range(64))).decode(),
+                "ROMv2_lm_patch_1_1_hdr.bin": _b64.b64encode(b"SOLIS_TEST_PATCH_1_1" + bytes(range(64, 128))).decode(),
+                "WIFI_RAM_CODE_6755": _b64.b64encode(b"SOLIS_TEST_WIFI_RAM_CODE" + bytes(range(128, 256))).decode(),
+                "nvram/WIFI": def_b64,
+            }
+            setup_lines = ["install -d -m 755 /usr/local/lib/firmware/mediatek/mt6739/nvram"]
+            for fn, b64s in blobs_b64.items():
+                setup_lines.append(f"echo '{b64s}' | base64 -d > '/usr/local/lib/firmware/mediatek/mt6739/{fn}'")
+            setup_lines.append(f"echo '{_b64.b64encode(pins_txt.encode()).decode()}' | base64 -d > /etc/solis/wifi-firmware.pins")
+            setup_lines.append("""mkdir -p /run/qemu-reg/regulator.1 /run/qemu-reg/regulator.2 /run/qemu-reg/regulator.3 /run/qemu-reg/regulator.4 /run/systemd/system/solis-wifi.service.d
+echo vcn18 > /run/qemu-reg/regulator.1/name; echo 0 > /run/qemu-reg/regulator.1/num_users
+echo vcn28 > /run/qemu-reg/regulator.2/name; echo 0 > /run/qemu-reg/regulator.2/num_users
+echo vcn33_bt > /run/qemu-reg/regulator.3/name; echo 0 > /run/qemu-reg/regulator.3/num_users
+echo vcn33_wifi > /run/qemu-reg/regulator.4/name; echo 0 > /run/qemu-reg/regulator.4/num_users
+printf 'conn                            off-0                           0\\n' > /run/qemu-genpd
+cat > /run/systemd/system/solis-wifi.service.d/qemu-hw.conf <<'EOF'
+[Service]
+Environment=SOLIS_WIFI_REG_ROOT=/run/qemu-reg
+Environment=SOLIS_WIFI_GENPD_SUMMARY=/run/qemu-genpd
+EOF
+systemctl daemon-reload
+cat > /etc/solis/wifi.conf <<'EOF'
+WIFI_MODE=sta
+WIFI_COUNTRY=DE
+WIFI_FIRMWARE=embedded
+WIFI_NVRAM=default
+WIFI_PREFLIGHT=never
+WIFI_SETTLE_SECS=1
+WIFI_UNLOAD=no
+EOF
+cat > /usr/local/sbin/depmod <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > /usr/local/sbin/modprobe <<'EOF'
+#!/bin/sh
+echo "<1>TEST: modprobe hangs $*" > /dev/kmsg
+echo "$*" >> /var/lib/solis/wifi/modprobe.calls
+sync
+sleep 3600
+EOF
+chmod +x /usr/local/sbin/depmod /usr/local/sbin/modprobe
+sync
+systemctl start --no-block solis-wifi.service
+echo STARTED""")
+            rc, o = m.script("\n".join(setup_lines))
+            check("W9a: hanging modprobe stand-in reached during bring-up",
+                  m.expect(r"TEST: modprobe hangs", 120) is not None)
+            rc, o = m.sh("sync; cat /var/lib/solis/wifi/attempt")
+            check("W9b: persistent attempt stamp on disk with phase=up before crash",
+                  "phase=up " in o and f"kernel={virt_rel}" in o, o)
+            m.send("echo 1 > /proc/sys/kernel/sysrq; echo c > /proc/sysrq-trigger\n")
+            check("W9c: guest crashes via sysrq-c (panic reboot)",
+                  m.expect(r"Kernel panic|sysrq: Trigger a crash", 60) is not None and m.wait_exit(90))
+    finally:
+        m.kill()
+
+    # The sync before sysrq-c wrote a clean CP_SYNC f2fs checkpoint (zero orphans/fsync),
+    # so stage 3 accepts it directly and boots Debian, where check() auto-disables Wi-Fi.
+    m2, ok2 = boot_debian(img_cr, "wifi-crash2", initrd=rd)
+    try:
+        if ok2:
+            rc, o = m2.sh("systemctl is-system-running --wait", 300)
+            check("W9f: next boot after crash reaches running", o.splitlines()[-1:] == ["running"], o)
+            rc, o = m2.sh("cat /var/lib/solis/wifi/modprobe.calls 2>/dev/null | wc -l")
+            calls_before = o.strip()
+            rc, o = m2.sh("systemctl start solis-wifi.service; "
+                          "echo RES=$(systemctl show -P Result solis-wifi.service); "
+                          "echo DIS=$(cat /var/lib/solis/wifi/disabled 2>/dev/null); "
+                          "echo ATT=$([ -e /var/lib/solis/wifi/attempt ] && echo yes || echo no); "
+                          "echo CALLS=$(cat /var/lib/solis/wifi/modprobe.calls 2>/dev/null | wc -l); "
+                          "echo STATE=$(systemctl is-system-running); "
+                          "echo FAILED=$(systemctl --failed --no-legend --plain | wc -l); "
+                          "dmesg | grep 'wifi: DISABLED:' | tail -n1")
+            check("W9g: post-crash boot auto-disables Wi-Fi, does NOT re-call modprobe, 0 failed units",
+                  "RES=exec-condition" in o and "the up step of an earlier boot never finished" in o
+                  and "ATT=no" in o and f"CALLS={calls_before}" in o and "STATE=running" in o
+                  and "FAILED=0" in o and "wifi: DISABLED:" in o, o)
+            m2.send("dmesg -n 7; systemctl reboot\n")
+            shutdown_checks(m2, "wifi W9")
+    finally:
+        m2.kill()
+    check("wifi W9: nothing outside userdata changed on the card", outside_userdata(img_cr) == pristine_cr)
+    fsck_card(img_cr, "wificrash")
+
+    print("== wifi: W11 + W12 + W14b (runtime firmware from fake vendor/nvram, MAC privacy, firmware_class.path)", flush=True)
+    img_src = work_copy("wifisrc", "wifisrc")
+    pristine_src = outside_userdata(img_src)
+    m, ok = boot_debian(img_src, "wifi-src", initrd=rd)
+    try:
+        if ok:
+            pins_b64 = _b64.b64encode((_QOUT / "wifisrc.pins").read_bytes()).decode()
+            unit_b64 = _b64.b64encode((_QOUT / "wifisrc.unit.rec").read_bytes()).decode()
+            rc, o = m.script(f"""
+echo '{pins_b64}' | base64 -d > /etc/solis/wifi-firmware.pins
+echo '{unit_b64}' | base64 -d > /run/expected.unit.rec
+cat > /etc/solis/wifi.conf <<'EOF'
+WIFI_MODE=sta
+WIFI_COUNTRY=DE
+WIFI_FIRMWARE=device
+WIFI_NVRAM=unit
+WIFI_PREFLIGHT=never
+WIFI_SETTLE_SECS=1
+WIFI_UNLOAD=no
+EOF
+echo FWOUT=$(solis-wifi firmware 2>&1); echo FWRC=$?
+echo MODE=$(stat -c %a /run/solis-wifi/firmware/mediatek/mt6739/nvram/WIFI 2>/dev/null)
+cmp -s /run/solis-wifi/firmware/mediatek/mt6739/nvram/WIFI /run/expected.unit.rec && echo CMP=ok || echo CMP=diff
+echo MAC_DMESG=$(dmesg | grep -i -c -E '02:53:4f:4c:49:57|02-53-4f-4c-49-57|02534f4c4957|02, *53, *4f, *4c, *49, *57|02 53 4f 4c 49 57' || true)
+echo MAC_JRNL=$(journalctl -b | grep -i -c -E '02:53:4f:4c:49:57|02-53-4f-4c-49-57|02534f4c4957|02, *53, *4f, *4c, *49, *57|02 53 4f 4c 49 57' || true)
+echo MAC_DISK=$(grep -r -i -E '02:53:4f:4c:49:57|02-53-4f-4c-49-57|02534f4c4957|02, *53, *4f, *4c, *49, *57|02 53 4f 4c 49 57' /etc /var 2>/dev/null | wc -l)
+rm -f /run/expected.unit.rec
+""")
+            check("W11a: runtime firmware extracted from fake vendor+nvram (with nonzero BinRegion tail padding), mode 600, byte-exact unit record, zero MAC leaks",
+                  "FWRC=0" in o and "ok: /run/solis-wifi/firmware" in o and "MODE=600" in o and "CMP=ok" in o
+                  and "MAC_DMESG=0" in o and "MAC_JRNL=0" in o and "MAC_DISK=0" in o, o)
+
+            # W11b negative test: embedded default differs outside bytes 4..9 -> refused, and staging tree cleaned up (previous firmware untouched)
+            rc, o = m.script(f"""
+install -d -m 755 /usr/local/lib/firmware/mediatek/mt6739/nvram
+cp /run/solis-wifi/firmware/mediatek/mt6739/WMT_SOC.cfg /usr/local/lib/firmware/mediatek/mt6739/
+cp /run/solis-wifi/firmware/mediatek/mt6739/ROMv2_lm_patch_1_0_hdr.bin /usr/local/lib/firmware/mediatek/mt6739/
+cp /run/solis-wifi/firmware/mediatek/mt6739/ROMv2_lm_patch_1_1_hdr.bin /usr/local/lib/firmware/mediatek/mt6739/
+cp /run/solis-wifi/firmware/mediatek/mt6739/WIFI_RAM_CODE_6755 /usr/local/lib/firmware/mediatek/mt6739/
+cp /run/solis-wifi/firmware/mediatek/mt6739/nvram/WIFI /usr/local/lib/firmware/mediatek/mt6739/nvram/WIFI
+printf '\\377' | dd of=/usr/local/lib/firmware/mediatek/mt6739/nvram/WIFI bs=1 seek=20 count=1 conv=notrunc 2>/dev/null
+rm -rf /run/solis-wifi/firmware /run/solis-wifi/firmware.staging.*
+sed -i 's/^WIFI_FIRMWARE=device/WIFI_FIRMWARE=embedded/' /etc/solis/wifi.conf
+solis-wifi firmware 2>&1; echo NEGRC=$?
+echo PUBLISHED=$([ -e /run/solis-wifi/firmware ] && echo yes || echo no)
+echo STAGING=$(ls -d /run/solis-wifi/firmware.staging.* 2>/dev/null | wc -l)
+sed -i 's/^WIFI_FIRMWARE=embedded/WIFI_FIRMWARE=device/' /etc/solis/wifi.conf
+rm -rf /usr/local/lib/firmware
+""")
+            check("W11b: negative check refuses unit NVRAM differing outside MAC bytes 4..9 and leaves nothing published",
+                  "NEGRC=1" in o and "differs from the project default outside the MAC" in o
+                  and "PUBLISHED=no" in o and "STAGING=0" in o, o)
+
+            # W12a: conn_rails_off rejects absent/busy rails, accepts 4x num_users=0 + conn off-0; firmware_class.path set cleanly
+            rc, o = m.script("""
+cat > /usr/local/sbin/depmod <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+cat > /usr/local/sbin/modprobe <<'EOF'
+#!/bin/sh
+exit 1
+EOF
+chmod +x /usr/local/sbin/depmod /usr/local/sbin/modprobe
+# Without rail/genpd hardware evidence, up() must refuse and disable!
+systemctl start solis-wifi.service || true
+echo NOHW_DIS=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+solis-wifi enable >/dev/null
+
+# Provide 4 named rails (num_users=0) + conn off-0 via service env drop-in
+mkdir -p /run/qemu-reg/regulator.1 /run/qemu-reg/regulator.2 /run/qemu-reg/regulator.3 /run/qemu-reg/regulator.4 /run/systemd/system/solis-wifi.service.d
+echo vcn18 > /run/qemu-reg/regulator.1/name; echo 0 > /run/qemu-reg/regulator.1/num_users
+echo vcn28 > /run/qemu-reg/regulator.2/name; echo 0 > /run/qemu-reg/regulator.2/num_users
+echo vcn33_bt > /run/qemu-reg/regulator.3/name; echo 0 > /run/qemu-reg/regulator.3/num_users
+echo vcn33_wifi > /run/qemu-reg/regulator.4/name; echo 1 > /run/qemu-reg/regulator.4/num_users
+printf 'conn                            off-0                           0\\n' > /run/qemu-genpd
+cat > /run/systemd/system/solis-wifi.service.d/qemu-hw.conf <<'EOF'
+[Service]
+Environment=SOLIS_WIFI_REG_ROOT=/run/qemu-reg
+Environment=SOLIS_WIFI_GENPD_SUMMARY=/run/qemu-genpd
+EOF
+systemctl daemon-reload
+# Non-zero num_users=1 on vcn33_wifi must also be rejected!
+systemctl start solis-wifi.service || true
+echo BUSY_DIS=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+solis-wifi enable >/dev/null
+echo 0 > /run/qemu-reg/regulator.4/num_users
+
+systemctl start solis-wifi.service || true
+echo ACTIVE=$(systemctl show -P ActiveState solis-wifi.service)
+echo FWPATH_HEX=$(od -An -tx1 /sys/module/firmware_class/parameters/path | tr -d ' \\n')
+echo FWPATH_TXT=$(cat /sys/module/firmware_class/parameters/path)
+echo ATT=$([ -e /var/lib/solis/wifi/attempt ] && echo yes || echo no)
+echo DIS=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+echo LAST=$(dmesg | grep 'wifi: FAILED:' | tail -n1)
+""")
+            check("W12a: conn_rails_off enforces 4x num_users=0 + conn off-; firmware_class.path set cleanly; clean failure removes stamp",
+                  "NOHW_DIS=yes" in o and "BUSY_DIS=yes" in o and "ACTIVE=failed" in o
+                  and "FWPATH_TXT=/run/solis-wifi/firmware" in o and "0a0a" not in o
+                  and "ATT=no" in o and "DIS=no" in o and "FAILED: modprobe wlan_drv_gen2 failed" in o, o)
+
+            # W12b: strict preflight gate (missing preflight_only=Y + validator unit tests on complete vs truncated/error reports)
+            rc, o = m.script("""
+cat > /usr/local/sbin/modprobe <<'EOF'
+#!/bin/sh
+exit 0
+EOF
+chmod +x /usr/local/sbin/modprobe
+sed -i 's/^WIFI_PREFLIGHT=never/WIFI_PREFLIGHT=always/' /etc/solis/wifi.conf
+systemctl start solis-wifi.service || true
+echo PFOK=$([ -e /var/lib/solis/wifi/preflight-ok ] && echo yes || echo no)
+echo DIS=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+echo DISTXT=$(cat /var/lib/solis/wifi/disabled 2>/dev/null)
+solis-wifi enable >/dev/null
+sed -i 's/^WIFI_PREFLIGHT=always/WIFI_PREFLIGHT=never/' /etc/solis/wifi.conf
+# Directly exercise preflight_report_ok() inside Debian's ARM sh/grep on a complete silicon report vs bad mutations
+sh -c '
+  eval "$(sed -n "/^preflight_report_ok()/,/^}/p" /usr/local/lib/solis/wifi)"
+  cat > /run/pf.good <<PFEOF
+[    2.981056] mtk_wmt 18070000.consys: [CONSYS preflight] ---- begin (read only, before the first CONSYS write); pre-flight mode: nothing will be written ----
+[    2.981076] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x788 DCXO_CW00 = 0x4e1d: XO_EXTBUF2_MODE as [4:3] = 3, as [5:3] = 3; bit 5 (XO_EXTBUF2_EN_M) = 0
+[    2.981094] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x44a = 0x0000: RG_SRCLKEN_IN3_EN (bit 0) = 0
+[    2.981107] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x000 POWERON_CONFIG_EN = 0x00000001: bit 0 = 1
+[    2.981121] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x180 = 0x30005f4c, 0x184 = 0x30005f4c: CONN ack bit 1 = 0 / 0
+[    2.981137] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x32c CONN_PWR_CON = 0x00000032: bits[4:0] = 0x12
+[    2.981157] mtk_wmt 18070000.consys: [CONSYS preflight] TOPRGU 0x18 SWSYSRST = 0x00008000: bit 12 (CONN MCU reset) = 0
+[    2.981171] mtk_wmt 18070000.consys: [CONSYS preflight] INFRACFG_AO 0x380 EMI remap = 0x00000000
+[    2.981184] mtk_wmt 18070000.consys: [CONSYS preflight] INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0xfe1f99b8: CONN bits 13/14 = 0/0
+[    2.981225] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x1a58 = 0x0000: LDO_VCN18_CON0.EN (bit 0) = 0
+[    2.981266] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x1a5a = 0x0001: LDO_VCN18_OP_EN.SW_OP_EN (bit 0) = 1
+[    2.981307] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x1b1e = 0x0001: LDO_VCN33_OP_EN.HW0_OP_EN (bit 1) = 0
+[    2.981347] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x1b24 = 0x0000: LDO_VCN33_OP_CFG.HW0_OP_CFG (bit 1) = 0
+[    2.981387] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x1b8a = 0x0001: LDO_VCN28_OP_EN.HW0_OP_EN (bit 1) = 0
+[    2.981427] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x1b90 = 0x0000: LDO_VCN28_OP_CFG.HW0_OP_CFG (bit 1) = 0
+[    2.981471] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn18: enabled 0, 1800000 uV
+[    2.981512] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn28: enabled 0, 2800000 uV
+[    2.981575] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn33_bt: enabled 0, 3300000 uV
+[    2.981636] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn33_wifi: enabled 0, 3300000 uV
+[    2.981652] mtk_wmt 18070000.consys: [CONSYS preflight] ---- end ----
+PFEOF
+  preflight_report_ok /run/pf.good && echo PF_GOOD=pass || echo PF_GOOD=fail
+  grep -v "SPM 0x180" /run/pf.good > /run/pf.no180
+  preflight_report_ok /run/pf.no180 && echo PF_NO180=pass || echo PF_NO180=fail
+  grep -v "PMIC 0x1a58" /run/pf.good > /run/pf.nopmic
+  preflight_report_ok /run/pf.nopmic && echo PF_NOPMIC=pass || echo PF_NOPMIC=fail
+  sed "s/enabled 0, 1800000 uV/enabled -5, -5 uV/" /run/pf.good > /run/pf.neg
+  preflight_report_ok /run/pf.neg && echo PF_NEG=pass || echo PF_NEG=fail
+  rm -f /run/pf.good /run/pf.no180 /run/pf.nopmic /run/pf.neg
+'
+""")
+            check("W12b: preflight gate refuses missing preflight_only=Y and validator accepts complete silicon report while rejecting missing/negative rows",
+                  "PFOK=no" in o and "DIS=yes" in o and "preflight_only parameter is not Y" in o
+                  and "PF_GOOD=pass" in o and "PF_NO180=fail" in o and "PF_NOPMIC=fail" in o and "PF_NEG=fail" in o, o)
+
+            # W12c: unconfirmed power-off during down() sets durable disabled and exits non-zero
+            rc, o = m.script("""
+mknod /dev/wmtWifi c 1 3
+SOLIS_WIFI_REG_ROOT=/run/qemu-reg SOLIS_WIFI_GENPD_SUMMARY=/run/qemu-genpd solis-wifi down >/dev/null 2>&1; echo DOWNRC=$?
+echo DIS=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
+echo DISTXT=$(cat /var/lib/solis/wifi/disabled 2>/dev/null)
+rm -f /dev/wmtWifi /usr/local/sbin/depmod /usr/local/sbin/modprobe
+rm -rf /run/systemd/system/solis-wifi.service.d /run/qemu-reg /run/qemu-genpd
+systemctl daemon-reload
+solis-wifi enable >/dev/null
+""")
+            check("W12c: unconfirmed power-off during down() returns non-zero and writes durable disabled marker",
+                  "DOWNRC=1" in o and "DIS=yes" in o and "power-off unconfirmed during down" in o, o)
+
+            m.send("dmesg -n 7; systemctl reboot\n")
+            shutdown_checks(m, "wifi W14b")
+    finally:
+        m.kill()
+    check("wifi W11/W12: nothing outside userdata (including p20/p30!) changed on the card", outside_userdata(img_src) == pristine_src)
+    fsck_card(img_src, "wifisrc")
+
+
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
     if what in ("fallback", "all"):
@@ -941,6 +1357,8 @@ def main():
         test_rescue()
     if what in ("debian", "all"):
         test_debian()
+    if what in ("wifi", "all"):
+        test_wifi()
     if what in ("slow", "all"):
         test_slow()
     if what == "failsafe":

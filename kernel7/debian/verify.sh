@@ -51,7 +51,7 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "shell syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/sbin/solis-uplink; do sh -n $f || exit 1; done'
+	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink; do sh -n $f || exit 1; done'
 t "dpkg: nothing half-installed" inroot sh -c '[ -z "$(dpkg --audit)" ]'
 t "apt can read its configuration and sources (deb.debian.org, no snapshot)" inroot sh -c \
 	'apt-get indextargets > /dev/null && grep -q "URIs: http://deb.debian.org/debian$" /etc/apt/sources.list.d/debian.sources && ! grep -rq snapshot /etc/apt'
@@ -60,11 +60,11 @@ echo "== configuration"
 en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
 for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
 	solis-usb-gadget.service solis-status.service solis-failsafe.service solis-rtc-clock.service \
-	solis-boot-report.timer solis-sshd-keygen.service; do
+	solis-boot-report.timer solis-sshd-keygen.service solis-wifi.timer; do
 	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
 done
 for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer \
-	systemd-pstore.service systemd-networkd-wait-online.service; do
+	systemd-pstore.service systemd-networkd-wait-online.service hostapd.service; do
 	[ "$(en $u)" = masked ] && ok "$u masked" || bad "$u is $(en $u)"
 done
 [ "$(inroot systemctl get-default)" = multi-user.target ] && ok "default target multi-user" || bad "default target"
@@ -84,6 +84,21 @@ c "no hwclock, no fdisk/parted/sgdisk, no mmc-utils" "! ls usr/sbin/hwclock sbin
 c "container leftovers of the base tree removed" "! ls etc/apt/apt.conf.d/docker-* etc/dpkg/dpkg.cfg.d/docker-* usr/sbin/policy-rc.d 2>/dev/null | grep -q ."
 c "fstab: / by label, userdata noauto,nofail" "grep -q '^LABEL=solis-debian  */ ' etc/fstab && grep -q '^/dev/mmcblk0p33 .*noauto,nofail' etc/fstab"
 c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "grep -q SYSTEMD_WANTS etc/udev/rules.d/91-solis-ttygs0.rules && grep -q -- '--autologin root' 'etc/systemd/system/serial-getty@.service.d/autologin.conf'"
+c "regulatory.db alternative is the upstream-signed copy" \
+	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
+c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
+	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+c "modprobe.d blacklists the five vendor modules" \
+	"[ \"\$(grep -c '^blacklist \\(mtk_wcn_mainline\\|btif\\|wmt_drv\\|wmt_chrdev_wifi\\|wlan_drv_gen2\\)\$' etc/modprobe.d/solis-wifi.conf)\" = 5 ]"
+if grep -q '^wifi firmware: none' "$out/release.txt"; then
+	c "no MediaTek firmware in the image" "! find . -xdev -path '*mediatek/mt6739*' | grep -q ."
+	awk '{print $1}' "$R/etc/solis/wifi-firmware.pins" > "$out/verify.pins" 2>/dev/null
+	t "none of the pinned vendor blobs is in the tree (rootfs.sha256)" sh -c "! grep -q -F -f '$out/verify.pins' '$out/rootfs.sha256'"
+fi
+t "no globally administered MAC address in etc/, usr/local/, var/lib/solis/" "$ns" run sh -c "cd '$R' &&
+	! grep -r -h -o -i -E '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}' etc usr/local var/lib/solis 2>/dev/null |
+	  awk '{ v = tolower(substr(\$0,1,2)); n = index(\"0123456789abcdef\", substr(v,2,1)) - 1;
+	         if (\$0 !~ /^(00[:-]){5}00\$/ && tolower(\$0) !~ /^(ff[:-]){5}ff\$/ && n % 4 < 2) print }' | grep -q ."
 nk=$(grep -c . "$out/authorized_keys" 2>/dev/null || true)
 nk=${nk:-0}
 c "authorized_keys in the image is the builder's copy" "cmp -s root/.ssh/authorized_keys '$out/authorized_keys'"
@@ -106,6 +121,6 @@ fi
 echo "        SSH public keys installed for solis/root: $nk (out/debian/authorized_keys; not printed)"
 echo "        packages: $(wc -l < "$out/packages.manifest"), tree: $(wc -l < "$out/rootfs.files") entries, $(du -sh "$out/debian.img.gz" | cut -f1) compressed"
 
-rm -f "$out/verify.last"
+rm -f "$out/verify.last" "$out/verify.pins"
 [ "$fail" = 0 ] && echo "ALL CHECKS PASSED" || echo "SOME CHECKS FAILED"
 exit $fail

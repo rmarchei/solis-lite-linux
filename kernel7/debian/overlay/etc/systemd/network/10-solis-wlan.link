@@ -1,0 +1,8 @@
+# 10-solis-wlan.link — the vendor driver names its interfaces itself and sets the
+# MAC address in the firmware at adapter start: udev renames nothing, changes no address
+[Match]
+OriginalName=wlan0 ap0 p2p0
+
+[Link]
+NamePolicy=
+MACAddressPolicy=none

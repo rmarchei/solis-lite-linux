@@ -1,0 +1,18 @@
+# Example hostapd configuration for Solis Lite AP mode (ap0).
+# Copy to /etc/hostapd/solis-ap0.conf (chmod 600), set country_code, ssid,
+# and wpa_passphrase, then set WIFI_MODE=ap and WIFI_COUNTRY=<CC> in
+# /etc/solis/wifi.conf.  Under the world domain only channels 1-11 allow
+# beaconing; DFS channels never do (no radar detection).
+interface=ap0
+driver=nl80211
+ctrl_interface=/run/hostapd
+ssid=solis
+# country_code=DE
+hw_mode=g
+channel=6
+ieee80211n=1
+wmm_enabled=1
+wpa=2
+wpa_key_mgmt=WPA-PSK
+rsn_pairwise=CCMP
+wpa_passphrase=change-me-please

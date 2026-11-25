@@ -20,10 +20,12 @@ openssh-server
 curl
 ca-certificates
 nftables
-# ready for the Wi-Fi port
+# Wi-Fi (solis-wifi.service; nothing is loaded until /etc/solis/wifi.conf says so)
 iw
 wpasupplicant
 wireless-regdb
+hostapd
+rfkill
 
 # storage
 e2fsprogs

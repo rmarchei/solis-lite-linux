@@ -19,5 +19,7 @@ Debian on the Skyroam Solis Lite (mainline Linux, image file on Android's userda
   booting (the rescue system starts instead).
 
   solis-uplink            route through the USB host (it must NAT 172.16.42.0/24)
+  solis-wifi status       Wi-Fi (off unless /etc/solis/wifi.conf sets WIFI_MODE + WIFI_COUNTRY;
+                          solis-wifi enable|disable; Android: touch /data/.disable-debian-wifi)
   journalctl -b           the log (kept in RAM)
 

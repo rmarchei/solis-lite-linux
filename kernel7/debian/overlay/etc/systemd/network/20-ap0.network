@@ -1,0 +1,20 @@
+# 20-ap0.network — access point: own subnet next to usb0's, DHCP server, no
+# router and no DNS announced (same policy as usb0); sshd stays on 172.16.42.1 only
+[Match]
+Name=ap0
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address=172.16.43.1/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+IPv6AcceptRA=no
+
+[DHCPServer]
+PoolOffset=10
+PoolSize=40
+EmitDNS=no
+EmitRouter=no
+EmitNTP=no

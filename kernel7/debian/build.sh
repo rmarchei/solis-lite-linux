@@ -19,8 +19,16 @@ set -e
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/pins.sh"
 # SOLIS_DEBIAN_OUT: build somewhere else (used to check that a second build
-# from scratch gives the same image)
-out=${SOLIS_DEBIAN_OUT:-$(cd "$here/.." && pwd)/out/debian}
+# from scratch gives the same image).  Keyed or firmware-embedded builds never
+# overwrite the default publishable out/debian directory.
+base_out=$(cd "$here/.." && pwd)/out/debian
+if [ -n "${SOLIS_DEBIAN_OUT:-}" ]; then
+	out=$SOLIS_DEBIAN_OUT
+elif [ -n "${SOLIS_SSH_PUBKEYS:-}" ]; then
+	out=$(cd "$here/.." && pwd)/out/debian-keyed
+else
+	out=$base_out
+fi
 mkdir -p "$out"
 ns="$here/ns.sh"
 R="$out/rootfs"
@@ -79,9 +87,10 @@ SRC
 		| sort > "$out/packages.base.manifest"
 	say "$(wc -l < "$out/packages.base.manifest") packages installed"
 	say "saving the package stage"
-	"$ns" run tar -cf "$out/stage-base.tar" --numeric-owner --one-file-system \
-		--sort=name -C "$R" .
-	sha256sum "$out/stage-base.tar" | tee "$out/stage-base.tar.sha256"
+	"$ns" run tar -cf "$out/stage-base.tar" --format=gnu --numeric-owner --one-file-system \
+		--sort=name --mtime="@$SOURCE_DATE_EPOCH" --clamp-mtime -C "$R" .
+	sha256sum "$out/stage-base.tar" | sed "s#$out/##" | tee "$out/stage-base.tar.sha256"
+	cat "$here/pins.sh" "$here/packages.txt" | sha256sum | cut -c1-64 > "$out/stage-base.inputs"
 }
 
 . "$here/image.sh"
@@ -90,7 +99,15 @@ case "${1:-all}" in
 base) stage_base ;;
 image) stage_image ;;
 all)
-	[ -s "$out/stage-base.tar" ] || stage_base
+	want=$(cat "$here/pins.sh" "$here/packages.txt" | sha256sum | cut -c1-64)
+	if [ ! -s "$out/stage-base.tar" ] || [ "$(cat "$out/stage-base.inputs" 2>/dev/null)" != "$want" ]; then
+		if [ "$out" != "$base_out" ] && [ -s "$base_out/stage-base.tar" ] && [ "$(cat "$base_out/stage-base.inputs" 2>/dev/null)" = "$want" ]; then
+			ln -sf "$base_out/stage-base.tar" "$out/stage-base.tar"
+			cp "$base_out/stage-base.inputs" "$out/stage-base.inputs"
+		else
+			stage_base
+		fi
+	fi
 	stage_image
 	;;
 *) sed -n '2,6p' "$0"; exit 2 ;;

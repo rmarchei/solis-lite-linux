@@ -1,0 +1,22 @@
+[Unit]
+Description=Solis: Wi-Fi (MT6739 CONSYS): load, country, power on (/etc/solis/wifi.conf)
+# off switches: the unit shows "condition failed" and nothing is touched
+ConditionKernelCommandLine=!solis.nowifi
+ConditionPathExists=!/etc/solis/wifi-disable
+ConditionPathExists=!/mnt/userdata/.disable-debian-wifi
+ConditionPathExists=!/var/lib/solis/wifi/disabled
+# a firmware source exists: this unit's vendor partition, or an image built with blobs
+ConditionPathExists=|/dev/disk/by-partlabel/vendor
+ConditionPathExists=|/usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg
+After=local-fs.target systemd-udevd.service systemd-networkd.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# exit 1 = skipped, not failed: unfinished earlier attempt, configuration, modules for this kernel, regulatory.db, firmware
+ExecCondition=/usr/local/lib/solis/wifi check
+ExecStart=/usr/local/lib/solis/wifi up
+ExecStop=/usr/local/lib/solis/wifi down
+TimeoutStartSec=360
+TimeoutStopSec=60
+Restart=no

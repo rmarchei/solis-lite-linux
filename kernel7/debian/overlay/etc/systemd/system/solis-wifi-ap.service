@@ -1,0 +1,12 @@
+[Unit]
+Description=Solis: Wi-Fi access point on ap0 (hostapd, /etc/hostapd/solis-ap0.conf)
+ConditionPathExists=/etc/hostapd/solis-ap0.conf
+BindsTo=sys-subsystem-net-devices-ap0.device
+After=sys-subsystem-net-devices-ap0.device solis-wifi.service
+PartOf=solis-wifi.service
+
+[Service]
+# foreground; Debian's own hostapd.service stays masked (configure.sh)
+ExecStart=/usr/sbin/hostapd /etc/hostapd/solis-ap0.conf
+Restart=on-failure
+RestartSec=5

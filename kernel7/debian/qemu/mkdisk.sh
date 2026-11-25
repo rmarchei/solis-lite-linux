@@ -17,6 +17,8 @@
 #   needsfsck normal, but the image's ext4 is marked "not clean", so that
 #             e2fsck -p checks all of it instead of just looking at the flag
 #   nof2fs    userdata is all zeros
+#   wifioff   normal + the .disable-debian-wifi flag file (W7c)
+#   wifisrc   normal + synthetic ext4 vendor (p30) and BinRegion nvram (p20) (W11/W12)
 #
 # The card is 8 GiB instead of 7.28 GiB because qemu's SD card model insists on
 # a power of two; the partitions are where they are on the device.
@@ -72,14 +74,19 @@ fill() { # fill <image>
 userdata() { # userdata <variant>: make $W/p33-<variant>.img
 	f="$W/p33-$1.img"
 	rm -f "$f"
-	if [ "$1" = disabled ]; then
-		# the normal filesystem plus the flag file (loading 3 GiB again takes minutes)
+	if [ "$1" = disabled ] || [ "$1" = wifioff ]; then
+		# the normal filesystem plus a flag file (loading 3 GiB again takes minutes)
 		[ -s "$W/p33-normal.img" ] || userdata normal
-		f="$W/p33-disabled.img"
+		f="$W/p33-$1.img"
 		cp --reflink=auto "$W/p33-normal.img" "$f"
+		rm -rf "$W/src-flag"
 		mkdir -p "$W/src-flag"
-		: > "$W/src-flag/.disable-debian"
-		"$h" sload.f2fs -f "$W/src-flag" "$f" > "$W/sload-disabled.log" 2>&1 || { tail -5 "$W/sload-disabled.log"; exit 1; }
+		if [ "$1" = disabled ]; then
+			: > "$W/src-flag/.disable-debian"
+		else
+			: > "$W/src-flag/.disable-debian-wifi"
+		fi
+		"$h" sload.f2fs -f "$W/src-flag" "$f" > "$W/sload-$1.log" 2>&1 || { tail -5 "$W/sload-$1.log"; exit 1; }
 		rm -rf "$W/src-flag"
 		return 0
 	fi
@@ -103,16 +110,31 @@ userdata() { # userdata <variant>: make $W/p33-<variant>.img
 	rm -rf "$src"
 }
 
+part_start() { # part_start <name> -> start sector
+	pos=64
+	for p in $PARTS; do
+		if [ "${p%%:*}" = "$1" ]; then echo "$pos"; return 0; fi
+		pos=$((pos + ${p#*:}))
+	done
+	return 1
+}
+
 for v in "$@"; do
 	img="$W/emmc-$v.img"
 	rm -f "$img"
 	truncate -s $((CARD_SECTORS * 512)) "$img"
 	case "$v" in
 	badname) gpt "$img" userdata2; u=normal ;;
-	normal | disabled | missing | corrupt | nof2fs | needsfsck) gpt "$img" userdata; u=$v ;;
+	wifisrc) gpt "$img" userdata; u=normal ;;
+	normal | disabled | wifioff | missing | corrupt | nof2fs | needsfsck) gpt "$img" userdata; u=$v ;;
 	*) echo "unknown variant $v" >&2; exit 2 ;;
 	esac
 	fill "$img"
+	if [ "$v" = wifisrc ]; then
+		python3 -I "$here/mkwifisrc.py" "$W" "$h"
+		dd if="$W/p20-wifisrc.img" of="$img" bs=512 seek="$(part_start nvram)" conv=notrunc status=none
+		dd if="$W/p30-wifisrc.img" of="$img" bs=512 seek="$(part_start vendor)" conv=notrunc status=none
+	fi
 	[ -s "$W/p33-$u.img" ] || userdata "$u"
 	dd if="$W/p33-$u.img" of="$img" bs=1M seek=$((UD_START / 2048)) conv=notrunc,sparse status=none
 	echo "$img: $(du -h "$img" | cut -f1) on disk"

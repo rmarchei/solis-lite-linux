@@ -1,0 +1,6 @@
+# Daemons of the Wi-Fi interfaces, tied to the interfaces (which exist only while
+# solis-wifi.service has the radio on, and are re-created by a whole-chip reset),
+# like the USB serial getty is tied to ttyGS0.  The mode files are written by
+# /usr/local/lib/solis/wifi before it powers the radio on.
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="wlan0", TEST=="/run/solis-wifi/mode-sta", TAG+="systemd", ENV{SYSTEMD_WANTS}+="wpa_supplicant-nl80211@wlan0.service"
+SUBSYSTEM=="net", ACTION=="add", KERNEL=="ap0", TEST=="/run/solis-wifi/mode-ap", TAG+="systemd", ENV{SYSTEMD_WANTS}+="solis-wifi-ap.service"

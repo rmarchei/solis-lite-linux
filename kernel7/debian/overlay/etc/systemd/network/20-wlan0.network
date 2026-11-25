@@ -1,0 +1,14 @@
+# 20-wlan0.network — station: DHCP client; DNS goes to systemd-resolved
+[Match]
+Name=wlan0
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+DHCP=ipv4
+IPv6AcceptRA=yes
+LinkLocalAddressing=ipv6
+
+[DHCPv4]
+RouteMetric=600

@@ -1,0 +1,439 @@
+#!/bin/sh
+# solis-wifi: the MediaTek CONSYS Wi-Fi stack, up and down, fail-safe.
+#   check      (ExecCondition) exit 0 = go, 1 = skip (reason in the kernel log)
+#   up         (ExecStart)  stamp; [pre-flight]; load; country; power on; settle; unstamp
+#   down       (ExecStop)   stamp; power off; confirm CONN/rails off; [unload]; unstamp
+#   status | enable | disable | firmware   (by hand)
+# Everything it does goes to the kernel log as "solis-debian: wifi: ..." (pstore).
+# It never prints or stores the unit's MAC address: the NVRAM record holding it
+# is assembled in /run (RAM, 0600) and read by the kernel only.
+. /usr/local/lib/solis/functions
+CONF=/etc/solis/wifi.conf
+STATE=/var/lib/solis/wifi          # persistent: attempt stamp, disabled marker
+RUN=/run/solis-wifi                # RAM: firmware tree, mode files
+MODROOT=/run/solis-modules         # modules handed over by the stage 3 initramfs
+FW=$RUN/firmware/mediatek/mt6739
+PINS=/etc/solis/wifi-firmware.pins
+REG_ROOT=${SOLIS_WIFI_REG_ROOT:-/sys/class/regulator}
+GENPD_SUMMARY=${SOLIS_WIFI_GENPD_SUMMARY:-/sys/kernel/debug/pm_genpd/pm_genpd_summary}
+REL=$(uname -r)
+MODS="wlan_drv_gen2 wmt_chrdev_wifi wmt_drv btif mtk_wcn_mainline"
+BAD='NOT confirmed|fault latched|deliberately leaked|still busy after|Maybe has a consys power on issue|MISMATCH|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
+BAD_OFF='WMT turn off WIFI fail|CONN power-off NOT confirmed|fault latched|deliberately leaked|still busy after|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
+
+WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
+WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_UNLOAD=no
+[ -r "$CONF" ] && . "$CONF"
+case "$WIFI_SETTLE_SECS" in '' | *[!0-9]*) WIFI_SETTLE_SECS=30 ;; esac
+
+say() { log "wifi: $*"; }
+skip() { say "skipped: $*"; exit 1; }
+bootid() { cat /proc/sys/kernel/random/boot_id; }
+
+# --- the attempt stamp: on the eMMC before the step it guards
+stamp() {
+	install -d -m 700 "$STATE" &&
+	printf 'phase=%s boot=%s uptime=%s kernel=%s mode=%s\n' "$1" "$(bootid)" "$(uptime_s)" "$REL" "$WIFI_MODE" \
+		> "$STATE/attempt.tmp" && sync "$STATE/attempt.tmp" &&
+	mv -f "$STATE/attempt.tmp" "$STATE/attempt" && sync -f "$STATE/attempt" ||
+		{ say "FAILED: cannot write the attempt stamp"; exit 2; }
+}
+unstamp() { rm -f "$STATE/attempt" && sync -f "$STATE"; }
+disable() { # disable <reason>: sticky until "solis-wifi enable"; keep attempt stamp if write/sync fails
+	if install -d -m 700 "$STATE" &&
+		printf '%s; boot=%s uptime=%s\n' "$1" "$(bootid)" "$(uptime_s)" > "$STATE/disabled.tmp" &&
+		sync "$STATE/disabled.tmp" &&
+		mv -f "$STATE/disabled.tmp" "$STATE/disabled" &&
+		sync -f "$STATE/disabled"; then
+		rm -f "$STATE/attempt" && sync -f "$STATE" || true
+		say "DISABLED: $1 (solis-wifi enable to try again)"
+		return 0
+	fi
+	rm -f "$STATE/disabled.tmp" 2>/dev/null || true
+	say "FAILED: cannot durably write $STATE/disabled for: $1 (retaining attempt stamp)"
+	return 1
+}
+
+# --- partitions of the eMMC by GPT name (unique, as stage 3 checks userdata)
+part() {
+	hit= n=0
+	for u in /sys/class/block/mmcblk0p*/uevent; do
+		grep -qx "PARTNAME=$1" "$u" 2>/dev/null || continue
+		n=$((n + 1)); d=${u%/uevent}; hit=/dev/${d##*/}
+	done
+	[ "$n" = 1 ] && [ -b "$hit" ] && echo "$hit"
+}
+u16() { od -An -tu2 -j "$2" -N2 "$1" | tr -d ' '; }
+u32() { od -An -tu4 -j "$2" -N4 "$1" | tr -d ' '; }
+sha() { sha256sum < "$1" | cut -d' ' -f1; }
+pin() { awk -v f="$1" '$2 == f { print $1 }' "$PINS"; }
+
+nvram_check() { # structure as extract-wifi-nvram.py validate_record(); MAC never shown
+	f=$1
+	[ "$(stat -c %s "$f")" = 1024 ] || { WHY="NVRAM record is not 1024 bytes"; return 1; }
+	[ "$(u16 "$f" 0)" != 0 ] && [ "$(u16 "$f" 2)" -le 512 ] && [ "$(u16 "$f" 256)" != 0 ] &&
+		[ "$(u16 "$f" 258)" -le 512 ] && [ "$(u16 "$f" 250)" -ge 1024 ] ||
+		{ WHY="NVRAM record fails the structure check"; return 1; }
+	for o in 196 197 262; do
+		[ "$(od -An -tu1 -j $o -N1 "$f" | tr -d ' ')" -le 1 ] || { WHY="NVRAM flag byte $o not 0/1"; return 1; }
+	done
+	if [ "$(od -An -tx1 -j4 -N6 "$f" | tr -d ' \n')" = 000000000000 ]; then
+		say "NVRAM record without a MAC address: the driver takes the efuse one, else a random one per start"
+	elif [ $(( $(od -An -tu1 -j4 -N1 "$f" | tr -d ' ') & 1 )) = 1 ]; then
+		WHY="the NVRAM MAC address is not unicast"; return 1
+	else
+		say "NVRAM record with this unit's MAC address (not shown)"
+	fi
+}
+
+nvram_from_partition() { # this unit's record from the raw nvram partition (MTK BinRegion)
+	n=$(part nvram) || { WHY="no unique partition 'nvram'"; return 1; }
+	t=$RUN/bin.table
+	dd if="$n" of="$t" bs=4096 count=8 2>/dev/null || { WHY="cannot read $n"; return 1; }
+	end=$(u32 "$t" 0)
+	case "$end" in '' | *[!0-9]*) rm -f "$t"; WHY="no BinRegion on $n"; return 1 ;; esac
+	[ "$end" -gt 52 ] && [ "$end" -le 32768 ] || { rm -f "$t"; WHY="implausible BinRegion table end $end"; return 1; }
+	e=52
+	hits=0
+	match_off=
+	match_size=
+	while [ $((e + 140)) -le "$end" ]; do
+		# Parse C-string up to the first NUL byte (factory BinRegion entries carry
+		# nonzero trailing padding bytes after the NUL terminator).
+		p=$(dd if="$t" bs=1 skip=$((e + 24)) count=116 2>/dev/null | head -z -n 1 | tr -d '\000')
+		if [ "$p" = /vendor/nvdata/APCFG/APRDEB/WIFI ]; then
+			hits=$((hits + 1))
+			match_off=$(u32 "$t" $((e + 16)))
+			match_size=$(u32 "$t" $((e + 20)))
+		fi
+		e=$((e + 140))
+	done
+	rm -f "$t"
+	if [ "$hits" = 0 ]; then
+		WHY="no WIFI record in the BinRegion of $n"; return 1
+	fi
+	if [ "$hits" != 1 ]; then
+		WHY="multiple ($hits) WIFI records in the BinRegion of $n"; return 1
+	fi
+	case "$match_off" in '' | *[!0-9]*) WHY="invalid WIFI record offset"; return 1 ;; esac
+	[ "$match_size" = 1026 ] || { WHY="WIFI record has size $match_size, expected 1026"; return 1; }
+	[ "$match_off" -le 4194304 ] || { WHY="implausible WIFI record offset $match_off"; return 1; }
+	dd if="$n" of="$1" iflag=skip_bytes,count_bytes skip=$((131072 + match_off)) count=1024 bs=4096 2>/dev/null ||
+		{ WHY="cannot read WIFI record from $n"; return 1; }
+	return 0
+}
+
+firmware() { # assemble, verify, and atomically publish the firmware tree in RAM; WHY on failure
+	WHY=
+	install -d -m 700 "$RUN" || { WHY="cannot create $RUN"; return 1; }
+	stg=$(mktemp -d "$RUN/firmware.staging.XXXXXX") || { WHY="cannot create staging directory in $RUN"; return 1; }
+	stg_fw=$stg/mediatek/mt6739
+	rm -f "$RUN/default.rec" "$RUN/unit.rec" "$RUN/lib.so" "$RUN/bin.table"
+	install -d -m 700 "$stg" "$stg_fw" "$stg_fw/nvram" || { rm -rf "$stg"; WHY="cannot create $stg_fw"; return 1; }
+	src=$WIFI_FIRMWARE
+	if [ "$src" = auto ]; then
+		[ -f /usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg ] && src=embedded || src=device
+	fi
+	case "$src" in
+	embedded)
+		for f in WMT_SOC.cfg ROMv2_lm_patch_1_0_hdr.bin ROMv2_lm_patch_1_1_hdr.bin WIFI_RAM_CODE_6755 nvram/WIFI; do
+			cp "/usr/local/lib/firmware/mediatek/mt6739/$f" "$stg_fw/$f" || { rm -rf "$stg"; WHY="embedded $f missing"; return 1; }
+		done
+		cp "$stg_fw/nvram/WIFI" "$RUN/default.rec" || { rm -rf "$stg"; WHY="cannot copy default NVRAM record"; return 1; } ;;
+	device)
+		v=$(part vendor) || { rm -rf "$stg"; WHY="no unique partition 'vendor'"; return 1; }
+		for f in WMT_SOC.cfg ROMv2_lm_patch_1_0_hdr.bin ROMv2_lm_patch_1_1_hdr.bin WIFI_RAM_CODE_6755; do
+			debugfs -R "dump /firmware/$f $stg_fw/$f" "$v" > /dev/null 2>&1 && [ -s "$stg_fw/$f" ] ||
+				{ rm -rf "$stg"; WHY="cannot read /firmware/$f from $v (debugfs, read-only)"; return 1; }
+		done
+		debugfs -R "dump /lib/libcustom_nvram.so $RUN/lib.so" "$v" > /dev/null 2>&1 && [ -s "$RUN/lib.so" ] ||
+			{ rm -rf "$stg"; WHY="cannot read /lib/libcustom_nvram.so from $v"; return 1; }
+		[ "$(sha "$RUN/lib.so")" = "$(pin libcustom_nvram.so)" ] ||
+			{ rm -rf "$stg" "$RUN/lib.so"; WHY="libcustom_nvram.so is not the pinned build"; return 1; }
+		# project-default record: symbol stWifiCfgDefault at file offset 0x1290c
+		dd if="$RUN/lib.so" of="$RUN/default.rec" bs=4 skip=$((0x1290c / 4)) count=256 2>/dev/null ||
+			{ rm -rf "$stg" "$RUN/lib.so" "$RUN/default.rec"; WHY="cannot extract default NVRAM record"; return 1; }
+		rm -f "$RUN/lib.so"
+		cp "$RUN/default.rec" "$stg_fw/nvram/WIFI" || { rm -rf "$stg" "$RUN/default.rec"; WHY="cannot stage default NVRAM record"; return 1; } ;;
+	*) rm -rf "$stg"; WHY="WIFI_FIRMWARE='$src' unknown"; return 1 ;;
+	esac
+	for f in WMT_SOC.cfg ROMv2_lm_patch_1_0_hdr.bin ROMv2_lm_patch_1_1_hdr.bin WIFI_RAM_CODE_6755; do
+		[ "$(sha "$stg_fw/$f")" = "$(pin "$f")" ] ||
+			{ rm -rf "$stg" "$RUN/default.rec"; WHY="$f is not the pinned stock build"; return 1; }
+	done
+	if [ "$WIFI_NVRAM" = unit ]; then
+		nvram_from_partition "$RUN/unit.rec" || { rm -rf "$stg" "$RUN/default.rec"; return 1; }
+		[ "$(stat -c %s "$RUN/unit.rec" 2>/dev/null)" = 1024 ] && [ "$(stat -c %s "$RUN/default.rec" 2>/dev/null)" = 1024 ] ||
+			{ rm -rf "$stg" "$RUN/unit.rec" "$RUN/default.rec"; WHY="NVRAM record size mismatch"; return 1; }
+		# equal to the project default everywhere but bytes 4..9 (cmp -l is 1-based)
+		cmp -l "$RUN/unit.rec" "$RUN/default.rec" | awk '$1 < 5 || $1 > 10 { bad = 1 } END { exit bad }' ||
+			{ rm -rf "$stg" "$RUN/unit.rec" "$RUN/default.rec"; WHY="this unit's NVRAM record differs from the project default outside the MAC"; return 1; }
+		mv -f "$RUN/unit.rec" "$stg_fw/nvram/WIFI" ||
+			{ rm -rf "$stg" "$RUN/unit.rec" "$RUN/default.rec"; WHY="cannot stage unit NVRAM record"; return 1; }
+	fi
+	rm -f "$RUN/default.rec"
+	nvram_check "$stg_fw/nvram/WIFI" || { rm -rf "$stg"; return 1; }
+	find "$stg" -type f -exec chmod 600 {} + || { rm -rf "$stg"; WHY="cannot set 0600 on staged firmware files"; return 1; }
+	find "$stg" -type d -exec chmod 700 {} + || { rm -rf "$stg"; WHY="cannot set 0700 on staged firmware directories"; return 1; }
+	# Atomic, gap-free publication via symlink swap: $RUN/firmware always resolves
+	# to a complete validated tree, and any previous tree is cleaned up afterward.
+	old_target=
+	if [ -L "$RUN/firmware" ]; then
+		old_target=$(readlink -f "$RUN/firmware" 2>/dev/null || true)
+	elif [ -e "$RUN/firmware" ]; then
+		rm -rf "$RUN/firmware" || { rm -rf "$stg"; WHY="cannot clear legacy $RUN/firmware"; return 1; }
+	fi
+	if ! ln -sfn "$stg" "$RUN/firmware.link" || ! mv -Tf "$RUN/firmware.link" "$RUN/firmware"; then
+		rm -rf "$stg" "$RUN/firmware.link"
+		WHY="cannot atomically publish $RUN/firmware"
+		return 1
+	fi
+	if [ -n "$old_target" ] && [ "$old_target" != "$stg" ]; then
+		case "$old_target" in "$RUN"/firmware.staging.*) rm -rf "$old_target" ;; esac
+	fi
+	say "firmware ($src, NVRAM $WIFI_NVRAM) verified in $RUN/firmware"
+}
+
+check() {
+	install -d -m 700 "$STATE" || skip "no $STATE"
+	if [ -e "$STATE/attempt" ]; then
+		disable "the $(sed -n 's/^phase=\([a-z]*\).*/\1/p' "$STATE/attempt") step of an earlier boot never finished ($(tr '\n' ' ' < "$STATE/attempt"))"
+		exit 1
+	fi
+	[ ! -e "$STATE/disabled" ] || skip "disabled marker present ($STATE/disabled)"
+	case "$WIFI_MODE" in sta | ap) ;; *) skip "WIFI_MODE=${WIFI_MODE:-off} (/etc/solis/wifi.conf)" ;; esac
+	case "$WIFI_COUNTRY" in [A-Z][A-Z]) ;; *) skip "WIFI_COUNTRY not set (/etc/solis/wifi.conf)" ;; esac
+	[ -n "$(find "$MODROOT/lib/modules/$REL" -name wlan_drv_gen2.ko 2>/dev/null)" ] ||
+		skip "this boot image brought no Wi-Fi modules for $REL"
+	case "$(readlink -f /lib/firmware/regulatory.db)" in
+	*/regulatory.db-upstream) ;;
+	*) skip "regulatory.db is not the upstream-signed copy this kernel can verify" ;;
+	esac
+	firmware || skip "no usable firmware: $WHY"
+	exit 0
+}
+
+kmsg_since() { dmesg | awk -v m="$1" 'f; index($0, m) { f = 1 }'; }
+bad_lines() { kmsg_since "$1" | grep -E "$BAD" | grep -v 'solis-debian: wifi:'; }
+bad_off_lines() { kmsg_since "$1" | grep -E "$BAD_OFF" | grep -v 'solis-debian: wifi:'; }
+wait_for() { # wait_for <seconds> <shell test>
+	n=$(($1 * 5)); shift
+	while ! eval "$*"; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.2; done
+}
+
+# Verify CONSYS power domain and all 4 MT6357 VCN regulator votes are released (off).
+# Requires positive, readable evidence (never succeeds when sysfs/debugfs evidence is absent):
+#   - exactly one readable regulator.*/num_users == 0 for each of vcn18, vcn28, vcn33_bt, vcn33_wifi
+#   - readable pm_genpd_summary with a 'conn  off-...' row
+conn_rails_off() {
+	c18=0 c28=0 c33b=0 c33w=0
+	for r in "$REG_ROOT"/regulator.*; do
+		[ -r "$r/name" ] || continue
+		nm=$(cat "$r/name" 2>/dev/null) || continue
+		case "$nm" in
+		vcn18 | vcn28 | vcn33_bt | vcn33_wifi)
+			[ -r "$r/num_users" ] || return 1
+			nu=$(cat "$r/num_users" 2>/dev/null) || return 1
+			[ "$nu" = 0 ] || return 1
+			case "$nm" in
+			vcn18) c18=$((c18 + 1)) ;;
+			vcn28) c28=$((c28 + 1)) ;;
+			vcn33_bt) c33b=$((c33b + 1)) ;;
+			vcn33_wifi) c33w=$((c33w + 1)) ;;
+			esac
+			;;
+		esac
+	done
+	[ "$c18" = 1 ] && [ "$c28" = 1 ] && [ "$c33b" = 1 ] && [ "$c33w" = 1 ] || return 1
+	[ -r "$GENPD_SUMMARY" ] || return 1
+	grep -qE -e '^conn[[:space:]]+off-' "$GENPD_SUMMARY" 2>/dev/null || return 1
+	return 0
+}
+
+# Power radio off via /dev/wmtWifi and verify interface removal, clean kernel log,
+# CONN domain off, and all VCN regulator votes released.
+power_off_clean() {
+	off_mark=$1
+	expect_wmt_ok=$2
+	if [ ! -c /dev/wmtWifi ]; then
+		wait_for 5 conn_rails_off
+		return $?
+	fi
+	say "power-off ($off_mark)"
+	timeout 45 sh -c 'printf 0 > /dev/wmtWifi' || return 1
+	wait_for 10 '[ ! -d /sys/class/net/wlan0 ] && [ ! -d /sys/class/net/ap0 ]' || return 1
+	l=$(bad_off_lines "$off_mark" | head -n1)
+	[ -z "$l" ] || return 1
+	if [ "$expect_wmt_ok" = yes ]; then
+		kmsg_since "$off_mark" | grep -qF -e 'WMT turn off WIFI OK!' || return 1
+	fi
+	wait_for 5 conn_rails_off || return 1
+	return 0
+}
+
+# Verify a captured pre-flight report is fresh, complete, error-free, and mismatch-free.
+# Every required hardware row (PMIC, SPM, TOPRGU, INFRACFG, 6 PMIC fields, 4 regulators)
+# must be present with a valid non-error numeric value.
+preflight_report_ok() {
+	pf=$1
+	[ -s "$pf" ] || return 1
+	grep -qF -e '---- begin (read only, before the first CONSYS write); pre-flight mode: nothing will be written ----' "$pf" || return 1
+	grep -qF -e '---- end ----' "$pf" || return 1
+	! grep -qE -e 'MISMATCH|read failed|not read|no handle' "$pf" || return 1
+	for req in \
+		'PMIC 0x788 DCXO_CW00 = 0x' \
+		'PMIC 0x44a = 0x' \
+		'SPM 0x000 POWERON_CONFIG_EN = 0x' \
+		'SPM 0x180 = 0x' \
+		'CONN ack bit 1 =' \
+		'SPM 0x32c CONN_PWR_CON = 0x' \
+		'TOPRGU 0x18 SWSYSRST = 0x' \
+		'INFRACFG_AO 0x380 EMI remap = 0x' \
+		'INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0x' \
+		'PMIC 0x1a58 = 0x' \
+		'PMIC 0x1a5a = 0x' \
+		'PMIC 0x1b1e = 0x' \
+		'PMIC 0x1b24 = 0x' \
+		'PMIC 0x1b8a = 0x' \
+		'PMIC 0x1b90 = 0x'; do
+		grep -qF -e "$req" "$pf" || return 1
+	done
+	for rail in vcn18 vcn28 vcn33_bt vcn33_wifi; do
+		grep -qE -e "regulator $rail: enabled [01], [1-9][0-9]* uV" "$pf" || return 1
+	done
+	return 0
+}
+
+RADIO_ON_ATTEMPTED=0
+fail() { # clean failure if rollback is confirmed off; durable disable if power-off is unconfirmed
+	reason=$*
+	say "FAILED: $reason; rolling back"
+	rm -f "$RUN"/mode-*
+	off_mark="solis-wifi-off-$(cat /proc/sys/kernel/random/uuid)"
+	if [ "$RADIO_ON_ATTEMPTED" = 1 ]; then
+		if ! power_off_clean "$off_mark" yes; then
+			disable "unconfirmed power-off during rollback after: $reason"
+			exit 2
+		fi
+	else
+		if ! wait_for 5 conn_rails_off; then
+			disable "CONN/rails still active during rollback after: $reason"
+			exit 2
+		fi
+	fi
+	unstamp
+	exit 2
+}
+
+up() {
+	M="modprobe -d $MODROOT"
+	RADIO_ON_ATTEMPTED=0
+	if [ -e "$STATE/disabled" ]; then
+		say "FAILED: $STATE/disabled is set (run solis-wifi enable)"
+		exit 2
+	fi
+	[ -f "$FW/WMT_SOC.cfg" ] || firmware || { say "FAILED: no usable firmware: $WHY"; exit 2; }
+	if ! conn_rails_off; then
+		disable "CONN domain or VCN rails not confirmed off before bring-up"
+		exit 2
+	fi
+	stamp up
+	mark="solis-wifi-$(cat /proc/sys/kernel/random/uuid)"
+	say "bring-up: mode $WIFI_MODE, country $WIFI_COUNTRY ($mark)"
+	printf %s "$RUN/firmware" > /sys/module/firmware_class/parameters/path || fail "cannot set firmware_class.path"
+	depmod -b "$MODROOT" "$REL" || fail "depmod -b $MODROOT failed"
+	if [ "$WIFI_PREFLIGHT" = always ] || { [ "$WIFI_PREFLIGHT" = first ] && [ ! -e "$STATE/preflight-ok" ]; }; then
+		pf_mark="solis-wifi-pf-$(cat /proc/sys/kernel/random/uuid)"
+		say "pre-flight load (read-only CONSYS report, nothing written; $pf_mark)"
+		timeout 60 $M mtk_wcn_mainline preflight_only=1 || fail "pre-flight mtk_wcn_mainline load failed"
+		if [ "$(cat /sys/module/mtk_wcn_mainline/parameters/preflight_only 2>/dev/null)" != Y ]; then
+			timeout 60 $M -r mtk_wcn_mainline 2>/dev/null || true
+			disable "CONSYS pre-flight refused: preflight_only parameter is not Y"
+			exit 2
+		fi
+		if ! timeout 60 $M wmt_drv; then
+			timeout 60 $M -r wmt_drv btif mtk_wcn_mainline 2>/dev/null || true
+			$M -r zlib_deflate 2>/dev/null || true
+			fail "pre-flight wmt_drv load failed"
+		fi
+		kmsg_since "$pf_mark" | grep -F '[CONSYS preflight]' > "$STATE/preflight.log.tmp"
+		if ! timeout 60 $M -r wmt_drv btif mtk_wcn_mainline; then
+			disable "CONSYS pre-flight unload failed"
+			exit 2
+		fi
+		$M -r zlib_deflate 2>/dev/null || true
+		if grep -qE '^(wmt_drv|btif|mtk_wcn_mainline) ' /proc/modules 2>/dev/null; then
+			disable "CONSYS pre-flight modules still loaded after unload"
+			exit 2
+		fi
+		mv -f "$STATE/preflight.log.tmp" "$STATE/preflight.log"
+		if ! preflight_report_ok "$STATE/preflight.log"; then
+			disable "CONSYS pre-flight MISMATCH, read failure, or incomplete report (see $STATE/preflight.log)"
+			exit 2
+		fi
+		: > "$STATE/preflight-ok"; sync -f "$STATE"
+	fi
+	timeout 60 $M wlan_drv_gen2 || fail "modprobe wlan_drv_gen2 failed"
+	wait_for 5 '[ -c /dev/wmtWifi ]' || fail "no /dev/wmtWifi after the load"
+	if [ "$(cat /sys/module/mtk_wcn_mainline/parameters/preflight_only 2>/dev/null)" != N ]; then
+		fail "mtk_wcn_mainline preflight_only is not N during normal load"
+	fi
+	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel during load: $l"
+	if kmsg_since "$mark" | grep -F '[CONSYS preflight]' | grep -qE -e 'read failed|not read|no handle'; then
+		fail "CONSYS normal-load pre-flight reported read failure"
+	fi
+	timeout 15 iw reg reload || fail "the kernel did not accept /lib/firmware/regulatory.db"
+	timeout 15 iw reg set "$WIFI_COUNTRY" || fail "iw reg set $WIFI_COUNTRY failed"
+	wait_for 10 "iw reg get | grep -q '^country $WIFI_COUNTRY:'" || fail "country $WIFI_COUNTRY not in effect"
+	case "$WIFI_MODE" in sta) c=1 i=wlan0 ;; ap) c=A i=ap0 ;; esac
+	install -d -m 755 "$RUN"; rm -f "$RUN"/mode-*; : > "$RUN/mode-$WIFI_MODE"
+	RADIO_ON_ATTEMPTED=1
+	timeout 90 sh -c "printf $c > /dev/wmtWifi" || fail "printf $c > /dev/wmtWifi failed"
+	wait_for 30 "[ -d /sys/class/net/$i ]" || fail "$i did not appear"
+	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
+	sleep "$WIFI_SETTLE_SECS"
+	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
+	unstamp
+	rm -f "$STATE/last-failure"
+	say "up: $i, country $WIFI_COUNTRY, $(uptime_s)s uptime"
+}
+
+down() {
+	rm -f "$RUN"/mode-*
+	if [ ! -c /dev/wmtWifi ]; then
+		if ! wait_for 5 conn_rails_off; then
+			disable "CONN/rails still active with /dev/wmtWifi absent"
+			exit 1
+		fi
+		exit 0
+	fi
+	stamp down
+	off_mark="solis-wifi-off-$(cat /proc/sys/kernel/random/uuid)"
+	if ! power_off_clean "$off_mark" yes; then
+		disable "power-off unconfirmed during down (radio/CONN/rail state unknown)"
+		exit 1
+	fi
+	if [ "$WIFI_UNLOAD" = yes ]; then
+		if ! timeout 60 modprobe -d "$MODROOT" -r $MODS; then
+			disable "unloading the Wi-Fi stack failed during down"
+			exit 1
+		fi
+		modprobe -d "$MODROOT" -r zlib_deflate 2>/dev/null || true
+	fi
+	unstamp
+	say "down"
+}
+
+case "${1:-}" in
+check) check ;;
+up) up ;;
+down) down ;;
+firmware) firmware && echo "ok: $RUN/firmware" || { echo "no: $WHY"; exit 1; } ;;
+enable) rm -f "$STATE/disabled" /etc/solis/wifi-disable; sync -f /etc
+	echo "Wi-Fi allowed again; start it now with: systemctl start solis-wifi" ;;
+disable) touch /etc/solis/wifi-disable; sync -f /etc; systemctl stop solis-wifi ;;
+status) systemctl --no-pager status solis-wifi solis-wifi.timer | head -n 20
+	for f in attempt disabled preflight-ok; do [ -e "$STATE/$f" ] && echo "$f: $(cat "$STATE/$f")"; done
+	ls /sys/class/net | grep -E '^(wlan0|ap0|p2p0)$' || true; iw reg get 2>/dev/null | sed -n '1,3p' ;;
+*) sed -n '2,9p' "$0"; exit 2 ;;
+esac

@@ -15,12 +15,13 @@ systemctl enable \
 	solis-status.service \
 	solis-failsafe.service \
 	solis-boot-report.timer \
-	solis-sshd-keygen.service
+	solis-sshd-keygen.service \
+	solis-wifi.timer
 # (the getty on the USB serial port is started by udev when ttyGS0 appears:
 # /etc/udev/rules.d/91-solis-ttygs0.rules)
 # headless: no display manager will ever want graphical.target
 systemctl set-default multi-user.target
-# nothing to manage yet; started by hand or enabled per interface for Wi-Fi
+# nothing to manage yet; started by udev per interface when Wi-Fi is enabled
 systemctl disable wpa_supplicant.service
 # Masked, not just disabled:
 #  - periodic jobs that download or rewrite things on their own
@@ -28,11 +29,19 @@ systemctl disable wpa_supplicant.service
 #    change block allocation on Android's filesystem
 #  - wait-online: usb0 is only "online" while a host is attached
 #  - systemd-pstore: would move the previous boot's kernel log out of pstore
+#  - hostapd.service: AP mode is started on ap0 by solis-wifi-ap.service
 systemctl mask \
 	apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer \
 	fstrim.timer e2scrub_all.timer e2scrub_reap.service \
 	systemd-networkd-wait-online.service \
-	systemd-pstore.service
+	systemd-pstore.service \
+	hostapd.service
+
+# --- Wi-Fi: upstream-signed regulatory.db (mainline 7.3.6 carries sforshee/wens
+# keys, not Debian's), persistent fail-safe state directory, CLI symlink
+update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
+install -d -m 700 /var/lib/solis/wifi
+ln -sf /usr/local/lib/solis/wifi /usr/local/sbin/solis-wifi
 
 # --- accounts: root has no password (serial autologin or opt-in SSH key).
 # Default admin user 'solis' (password 'solis', member of sudo) can log in by
@@ -94,4 +103,7 @@ systemd-analyze verify --man=no \
 	/etc/systemd/system/solis-failsafe.service \
 	/etc/systemd/system/solis-boot-report.service \
 	/etc/systemd/system/solis-boot-report.timer \
-	/etc/systemd/system/solis-sshd-keygen.service 2>&1 | grep -v 'Failed to connect\|does not exist, proceeding\|Unit .* not found' || true
+	/etc/systemd/system/solis-sshd-keygen.service \
+	/etc/systemd/system/solis-wifi.service \
+	/etc/systemd/system/solis-wifi.timer \
+	/etc/systemd/system/solis-wifi-ap.service 2>&1 | grep -v 'Failed to connect\|does not exist, proceeding\|Unit .* not found' || true
