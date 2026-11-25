@@ -1,0 +1,37 @@
+#!/bin/sh
+# One-off report to the kernel log (and so to pstore) once the system has
+# settled: enough to tell from Android, after a boot nobody could log in to,
+# how far Debian got and whether the eMMC is locked down as intended.
+. /usr/local/lib/solis/functions
+
+r() {
+	log "report: $1: $2"
+}
+
+# wait for the boot to finish (at most 3 minutes), so that "running" or
+# "degraded" and the list of failed units mean something
+state=$(timeout 180 systemctl is-system-running --wait 2>/dev/null)
+
+r system "$(. /etc/os-release; echo "$PRETTY_NAME"), kernel $(uname -r), up $(uptime_s)s, $(date -u '+%F %T') UTC"
+r systemd "${state:-unknown}; failed units: $(systemctl --failed --no-legend --plain 2>/dev/null | cut -d' ' -f1 | tr '\n' ' ')"
+w=/sys/class/watchdog/watchdog0
+r watchdog "$(cat $w/identity 2>/dev/null) state $(cat $w/state 2>/dev/null) timeout $(cat $w/timeout 2>/dev/null)s, systemd RuntimeWatchdogUSec=$(systemctl show -P RuntimeWatchdogUSec 2>/dev/null)"
+rw=
+ro=0
+for b in /sys/class/block/mmcblk*; do
+	[ -e "$b" ] || continue
+	if [ "$(cat "$b/ro")" = 0 ]; then
+		rw="$rw ${b##*/}"
+	else
+		ro=$((ro + 1))
+	fi
+done
+r emmc "writable:${rw:- none}; read-only: $ro devices; force_ro $(cat /sys/block/mmcblk0/force_ro 2>/dev/null), write_window '$(cat /sys/block/mmcblk0/write_window 2>/dev/null)', userdata is sectors $(cat /sys/class/block/mmcblk0p33/start 2>/dev/null)+$(cat /sys/class/block/mmcblk0p33/size 2>/dev/null)"
+l=$(findmnt -n -o SOURCE / 2>/dev/null)
+l=${l##*/}
+r root "/ on $l = image $(cat "/sys/block/$l/loop/backing_file" 2>/dev/null) on userdata (direct I/O $(cat "/sys/block/$l/loop/dio" 2>/dev/null)), $(findmnt -n -o FSTYPE,OPTIONS / 2>/dev/null); $(df -h / 2>/dev/null | awk 'NR == 2 { print $3 " of " $2 " used" }')"
+r userdata "view: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS /mnt/userdata 2>/dev/null | cut -c1-60); backing (read-write, parked for shutdown): $(findmnt -n -o TARGET,OPTIONS /run/initramfs/backing 2>/dev/null | cut -c1-60)"
+r usb "udc $(udc_state), usb0 $(ip -4 -o addr show dev usb0 2>/dev/null | awk '{ print $4 }'), sshd $(systemctl is-active ssh 2>/dev/null), listeners $(ss -ltnH 2>/dev/null | awk '{ print $4 }' | tr '\n' ' ')"
+r failsafe "$(systemctl is-active solis-failsafe 2>/dev/null); stay-up $([ -e /run/stay-up ] && echo yes || echo no), disabled $([ -e /etc/solis/disable-failsafe ] && echo yes || echo no)"
+r memory "$(awk '/MemTotal|MemAvailable/ { printf "%s %s kB ", $1, $2 }' /proc/meminfo)"
+r initramfs "$(tail -n 3 /run/solis-debian.log 2>/dev/null | tr '\n' '|')"

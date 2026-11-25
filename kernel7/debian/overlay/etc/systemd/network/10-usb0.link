@@ -1,0 +1,8 @@
+# The USB gadget's network interface keeps the name and the MAC address the
+# gadget service gave it.
+[Match]
+OriginalName=usb0
+
+[Link]
+NamePolicy=
+MACAddressPolicy=none

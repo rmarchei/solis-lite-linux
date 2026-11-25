@@ -1,0 +1,4 @@
+# A root shell on the USB CDC ACM port whenever that port exists.  It appears
+# when the gadget is set up (solis-usb-gadget.service) and may come and go, so
+# the getty is tied to the device instead of being started once at boot.
+SUBSYSTEM=="tty", KERNEL=="ttyGS0", TAG+="systemd", ENV{SYSTEMD_WANTS}+="serial-getty@ttyGS0.service"

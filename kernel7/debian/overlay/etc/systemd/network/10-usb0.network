@@ -1,0 +1,33 @@
+# usb0: RNDIS link to the USB host.  Same addresses as the rescue system, so the
+# host sees the same network whichever of the two is running:
+#   device 172.16.42.1/24, the host gets 172.16.42.2 by DHCP.
+# No router and no DNS are announced: the host must not route through the device.
+[Match]
+Name=usb0
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Address=172.16.42.1/24
+DHCPServer=yes
+ConfigureWithoutCarrier=yes
+IgnoreCarrierLoss=yes
+IPv6AcceptRA=no
+LinkLocalAddressing=ipv6
+
+[DHCPServer]
+PoolOffset=2
+PoolSize=1
+EmitDNS=no
+EmitNTP=no
+EmitRouter=no
+EmitTimezone=no
+DefaultLeaseTimeSec=10min
+MaxLeaseTimeSec=10min
+PersistLeases=no
+
+# the host side of the gadget always has this MAC address (usb-gadget script)
+[DHCPServerStaticLease]
+MACAddress=02:53:4f:4c:49:02
+Address=172.16.42.2

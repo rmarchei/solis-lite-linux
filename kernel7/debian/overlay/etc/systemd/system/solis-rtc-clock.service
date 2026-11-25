@@ -1,0 +1,17 @@
+[Unit]
+Description=Solis: system clock from the PMIC RTC (stock firmware's year encoding, RTC never written)
+Documentation=file:/usr/local/lib/solis/rtc-clock
+DefaultDependencies=no
+After=systemd-remount-fs.service
+Before=time-set.target sysinit.target shutdown.target
+Wants=time-set.target
+Conflicts=shutdown.target
+ConditionPathExists=/sys/class/rtc/rtc0/since_epoch
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/solis/rtc-clock
+
+[Install]
+WantedBy=sysinit.target

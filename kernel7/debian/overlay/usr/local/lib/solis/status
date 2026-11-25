@@ -1,0 +1,43 @@
+#!/bin/sh
+# LED status, same meaning as in the rescue system:
+#   state_bar0  blinking: kernel heartbeat (set up by the kernel itself)
+#   state_bar1  user space is up
+#   state_bar2  USB services ready: gadget bound, usb0 present, sshd running
+#   state_bar3  + data_white: a USB host has configured the gadget
+# (signal_red flashing every 2 s is the failsafe, see solis-failsafe.service.)
+. /usr/local/lib/solis/functions
+
+led state_bar1 20
+ready=-
+linked=-
+while :; do
+	r=0
+	if [ -n "$(cat /sys/kernel/config/usb_gadget/solis/UDC 2>/dev/null)" ] &&
+		[ -d /sys/class/net/usb0 ] && [ -e /run/sshd.pid ]; then
+		r=1
+	fi
+	if [ "$r" != "$ready" ]; then
+		ready=$r
+		if [ "$r" = 1 ]; then
+			led state_bar2 20
+			log "status: USB services ready (ACM shell, usb0 $DEV_IP, sshd)"
+		else
+			led state_bar2 0
+		fi
+	fi
+	l=0
+	[ "$(udc_state)" = configured ] && l=1
+	if [ "$l" != "$linked" ]; then
+		if [ "$l" = 1 ]; then
+			led state_bar3 20
+			led data_white 40
+			log "status: USB host configured the gadget"
+		else
+			led state_bar3 0
+			led data_white 0
+			[ "$linked" = 1 ] && log "status: USB host gone (udc state: $(udc_state))"
+		fi
+		linked=$l
+	fi
+	sleep 2
+done

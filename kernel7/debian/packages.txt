@@ -1,0 +1,47 @@
+# Packages installed on top of the Debian minbase tree (one per line; apt runs
+# with --no-install-recommends, so everything wanted is named here).
+
+# init, device management, logging, time, name resolution
+systemd
+systemd-sysv
+udev
+dbus
+libpam-systemd
+systemd-timesyncd
+systemd-resolved
+kmod
+
+# network: usb0 is configured by systemd-networkd (static address + its
+# built-in DHCP server, see overlay/etc/systemd/network), so no dnsmasq/udhcpd
+iproute2
+iputils-ping
+netbase
+openssh-server
+curl
+ca-certificates
+nftables
+# ready for the Wi-Fi port
+iw
+wpasupplicant
+wireless-regdb
+
+# storage
+e2fsprogs
+f2fs-tools
+
+# hardware tools
+i2c-tools
+evtest
+gpiod
+usbutils
+
+# comfort
+sudo
+nano
+htop
+less
+procps
+psmisc
+bash-completion
+zstd
+xz-utils

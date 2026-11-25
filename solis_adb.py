@@ -51,7 +51,10 @@ class BulkTransfer(ctypes.Structure):
 
 
 class SolisADB:
-    def __init__(self, timeout_ms=30000, serial=None):
+    def __init__(self, timeout_ms=None, serial=None):
+        if timeout_ms is None:
+            env_ms = os.environ.get("SOLIS_ADB_TIMEOUT_MS")
+            timeout_ms = int(env_ms) if env_ms else 30000
         self.timeout_ms = timeout_ms
         self.serial = serial or os.environ.get("SOLIS_ADB_SERIAL")
         (
@@ -398,14 +401,19 @@ class SolisADB:
 def main():
     args = sys.argv[1:]
     serial = None
-    if len(args) >= 2 and args[0] == "--serial":
-        serial = args[1]
-        args = args[2:]
+    timeout_ms = None
+    while len(args) >= 2 and args[0] in ("--serial", "--timeout"):
+        if args[0] == "--serial":
+            serial = args[1]
+            args = args[2:]
+        elif args[0] == "--timeout":
+            timeout_ms = int(float(args[1]) * 1000)
+            args = args[2:]
     if not args:
         print(__doc__)
         sys.exit(1)
 
-    adb = SolisADB(serial=serial)
+    adb = SolisADB(timeout_ms=timeout_ms, serial=serial)
     try:
         sub = args[0]
         if sub == "shell":

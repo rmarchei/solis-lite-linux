@@ -1,18 +1,25 @@
 # Mainline Linux 7.3.6 on the Skyroam Solis Lite (S018L / MT6739) — port notes
 
-**Status (revision 5, Trial 3 LIVE SUCCESS): revision 5 stage 1 (`boot_mainline7.img`,
-sha256 `89a0cb7c...`) booted cleanly via Option B (`recovery` partition) into
-mainline Linux `7.3.6-solis+` + Alpine `3.24.4` and stayed up smoothly past the
-previous 69 s stall (§13).** All 4 Cortex-A53 cores (HYP mode, `load 0.00`),
-970 MiB free RAM (16 / 994 MiB used), `mtk-wdt` hardware counter reloads
-(`0xe7c9d -> 0xf81f9` verified via `COUNTER@0x10007514`), `i2c-mt65xx` + all 15
-`ET6034A` LEDs, MUSB + T-PHY + USB RNDIS (`172.16.42.1`, DHCP `172.16.42.2`,
-189/189 pings at 0.18–0.36 ms RTT, 0% loss), HTTP (`dmesg.txt`), interactive
-telnet shell, and `/run/stay-up` deadline cancellation are all verified live on
-hardware. Stage 2 (`boot_mainline7_stage2.img`) has not been booted yet.
+**Status (revision 12 — Stage 3 LIVE PASS).** Stages 1, 2, and 3 have all run
+and passed on the real device: trial 3 (stage 1, revision 5) and trial 4 (stage
+2, revision 7) came up and stayed up (§13), trial 5a (stage 3 read-only look on
+real F2FS userdata) passed cleanly (§14.0), and **trial 5b (live persistent
+Debian 13.8 `armhf` from `/data/debian.img` on Revision 12 `b9d45f66…`) passed
+all criteria end-to-end (§14.9)**: clean `deb_f2fs_clean()` acceptance of Stock
+Android's `cp_status=0x44` checkpoint, write-window confinement (`mmcblk0p33`
+only; 35 other block devices `ro=1`), `e2fsck -p` clean, systemd `running` with
+0 failed units in 12.88 s, USB RNDIS DHCP `172.16.42.2` + key-free `solis` SSH
++ `sudo`, hardware watchdog `mtk-wdt` at 15 s, `solis-rtc-clock` decoded
+correctly without writing RTC, 600 s failsafe + synchronous `solis-shutdown`
+(`mmcblk0p33 unmounted cleanly`, `force_ro=1`, zero `NOT CLEAN`), and Stock
+Android 8.1 (Linux 4.4) cleanly remounted `/data` with `/data/debian.img` still
+fully allocated (`3,221,225,472` bytes, 0 holes). The stage 1 and stage 2 images
+of this revision share stage 3's kernel (patches 0001–0019); the images that ran
+in trials 3 and 4 are kept in `trial_images/`.
 
-Flashing and both trials were done by the user and the reviewing agent, not by
-me; I have still not written anything to the device.
+Flashing and all trials were done by the user and the reviewing agent, not by
+me; I have not written anything to the device. For revision 8 the device was not
+touched at all, and neither were `dump/` and `wifi7/`.
 
 Work directory: `./kernel7/` (`./kernel6` is a symlink to it, so paths from the
 original brief still resolve). `./dump/` was only ever read. The device was only
@@ -26,10 +33,15 @@ nothing was written to it.
 
 | Path | What |
 | :--- | :--- |
-| `boot_mainline7.img` | **Stage 1** boot image (9,431,040 bytes). sha256 `89a0cb7c0c3b5e0bfeb42bcdc08016fc4bcb3887966e7931cb4b737b3d11da70` |
-| `boot_mainline7_stage2.img` | Stage 2 boot image (adds eMMC, pinctrl, PMIC wrapper, power key, RTC). sha256 `f1b30f6ea59a6d7545dabd982de199dfaf4c9a16a8eea49a3232fe4ad13738fd`. Not a candidate yet. |
-| `SHA256SUMS` | Hashes of both images, rewritten by every build |
-| `patches/0001…0011-*.patch` | The whole kernel port as a series on top of pristine 7.3.6 |
+| `boot_mainline7.img` | **Stage 1** boot image, revision 10 (9,607,168 bytes). sha256 `b421561603b34659588b2a92b64fe777865ab0152cc44355f23aa5ada6b14e18`. Not booted in this revision; trial 3 ran `89a0cb7c…` |
+| `boot_mainline7_stage2.img` | **Stage 2** boot image, revision 10 (adds eMMC read-only, pinctrl, PMIC wrapper, power key, RTC; 9,609,216 bytes). sha256 `3b959a37ad956853d8b5110c8a6b6b93b452ad30b03c6748053d5ae8a2e48f10`. Not booted in this revision; trial 4 ran `a019680a…` |
+| `boot_mainline7_debian.img` | **Stage 3** boot image, revision 12 (10,160,128 bytes): the stage 2 hardware, an initramfs that boots Debian from userdata (`DEB_F2FS_CLEAN=checkpoint`) and falls back to the rescue system (§14). sha256 `b9d45f66d8bbc3cb79e2d3f4b97a58fdf509a3a6ba68ca9f2fc0a4c1c3915007`. **Verified live in Trial 5b Boot 3 (PASS, §14.9)** |
+| `out/debian/debian.img` | Debian 13.8 armhf root filesystem, 3072 MiB ext4, 185 packages incl. `sudo`, 0 embedded SSH keys (§14.5). sha256 `3e8775bed166f98cc7d823dd43831d763c589b7dbcda06fa21a724a802c9f88f` |
+| `out/debian/debian.img.gz` | The same, compressed for transfer (94 MiB). sha256 `7b0bb96444fae00ab10ff611b451bdca469693a229d25be6a3d2feec57af3ff3` |
+| `SHA256SUMS` | Hashes of the three boot images, rewritten by every build |
+| `patches/0001…0019-*.patch` | The whole kernel port as a series on top of pristine 7.3.6 |
+| `initramfs/overlay-debian/` | What stage 3's initramfs adds to the rescue system (§14.6) |
+| `debian/` | Builder, checks and emulator tests of the Debian image (§14.6) |
 | `config/solis.fragment` | Kernel configuration source (allnoconfig + this = `solis_defconfig`) |
 | `initramfs/overlay/`, `initramfs/nodes.list` | Init scripts of the bring-up image |
 | `build.sh`, `env.sh`, `tools/` | Build and analysis tooling (see §9) |
@@ -39,7 +51,7 @@ nothing was written to it.
 | `trial_images/` | The exact revision 4 image that ran in trial 2, with its `vmlinux`, `System.map` and `.config`, so addresses in that log can still be resolved |
 | `config/solis.defaults-off` | Reviewed list of default-on kernel options that are deliberately off (§4.4) |
 | `out/merged_stage{1,2}.dtb/.dts` | Packaged DTB + stock ODM overlay, i.e. what LK should end up with; regenerated by every build |
-| `src/linux-7.3.6/` | Kernel tree with a local git history (tag `v7.3.6-pristine` + 11 commits) |
+| `src/linux-7.3.6/` | Kernel tree with a local git history (tag `v7.3.6-pristine` + 19 commits, branch `solis-mt6739`) |
 
 Image name: the brief asked for `boot_mainline6.img`; since the kernel is 7.3.6 the
 file is called `boot_mainline7.img`.
@@ -47,15 +59,18 @@ file is called `boot_mainline7.img`.
 ### Rebuild
 
 ```sh
-cd kernel7 && ./build.sh            # kernel + DTBs + initramfs + both images + checks
+cd kernel7 && ./build.sh            # kernel + DTBs + both initramfs variants + three boot images + checks
 ./build.sh defconfig                # same, regenerating solis_defconfig first
+debian/build.sh                     # the Debian image (out/debian/debian.img), no root needed
+debian/verify.sh                    # offline checks of it
+debian/qemu/test.py all             # emulator tests (helper.sh, build-kernel.sh, mkdisk.sh first)
 ```
 
 The build is reproducible: fixed timestamp/user/host (`env.sh`), fixed initramfs
-mtimes. For revision 5 the kernel output was cleaned and everything rebuilt from
-scratch; the images came out identical. `patches/` applied to the pristine
-tarball gives exactly the tree that was built (git tree
-`6301bf3545cf8f168afed4dd44963359b7d2a508` both ways).
+mtimes. For revision 8 the kernel output was cleaned and everything rebuilt from
+scratch; the three boot images came out identical. `patches/` applied to the
+pristine tarball gives exactly the tree that was built (git tree
+`0c85ad63915be1d04eb7acd6b7aa27d3cf5241b2` both ways). The Debian image is reproducible as well (§14.7).
 
 ### Inputs (all checksum-verified at download)
 
@@ -548,6 +563,9 @@ Stage 1 does not load any PMIC driver.
 | 0014 | mmc: block: add `default_ro_main` boot parameter for read-only bring-up | calls `set_disk_ro()` before `add_disk_fwnode()` for main user area |
 | 0015 | ARM: dts: mediatek: solis-lite-stage2: add empty `mmc0` pinctrl states | satisfies `mtk-sd` `default`/`state_uhs` lookup without altering LK pad config |
 | 0016 | ARM: configs: solis_defconfig: Stage 2 eMMC read-only guard and 64 minors | `CONFIG_MMC_BLOCK_MINORS=64` + `mmcblk.default_ro_main=1` on `CONFIG_CMDLINE` |
+| 0017 | watchdog: mtk_wdt: make the reload diagnostics switchable | `ping_log` parameter, on by default; Debian turns the 10 s log line off |
+| 0018 | mmc: block: add a write window for the main area | `write_window` attribute; writes outside it are failed in the driver; `force_ro` cannot be cleared without one when `default_ro_main` is set (§14.2) |
+| 0019 | ARM: configs: solis_defconfig: options for a Debian/systemd root filesystem | §14.4 |
 
 All new/changed C files compile without warnings at `W=1`; checkpatch is clean on
 the new files. No binding YAML was written for the clock, pinctrl, pwrap and I2C
@@ -896,7 +914,8 @@ stock and read `console-ramoops-2`.
 | `atfx.py` | Same for the AArch64 ATF image |
 | `stock_clk_dump.py`, `gen_clk_mt6739.py` | Clock tables → driver + binding header |
 | `stock_pinctrl_dump.py`, `gen_pinctrl_mt6739.py`, `live_gpio_report.py` | Pin tables → driver; live GPIO decode |
-| `make_defconfig.sh`, `make_initramfs.sh`, `mkbootimg_solis.py`, `apk_verify.py` | Build pipeline pieces |
+| `make_defconfig.sh`, `make_initramfs.sh`, `mkbootimg_solis.py`, `apk_verify.py` | Build pipeline pieces (`make_initramfs.sh debian` builds stage 3's variant) |
+| `fetch_apk.sh` | Download Alpine packages named in the signed index, verify them with `apk_verify.py`, unpack (stage 3: `e2fsprogs`, `losetup` and their libraries) |
 
 `tools/venv` holds `capstone` only. An attempt to install `vmlinux-to-elf` from
 GitHub was blocked by the session's permission policy; `kallsyms4.py` replaces it.
@@ -910,22 +929,19 @@ and anything derived from the running device contain unit-specific data (the
 
 ## 11. Suggested next steps
 
-1. Sanity check of revision 5, then trial 3 with `boot_mainline7.img` the same
-   way as trials 1 and 2. Nothing needs to be done on the device; on the host a
-   timestamped ping (§6) is worth having. If it stays up: `touch /run/stay-up`,
-   collect `dmesg`.
-2. After the trial: `console-ramoops-2` as before, plus `/proc/pl_lk` of the
-   stock boot. Read the result against the table in §6.
-3. Depending on the outcome: a core dropping out → a lockdep build
-   (`CONFIG_PROVE_LOCKING`) and moving the device interrupts off CPU0 as
-   experiments; a blocked monitor → fix what it blocks in; reload not taking →
-   normalise the watchdog mode at takeover (§3.4).
-4. Optional but cheap: QEMU `virt` smoke test of the same initramfs.
-5. Stage 2 only once stage 1 stays up (eMMC read-only, GPIO/EINT, power key,
-   RTC); then regulators and the BQ25601 with the vendor's limits; then eMMC
-   HS200/HS400, USB DMA and OTG host (ID on GPIO1, VBUS switch on GPIO32),
+1. Audit of revision 8. In order of how much depends on it: patch 0018 (new code
+   on the eMMC write path), `initramfs/overlay-debian/etc/solis/debian-lib`
+   (what gets unlocked and mounted, and the undo path), the f2fs question in
+   §14.3/§14.8 S1, then `debian/`.
+2. Trial 5a (stage 3 image, no `debian.img`), then 5b (§14.9).
+3. Once Debian runs: teach `rtc-mt6397` the stock firmware's year encoding so
+   that the RTC can be written safely; turn the hardening options back on
+   (§14.4) now that there is an emulator to catch an early-boot regression
+   before the device does; a power-off handler; then Wi-Fi from `wifi7/`.
+4. Still open from stage 2: regulators and the BQ25601 with the vendor's limits;
+   eMMC HS200/HS400; USB DMA and OTG host (ID on GPIO1, VBUS switch on GPIO32);
    cpufreq/thermal.
-6. If arm64 userspace is wanted: build the 64-bit variant and test LK's 64-bit path.
+5. If arm64 userspace is wanted: build the 64-bit variant and test LK's 64-bit path.
 
 ## 12. Review log
 
@@ -1183,3 +1199,405 @@ Verified live over USB RNDIS (`172.16.42.1`):
 - **MT6357 power key (`mt6357-keys` / `/dev/input/event0`):** `TOP_RST_MISC (0x14c)` read `0x1225` (LK had `PWRKEY_RST_EN=1`, `RST_TD=1`), updated & verified readback `0x225` (`PWRKEY_RST_EN=1`, `RST_TD=0`, mask `0x3300`). Both press (`mt6358-irq 48`) and release (`mt6358-irq 50`) IRQs registered cleanly. *(Physical short-press down/up check pending user press.)*
 - **MT6357 RTC (`mt6357-rtc` / `rtc0`):** Advancing monotonically at 1 Hz across live samples (`3688905213` at 0.06 s → `3688905218` → `3688905221` → `3688905224` → `3688905234` → `3688905323` at 110.01 s). *(Note: reads year `2086` = `2026 + 60` because stock MTK RTC uses a `1968` epoch base vs mainline `mt6397-rtc`'s `1900` base.)*
 - **Stability & networking:** 994 MiB RAM (`958 MiB` free), zero deferred probes, **30/30 pings (`0.312 ms` avg, 0% loss)**, watchdog reloading cleanly (`counter 0xe6f2a -> 0xf81fa`).
+
+## 14. Stage 3: Debian from an image file on Android's userdata (revision 11)
+
+**Trial 5a (read-only look on hardware) passed cleanly** with Revision 8 (`logs_trial5a/`); **Trial 5b (live Debian boot) has not yet been run.** Revision 9 incorporated all Codex Revision 8 audit fixes, Trial 5a's real-device F2FS v1.8 findings, a `systemd-shutdown` `/backing` mount-propagation fix caught in QEMU, and a key-free default `solis`/`sudo` USB-only SSH policy (zero personal SSH keys embedded). Revision 10 closed Codex's Revision 9 findings (`rc` hold-file guard, strict `deb_f2fs_clean()`, freestanding `FS_IOC_FIEMAP` verifier `solis-check-extents`, and long-timeout installer verification). Revision 11 tightens `deb_f2fs_clean()` so any same-device `drop all fsynced data` anywhere in the probe interval unconditionally vetoes unlock and any early/duplicate `Mounted`/`check_only`/marker completion is rejected, and checks & `sync`s the durable `OK` status write in `install-debian.sh` — without altering `debian.img`. Nothing in `dump/` or `wifi7/` was touched.
+
+### 14.0 Trial 5a — revision 8 read-only look on real eMMC/userdata (LIVE SUCCESS)
+
+Flashed Revision 8 `boot_mainline7_debian.img` (`639d729e…`) to `recovery`, verified exact SHA-256 readback, verified `para` clean (`75d35621…`), and booted via `reboot recovery`. Captures saved locally in `logs_trial5a/` (`dmesg.txt`, `console-ramoops-2.txt`, `debian-boot.txt`, `index.txt`, `trial5a_live_checks.txt`):
+
+- `mmcblk0p33` identified as `'userdata', f2fs, 5511 MiB, ro=1`; mounted `ro,norecovery` cleanly (`F2FS-fs (mmcblk0p33): Mounted with checkpoint version = 5e612e38`), confirmed `no regular file debian.img on userdata`, unmounted, and fell back cleanly to the rescue system with all 35 `mmcblk*` devices at `ro=1`, `force_ro=1`, and `write_window=none` (zero writes to eMMC).
+- Real on-disk F2FS superblock read from `mmcblk0p33`: **F2FS v1.8** (`1020f5f2 0100 0800`), `feature=0x00000000` (no `encrypt`, no `quota`, no optional features, no volume label).
+- `reboot` returned cleanly to rooted Stock Android with `/data` untouched and `console-ramoops-2` intact.
+
+### 14.1 What stage 3 is
+
+| Piece | What |
+| :--- | :--- |
+| `boot_mainline7_debian.img` | Same kernel as stages 1 and 2 (`65e0dd7e289a794be7d9479558889694e7fe6ba11df97f7cc3ec754709836323`, 2× reproducible), the stage 2 device tree, and an initramfs that is the rescue system **plus** `e2fsck`, `losetup`, `solis-check-extents` (zero-libc `FS_IOC_FIEMAP` verifier), and the scripts in `initramfs/overlay-debian/` |
+| `out/debian/debian.img` | 3072 MiB ext4 (label `solis-debian`), Debian 13.8 "trixie" armhf, **185 packages** (including `sudo`), ~276 MiB used, **0 embedded SSH keys**, sha256 `3e8775bed166f98cc7d823dd43831d763c589b7dbcda06fa21a724a802c9f88f` (2× from-scratch reproducible). Goes onto Android's userdata as `/data/debian.img` |
+| `out/debian/debian.img.gz` | The same image compressed for transfer (94 MiB), sha256 `7b0bb96444fae00ab10ff611b451bdca469693a229d25be6a3d2feec57af3ff3` |
+| `boot_mainline7.img` / `boot_mainline7_stage2.img` | Rebuilt with Revision 10 (`0001`–`0019` + `rc` hold-file guard): `b421561603b34659588b2a92b64fe777865ab0152cc44355f23aa5ada6b14e18` / `3b959a37ad956853d8b5110c8a6b6b93b452ad30b03c6748053d5ae8a2e48f10` (both 2× reproducible, `mkbootimg_solis.py check` + ODM overlay PASS) |
+
+**Revision 9 changes since Revision 8 (closing all Codex audit findings + QEMU shutdown fix):**
+- **Clean-unmount & roll-forward gate (`debian-lib`, `0017`–`0018`):** the read-only look checks the F2FS checkpoint flags (`CP_UMOUNT_FLAG`, no pending fsync roll-forward data) and refuses to unlock/mount userdata unless cleanly unmounted (never writing to a dirty Android F2FS). `DEB_F2FS_CLEAN=checkpoint` only relaxes missing `CP_UMOUNT_FLAG`, never pending fsync data.
+- **Non-sparse image & loop zero-out proof:** refuses sparse `debian.img` in the read-only look; sets `discard_max_bytes=0` on `loop0` (blocking both `REQ_OP_DISCARD` and `REQ_OP_WRITE_ZEROES` in `drivers/block/loop.c:259`).
+- **Watchdog safety on slow boot/fsck/shutdown:** initramfs hands watchdog petting to a bounded helper during unlock/mount/`e2fsck -p` (100 s `e2fsck` cap, 150 s hard helper cap so a hung mount resets via watchdog); `debian-shutdown` pets `/dev/watchdog` during take-down with a 90 s hard bound.
+- **Synchronous `debian-shutdown` unmount fix:** breaks mount propagation (`mount --make-rprivate` on `/` and `/oldroot`) and unmounts `systemd-shutdown`'s cloned `/backing` mount before `mount --move /oldroot/run/initramfs/backing /backing`, plus a bounded retry loop around `umount /backing` to ride past `loop.c:__loop_clr_fd()` releasing sysfs `backing_file` (`loop.c:1169`) before `fput(filp)` (`loop.c:1209`), guaranteeing synchronous F2FS clean unmount (`CP_UMOUNT_FLAG`) and `force_ro=1` on every orderly reboot.
+- **Rescue shell fixes:** `solis-debian attach/detach` holds a monitor lock so `/etc/solis/monitor` preserves `mmcblk0p33` writable while guarding all other partitions; rescue `ttyGS0` `reboot` restarts cleanly without init's kill-all hang.
+- **Staged Android installer (`debian/android/install-debian.sh`, `debian/install-on-device.sh`):** stages to `/data/.debian.img.tmp`, verifies free space + exact byte size + full non-sparse block allocation + SHA-256, atomically renames to `/data/debian.img`, re-verifies SHA-256, and recommends graceful `setprop sys.powerctl reboot,recovery` (so Android's `init` cleanly unmounts `/data` before Stage 3 boots).
+- **Zero embedded personal SSH keys (`debian/image.sh`, `configure.sh`, `overlay/etc/ssh/sshd_config.d/solis.conf`):** `SOLIS_SSH_PUBKEYS` is strictly opt-in (never scrapes `~/.ssh`); default image ships 0 keys, keeps `root` password locked (`PermitRootLogin prohibit-password`), and provides deterministic user `solis` (`uid/gid 1000`, `sudo` group, default password `solis`) with `PasswordAuthentication yes` restricted strictly to `Match Address 172.16.42.0/24 User solis` (USB gadget network only; `PasswordAuthentication no` globally).
+
+**Revision 10 changes since Revision 9 (closing all 4 Codex Revision 9 audit findings; `debian.img` untouched):**
+- **Rescue `rc` hold-file guard (`initramfs/overlay/etc/solis/rc`):** checks `/run/solis-debian.hold` before applying `blockdev --setro` (matching `/etc/solis/monitor`), so an automatic fallback with a still-mounted `/mnt/userdata` never forces `mmcblk0`/`mmcblk0p33` read-only under a live read-write F2FS mount while still locking all 33 other partitions (`ro=1`).
+- **Strict ordered `deb_f2fs_clean()` evidence check (`initramfs/overlay-debian/etc/solis/debian-lib`):** fails on `dmesg` errors and requires the ordered Linux 7.3 F2FS `ro,norecovery` sequence (`marker` → `F2FS-fs (<dev>): f2fs_recover_fsync_data: recovery fsync data, check_only: 1` → [optional `drop all fsynced data`] → `F2FS-fs (<dev>): Mounted with checkpoint version =`); missing or out-of-order kernel evidence refuses unlock instead of failing open.
+- **Exact `FS_IOC_FIEMAP` full-extent verification (`tools/solis-check-extents.c`, `tools/make_initramfs.sh`, `debian-lib`, `debian/android/install-debian.sh`):** freestanding zero-libc static ARM32 EABI verifier (`out/solis-check-extents`, 3,996 bytes, installed at `/usr/local/bin/solis-check-extents` in the Debian initramfs and pushed to Android by `install-on-device.sh`) verifies every byte `[0, st_size)` is backed by allocated physical extents with no holes, no unwritten prealloc (`FIEMAP_EXTENT_UNWRITTEN`), no `DELALLOC`, and no `UNKNOWN`/`ENCODED` extents — closing the F2FS indirect-node `st_blocks` slack that could hide small holes.
+- **Long-timeout & durable Android staging (`solis_adb.py`, `debian/android/install-debian.sh`, `debian/install-on-device.sh`):** adds `--timeout SECS` / `SOLIS_ADB_TIMEOUT_MS` to `solis_adb.py`, records durable `/data/local/tmp/install-debian.status` (`OK <sha256> <bytes>`) after staging + FIEMAP + atomic rename, and verifies both durable status and an independent post-rename `sha256sum /data/debian.img` (`--timeout 900` / `600`) before cleanup.
+
+Android stays what the device boots by default. As with stages 1 and 2 the
+boot image goes into the `recovery` partition and `reboot recovery` starts it
+once (§7, option B); any reset afterwards is Android again.
+
+**Boot**, each step logged as `solis-init: debian: …` (kernel log, pstore):
+
+1. Wait up to 5 s for `mmcblk0p33`. It must be a partition of `mmcblk0`, its GPT
+   name must be `userdata`, no other partition may have that name, and it must
+   start with an f2fs superblock. The eMMC is read-only at this point, as in
+   stage 2 (`mmcblk.default_ro_main=1`).
+2. **Look before unlocking.** Mount it `ro,norecovery` while the block device is
+   still read-only. In that state f2fs writes nothing at all: no orphan cleanup
+   (`fs/f2fs/checkpoint.c:1020`), no roll-forward (`super.c:5489`), no superblock
+   update (`super.c:4709`). Stop here if `.disable-debian` exists, or
+   `debian.img` is missing, not a regular file, under 256 MiB, not a multiple of
+   4096 bytes, or has no ext4 magic. Unmount.
+3. Unlock **only** userdata: give every other partition its own read-only flag
+   (`BLKROSET`), declare the write window (patch 0018) as exactly userdata's
+   sectors, clear `force_ro`, then verify: `mmcblk0p33` writable, the other 33
+   partitions and both boot areas read-only.
+4. Mount userdata read-write with
+   `noatime,nodiscard,background_gc=off,fastboot`, attach the image to a loop
+   device with direct I/O, switch discards off on the loop device, run
+   `e2fsck -p` (35 s limit), mount the image, check that it has an executable
+   `/sbin/init` and that this kernel can run its binaries.
+5. Give Debian a second, **read-only** mount of userdata at `/mnt/userdata`, put
+   a small shutdown environment into `/run/initramfs`, take the read-write mount
+   out of the tree (it lives on for as long as the loop device holds the image),
+   move `/run`, `/sys`, `/dev`, `/proc` over and `switch_root` to `/sbin/init`.
+   `/dev/watchdog` is never opened: the kernel services the watchdog for its
+   first 60 s (`CONFIG_WATCHDOG_OPEN_TIMEOUT`) and systemd takes it over with
+   `RuntimeWatchdogSec=15s`.
+
+**Fallback.** If any step up to and including 4 or the first half of 5 fails,
+everything is undone in reverse order — unmount, detach, `force_ro=1`, verified —
+and `/init` continues as the rescue system of stage 2, unchanged: USB network
+172.16.42.1, telnet, HTTP `dmesg.txt`, 600 s reboot deadline. The reason is in
+the kernel log (`debian: NOT booting Debian: …`), at
+`http://172.16.42.1/debian-boot.txt`, and `solis-debian status` in the shell.
+`solis-debian check|attach|fsck|detach` repeat the steps by hand from there,
+without a time limit because the rescue system's monitor services the watchdog.
+A failure after the point of no return in step 5 (a mount move or the final exec)
+ends `/init`, the kernel panics and reboots after 5 s: Android.
+
+**Shutdown.** Debian's root is a loop device on a file on a filesystem that is
+mounted inside that root; nothing running from it can take that apart. systemd
+therefore ends by switching into `/run/initramfs` (the dracut convention), where
+`shutdown` unmounts the Debian root, detaches the loop device — which releases
+the last reference to userdata, so f2fs writes its clean-unmount checkpoint —
+waits until f2fs is really gone, sets `force_ro=1` and reboots. `poweroff` and
+`halt` reboot as well: there is no power-off handler for this PMIC in mainline
+yet, and a halted machine would only wait for the watchdog.
+
+### 14.2 `force_ro`, and what actually keeps the rest of the eMMC read-only
+
+The question was whether clearing `/sys/block/mmcblk0/force_ro` reaches the
+partition devices that already exist, and whether it can be confined to
+`mmcblk0p33`. From the 7.3.6 sources:
+
+- It reaches them at once. A partition has no read-only state of its own that
+  could go stale: `bdev_read_only()` is the partition's `BD_READ_ONLY` flag **or**
+  the disk's (`include/linux/blkdev.h:829`), evaluated on every use, and
+  `force_ro_store()` flips the disk's (`drivers/mmc/core/block.c:330`).
+- It cannot be confined: all 34 partitions are the same disk, so one write to
+  `force_ro` makes all of them writable. Only `mmcblk0boot0`/`boot1` are separate
+  disks with their own `force_ro` (set at creation, `mmc.c:325`) and stay
+  read-only; they are not touched.
+- The block layer does not refuse a write request to a read-only device; it
+  prints a warning once and lets it through (`bio_check_ro()`,
+  `block/blk-core.c:566`). What "read-only" enforces is the ways in: mounting
+  read-write (`fs/super.c:1754`), `write()` on the device node
+  (`block/fops.c:768`), discard and friends (`block/ioctl.c`). The MMC driver
+  itself only refuses a card with its write-protect switch set.
+
+So stage 3 does two things beyond `force_ro=0`:
+
+1. **Per-partition flags**, set before the disk is unlocked, so no other
+   partition is writable even for a moment. This covers every partition node.
+   It does not cover the whole-disk node `/dev/mmcblk0`, which cannot be
+   read-only without making all partitions read-only again.
+2. **A write window in the driver** (patch 0018, `write_window` next to
+   `force_ro`). Once declared, the MMC block driver fails every write, discard,
+   secure-erase and write-zeroes request outside it before the request is
+   started, whichever node it came through, and logs the task. It can be
+   declared once per boot and not widened or removed. With
+   `mmcblk.default_ro_main=1`, `force_ro` refuses to be cleared until a window
+   exists, so stages 1 and 2 and the rescue shell cannot unlock the whole eMMC
+   with one `echo` any more.
+
+What this does not stop: `MMC_IOC_CMD` ioctls (raw card commands; they bypass
+the block layer, need `CAP_SYS_RAWIO`, and no tool that issues them is in either
+image), and root deliberately changing things inside userdata.
+
+### 14.3 What is done to keep Android's filesystem as Android left it
+
+The image lives on a filesystem that Android's 4.4 kernel must be able to use
+again afterwards. Going by its symbols, the vendor kernel's f2fs is a backport at
+roughly the level of Linux 4.14 (it has quota files and inode checksums, not
+pinned files or checkpoint disabling). f2fs keeps old on-disk layouts
+compatible, so that kernel should understand what 7.3 writes into a filesystem
+that has none of the newer features — I could not test that, and the less 7.3
+writes there, the less has to be taken on trust:
+
+| Measure | Effect |
+| :--- | :--- |
+| Read-only look first (step 2) | Without `debian.img`, or with `.disable-debian`, the eMMC is never unlocked and never written: stage 3 then behaves exactly like stage 2 |
+| Image fully allocated (written in full under Android, never sparse) | Debian's writes need no block allocation in f2fs |
+| Loop device with direct I/O | f2fs overwrites the image's blocks in place (`f2fs_map_blocks()` with `F2FS_GET_BLOCK_DIO` in non-LFS mode); no log-structured rewriting, no double caching |
+| Discards off at the loop device; `fstrim.timer` masked | Nothing can punch holes into the image |
+| `mke2fs -E lazy_itable_init=0,lazy_journal_init=0` | Nothing left for ext4 to zero on first mount (that would be write-zeroes requests, which f2fs turns into reallocation) |
+| `background_gc=off`, `nodiscard`, `noatime` | 7.3 does not move, trim or touch Android's own data |
+| `fastboot` | Every fsync of the image becomes a full checkpoint (`need_do_checkpoint()`, `fs/f2fs/file.c:303`). After a crash or watchdog reset the filesystem is at its last checkpoint with **nothing to roll forward** — otherwise the next kernel to replay 7.3's fsync records would be Android's |
+| Clean shutdown path | Android normally finds a cleanly unmounted filesystem |
+| `/mnt/userdata` read-only in Debian; the read-write mount unreachable | Nothing in Debian modifies Android's files by accident |
+| `CONFIG_FS_ENCRYPTION`, `CONFIG_QUOTA` | If Android's `make_f2fs` set the "encrypt" or "quota" feature, a read-write mount is possible at all and the quota files stay consistent |
+
+Residual risk: see S1 in §14.8.
+
+### 14.4 Kernel configuration audit
+
+Already present before this revision (checked in `out/build-arm/.config`):
+devtmpfs (+mount), cgroups with memory, pids, cpu, cpuset, io, device, freezer;
+all namespaces; inotify, fanotify, signalfd, timerfd, epoll, fhandle; autofs;
+tmpfs with POSIX ACLs and xattrs; seccomp with filter; ext4 and f2fs with ACLs;
+loop (8 devices); overlayfs, FUSE, squashfs; IPv6, fq_codel, nftables with NAT
+and masquerade, iptables-nft compatibility, bridge, veth, tun, WireGuard;
+configfs USB gadget with RNDIS/ECM/NCM/ACM.
+
+Added (patch 0019):
+
+| Option | Why |
+| :--- | :--- |
+| `KCMP`, `CGROUP_BPF`, `CFS_BANDWIDTH` | systemd: fd comparison, device/IP policies on cgroup v2, `CPUQuota=` |
+| `CRYPTO_USER_API_HASH`, `CRYPTO_HMAC`, `CRYPTO_SHA256` | listed as required by systemd's README |
+| `BPF_UNPRIV_DEFAULT_OFF` | upstream default that the allnoconfig base had dropped; unprivileged BPF was on |
+| `EXT4_FS_SECURITY`, `F2FS_FS_SECURITY` | `security.*` xattrs (file capabilities; Android's SELinux labels are kept as they are) |
+| `FS_ENCRYPTION`, `QUOTA`, `QFMT_V2` | userdata's possible f2fs features, §14.3 |
+
+Deliberately unchanged: `RTC_SYSTOHC` off (§14.5), `CMDLINE_FORCE` with
+`mmcblk.default_ro_main=1`, no `/dev/mem`, no `BINFMT_MISC`, `AUDIT`, `PSI`,
+hugetlbfs or tracing (systemd skips the units that want them), no BPF JIT, and
+the hardening options that are off since trial 1 (§4.4). The last point matters
+more for a system that stays up and gets a network than for the rescue image;
+it is listed under next steps.
+
+### 14.5 The Debian image
+
+Built by `debian/build.sh` without root: the official Debian minbase tree for
+armhf (the root filesystem Debian's image maintainers publish, pinned by commit
+and sha256 in `debian/pins.sh`) is unpacked inside an unprivileged user
+namespace (`debian/ns.sh`: the caller is uid 0 there and the `/etc/subuid` range
+supplies the other ids), `apt` installs `debian/packages.txt` from the same
+snapshot.debian.org timestamp (`20261123T000000Z`) under qemu-user,
+`debian/overlay/` and `debian/configure.sh` are applied, timestamps are clamped,
+and `mke2fs -d` packs the tree with a fixed UUID, hash seed and time. Docker was
+not usable (the user is not in the `docker` group), and neither debootstrap nor
+dpkg/apt exist on the host; nothing was installed on it.
+
+| Requirement | How |
+| :--- | :--- |
+| Hardware watchdog | `/etc/systemd/system.conf.d/solis-watchdog.conf`: `RuntimeWatchdogSec=15s`, `RebootWatchdogSec=30s`. In the watchdog's two-stage mode a hung PID 1 is reset after 2 × 15 s |
+| Failsafe | `solis-failsafe.service`, started at `sysinit` and kept through rescue/emergency mode: at 600 s uptime `systemctl reboot` (then forced after 90 s, then SysRq), unless `/run/stay-up` or `/etc/solis/disable-failsafe` exists; `signal_red` flashes while armed |
+| USB gadget | `solis-usb-gadget.service`: the rescue system's gadget (`1d6b:0104`, RNDIS + ACM, same MAC addresses and serial). `usb0` is configured by systemd-networkd: 172.16.42.1/24 and its built-in DHCP server leasing 172.16.42.2, announcing no router and no DNS. That replaces `dnsmasq`/`udhcpd`; neither is installed |
+| Serial console | udev starts `serial-getty@ttyGS0` when the port appears. It says nothing until the host sends a carriage return — open `/dev/ttyACM0` and press Enter — and then logs root in without a password, as the rescue system does (the internal UART gets the same shell at once). Silent on purpose: see the first finding in §14.7 |
+| SSH | `openssh-server` on 172.16.42.1:22 only, `PermitRootLogin prohibit-password`, root password locked, global `PasswordAuthentication no`, `Match Address 172.16.42.0/24 User solis` -> `PasswordAuthentication yes` (default user `solis`, uid/gid 1000, in `sudo` group, default password `solis`), host keys generated on first boot, 0 personal keys embedded by default |
+| LEDs | `solis-status.service`: `state_bar1` user space, `state_bar2` USB services ready, `state_bar3` + `data_white` host connected; `state_bar0` remains the kernel's heartbeat |
+| Journal | volatile, 16 MiB at most; nothing is logged to the eMMC. `systemd-pstore` is masked so the previous boot's log stays in pstore |
+| Flash wear | apt timers, `fstrim`, `e2scrub`, `dpkg-db-backup` masked; `noatime` |
+| Uplink | `solis-uplink` routes through the USB host (which must NAT); nothing is routed by default |
+| Report | `solis-boot-report.timer`: 45 s after boot, once systemd has finished starting, a `solis-debian: report: …` block goes to the kernel log — system state, failed units, watchdog, which eMMC devices are writable, mounts, USB, failsafe. It is what to read in pstore after a boot nobody could log in to |
+| Packages asked for | systemd, udev, iproute2, iputils-ping, openssh-server, curl, ca-certificates, e2fsprogs, f2fs-tools, i2c-tools, evtest, gpiod, sudo, nano, htop, iw, wpasupplicant; plus dbus, libpam-systemd, systemd-timesyncd, systemd-resolved, kmod, netbase, nftables, wireless-regdb, usbutils, less, procps, psmisc, bash-completion, zstd, xz-utils |
+
+**SSH & default credentials (zero personal keys embedded).** The image builder
+never reads `~/.ssh` automatically, so built images contain **zero personal SSH
+keys** (`out/debian/authorized_keys` is 0 bytes) and are machine-independent
+and byte-reproducible. Out of the box, log in over the USB link via
+`ssh solis@172.16.42.1` (password `solis`, member of `sudo`) or directly on the
+USB serial console (`/dev/ttyACM0`, press Enter for passwordless root shell).
+Root password login is locked (`passwd -l root`, `PermitRootLogin
+prohibit-password`), and password authentication is disabled globally except for
+user `solis` over the USB subnet (`172.16.42.0/24`). Anyone who wants key-based
+login baked in can opt in explicitly with `SOLIS_SSH_PUBKEYS="file …" ./build.sh
+image`, which installs ordinary public keys (rejecting certificates) for both
+`solis` and `root`.
+
+**Clock.** The stock firmware stores the RTC year as `year − 1968`; mainline's
+`rtc-mt6397` reads the same field as `year − 1900` and, for values before 1968,
+adds the length of its 1900–2027 range (`rtc_device_get_offset()`), which is why
+trial 4 read 2086. Written back from mainline, the year would land 68 years
+ahead for Android. So: `RTC_SYSTOHC` stays off, the image has no `hwclock`, and
+`solis-rtc-clock.service` only reads — it subtracts the driver's range
+(4039286400 s) to get the stored date and adds the 68 years (trial 4's
+`3688905213` → stored `1958-11-24 15:53:33` → 2026-11-24 15:53:33 UTC, which is
+when trial 4 ran). `timedatectl set-time` and anything else that sets the RTC
+must not be used; the login notice says so. The proper fix is to teach the
+driver the stock encoding, after which writes would be harmless.
+
+**Not in the image on purpose:** partition editors (`fdisk`, `parted`, `gdisk`),
+`mmc-utils`, `hwclock`. `f2fs-tools` is there because it was asked for; do not
+run `fsck.f2fs` on `mmcblk0p33` from Debian — Android's filesystem should only
+ever be repaired by Android.
+
+### 14.6 Files
+
+| Path | What |
+| :--- | :--- |
+| `initramfs/overlay-debian/init` | first process of stage 3 |
+| `initramfs/overlay-debian/etc/solis/debian-lib` | the steps of §14.1 |
+| `initramfs/overlay-debian/etc/solis/debian-shutdown` | becomes `/run/initramfs/shutdown` |
+| `initramfs/overlay-debian/etc/solis-debian.conf` | partition, file names, mount options, limits |
+| `initramfs/overlay-debian/usr/local/bin/solis-debian` | `status`, `check`, `attach`, `fsck`, `detach` from the rescue shell |
+| `tools/fetch_apk.sh` | fetches and verifies the Alpine `e2fsprogs` and `losetup` packages for the initramfs |
+| `debian/build.sh`, `image.sh`, `configure.sh`, `ns.sh`, `pins.sh`, `packages.txt`, `overlay/` | the image builder |
+| `debian/verify.sh` | offline checks of the image |
+| `debian/qemu/` | emulator tests: `helper.sh` (native Debian tree with qemu-system-arm and f2fs-tools, no root), `virt.fragment` + `build-kernel.sh` (test kernel), `mkdisk.sh` (stand-in eMMC), `run.sh`, `test.py` |
+| `out/debian/` | everything generated: downloads, trees, `debian.img`, manifests, test disks and logs (ignored by git) |
+
+The rescue initramfs of stages 1 and 2 is byte-for-byte what it was
+(`out/initramfs.cpio.gz`, sha256 `66c99ba6…`); stage 3 only adds a second
+variant. The stage 1 and 2 **images** have new hashes because the kernel
+configuration changed; the images that ran in trials 3 and 4 are kept in
+`trial_images/`.
+
+### 14.7 Verification (Revision 12)
+
+**Static** (`debian/verify.sh`, **ALL CHECKS PASSED**, saved in `out/debian/verify.log`): image checksum (`3e8775be…`, unchanged from Rev 11 and already staged & verified on the device at `/data/debian.img` with 1 single contiguous F2FS extent)
+and gzip round-trip (`7b0bb964…`), `e2fsck -fn` clean, 185 packages / 13,491 tree
+entries; under qemu-user `systemd --version` (257.13), `sshd -t` and effective
+`sshd -T` settings (USB address only, password enabled only for `solis` on
+`172.16.42.0/24`), `solis` uid 1000 in `sudo`, `systemd-analyze verify`, shell
+syntax, `dpkg --audit`; enabled/masked units; no host keys, empty machine-id,
+locked root password, 0 embedded SSH keys, no container leftovers.
+`out/solis-check-extents` (3,996-byte freestanding static ARM32 EABI binary) was
+verified both under `qemu-arm-static` and natively on the live device under Stock
+Android 8.1 (`ok: 1 extents, 3221225472 bytes fully mapped`).
+`mkbootimg_solis.py check` and stock ODM overlay merge pass for all three boot
+images (2× byte-reproducible; Revision 12 `boot_mainline7_debian.img` SHA-256
+`b9d45f66d8bbc3cb79e2d3f4b97a58fdf509a3a6ba68ca9f2fc0a4c1c3915007`; stage 1 and
+stage 2 images unchanged).
+
+**End to end in an emulator** (`debian/qemu/test.py`, Revision 12 logs in
+`out/debian/qemu/logs/r12-rescue.txt` (**36/36**) and
+`out/debian/qemu/logs/r12-debian.txt` (**97/97**), totaling **133 of 133 checks
+passed** on the exact Revision 12 image `b9d45f66…`; untouched `fallback` 56/56
+and `slow` 22/22 previously passed in `r10-final.txt`).
+`qemu-system-arm -M virt`, 4 cores, 1 GiB, runs the exact Revision 12 initramfs
+(`b9d45f66…`) and key-free `debian.img` (`3e8775be…`) with a card model matching
+Trial 5a's real F2FS (`feature=0`, 34 partitions at real sector offsets):
+
+| Scenario | Result |
+| :--- | :--- |
+| `fallback` (`disabled`, `missing`, `badname`, `nof2fs`, `corrupt`) | All 56 checks pass (`r10-final.txt`). Rescue system comes up, all 35 block devices read-only, disk never unlocked (except `corrupt` which cleanly detaches/re-locks with clean F2FS), card outside userdata bit-for-bit unchanged (and userdata unchanged for look-only refusals) |
+| `rescue` (`solis-debian status/attach/fsck/detach`, write-window edges, page-cache refusal after `force_ro=1`, `deb_f2fs_clean` 9-case evidence matrix across `checkpoint` and `umount`, single 4 KiB hole FIEMAP rejection, sparse image refusal, automatic busy-backing-mount fallback → rescue → `detach` → relock, instant `reboot`) | All 36 checks pass (`r12-rescue.txt`); `deb_f2fs_clean()` rejects failed `dmesg`, missing marker, missing `check_only`, `drop all fsynced data` in any order (before or after `check_only`), early `Mounted`, and duplicate `Mounted` under `DEB_F2FS_CLEAN=checkpoint` while preserving `force_ro=1` and `write_window=none`; accepts clean sequence under both `checkpoint` and `umount` |
+| `debian-1` (first boot + 45 s delayed shutdown) | All checks pass (`r12-debian.txt`): systemd `running` (0 failed units); watchdog active at 15 s / 30 s; write-window exact edges + discards outside userdata refused; `loop0` direct I/O + `discard_max_bytes=0`; USB RNDIS DHCP `172.16.42.2`, `/dev/ttyACM0` silent-until-Enter root shell; **SSH: `solis` USB password login + `sudo` -> uid 0 works, root password refused, non-USB password auth off, 0 personal keys embedded, throw-away key root login works**; 45 s slow shutdown completes cleanly (`umount /backing` synchronous, `force_ro=1`, `CP_UMOUNT_FLAG` set, `fsck.f2fs` clean, zero `NOT CLEAN`) |
+| `debian-2` (second boot + SysRq-c crash) | Image clean on boot, host keys persisted, panic resets after 5 s; card outside userdata unchanged |
+| `debian-3` (`umount` refusal, default `checkpoint` pending-fsync refusal, and Stock Android `CP_SYNC` recovery) | Explicit `DEB_F2FS_CLEAN=umount` still refuses missing `CP_UMOUNT_FLAG` (0 bytes written); **default `DEB_F2FS_CLEAN=checkpoint` still strictly refuses pending Android fsync data** (`debian-3c`, 0 bytes written to card); stand-in Android replays fsynced file intact and leaves a clean `CP_SYNC` checkpoint (`unmount` flag clear, matching S018L's live `cp_status=0x44`) |
+| `debian-4` (fourth boot on Stock Android `CP_SYNC` checkpoint + `poweroff`) | Default `DEB_F2FS_CLEAN=checkpoint` accepts `clean unmount no, orphans no, error no, fsck wanted no; fsync data to roll forward: no`, replays ext4 journal cleanly (`e2fsck -p: ok`), verifies all files intact & systemd `running`, and `poweroff` turns into clean reboot with `CP_UMOUNT_FLAG` set and `fsck.f2fs` clean |
+| `slow` (83 s mount+e2fsck, hung shutdown, 100 s e2fsck limit, hung mount) | Watchdog serviced throughout 83 s boot; hung shutdown exits at 90 s -> watchdog reset; 100 s `e2fsck` cap detaches/re-locks cleanly and hands to rescue; hung mount stops petting at 150 s -> watchdog reset with card bit-for-bit unchanged (`r10-final.txt`) |
+
+**Additional defect caught and fixed in Revision 9:**
+6. *`systemd-shutdown` cloned `/backing` before `debian-shutdown` moved it.*
+   `systemd-shutdown` recursively bind-mounts `/run/initramfs`, leaving a
+   duplicate `/backing` mount alongside `/oldroot/run/initramfs/backing` while
+   `loop0` held the image; a single `umount /backing` then left one mount behind.
+   `debian-shutdown` now sets `mount --make-rprivate` on `/` and `/oldroot`,
+   unmounts any duplicate `/backing` clone before `mount --move`, and retries
+   `umount /backing` briefly while `loop.c:__loop_clr_fd()` completes `fput(filp)`.
+
+**Reproducibility.** Two clean builds of `kernel7/build.sh` produce
+byte-identical `boot_mainline7.img`, `boot_mainline7_stage2.img`, and
+`boot_mainline7_debian.img` (`SHA256SUMS`). Two independent from-scratch builds
+of `debian/build.sh` (`out/debian` and `out/debian-repro-r9`, each downloading
+and unpacking minbase, running `apt` under qemu-user, applying overlay and
+`configure.sh`, and packing with `mke2fs -d`) produced **byte-for-byte
+identical** `debian.img` (`3e8775be…`), `debian.img.gz` (`7b0bb964…`),
+`rootfs.files`, `rootfs.sha256`, `packages.manifest`, and 0-byte
+`authorized_keys` — now completely machine-independent since no host SSH keys
+are embedded.
+
+### 14.8 Risks specific to stage 3
+
+| # | Risk | Assessment |
+| :-- | :--- | :--- |
+| S1 | Android's 4.4 kernel has to use a filesystem that Linux 7.3 mounted read-write. | By design f2fs keeps old on-disk layouts compatible, and the vendor backport is new enough to know the two things 7.3 uses here that old kernels did not (checkpoint CRC in node footers, node summaries in the checkpoint) — but this was read from sources and symbol tables, not tested. §14.3 reduces what 7.3 writes to in-place data, the image's inode times and checkpoints, and removes roll-forward after a crash. It is still the one thing in this design that cannot be tested without the device and Android. Trial 5a below costs nothing and exercises the read-only half first; before 5b a backup of what matters in `/data` is cheap insurance |
+| S2 | Patch 0018 is new code on the eMMC write path. | Small and reject-only, tested in the emulator for writes inside (a whole Debian session) and outside the window — but on SDHCI, not on the MSDC host; the code is host-independent (`mmc_mq_queue_rq`) |
+| S3 | The real userdata's f2fs features are unknown (it was never read from mainline). | If the kernel cannot mount it, step 2 or 4 fails and the rescue system starts. Trial 5a answers it |
+| S4 | `e2fsck -p` after a crash must fit into the watchdog's kernel-serviced first minute. | It only replays the journal, seconds on this image. A longer check is stopped after 35 s and the rescue system starts, where `solis-debian attach` has no limit |
+| S5 | Something writes the RTC. | Nothing does by itself (§14.5); a person can |
+| S6 | Stages 1 and 2 were rebuilt with the new kernel configuration and patches 0017–0018; those builds have not run. | Their initramfs is unchanged and the proven images are in `trial_images/`. Use those for anything other than stage 3 until the new kernel has booted once |
+| S7 | Debian comes up but is unreachable, or hangs. | 600 s failsafe; systemd's watchdog; panic → reboot. All end in Android. A system stuck before `solis-failsafe` starts but with PID 1 alive would need the button (long press: PMIC reset) |
+
+### 14.9 Trial 5b Live Results (Attempts 1–2 on Rev 11) and Proposed Boot 3 (Rev 12)
+
+Trial 5a (§14.0) proved read-only F2FS v1.8 (`feature=0`) access and zero-write
+fallback on the real device.
+
+**Live Trial 5b Staging + Attempts 1 & 2 on Revision 11 (`65e0dd7e…`):**
+1. Verified `para` clean (`75d35621…`, all-zero BCB), flashed Revision 11
+   `boot_mainline7_debian.img` (`65e0dd7e…`) to `recovery` with exact readback.
+2. Staged `/data/debian.img` (`3e8775be…`, 3072 MiB) via `debian/install-on-device.sh`:
+   `solis-check-extents` passed natively on Stock Android 8.1 (`ok: 1 extents,
+   3221225472 bytes fully mapped`), atomic rename + durable `OK` + independent
+   post-rename SHA-256 verified.
+3. **Attempt 1 (`setprop sys.powerctl reboot,recovery`, logs in `logs_trial5b_attempt1/`):**
+   Mainline `7.3.6-solis+` ran `deb_f2fs_clean()`, observed `cp_status = 0x44`
+   (`clean unmount no, orphans no, error no, fsck wanted no; fsync data to roll
+   forward: no`), safely refused unlock under `DEB_F2FS_CLEAN=umount`
+   (`force_ro=1`, `write_window=none`), and fell back to rescue. Over live
+   telnet, a read-only check with `DEB_F2FS_CLEAN=checkpoint` passed 100%
+   (`found debian.img (3072 MiB, ext4, fully allocated) and no .disable-debian`,
+   `force_ro=1`, `write_window=none`). The 600 s failsafe rebooted cleanly to
+   Stock Android at `600.292 s`.
+4. **Attempt 2 (`svc power reboot recovery`, logs in `logs_trial5b_attempt2/`):**
+   Android's previous-boot `android-console-ramoops.txt` confirmed Stock Android
+   8.1's `init` fails `umount("/data"): Device or resource busy` (`ro.build.shutdown_timeout`
+   unset / `0`; `surfaceflinger`/ION clients finish exiting ~30 ms later) and
+   always remounts `/data` read-only -> leaving `cp_status = 0x44` (`CP_SYNC`
+   without `CP_UMOUNT_FLAG`, zero orphans/errors/fsck/fsync). (Note: Attempt 2
+   also hit an early rescue stall at `7.772 s` after `n=3 up=7`, safely recovered
+   by the 2-stage hardware watchdog ~62 s later with `g_rgu_status=0x800`.)
+
+**Live Trial 5b Boot 3 — Revision 12 (`b9d45f66…`) — PASS (logs in `logs_trial5b/`):**
+
+1. Verified `para` clean (`75d35621…`), `/data/debian.img` (`3e8775be…`, absent
+   `.disable-debian`), flashed Revision 12 (`b9d45f66…`) to `recovery` (Option B),
+   verified exact `10,160,128`-byte readback (`b9d45f66…`), re-verified `para`
+   clean (`75d35621…`), and triggered `setprop sys.powerctl reboot,recovery`.
+2. **Live boot & runtime verification (`logs_trial5b/dmesg.txt`, `journal.txt`, `live_checks.txt`):**
+   - `deb_f2fs_clean()` read Stock Android's `cp_status = 0x44` (`clean unmount
+     no, orphans no, error no, fsck wanted no; fsync data to roll forward: no`)
+     and accepted it; `solis-check-extents` confirmed `debian.img (3072 MiB,
+     ext4, fully allocated)` (`0.92 s`).
+   - `mmcblk0: writes confined to sectors 3948544..15237086 until the next boot`;
+     `force_ro=0`, writable devices strictly `mmcblk0` and `mmcblk0p33`, all 35
+     other block devices (`33` partitions + `boot0`/`boot1`) `ro=1`.
+   - `/dev/loop0` attached with `direct I/O = 1` and `discard_max_bytes = 0`;
+     `e2fsck -p: ok (solis-debian: clean, 13500/196608 files, 95490/786432
+     blocks)`; handed over to `/sbin/init` at `1.88 s`; `mtk-wdt` hardware
+     watchdog active at `15 s`; `solis-rtc-clock` decoded exact UTC (`2026-11-25`)
+     without writing RTC; USB gadget `1d6b:0104 "Solis Lite (Debian, mainline
+     Linux)"` + `/dev/ttyACM0` + `usb0 172.16.42.1/24` + `sshd` ready at `12.88 s`.
+   - Host received DHCP `172.16.42.2/24`, `ping 172.16.42.1` 0% loss (`0.464 ms`
+     avg RTT). Logged in over USB SSH as key-free default user `solis` (`uid=1000`,
+     `sudo id -u = 0`). `systemctl is-system-running` = **`running`**, `0` failed
+     units, `/mnt/userdata` enforced `Read-only file system`, wrote & synced
+     `/home/solis/.trial5b-persist` (`eee0355e…`).
+3. **Clean failsafe shutdown & Android 8.1 F2FS return (`logs_trial5b/console-ramoops-2.txt`):**
+   - At `601.13 s` (`solis-failsafe`), Debian ran orderly shutdown -> pivoted
+     into `solis-shutdown` (`603.47 s`): `Debian root unmounted` (`603.59 s`),
+     `/dev/loop0 released` (`603.59 s`), **`mmcblk0p33 unmounted cleanly`**
+     (`603.63 s`), **`mmcblk0 force_ro=1`** (`603.66 s`), `reboot: Restarting
+     system` (`603.68 s`), **zero `NOT CLEAN`**.
+   - Device booted back cleanly into Stock Android 8.1 (Linux 4.4) with
+     `/dev/block/mmcblk0p33` mounted rw at `/data` (`5.3G`, `2.1G` free) —
+     **proving Linux 7.3 rw -> Linux 4.4 F2FS interoperability (Risk S1) live on
+     hardware!** Native `solis-check-extents /data/debian.img 3221225472` under
+     Android confirmed `ok: 3 extents, 3221225472 bytes fully mapped` (0 holes).
+4. **Follow-up Boot 4 observation (`logs_trial5b/boot4-ramoops-2.txt`):**
+   - A second live Debian boot reached `USB services ready` at `10.53 s`, then
+     hit an intermittent `CPU2: Watchdog detected hard LOCKUP on cpu 3` at
+     `36.01 s` (same intermittent stall family seen once in read-only rescue on
+     Attempt 2 and Trial #2). The hardware watchdog reset cleanly and Stock
+     Android 8.1 again mounted `/data` rw cleanly, validating `fastboot` F2FS
+     crash resilience in practice; investigating the intermittent CPU hard
+     lockup remains an open board-bringup item.

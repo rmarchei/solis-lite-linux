@@ -5,6 +5,18 @@ tty=$1
 baud=$2
 while :; do
 	if [ -c "/dev/$tty" ]; then
+		if [ "$tty" = ttyGS0 ]; then
+			# The USB serial port is only as alive as the host at the other
+			# end: while no program there has the port open, whatever is
+			# written here sits in the gadget's buffer, and closing the tty
+			# then waits for it to drain (gs_close, up to 15 s).  So say
+			# nothing until the host has sent something - open the port and
+			# press Enter - and only then start the login.  The read is done
+			# by a child (dd) so that this script does not make the port its
+			# controlling terminal.
+			stty -F "/dev/$tty" raw -echo 2>/dev/null
+			dd if="/dev/$tty" of=/dev/null bs=1 count=1 2>/dev/null || { sleep 3; continue; }
+		fi
 		/sbin/getty -n -l /etc/solis/shell -L "$baud" "$tty" vt100
 	fi
 	sleep 3

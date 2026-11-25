@@ -1,0 +1,25 @@
+# TEST ONLY.  Added to config/solis.fragment to build a second kernel from the
+# same sources that boots under "qemu-system-arm -M virt" (out/build-virt), so
+# that the stage 3 initramfs, the MMC block driver changes and the Debian image
+# can be exercised end to end without the device.  Never packed into a boot
+# image.
+CONFIG_ARCH_VIRT=y
+CONFIG_SERIAL_AMBA_PL011=y
+CONFIG_SERIAL_AMBA_PL011_CONSOLE=y
+CONFIG_PCI=y
+CONFIG_PCI_HOST_GENERIC=y
+# the emulated eMMC sits on a PCI SDHCI controller
+CONFIG_MMC_SDHCI=y
+CONFIG_MMC_SDHCI_PCI=y
+# a UDC without hardware: the gadget and its own host side in one machine
+CONFIG_USB_DUMMY_HCD=y
+# a watchdog for the initramfs and systemd to service
+CONFIG_SOFT_WATCHDOG=y
+# a 16550 on PCI: it becomes ttyS0, where the rescue system keeps a root shell
+# (on the device that is the internal UART), so the tests can drive the rescue
+# system as well
+CONFIG_SERIAL_8250_PCI=y
+CONFIG_RTC_DRV_PL031=y
+# same forced command line as the device, except for the console and for the
+# software watchdog's timeout, set to the 31 s of the device's
+CONFIG_CMDLINE="console=ttyAMA0 softdog.soft_margin=31 rdinit=/init clk_ignore_unused regulator_ignore_unused watchdog.stop_on_reboot=0 mmcblk.default_ro_main=1 panic=5 oops=panic softlockup_panic=1 workqueue.watchdog_thresh=10 rcupdate.rcu_cpu_stall_timeout=10 loglevel=7 printk.devkmsg=on"

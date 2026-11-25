@@ -1,0 +1,18 @@
+#!/bin/sh
+# reboot: what typing "reboot" does in the rescue system (/usr/local/bin is
+# first in PATH).
+#
+# busybox's own "reboot" asks init to kill every process first and then to
+# restart.  Nothing here needs that - the system lives in RAM - but it kills the
+# monitor, and with it the only thing servicing the watchdog; in trial 5a the
+# machine then did not restart at all and sat for a minute until the watchdog
+# reset it.  "reboot -f" goes straight to the kernel's restart, which trial 4
+# measured at one second.  So: put the eMMC back in order if stage 3's
+# solis-debian has something attached, sync, and restart at once.
+if [ -e /run/solis-debian.state ] && [ -x /usr/local/bin/solis-debian ]; then
+	echo "reboot: detaching the Debian image first"
+	/usr/local/bin/solis-debian detach ||
+		echo "reboot: WARNING: could not detach completely; restarting anyway" >&2
+fi
+sync
+exec /sbin/reboot -f

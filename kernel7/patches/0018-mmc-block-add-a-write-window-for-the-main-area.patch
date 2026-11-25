@@ -1,0 +1,257 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 23:00:00 +0100
+Subject: [PATCH] mmc: block: add a write window for the main area
+
+mmcblk.default_ro_main brings the user area of an eMMC up read-only, and
+force_ro can lift that again - for the whole disk.  A system that keeps
+its root filesystem in one partition of a card whose other partitions
+belong to a different operating system (bootloaders, calibration data,
+that system's own filesystems) wants less: write access to that one
+partition and to nothing else, whichever block device node a write comes
+through.
+
+Add a "write_window" attribute next to force_ro.  Writing "<first sector>
+<number of sectors>" to it declares the only range of the main area that
+write, discard, secure-erase and write-zeroes requests may touch.  The
+window can be declared once per boot and cannot be widened, moved or
+removed afterwards.
+
+The rules are enforced where requests are dispatched, before a request is
+started, because the block layer itself lets a write to a read-only
+device through with a warning and a request may have been queued before
+the state changed:
+
+ - with a window, a request has to lie inside it completely (the test
+   cannot overflow: start below the end, length within what is left);
+ - a main area that was brought up read-only with mmcblk.default_ro_main
+   takes no write at all while its disk is read-only or no window has
+   been declared.
+
+A refused request fails with an I/O error and one rate-limited line names
+the task and the reason.
+
+force_ro refuses to clear the read-only flag of such a main area until a
+window exists, so "unlock the disk" always states what for.  Setting
+force_ro waits for the requests already started (queue freeze); what is
+still queued is refused at dispatch, so no write reaches the card once
+the write to force_ro has returned.
+
+Not covered, on purpose: reads, cache flushes, the boot partitions (they
+have their own force_ro) and MMC_IOC_CMD ioctls, which bypass the block
+layer and already require CAP_SYS_RAWIO.
+
+Bring-up patch for the Skyroam Solis Lite; not proposed for upstream in
+this form.
+---
+ drivers/mmc/core/block.c | 147 +++++++++++++++++++++++++++++++++++++++
+ drivers/mmc/core/block.h |   1 +
+ drivers/mmc/core/queue.c |   5 ++
+ 3 files changed, 153 insertions(+)
+
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index d2a2436d9..539c0af5f 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -146,6 +146,17 @@ struct mmc_blk_data {
+ #define MMC_BLK_PART_INVALID	UINT_MAX	/* Unknown partition active */
+ 	int	area_type;
+ 
++	/*
++	 * Optional write window of this area, in 512-byte sectors of the whole
++	 * disk: [wr_start, wr_end).  Declared once through sysfs; from then on
++	 * until the next boot every write-type request outside it is failed,
++	 * whichever block device node it came through.  wr_window is set last,
++	 * after the bounds, and never cleared, so readers need no lock.
++	 */
++	bool		wr_window;
++	sector_t	wr_start;
++	sector_t	wr_end;
++
+ 	/* debugfs files (only in main mmc_blk_data) */
+ 	struct dentry *status_dentry;
+ 	struct dentry *ext_csd_dentry;
+@@ -328,7 +339,32 @@ static ssize_t force_ro_store(struct device *dev, struct device_attribute *attr,
+ 		goto out;
+ 	}
+ 
++	/*
++	 * A main area that was asked to come up read-only
++	 * (mmcblk.default_ro_main) is only opened for writing once a write
++	 * window has been declared for it.
++	 */
++	if (!set && default_ro_main &&
++	    md->area_type == MMC_BLK_DATA_AREA_MAIN &&
++	    !READ_ONCE(md->wr_window)) {
++		pr_notice("%s: force_ro stays set: declare write_window first\n",
++			  md->disk->disk_name);
++		ret = -EPERM;
++		goto out;
++	}
++
+ 	set_disk_ro(dev_to_disk(dev), set || md->read_only);
++	if (set || md->read_only) {
++		/*
++		 * Locked again: wait for whatever had already been started.
++		 * Anything still queued behind it is refused when it is
++		 * dispatched (mmc_blk_write_denied()), so once this returns no
++		 * write reaches the card any more.
++		 */
++		unsigned int memflags = blk_mq_freeze_queue(md->queue.queue);
++
++		blk_mq_unfreeze_queue(md->queue.queue, memflags);
++	}
+ 	ret = count;
+ out:
+ 	mmc_blk_put(md);
+@@ -337,8 +373,119 @@ static ssize_t force_ro_store(struct device *dev, struct device_attribute *attr,
+ 
+ static DEVICE_ATTR(force_ro, 0644, force_ro_show, force_ro_store);
+ 
++static ssize_t write_window_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	int ret;
++
++	/* pairs with smp_store_release() in write_window_store() */
++	if (smp_load_acquire(&md->wr_window))
++		ret = sysfs_emit(buf, "%llu %llu\n",
++				 (unsigned long long)md->wr_start,
++				 (unsigned long long)(md->wr_end - md->wr_start));
++	else
++		ret = sysfs_emit(buf, "none\n");
++	mmc_blk_put(md);
++	return ret;
++}
++
++/*
++ * "<first sector> <number of sectors>", once.  There is deliberately no way to
++ * widen, move or drop the window afterwards: it is meant as a fence around the
++ * one partition a system is supposed to write to, and a fence that root can
++ * lift with one more echo protects against nothing.
++ */
++static ssize_t write_window_store(struct device *dev,
++				  struct device_attribute *attr,
++				  const char *buf, size_t count)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	unsigned long long start, nr;
++	ssize_t ret = count;
++
++	if (sscanf(buf, "%llu %llu", &start, &nr) != 2 || !nr ||
++	    start + nr < start || start + nr > get_capacity(md->disk)) {
++		ret = -EINVAL;
++		goto out;
++	}
++
++	mutex_lock(&block_mutex);
++	if (md->area_type != MMC_BLK_DATA_AREA_MAIN) {
++		ret = -EINVAL;
++	} else if (md->wr_window) {
++		ret = -EBUSY;
++	} else {
++		md->wr_start = start;
++		md->wr_end = start + nr;
++		/* publish the bounds: pairs with the smp_load_acquire() readers */
++		smp_store_release(&md->wr_window, true);
++		pr_info("%s: writes confined to sectors %llu..%llu until the next boot\n",
++			md->disk->disk_name, start, start + nr - 1);
++	}
++	mutex_unlock(&block_mutex);
++out:
++	mmc_blk_put(md);
++	return ret;
++}
++
++static DEVICE_ATTR_RW(write_window);
++
++/*
++ * Called for every request before it is started.  Reads, flushes and driver
++ * (ioctl) requests are never affected.
++ *
++ * Two rules, both enforced here and not only at the ways into the block layer,
++ * because the block layer lets a write to a read-only device through with a
++ * warning and a request may have been queued before the state changed:
++ *
++ *  - a main area that was asked to come up read-only (mmcblk.default_ro_main)
++ *    takes no write at all while its disk is read-only or no write window has
++ *    been declared;
++ *  - once a write window exists, a write has to lie inside it completely.
++ */
++bool mmc_blk_write_denied(struct mmc_queue *mq, struct request *req)
++{
++	struct mmc_blk_data *md = mq->blkdata;
++	sector_t pos = blk_rq_pos(req);
++	unsigned int nr = blk_rq_sectors(req);
++	bool guarded, window;
++	const char *why;
++
++	switch (req_op(req)) {
++	case REQ_OP_WRITE:
++	case REQ_OP_DISCARD:
++	case REQ_OP_SECURE_ERASE:
++	case REQ_OP_WRITE_ZEROES:
++		break;
++	default:
++		return false;
++	}
++
++	guarded = default_ro_main && md->area_type == MMC_BLK_DATA_AREA_MAIN;
++	/* pairs with smp_store_release() in write_window_store() */
++	window = smp_load_acquire(&md->wr_window);
++
++	if (guarded && get_disk_ro(md->disk))
++		why = "the disk is read-only";
++	else if (guarded && !window)
++		why = "no write window declared";
++	else if (window && !(pos >= md->wr_start && pos < md->wr_end &&
++			     nr <= md->wr_end - pos))
++		why = "outside the write window";
++	else
++		return false;
++
++	pr_warn_ratelimited("%s: %s[%d]: write to sectors %llu+%u refused: %s\n",
++			    md->disk->disk_name, current->comm,
++			    task_pid_nr(current), (unsigned long long)pos, nr,
++			    why);
++	return true;
++}
++
+ static struct attribute *mmc_disk_attrs[] = {
+ 	&dev_attr_force_ro.attr,
++	&dev_attr_write_window.attr,
+ 	&dev_attr_ro_lock_until_next_power_on.attr,
+ 	NULL,
+ };
+diff --git a/drivers/mmc/core/block.h b/drivers/mmc/core/block.h
+index 31153f656..08df0e369 100644
+--- a/drivers/mmc/core/block.h
++++ b/drivers/mmc/core/block.h
+@@ -10,6 +10,7 @@ void mmc_blk_cqe_recovery(struct mmc_queue *mq);
+ enum mmc_issued;
+ 
+ enum mmc_issued mmc_blk_mq_issue_rq(struct mmc_queue *mq, struct request *req);
++bool mmc_blk_write_denied(struct mmc_queue *mq, struct request *req);
+ void mmc_blk_mq_complete(struct request *req);
+ void mmc_blk_mq_recovery(struct mmc_queue *mq);
+ 
+diff --git a/drivers/mmc/core/queue.c b/drivers/mmc/core/queue.c
+index 5d187e063..4455466cc 100644
+--- a/drivers/mmc/core/queue.c
++++ b/drivers/mmc/core/queue.c
+@@ -255,6 +255,11 @@ static blk_status_t mmc_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
+ 		return BLK_STS_IOERR;
+ 	}
+ 
++	if (mmc_blk_write_denied(mq, req)) {
++		req->rq_flags |= RQF_QUIET;
++		return BLK_STS_IOERR;
++	}
++
+ 	issue_type = mmc_issue_type(mq, req);
+ 
+ 	spin_lock_irq(&mq->lock);
+-- 
+2.56.0
+

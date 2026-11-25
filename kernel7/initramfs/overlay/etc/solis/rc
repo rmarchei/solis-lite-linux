@@ -16,8 +16,14 @@ led state_bar1 20
 # no mmc block device exists at all.  Where one does exist (stage 2), flag it
 # read-only so that nothing typed into a shell writes to it by accident; this
 # is a guard against accidents, the kernel has initialised the card by then.
+# Honor /run/solis-debian.hold (matching /etc/solis/monitor) when stage 3 fell
+# back to rescue with a still-mounted userdata so cleanup can flush/unmount it.
+hold=" $(cat /run/solis-debian.hold 2>/dev/null) "
 for b in /sys/class/block/mmcblk*; do
 	[ -e "$b" ] || continue
+	case "$hold" in
+	*" ${b##*/} "*) continue ;;
+	esac
 	blockdev --setro "/dev/${b##*/}" 2>/dev/null
 done
 log "block devices: $(ls /sys/class/block 2>/dev/null | tr '\n' ' ')"

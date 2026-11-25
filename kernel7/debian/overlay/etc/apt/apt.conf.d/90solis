@@ -1,0 +1,2 @@
+// no background package activity: nothing downloads or writes on its own
+APT::Periodic::Enable "0";

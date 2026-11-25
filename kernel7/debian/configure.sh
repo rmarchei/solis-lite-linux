@@ -1,0 +1,97 @@
+#!/bin/sh
+# Runs inside the image (chroot, as root) after overlay/ has been copied in.
+set -e
+
+# --- what the Docker base tree carries on top of "debootstrap --variant=minbase"
+# (apt/dpkg speed-ups for containers, and a policy-rc.d that forbids starting
+# services): a real system wants none of it
+rm -f /etc/apt/apt.conf.d/docker-* /etc/dpkg/dpkg.cfg.d/docker-* /usr/sbin/policy-rc.d
+
+# --- services
+systemctl enable \
+	systemd-networkd.service \
+	solis-rtc-clock.service \
+	solis-usb-gadget.service \
+	solis-status.service \
+	solis-failsafe.service \
+	solis-boot-report.timer \
+	solis-sshd-keygen.service
+# (the getty on the USB serial port is started by udev when ttyGS0 appears:
+# /etc/udev/rules.d/91-solis-ttygs0.rules)
+# headless: no display manager will ever want graphical.target
+systemctl set-default multi-user.target
+# nothing to manage yet; started by hand or enabled per interface for Wi-Fi
+systemctl disable wpa_supplicant.service
+# Masked, not just disabled:
+#  - periodic jobs that download or rewrite things on their own
+#  - fstrim: a discard on the root would punch holes into debian.img, i.e.
+#    change block allocation on Android's filesystem
+#  - wait-online: usb0 is only "online" while a host is attached
+#  - systemd-pstore: would move the previous boot's kernel log out of pstore
+systemctl mask \
+	apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer \
+	fstrim.timer e2scrub_all.timer e2scrub_reap.service \
+	systemd-networkd-wait-online.service \
+	systemd-pstore.service
+
+# --- accounts: root has no password (serial autologin or opt-in SSH key).
+# Default admin user 'solis' (password 'solis', member of sudo) can log in by
+# password ONLY over the USB link (see /etc/ssh/sshd_config.d/solis.conf).
+# Fixed salt and shadow change-day keep the built image byte-reproducible.
+passwd -l root > /dev/null
+if ! id -u solis > /dev/null 2>&1; then
+	useradd -m -u 1000 -U -G sudo -s /bin/bash solis
+fi
+printf 'solis:%s\n' '$6$solislite$RHHBzg5vHK/E.0sSPB7V9dAQqtAn/Al1BtzIbVEiCAxEeWGMD9ANuemXMM5A.y2VYccgLMtN.LK1KQFiVTzrW/' | chpasswd -e
+chage -d 20000 solis
+rm -f /etc/passwd- /etc/shadow- /etc/group- /etc/gshadow- /etc/subuid- /etc/subgid-
+
+# --- per-device secrets and identifiers are made on first boot, not shipped
+rm -f /etc/ssh/ssh_host_*
+: > /etc/machine-id
+if [ -d /var/lib/dbus ]; then
+	rm -f /var/lib/dbus/machine-id
+	ln -s /etc/machine-id /var/lib/dbus/machine-id
+fi
+rm -f /var/lib/systemd/random-seed /var/lib/systemd/credential.secret
+
+# --- no journal on disk (journald.conf.d/solis.conf says volatile; without the
+# directory nothing can change its mind)
+rm -rf /var/log/journal
+
+# --- mount point of Android's userdata
+mkdir -p /mnt/userdata
+
+# --- apt: the build used a snapshot; the running system uses the live archive
+cat > /etc/apt/sources.list.d/debian.sources <<'SRC'
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie trixie-updates
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+
+Types: deb
+URIs: http://deb.debian.org/debian-security
+Suites: trixie-security
+Components: main
+Signed-By: /usr/share/keyrings/debian-archive-keyring.pgp
+SRC
+rm -rf /var/lib/apt/lists/*
+mkdir -p /var/lib/apt/lists/partial
+
+# --- nothing with build-time content or timestamps inside
+rm -f /var/log/dpkg.log /var/log/alternatives.log /var/log/bootstrap.log \
+	/var/log/apt/history.log /var/log/apt/term.log /var/log/apt/eipp.log.xz \
+	/var/cache/ldconfig/aux-cache /var/cache/debconf/*-old /var/lib/dpkg/*-old \
+	/var/log/faillog /var/log/lastlog /var/log/btmp /var/log/wtmp
+rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /root/.cache /root/.gnupg
+
+# --- units must at least parse
+systemd-analyze verify --man=no \
+	/etc/systemd/system/solis-rtc-clock.service \
+	/etc/systemd/system/solis-usb-gadget.service \
+	/etc/systemd/system/solis-status.service \
+	/etc/systemd/system/solis-failsafe.service \
+	/etc/systemd/system/solis-boot-report.service \
+	/etc/systemd/system/solis-boot-report.timer \
+	/etc/systemd/system/solis-sshd-keygen.service 2>&1 | grep -v 'Failed to connect\|does not exist, proceeding\|Unit .* not found' || true

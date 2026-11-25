@@ -1,0 +1,79 @@
+#!/bin/sh
+# Work on the Debian image from the rescue shell.
+#   solis-debian status   what the boot attempt logged; what is set up right now
+#   solis-debian check    read-only look at userdata: checkpoint, flag, image
+#   solis-debian attach   unlock, mount, e2fsck -p, mount the image on /mnt/newroot
+#   solis-debian fsck     full check of the image (e2fsck -f -y), image not mounted
+#   solis-debian detach   unmount everything, then eMMC read-only again
+# While something is attached the rescue system's monitor leaves the partition
+# writable (/run/solis-debian.hold) and it services the watchdog, so there is no
+# time limit here; the 600 s reboot deadline still applies unless you touch
+# /run/stay-up.  ALWAYS detach before you reboot.
+. /etc/solis/debian-lib
+DEB_LOG=/run/solis-debian.manual.log
+DEB_ECHO=1
+
+show() {
+	deb_state_load
+	echo "state: unlocked=${DEB_ST_UNLOCKED:-no} userdata=${DEB_ST_USERDATA:-not mounted} loop=${DEB_ST_LOOP:-none} image mounted=${DEB_ST_ROOT:-no}"
+	echo "eMMC:  force_ro=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null) write_window=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null) $DEB_PART ro=$(deb_ro "$DEB_PART") hold=$(cat "$DEB_HOLD" 2>/dev/null || echo none)"
+	grep -E " ($DEB_USERDATA_MNT|$DEB_ROOT_MNT|$DEB_BACKING) " /proc/mounts
+	return 0
+}
+
+case "$1" in
+status)
+	cat /run/www/debian-boot.txt 2>/dev/null
+	echo "reason: $(cat /run/solis-debian.reason 2>/dev/null)"
+	show
+	;;
+check)
+	deb_part_check && deb_inspect
+	;;
+attach)
+	DEB_FSCK_TIMEOUT=3600
+	deb_state_load
+	[ -z "$DEB_ST_UNLOCKED$DEB_ST_USERDATA$DEB_ST_LOOP$DEB_ST_ROOT" ] || { echo "something is attached already; solis-debian detach first" >&2; show; exit 1; }
+	deb_part_check && deb_inspect || exit 1
+	if deb_unlock && deb_attach; then
+		echo "Debian root on $DEB_ROOT_MNT, userdata on $DEB_USERDATA_MNT (read-write). When done: solis-debian detach"
+		exit 0
+	fi
+	echo "attach failed: $DEB_REASON" >&2
+	echo "left as far as it got, for inspection (solis-debian fsck works on the loop device); when done: solis-debian detach" >&2
+	show
+	exit 1
+	;;
+fsck)
+	deb_state_load
+	[ -n "$DEB_ST_LOOP" ] && [ -e "/sys/block/${DEB_ST_LOOP##*/}/loop/backing_file" ] || { echo "no image attached: solis-debian attach first (it may stop at the mount; that is fine)" >&2; exit 1; }
+	# never check a mounted filesystem: unmount, and make sure it is gone
+	if [ -n "$DEB_ST_ROOT" ] || grep -q "^$DEB_ST_LOOP " /proc/mounts; then
+		umount "$DEB_ROOT_MNT" 2>/dev/null
+		if grep -q "^$DEB_ST_LOOP " /proc/mounts; then
+			echo "$DEB_ST_LOOP is still mounted ($(grep "^$DEB_ST_LOOP " /proc/mounts | cut -d' ' -f2)): not running e2fsck" >&2
+			exit 1
+		fi
+		DEB_ST_ROOT=
+		deb_state_save
+	fi
+	e2fsck -f -y "$DEB_ST_LOOP"
+	rc=$?
+	echo "e2fsck exit $rc (0 clean, 1 errors corrected, 4 errors left)"
+	exit $rc
+	;;
+detach)
+	if deb_detach; then
+		echo "detached; eMMC read-only again"
+		show
+	else
+		echo "NOT fully detached: $DEB_REASON" >&2
+		show
+		exit 1
+	fi
+	;;
+*)
+	sed -n '2,12p' "$0"
+	exit 2
+	;;
+esac

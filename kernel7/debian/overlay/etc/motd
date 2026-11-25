@@ -1,0 +1,23 @@
+
+Debian on the Skyroam Solis Lite (mainline Linux, image file on Android's userdata)
+
+  This system REBOOTS to stock Android at 600 s uptime unless you run
+      touch /run/stay-up                   (this boot)
+      touch /etc/solis/disable-failsafe    (for good)
+  reboot / poweroff / a short press of the button all end in Android.
+
+  Things not to do here:
+   - write the RTC (hwclock -w, timedatectl set-time): Android stores the year
+     differently and its clock would jump by 68 years
+   - fsck or reformat /dev/mmcblk0p33, or write to any other eMMC partition
+     (the kernel refuses the latter)
+   - leave without a proper shutdown if you can help it: after a crash or a
+     reset this system will not start again until Android has had its /data
+     mounted once more and was left with:  setprop sys.powerctl reboot,recovery
+  /mnt/userdata is Android's /data, read-only here. This system is the file
+  debian.img in it; "touch /data/.disable-debian" under Android keeps it from
+  booting (the rescue system starts instead).
+
+  solis-uplink            route through the USB host (it must NAT 172.16.42.0/24)
+  journalctl -b           the log (kept in RAM)
+

@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 23:00:00 +0100
+Subject: [PATCH] ARM: configs: solis_defconfig: options for a Debian/systemd
+ root filesystem
+
+Enable what systemd asks for and was missing (kcmp, cgroup BPF, CFS
+bandwidth, the AF_ALG hash interface with HMAC/SHA-256), security.*
+extended attributes on ext4 and f2fs, and fscrypt and quota support so
+that an Android userdata f2fs carrying those features can be mounted
+read-write.  Restore BPF_UNPRIV_DEFAULT_OFF, an upstream default that the
+allnoconfig base had dropped.
+
+CONFIG_RTC_SYSTOHC stays off and the forced command line keeps
+mmcblk.default_ro_main=1.
+---
+ arch/arm/configs/solis_defconfig | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index d478804e6..2ccb3ef28 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -5,7 +5,6 @@ CONFIG_POSIX_MQUEUE=y
+ CONFIG_NO_HZ_IDLE=y
+ CONFIG_HIGH_RES_TIMERS=y
+ CONFIG_BPF_SYSCALL=y
+-# CONFIG_BPF_UNPRIV_DEFAULT_OFF is not set
+ CONFIG_IKCONFIG=y
+ CONFIG_IKCONFIG_PROC=y
+ # CONFIG_SCHED_CACHE is not set
+@@ -13,11 +12,13 @@ CONFIG_CGROUPS=y
+ CONFIG_MEMCG=y
+ CONFIG_BLK_CGROUP=y
+ CONFIG_CGROUP_SCHED=y
++CONFIG_CFS_BANDWIDTH=y
+ CONFIG_CGROUP_PIDS=y
+ CONFIG_CGROUP_FREEZER=y
+ CONFIG_CPUSETS=y
+ CONFIG_CGROUP_DEVICE=y
+ CONFIG_CGROUP_CPUACCT=y
++CONFIG_CGROUP_BPF=y
+ CONFIG_NAMESPACES=y
+ CONFIG_USER_NS=y
+ CONFIG_BLK_DEV_INITRD=y
+@@ -27,6 +28,7 @@ CONFIG_BLK_DEV_INITRD=y
+ # CONFIG_RD_LZ4 is not set
+ # CONFIG_INITRAMFS_PRESERVE_MTIME is not set
+ CONFIG_EXPERT=y
++CONFIG_KCMP=y
+ CONFIG_KALLSYMS_ALL=y
+ CONFIG_PERF_EVENTS=y
+ CONFIG_ARCH_MEDIATEK=y
+@@ -244,10 +246,15 @@ CONFIG_PHY_MTK_TPHY=y
+ CONFIG_EXT4_FS=y
+ # CONFIG_EXT4_USE_FOR_EXT2 is not set
+ CONFIG_EXT4_FS_POSIX_ACL=y
++CONFIG_EXT4_FS_SECURITY=y
+ CONFIG_F2FS_FS=y
+ # CONFIG_F2FS_STAT_FS is not set
++CONFIG_F2FS_FS_SECURITY=y
+ # CONFIG_F2FS_IOSTAT is not set
++CONFIG_FS_ENCRYPTION=y
+ CONFIG_FANOTIFY=y
++CONFIG_QUOTA=y
++CONFIG_QFMT_V2=y
+ CONFIG_AUTOFS_FS=y
+ CONFIG_FUSE_FS=y
+ # CONFIG_FUSE_PASSTHROUGH is not set
+@@ -269,9 +276,12 @@ CONFIG_PSTORE_RAM=y
+ CONFIG_NLS_CODEPAGE_437=y
+ CONFIG_NLS_ISO8859_1=y
+ CONFIG_NLS_UTF8=y
+-CONFIG_CRYPTO=y
++CONFIG_CRYPTO_HMAC=y
++CONFIG_CRYPTO_SHA256=y
+ CONFIG_CRYPTO_LZ4=y
+ CONFIG_CRYPTO_ZSTD=y
++CONFIG_CRYPTO_USER_API_HASH=y
++# CONFIG_CRYPTO_USER_API_ENABLE_OBSOLETE is not set
+ # CONFIG_CRYPTO_HW is not set
+ # CONFIG_CRC_OPTIMIZATIONS is not set
+ # CONFIG_XZ_DEC_X86 is not set
+-- 
+2.56.0
+

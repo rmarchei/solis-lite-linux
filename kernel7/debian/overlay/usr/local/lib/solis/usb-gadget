@@ -1,0 +1,74 @@
+#!/bin/sh
+# usb-gadget start|stop
+# Composite USB gadget through configfs: RNDIS Ethernet (usb0) + CDC ACM serial
+# (ttyGS0), same identity as the rescue system's.  The network side is
+# configured by systemd-networkd (10-usb0.network), the serial side by
+# serial-getty@ttyGS0.service.
+. /usr/local/lib/solis/functions
+
+CFS=/sys/kernel/config/usb_gadget
+G=$CFS/solis
+
+start() {
+	[ -d "$CFS" ] || { log "usb-gadget: no configfs gadget support"; exit 1; }
+	if [ -n "$(cat "$G/UDC" 2>/dev/null)" ]; then
+		exit 0
+	fi
+	mkdir -p "$G"
+	echo "$USB_VID" > "$G/idVendor"
+	echo "$USB_PID" > "$G/idProduct"
+	echo 0x0100 > "$G/bcdDevice"
+	echo 0x0200 > "$G/bcdUSB"
+	# interface association descriptors (composite device)
+	echo 0xef > "$G/bDeviceClass"
+	echo 0x02 > "$G/bDeviceSubClass"
+	echo 0x01 > "$G/bDeviceProtocol"
+	mkdir -p "$G/strings/0x409"
+	echo "$USB_SERIAL" > "$G/strings/0x409/serialnumber"
+	echo "Skyroam" > "$G/strings/0x409/manufacturer"
+	echo "Solis Lite (Debian, mainline Linux)" > "$G/strings/0x409/product"
+	mkdir -p "$G/configs/c.1/strings/0x409"
+	echo "RNDIS + ACM" > "$G/configs/c.1/strings/0x409/configuration"
+	echo 250 > "$G/configs/c.1/MaxPower"
+	mkdir -p "$G/functions/rndis.usb0"
+	echo "$DEV_MAC" > "$G/functions/rndis.usb0/dev_addr"
+	echo "$HOST_MAC" > "$G/functions/rndis.usb0/host_addr"
+	# Microsoft OS descriptors so Windows binds its RNDIS driver by itself
+	echo 1 > "$G/os_desc/use"
+	echo 0xcd > "$G/os_desc/b_vendor_code"
+	echo MSFT100 > "$G/os_desc/qw_sign"
+	echo RNDIS > "$G/functions/rndis.usb0/os_desc/interface.rndis/compatible_id"
+	echo 5162001 > "$G/functions/rndis.usb0/os_desc/interface.rndis/sub_compatible_id"
+	mkdir -p "$G/functions/acm.GS0"
+	[ -e "$G/os_desc/c.1" ] || ln -s "$G/configs/c.1" "$G/os_desc/c.1"
+	# RNDIS has to be the first function for Windows
+	[ -e "$G/configs/c.1/rndis.usb0" ] || ln -s "$G/functions/rndis.usb0" "$G/configs/c.1/"
+	[ -e "$G/configs/c.1/acm.GS0" ] || ln -s "$G/functions/acm.GS0" "$G/configs/c.1/"
+	# never bind a gadget that lacks one of its two functions
+	[ -L "$G/configs/c.1/rndis.usb0" ] && [ -L "$G/configs/c.1/acm.GS0" ] || {
+		log "usb-gadget: could not create both functions"
+		exit 1
+	}
+	# the controller is built in, but give it a moment on a slow boot
+	n=0
+	while [ -z "$(ls /sys/class/udc 2>/dev/null)" ] && [ "$n" -lt 50 ]; do
+		sleep 0.2
+		n=$((n + 1))
+	done
+	UDC=$(ls /sys/class/udc 2>/dev/null | head -n1)
+	[ -n "$UDC" ] || { log "usb-gadget: no USB device controller"; exit 1; }
+	echo "$UDC" > "$G/UDC" || { log "usb-gadget: cannot bind to $UDC"; exit 1; }
+	log "usb-gadget: bound to $UDC (RNDIS usb0 $DEV_IP, ACM ttyGS0)"
+}
+
+stop() {
+	[ -d "$G" ] || exit 0
+	echo "" > "$G/UDC" 2>/dev/null
+	exit 0
+}
+
+case "$1" in
+start) start ;;
+stop) stop ;;
+*) echo "usage: $0 start|stop" >&2; exit 2 ;;
+esac

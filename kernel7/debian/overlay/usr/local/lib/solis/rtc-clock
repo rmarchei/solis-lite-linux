@@ -1,0 +1,32 @@
+#!/bin/sh
+# Set the system clock from the PMIC's RTC without ever writing the RTC.
+#
+# The stock firmware stores the year as (year - 1968).  The mainline mt6397
+# driver reads that field as (year - 1900) and, for values before 1968, adds
+# the length of its 1900..2027 range.  The result is the right day and time in
+# a year 60 too high (2026 reads as 2086), and anything written back from here
+# would send Android 68 years into the future - which is why the kernel is
+# built without RTC_SYSTOHC and why nothing here calls hwclock.
+#
+# Undo the driver's arithmetic: subtract its range (1900-01-01 .. 2028-01-01 =
+# 46751 days) to get the date as it is stored, then add the 68 years.
+. /usr/local/lib/solis/functions
+
+RANGE=4039286400
+e=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null) || exit 0
+case "$e" in
+'' | *[!0-9]*) exit 0 ;;
+esac
+stored=$(date -u -d "@$((e - RANGE))" '+%Y %m-%d %H:%M:%S' 2>/dev/null) || exit 0
+y=${stored%% *}
+# stored years 52..67 are 2020..2035; anything else is not this situation
+if [ "$y" -lt 1952 ] || [ "$y" -gt 1967 ]; then
+	log "rtc-clock: RTC reads $(date -u -d "@$e" '+%F %T'), not the stock firmware's encoding; clock left alone"
+	exit 0
+fi
+real="$((y + 68))-${stored#* }"
+if date -u -s "$real" > /dev/null 2>&1; then
+	log "rtc-clock: system clock set to $real UTC (RTC read-only; driver said $(date -u -d "@$e" '+%F'))"
+else
+	log "rtc-clock: could not set the clock to $real"
+fi

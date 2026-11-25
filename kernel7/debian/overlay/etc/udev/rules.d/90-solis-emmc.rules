@@ -1,0 +1,7 @@
+# The eMMC belongs to Android.  The only partition this system may write to is
+# "userdata" (it holds this system's image file); the stage 3 initramfs gives
+# every other partition its own read-only flag before it unlocks the disk, and
+# the kernel's write window refuses writes outside userdata whatever node they
+# come through.  This rule puts the flag back should a partition device ever
+# be re-created.
+ACTION=="add|change", SUBSYSTEM=="block", KERNEL=="mmcblk0p*", ENV{PARTNAME}!="userdata", RUN+="/usr/sbin/blockdev --setro /dev/%k"

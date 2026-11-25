@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Tue, 24 Nov 2026 23:00:00 +0100
+Subject: [PATCH] watchdog: mtk_wdt: make the reload diagnostics switchable
+
+The reload log added for the Skyroam Solis Lite bring-up prints one line
+every 10 s for as long as the watchdog is serviced.  That was what the
+short-lived rescue image needed; a system that stays up for days (systemd
+with RuntimeWatchdogSec) only fills its journal with it.
+
+Add a writable "ping_log" parameter, on by default so the rescue images
+behave as before.  A long-running system turns it off with
+  echo N > /sys/module/mtk_wdt/parameters/ping_log
+---
+ drivers/watchdog/mtk_wdt.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 843951645..9a1485786 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -73,6 +73,7 @@
+ #define MT7988_TOPRGU_SW_RST_NUM	24
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
++static bool ping_log = true;
+ static unsigned int timeout;
+ 
+ struct mtk_wdt_dev {
+@@ -285,7 +286,11 @@ static u32 mtk_wdt_dbg_counter(struct mtk_wdt_dev *mtk_wdt)
+ 
+ static bool mtk_wdt_dbg_due(struct mtk_wdt_dev *mtk_wdt)
+ {
+-	if (++mtk_wdt->dbg_pings > 5 &&
++	mtk_wdt->dbg_pings++;
++	if (!ping_log)
++		return false;
++
++	if (mtk_wdt->dbg_pings > 5 &&
+ 	    !time_after(jiffies, mtk_wdt->dbg_last + 10 * HZ))
+ 		return false;
+ 
+@@ -603,6 +608,9 @@ module_param(timeout, uint, 0);
+ MODULE_PARM_DESC(timeout, "Watchdog heartbeat in seconds");
+ 
+ module_param(nowayout, bool, 0);
++module_param(ping_log, bool, 0644);
++MODULE_PARM_DESC(ping_log,
++		 "Log TOPRGU state around watchdog reloads (bring-up diagnostics, default=1)");
+ MODULE_PARM_DESC(nowayout, "Watchdog cannot be stopped once started (default="
+ 			__MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
+ 
+-- 
+2.56.0
+

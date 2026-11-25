@@ -136,9 +136,16 @@ while :; do
 	fi
 	[ "$now_ok" = 1 ] && prev=$now
 
-	# Catch any eMMC block devices that finish probing asynchronously after rc
+	# Catch any eMMC block devices that finish probing asynchronously after rc.
+	# The one exception: while "solis-debian attach" (stage 3) works on the
+	# Debian image it names the devices it needs writable in
+	# /run/solis-debian.hold; those are left alone until it has detached.
+	hold=" $(cat /run/solis-debian.hold 2>/dev/null) "
 	for b in /sys/class/block/mmcblk*; do
 		[ -e "$b/ro" ] || continue
+		case "$hold" in
+		*" ${b##*/} "*) continue ;;
+		esac
 		if [ "$(cat "$b/ro" 2>/dev/null)" = "0" ]; then
 			blockdev --setro "/dev/${b##*/}" 3>&- 2>/dev/null \
 				&& mlog "set /dev/${b##*/} read-only" \

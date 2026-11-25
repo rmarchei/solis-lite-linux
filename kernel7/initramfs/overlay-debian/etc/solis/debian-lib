@@ -1,0 +1,533 @@
+# Stage 3: boot Debian from an ext4 image file kept on Android's userdata.
+# Sourced by /init and by /usr/local/bin/solis-debian.  busybox ash.
+#
+# Order of events, each step logged as "solis-init: debian: ...":
+#   deb_part_check  the partition exists, has the expected GPT name, holds f2fs
+#   deb_inspect     mount it READ-ONLY while the eMMC is still read-only at the
+#                   block layer (f2fs then writes nothing at all); require that
+#                   Android left a clean checkpoint; look for the disable flag
+#                   and the image; unmount
+#   deb_unlock      mark every other partition read-only individually, declare
+#                   the write window, clear force_ro, verify
+#   deb_attach      mount userdata read-write, loop device (direct I/O, no
+#                   discards - enforced), e2fsck -p, mount the image, check
+#                   that it holds a runnable init
+#   deb_handover    (only /init) park the read-write mount in /run/initramfs,
+#                   give Debian a read-only view, switch_root
+#   deb_detach      undo all of it, each step verified, and lock the eMMC
+#                   again - only once nothing is mounted any more
+#
+# What has been done so far is kept in $DEB_STATE until it has been undone, and
+# $DEB_HOLD tells the rescue system's monitor to leave our partition writable
+# for as long as we hold it.
+. /etc/solis/functions
+. /etc/solis-debian.conf
+
+DEB_USERDATA_MNT=/mnt/userdata
+DEB_ROOT_MNT=/mnt/newroot
+DEB_BACKING=/run/initramfs/backing
+DEB_LOG=/run/solis-debian.log
+DEB_STATE=/run/solis-debian.state
+DEB_HOLD=/run/solis-debian.hold
+
+# to the kernel log (and so to pstore), to $DEB_LOG, and - when a person runs
+# solis-debian - to the terminal
+dlog() {
+	log "debian: $*"
+	echo "[$(cut -d' ' -f1 /proc/uptime)] $*" >> "$DEB_LOG" 2>/dev/null
+	[ -z "$DEB_ECHO" ] || echo "$*"
+}
+
+# deb_fail <reason>: remember why, return 1
+deb_fail() {
+	DEB_REASON=$*
+	dlog "FAILED: $*"
+	return 1
+}
+
+# ---------------------------------------------------------------- state
+# Variables describing what is set up right now; written to $DEB_STATE after
+# every change so that a later "solis-debian detach" can finish the job.
+DEB_ST_UNLOCKED=
+DEB_ST_USERDATA=
+DEB_ST_LOOP=
+DEB_ST_ROOT=
+DEB_ST_VIEW=
+
+deb_state_save() {
+	cat > "$DEB_STATE" <<ST
+DEB_ST_UNLOCKED=$DEB_ST_UNLOCKED
+DEB_ST_USERDATA=$DEB_ST_USERDATA
+DEB_ST_LOOP=$DEB_ST_LOOP
+DEB_ST_ROOT=$DEB_ST_ROOT
+DEB_ST_VIEW=$DEB_ST_VIEW
+ST
+}
+
+deb_state_load() {
+	[ -r "$DEB_STATE" ] && . "$DEB_STATE"
+	return 0
+}
+
+deb_mounted() {
+	grep -q " $1 " /proc/mounts
+}
+
+# ---------------------------------------------------------------- watchdog
+# The boot chain hands the watchdog over running, and the kernel services it
+# only until user space opens it or 60 s have passed.  Mounting, e2fsck and the
+# checks below can take longer than that on a bad day, so a helper process
+# services it meanwhile - but only up to DEB_BOOT_DEADLINE seconds of uptime:
+# a step that hangs for good still ends in a reset (and with the image in
+# "recovery" that means Android).  The helper is the only process that ever
+# holds the device; stopping it closes the device without the magic character,
+# which leaves the watchdog running with a full period for systemd, or the
+# rescue system's monitor, to take it over.
+DEB_WDT_PID=
+
+deb_wdt_start() {
+	[ -z "$DEB_WDT_PID" ] || return 0
+	[ -c /dev/watchdog ] || { dlog "no /dev/watchdog to service"; return 0; }
+	(
+		exec 3> /dev/watchdog || exit 1
+		while [ "$(uptime_s)" -lt "$DEB_BOOT_DEADLINE" ]; do
+			echo -n k >&3 || exit 1
+			sleep 2 3>&-
+		done
+		log "debian: ${DEB_BOOT_DEADLINE}s of uptime and still not handed over: no longer servicing the watchdog"
+	) &
+	DEB_WDT_PID=$!
+	dlog "servicing the watchdog during the slow steps (pid $DEB_WDT_PID, until ${DEB_BOOT_DEADLINE}s uptime)"
+}
+
+deb_wdt_stop() {
+	[ -n "$DEB_WDT_PID" ] || return 0
+	kill "$DEB_WDT_PID" 2>/dev/null
+	wait "$DEB_WDT_PID" 2>/dev/null
+	DEB_WDT_PID=
+}
+
+# ---------------------------------------------------------------- checks
+deb_parts() {
+	local p
+	for p in /sys/block/"$DEB_DISK"/"$DEB_DISK"p*; do
+		[ -e "$p" ] && echo "${p##*/}"
+	done
+}
+
+deb_ro() {
+	cat "/sys/class/block/$1/ro" 2>/dev/null
+}
+
+# 4 bytes at offset 1024 of an f2fs are 0xF2F52010, little endian
+deb_magic() {
+	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -v -e '1/1 "%02x"'
+}
+
+deb_part_check() {
+	local n name same p m
+	n=$((DEB_WAIT_SECS * 5))
+	while [ ! -b "/dev/$DEB_PART" ] && [ "$n" -gt 0 ]; do
+		sleep 0.2
+		n=$((n - 1))
+	done
+	[ -b "/dev/$DEB_PART" ] || { deb_fail "/dev/$DEB_PART did not appear within ${DEB_WAIT_SECS}s"; return 1; }
+	[ -e "/sys/block/$DEB_DISK/$DEB_PART" ] || { deb_fail "$DEB_PART is not a partition of $DEB_DISK"; return 1; }
+	name=$(sed -n 's/^PARTNAME=//p' "/sys/class/block/$DEB_PART/uevent")
+	[ "$name" = "$DEB_PARTNAME" ] || { deb_fail "$DEB_PART is named '$name', expected '$DEB_PARTNAME'"; return 1; }
+	same=0
+	for p in $(deb_parts); do
+		grep -qx "PARTNAME=$DEB_PARTNAME" "/sys/class/block/$p/uevent" && same=$((same + 1))
+	done
+	[ "$same" = 1 ] || { deb_fail "$same partitions are named '$DEB_PARTNAME'"; return 1; }
+	m=$(deb_magic "/dev/$DEB_PART" 1024 4)
+	[ "$m" = 1020f5f2 ] || { deb_fail "no f2fs on $DEB_PART (magic '$m')"; return 1; }
+	dlog "$DEB_PART is '$DEB_PARTNAME', f2fs, $(( $(cat "/sys/class/block/$DEB_PART/size") / 2048 )) MiB, ro=$(deb_ro "$DEB_PART")"
+}
+
+# The state Android left its filesystem in, read from the checkpoint the
+# read-only mount loaded (nothing has been written, so it is what is on disk).
+#   bit 0x01 CP_UMOUNT_FLAG   written by a clean unmount
+#   bit 0x02 orphan inodes present      0x08 error      0x10 fsck wanted
+# Without the umount flag the next read-write mount - ours - would have to
+# finish what Android's kernel began: roll its fsync records forward, delete
+# its orphans.  That is Android's job.  Refuse, and say how to get a clean one.
+deb_f2fs_clean() { # $1 = marker line written to the kernel log before the mount
+	local cp flags um pending dlog_snap seen_st seen_bad
+	cp=$(cat "/sys/fs/f2fs/$DEB_PART/stat/cp_status" 2>/dev/null)
+	case "$cp" in
+	'' | *[!0-9a-fA-F]*) deb_fail "cannot read the f2fs checkpoint flags of $DEB_PART ('$cp')"; return 1 ;;
+	esac
+	flags=$((0x$cp))
+	um=no
+	[ $((flags & 1)) = 0 ] || um=yes
+	# Require a complete, unique, strictly ordered kernel-log observation for
+	# THIS exact ro,norecovery mount: unique start marker -> exactly one
+	# f2fs_recover_fsync_data check_only: 1 -> exactly one Mounted with
+	# checkpoint version, with zero early/duplicate completions. Any
+	# same-device "drop all fsynced data" anywhere in the probe interval
+	# unconditionally vetoes unlock.
+	if ! dlog_snap=$(dmesg 2>/dev/null); then
+		deb_fail "cannot read kernel log to verify $DEB_PART f2fs recovery check"
+		return 1
+	fi
+	seen_st=0
+	seen_bad=1
+	pending=unknown
+	eval "$(printf '%s\n' "$dlog_snap" | awk -v m="$1" -v dev="F2FS-fs ($DEB_PART): " '
+	BEGIN { st = 0; bad = 0; p = "no"; chk = 0; mnt = 0; }
+	index($0, m) {
+		if (st == 0) st = 1; else bad = 1;
+		next;
+	}
+	st == 0 { next; }
+	index($0, dev "drop all fsynced data") { p = "yes"; next; }
+	index($0, dev "f2fs_recover_fsync_data: recovery fsync data, check_only: 1") {
+		chk++;
+		if (st == 1) st = 2; else bad = 1;
+		next;
+	}
+	index($0, dev "Mounted with checkpoint version =") {
+		mnt++;
+		if (st == 2) st = 3; else bad = 1;
+		next;
+	}
+	END {
+		if (chk != 1 || mnt != 1) bad = 1;
+		printf "seen_st=%d seen_bad=%d pending=%s\n", st, bad, p;
+	}')"
+	dlog "f2fs checkpoint flags 0x$cp: clean unmount $um, orphans $([ $((flags & 2)) = 0 ] && echo no || echo yes), error $([ $((flags & 8)) = 0 ] && echo no || echo yes), fsck wanted $([ $((flags & 16)) = 0 ] && echo no || echo yes); fsync data to roll forward: $pending"
+	if [ "$pending" = yes ]; then
+		deb_fail "$DEB_PARTNAME holds fsync data Android has not rolled forward yet: boot Android, then reboot with: setprop sys.powerctl reboot,recovery"
+		return 1
+	fi
+	if [ "$seen_st" != 3 ] || [ "$seen_bad" != 0 ]; then
+		deb_fail "incomplete or contradictory kernel log for $DEB_PART read-only mount (stage $seen_st/3 bad=$seen_bad for $1): refusing unlock"
+		return 1
+	fi
+	if [ $((flags & 26)) != 0 ]; then
+		deb_fail "$DEB_PARTNAME has orphans, an error or a pending fsck (checkpoint flags 0x$cp): let Android repair its /data first"
+		return 1
+	fi
+	if [ "$um" = no ] && [ "$DEB_F2FS_CLEAN" != checkpoint ]; then
+		deb_fail "$DEB_PARTNAME was not unmounted cleanly by Android (checkpoint flags 0x$cp, no umount flag): not unlocking. Reboot from Android with: setprop sys.powerctl reboot,recovery"
+		return 1
+	fi
+}
+
+# the image as seen through the mounted userdata ($1 = where it is mounted);
+# sets DEB_IMG_MIB
+deb_image_check() {
+	local img m ext_out
+	img="$1/$DEB_IMAGE"
+	[ ! -e "$1/$DEB_DISABLE_FLAG" ] || { deb_fail "$DEB_DISABLE_FLAG is present on $DEB_PARTNAME"; return 1; }
+	[ -f "$img" ] && [ ! -L "$img" ] || { deb_fail "no regular file $DEB_IMAGE on $DEB_PARTNAME"; return 1; }
+	set -- $(stat -c '%s %b %B' "$img")
+	DEB_IMG_MIB=$(($1 / 1048576))
+	[ "$DEB_IMG_MIB" -ge "$DEB_MIN_MIB" ] || { deb_fail "$DEB_IMAGE is only $DEB_IMG_MIB MiB"; return 1; }
+	[ $(($1 % 4096)) = 0 ] || { deb_fail "size of $DEB_IMAGE is not a multiple of 4096"; return 1; }
+	m=$(deb_magic "$img" 1080 2)
+	[ "$m" = 53ef ] || { deb_fail "$DEB_IMAGE holds no ext2/3/4 filesystem (magic '$m')"; return 1; }
+	# Every block of the image from byte 0 to EOF must be backed by a real,
+	# written extent: st_blocks*512 alone can miss a 4 KiB hole under F2FS
+	# because indirect node blocks are counted in st_blocks.
+	if [ $(($2 * $3)) -lt "$1" ]; then
+		deb_fail "$DEB_IMAGE is sparse or incomplete ($(($2 * $3 / 1048576)) of $DEB_IMG_MIB MiB allocated): install it again in full"
+		return 1
+	fi
+	if ! ext_out=$(solis-check-extents "$img" "$1" 2>&1); then
+		deb_fail "$DEB_IMAGE is sparse or incomplete ($ext_out): install it again in full"
+		return 1
+	fi
+}
+
+deb_inspect() {
+	local rc mark
+	mkdir -p "$DEB_USERDATA_MNT"
+	[ "$(deb_ro "$DEB_PART")" = 1 ] || { deb_fail "$DEB_PART is writable before anything was unlocked (solis-debian detach first)"; return 1; }
+	mark="probe-$$-$(cut -d' ' -f1 /proc/uptime | tr -d .)"
+	log "debian: read-only look at $DEB_PART ($mark)"
+	if ! mount -t f2fs -o ro,norecovery "/dev/$DEB_PART" "$DEB_USERDATA_MNT" 2>> "$DEB_LOG"; then
+		deb_fail "cannot mount $DEB_PART read-only"
+		return 1
+	fi
+	rc=0
+	deb_f2fs_clean "$mark" && deb_image_check "$DEB_USERDATA_MNT" || rc=1
+	umount "$DEB_USERDATA_MNT" || { deb_fail "cannot unmount $DEB_PART after the inspection"; return 1; }
+	[ "$rc" = 0 ] || return 1
+	dlog "found $DEB_IMAGE ($DEB_IMG_MIB MiB, ext4, fully allocated) and no $DEB_DISABLE_FLAG"
+}
+
+# ---------------------------------------------------------------- lock state
+# Every partition but ours gets its own read-only flag (BLKROSET) first, while
+# the whole disk is still read-only, so none of them is writable for a moment.
+# The write window makes the driver refuse writes outside our partition even
+# through the whole-disk node.  Only then is force_ro cleared.
+deb_unlock() {
+	local win want p
+	win=/sys/block/$DEB_DISK/write_window
+	[ -e "$win" ] || { deb_fail "kernel has no write_window for $DEB_DISK: not unlocking the whole disk"; return 1; }
+	# from here on the rescue system's monitor must not "repair" what we do
+	echo "$DEB_DISK $DEB_PART" > "$DEB_HOLD"
+	DEB_ST_UNLOCKED=1
+	deb_state_save
+	for p in $(deb_parts); do
+		[ "$p" = "$DEB_PART" ] && continue
+		blockdev --setro "/dev/$p" 2>> "$DEB_LOG" || { deb_fail "cannot mark $p read-only"; return 1; }
+	done
+	want="$(cat "/sys/class/block/$DEB_PART/start") $(cat "/sys/class/block/$DEB_PART/size")"
+	[ "$(cat "$win")" = "$want" ] || echo "$want" > "$win" 2>> "$DEB_LOG"
+	[ "$(cat "$win")" = "$want" ] || { deb_fail "write window is '$(cat "$win")', wanted '$want'"; return 1; }
+	# our partition and the disk node must not carry a read-only flag of their
+	# own (the rescue system sets one on everything); the disk as a whole is
+	# still read-only at this point
+	blockdev --setrw "/dev/$DEB_PART" 2>> "$DEB_LOG"
+	blockdev --setrw "/dev/$DEB_DISK" 2>> "$DEB_LOG"
+	echo 0 > "/sys/block/$DEB_DISK/force_ro" 2>> "$DEB_LOG"
+	deb_lock_check unlocked
+}
+
+# deb_lock_check unlocked|locked: verify the read-only flags of everything
+deb_lock_check() {
+	local bad p b r
+	bad=
+	for p in $(deb_parts); do
+		r=$(deb_ro "$p")
+		if [ "$p" = "$DEB_PART" ] && [ "$1" = unlocked ]; then
+			[ "$r" = 0 ] || bad="$bad $p(ro=$r)"
+		else
+			[ "$r" = 1 ] || bad="$bad $p(ro=$r)"
+		fi
+	done
+	for b in "${DEB_DISK}boot0" "${DEB_DISK}boot1"; do
+		[ -e "/sys/class/block/$b" ] || continue
+		[ "$(deb_ro "$b")" = 1 ] || bad="$bad $b(ro=$(deb_ro "$b"))"
+	done
+	if [ -n "$bad" ]; then
+		deb_fail "read-only state is wrong ($1):$bad"
+		return 1
+	fi
+	dlog "eMMC $1: $DEB_PART ro=$(deb_ro "$DEB_PART"), every other partition and the boot areas ro=1, write window '$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null)'"
+}
+
+# Only ever called with nothing of ours mounted on the eMMC.  Writing force_ro
+# waits for requests already under way (the driver drains its queue).
+deb_relock() {
+	echo 1 > "/sys/block/$DEB_DISK/force_ro" 2>> "$DEB_LOG"
+	deb_lock_check locked || return 1
+	DEB_ST_UNLOCKED=
+	rm -f "$DEB_STATE" "$DEB_HOLD"
+}
+
+# ---------------------------------------------------------------- attach
+deb_fsck() { # one e2fsck -p run; prints its exit status
+	timeout "$DEB_FSCK_TIMEOUT" e2fsck -p "$1" >> "$DEB_LOG" 2>&1
+	echo $?
+}
+
+deb_attach() {
+	local l rc dio dmax
+	mkdir -p "$DEB_USERDATA_MNT" "$DEB_ROOT_MNT"
+	if ! mount -t f2fs -o "$DEB_USERDATA_OPTS" "/dev/$DEB_PART" "$DEB_USERDATA_MNT" 2>> "$DEB_LOG"; then
+		deb_fail "cannot mount $DEB_PART read-write"
+		return 1
+	fi
+	DEB_ST_USERDATA=$DEB_USERDATA_MNT
+	deb_state_save
+	# in-place updates for the rare write that is not direct I/O
+	echo 1 > "/sys/fs/f2fs/$DEB_PART/ipu_policy" 2>/dev/null
+	deb_image_check "$DEB_USERDATA_MNT" || return 1
+
+	DEB_ST_LOOP=$(losetup --direct-io=on --find --show "$DEB_USERDATA_MNT/$DEB_IMAGE" 2>> "$DEB_LOG")
+	[ -b "$DEB_ST_LOOP" ] || { DEB_ST_LOOP=; deb_fail "losetup failed"; return 1; }
+	deb_state_save
+	l=${DEB_ST_LOOP##*/}
+	# Both are requirements, not preferences:
+	#  - direct I/O: f2fs then overwrites the image's blocks in place;
+	#  - no discards: with discard_max_bytes 0 the loop driver refuses discard
+	#    AND write-zeroes requests before it would call fallocate() on the
+	#    image (lo_fallocate() in drivers/block/loop.c), so nothing can punch a
+	#    hole into it or make f2fs reallocate its blocks; the block layer then
+	#    zeroes by writing zeros.
+	dio=$(cat "/sys/block/$l/loop/dio" 2>/dev/null)
+	[ "$dio" = 1 ] || { deb_fail "$DEB_ST_LOOP is not using direct I/O (dio='$dio')"; return 1; }
+	echo 0 > "/sys/block/$l/queue/discard_max_bytes" 2>> "$DEB_LOG"
+	dmax=$(cat "/sys/block/$l/queue/discard_max_bytes" 2>/dev/null)
+	[ "$dmax" = 0 ] || { deb_fail "cannot switch discards off on $DEB_ST_LOOP (discard_max_bytes='$dmax')"; return 1; }
+	dlog "$DEB_ST_LOOP on $DEB_IMAGE: direct I/O on, discard_max_bytes 0 (so no discard and no fallocate-based zeroing reaches the image)"
+
+	rc=$(deb_fsck "$DEB_ST_LOOP")
+	if [ "$rc" = 1 ]; then
+		# it repaired something: the filesystem has to pass a second run
+		dlog "e2fsck -p corrected errors; checking again"
+		rc=$(deb_fsck "$DEB_ST_LOOP")
+		[ "$rc" = 0 ] || rc="$rc on the second run"
+	fi
+	case "$rc" in
+	0) dlog "e2fsck -p: ok ($(tail -n 1 "$DEB_LOG" | cut -c1-90))" ;;
+	*) deb_fail "e2fsck -p exit $rc (2: wants a reboot, 4: errors left, 8: could not run, 124/143: over ${DEB_FSCK_TIMEOUT}s); see $DEB_LOG"; return 1 ;;
+	esac
+
+	if ! mount -t ext4 -o "$DEB_ROOT_OPTS" "$DEB_ST_LOOP" "$DEB_ROOT_MNT" 2>> "$DEB_LOG"; then
+		deb_fail "cannot mount the image"
+		return 1
+	fi
+	DEB_ST_ROOT=$DEB_ROOT_MNT
+	deb_state_save
+	[ -e "$DEB_ROOT_MNT/etc/os-release" ] || { deb_fail "the image has no /etc/os-release"; return 1; }
+	[ -d "$DEB_ROOT_MNT/mnt/userdata" ] || { deb_fail "the image has no /mnt/userdata"; return 1; }
+	# Run something from the image: it shows that this kernel can execute its
+	# binaries at all, and resolves /sbin/init the way the image sees it (it is
+	# an absolute symlink).  Not "init --version": started by that name outside
+	# PID 1, systemd acts as telinit and waits for a manager that is not there.
+	timeout 20 chroot "$DEB_ROOT_MNT" /usr/bin/test -x /sbin/init 2>> "$DEB_LOG" ||
+		{ deb_fail "the image has no executable /sbin/init, or its binaries do not run on this kernel"; return 1; }
+	dlog "root filesystem mounted: $(sed -n 's/^PRETTY_NAME=//p' "$DEB_ROOT_MNT/etc/os-release" | tr -d '"'), /sbin/init -> $(readlink "$DEB_ROOT_MNT/sbin/init")"
+}
+
+# ---------------------------------------------------------------- detach
+# Undo deb_attach and deb_unlock as far as they got, in the one order that
+# works, and VERIFY each step: the image's filesystem unmounted, the loop
+# device really released (its backing file gone, not just losetup returning),
+# Android's filesystem unmounted - and only then the eMMC read-only again.
+# If a step cannot be completed everything after it is left alone, the state
+# file stays, and 1 is returned: better a visibly unfinished clean-up than a
+# lock put over a filesystem that is still mounted read-write.
+deb_detach() {
+	local l n
+	deb_state_load
+	if [ -n "$DEB_ST_VIEW" ]; then
+		deb_mounted "$DEB_ST_VIEW" && umount "$DEB_ST_VIEW" 2>> "$DEB_LOG"
+		deb_mounted "$DEB_ST_VIEW" && { deb_fail "clean-up stopped: cannot unmount $DEB_ST_VIEW"; return 1; }
+		DEB_ST_VIEW=
+		deb_state_save
+	fi
+	if [ -n "$DEB_ST_ROOT" ]; then
+		deb_mounted "$DEB_ST_ROOT" && umount "$DEB_ST_ROOT" 2>> "$DEB_LOG"
+		deb_mounted "$DEB_ST_ROOT" && { deb_fail "clean-up stopped: cannot unmount the image from $DEB_ST_ROOT"; return 1; }
+		DEB_ST_ROOT=
+		deb_state_save
+	fi
+	if [ -n "$DEB_ST_LOOP" ]; then
+		l=${DEB_ST_LOOP##*/}
+		[ -e "/sys/block/$l/loop/backing_file" ] && losetup -d "$DEB_ST_LOOP" 2>> "$DEB_LOG"
+		n=0
+		while [ -e "/sys/block/$l/loop/backing_file" ] && [ "$n" -lt 25 ]; do
+			sleep 0.2
+			n=$((n + 1))
+		done
+		[ -e "/sys/block/$l/loop/backing_file" ] && { deb_fail "clean-up stopped: $DEB_ST_LOOP still holds $(cat "/sys/block/$l/loop/backing_file")"; return 1; }
+		DEB_ST_LOOP=
+		deb_state_save
+	fi
+	if [ -n "$DEB_ST_USERDATA" ]; then
+		n=0
+		while ( deb_mounted "$DEB_ST_USERDATA" || [ -e "/sys/fs/f2fs/$DEB_PART" ] ) && [ "$n" -lt 15 ]; do
+			deb_mounted "$DEB_ST_USERDATA" && umount "$DEB_ST_USERDATA" 2>> "$DEB_LOG"
+			if ! deb_mounted "$DEB_ST_USERDATA" && [ ! -e "/sys/fs/f2fs/$DEB_PART" ]; then
+				break
+			fi
+			sleep 0.2
+			n=$((n + 1))
+		done
+		if deb_mounted "$DEB_ST_USERDATA" || [ -e "/sys/fs/f2fs/$DEB_PART" ]; then
+			deb_fail "clean-up stopped: $DEB_PART is still mounted"
+			return 1
+		fi
+		DEB_ST_USERDATA=
+		deb_state_save
+	fi
+	if [ -n "$DEB_ST_UNLOCKED" ] || [ "$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)" = 0 ]; then
+		deb_relock || return 1
+	fi
+	rm -f "$DEB_STATE" "$DEB_HOLD"
+	return 0
+}
+
+# ---------------------------------------------------------------- handover
+# What systemd-shutdown switches into at the very end (the dracut convention):
+# a root in /run that can unmount the Debian root, detach the loop device and
+# unmount Android's filesystem cleanly, which nothing running from the Debian
+# root itself could do.
+deb_shutdown_env() {
+	local d
+	d=/run/initramfs
+	mkdir -p "$d/bin" "$d/lib" "$d/etc" "$d/proc" "$d/sys" "$d/dev" "$d/run" "$d/tmp" "$d/oldroot" "$d/backing" "$d/mnt" || return 1
+	chmod 700 "$d" "$d/backing"
+	cp /bin/busybox "$d/bin/busybox" || return 1
+	cp /lib/ld-musl-armhf.so.1 "$d/lib/ld-musl-armhf.so.1" || return 1
+	ln -sf ld-musl-armhf.so.1 "$d/lib/libc.musl-armv7.so.1"
+	cp /etc/solis/debian-shutdown "$d/shutdown" || return 1
+	chmod 755 "$d/shutdown"
+	cat > "$d/etc/shutdown.env" <<ENV
+DEB_DISK=$DEB_DISK
+DEB_PART=$DEB_PART
+DEB_LOOP=$DEB_ST_LOOP
+DEB_SHUTDOWN_DEADLINE=$DEB_SHUTDOWN_DEADLINE
+ENV
+	"$d/bin/busybox" true || return 1
+}
+
+# Only from /init (PID 1).  Does not return on success.
+deb_handover() {
+	local view
+	view=$DEB_ROOT_MNT/mnt/userdata
+	deb_shutdown_env || { deb_fail "cannot set up /run/initramfs"; return 1; }
+	# Android's filesystem has to stay mounted read-write - the loop device
+	# lives on it.  That mount is parked in /run/initramfs/backing, where the
+	# shutdown environment finds it again and can unmount it properly.
+	mount -o move "$DEB_USERDATA_MNT" "$DEB_BACKING" 2>> "$DEB_LOG" ||
+		{ deb_fail "cannot move the userdata mount to $DEB_BACKING"; return 1; }
+	DEB_ST_USERDATA=$DEB_BACKING
+	deb_state_save
+	# What Debian sees at /mnt/userdata is a second mount of the same
+	# filesystem, READ-ONLY.  (The first one cannot be made read-only: the
+	# loop device's open file counts as a writer on it.)
+	mount -o bind "$DEB_BACKING" "$view" 2>> "$DEB_LOG" ||
+		{ deb_fail "cannot bind userdata into the new root"; return 1; }
+	DEB_ST_VIEW=$view
+	deb_state_save
+	mount -o remount,bind,ro "$view" 2>> "$DEB_LOG" ||
+		{ deb_fail "cannot make Debian's view of userdata read-only"; return 1; }
+	dlog "handing over to $DEB_ROOT_MNT/sbin/init"
+	# The watchdog helper goes last: its exit closes /dev/watchdog (no magic
+	# character), the kernel reloads the watchdog once more, and systemd has a
+	# full 31 s to open it.
+	deb_wdt_stop
+	# From here on there is no way back: after these four moves this shell has
+	# no /proc and no /dev any more and all that is left to do is the exec.
+	umount /tmp 2>/dev/null
+	mount -o move /run "$DEB_ROOT_MNT/run" &&
+		mount -o move /sys "$DEB_ROOT_MNT/sys" &&
+		mount -o move /dev "$DEB_ROOT_MNT/dev" &&
+		mount -o move /proc "$DEB_ROOT_MNT/proc" &&
+		exec switch_root "$DEB_ROOT_MNT" /sbin/init
+	# Not reached unless one of those failed.  The mounts are in an unknown
+	# place now; give up loudly.  /init exiting makes the kernel panic and
+	# reboot (panic=5), which with the image in "recovery" means Android.
+	echo "solis-init: debian: handover failed half way, giving up" > "$DEB_ROOT_MNT/dev/kmsg" 2>/dev/null
+	echo "solis-init: debian: handover failed half way, giving up" > /dev/kmsg 2>/dev/null
+	exit 1
+}
+
+# The whole attempt.  Returns 1 (with DEB_REASON set) if Debian cannot or
+# should not be started; everything has been undone then, unless the log says
+# the clean-up stopped.
+deb_boot() {
+	local why
+	: > "$DEB_LOG"
+	dlog "stage 3: looking for $DEB_IMAGE on $DEB_PART ($DEB_PARTNAME)"
+	deb_part_check || return 1
+	deb_inspect || return 1
+	# There is an image and Android left its filesystem clean: from here on
+	# things can take time.  (Up to here the kernel has been servicing the
+	# watchdog, exactly as it does when the rescue system starts directly.)
+	deb_wdt_start
+	if deb_unlock && deb_attach; then
+		deb_handover
+	fi
+	why=$DEB_REASON
+	deb_detach || dlog "CLEAN-UP INCOMPLETE ($DEB_REASON): the eMMC is NOT locked again; run 'solis-debian detach' from the rescue shell"
+	DEB_REASON=$why
+	return 1
+}

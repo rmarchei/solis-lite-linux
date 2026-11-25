@@ -1,0 +1,36 @@
+# Helpers shared by the Solis services (POSIX sh).
+USB_VID=0x1d6b
+USB_PID=0x0104
+USB_SERIAL=solis-mainline
+DEV_IP=172.16.42.1
+HOST_IP=172.16.42.2
+# locally administered, fixed, and the same as in the rescue system, so the
+# host keeps its interface name and its lease
+DEV_MAC=02:53:4f:4c:49:01
+HOST_MAC=02:53:4f:4c:49:02
+
+# to the kernel log as well: it is what survives in pstore
+log() {
+	echo "solis-debian: $*" > /dev/kmsg 2>/dev/null || echo "solis-debian: $*"
+}
+
+# led <name> <brightness>; quietly does nothing if the LED is not there
+led() {
+	[ -w "/sys/class/leds/$1/brightness" ] && echo "$2" > "/sys/class/leds/$1/brightness" 2>/dev/null
+	return 0
+}
+
+led_trigger() {
+	[ -w "/sys/class/leds/$1/trigger" ] && echo "$2" > "/sys/class/leds/$1/trigger" 2>/dev/null
+	return 0
+}
+
+udc_state() {
+	for s in /sys/class/udc/*/state; do
+		[ -r "$s" ] && cat "$s" && return
+	done
+}
+
+uptime_s() {
+	cut -d. -f1 /proc/uptime
+}

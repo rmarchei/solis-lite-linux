@@ -338,6 +338,35 @@ CONFIG_NLS_CODEPAGE_437=y
 CONFIG_NLS_ISO8859_1=y
 CONFIG_NLS_UTF8=y
 
+# --- a persistent Debian/systemd root filesystem (stage 3)
+# What systemd's README calls required or strongly recommended and was not on
+# yet.  The rest of its list (devtmpfs, cgroups, inotify, signalfd, timerfd,
+# epoll, fhandle, the namespaces, autofs, tmpfs ACLs and xattrs, the seccomp
+# filter, IPv6, fq_codel) already was.
+CONFIG_KCMP=y
+CONFIG_CGROUP_BPF=y
+CONFIG_CFS_BANDWIDTH=y
+CONFIG_CRYPTO_USER_API_HASH=y
+CONFIG_CRYPTO_HMAC=y
+CONFIG_CRYPTO_SHA256=y
+# Upstream default that allnoconfig had dropped: with it off, unprivileged
+# users may load BPF programs.
+CONFIG_BPF_UNPRIV_DEFAULT_OFF=y
+# security.* extended attributes (file capabilities) on the Debian root
+CONFIG_EXT4_FS_SECURITY=y
+# Android's userdata is an f2fs made by Android 8.1 and may carry the "encrypt"
+# and "quota" features.  f2fs refuses to mount such a filesystem read-write
+# unless the kernel supports them, and with quota support it keeps the quota
+# files consistent.  Nothing of ours uses either feature for its own files.
+CONFIG_FS_ENCRYPTION=y
+CONFIG_QUOTA=y
+CONFIG_QFMT_V2=y
+CONFIG_F2FS_FS_SECURITY=y
+# CONFIG_RTC_SYSTOHC stays off (it is in config/solis.defaults-off): the stock
+# firmware stores the year as an offset from 1968, mainline's mt6397 driver as
+# an offset from 1900, so a kernel that wrote the RTC would move Android's
+# clock by 68 years.
+
 # --- bring-up conveniences
 # No /dev/mem: the bring-up image offers a passwordless root shell over USB.
 CONFIG_DEVMEM=n

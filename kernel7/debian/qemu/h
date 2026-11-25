@@ -1,0 +1,17 @@
+#!/bin/sh
+# h <tool> [args...]: run a tool from the amd64 helper tree (out/debian/helper-amd64,
+# built by helper.sh) directly on the host, with the helper's own dynamic
+# loader and libraries.  No chroot, so the tool sees the host's files.
+here=$(cd "$(dirname "$0")" && pwd)
+H=$(cd "$here/../../out/debian/helper-amd64" && pwd)
+tool=$1
+shift
+for d in usr/bin usr/sbin; do
+	if [ -x "$H/$d/$tool" ]; then
+		exec "$H/usr/lib64/ld-linux-x86-64.so.2" \
+			--library-path "$H/usr/lib/x86_64-linux-gnu:$H/usr/lib/x86_64-linux-gnu/pulseaudio" \
+			"$H/$d/$tool" "$@"
+	fi
+done
+echo "h: no $tool in the helper tree" >&2
+exit 127

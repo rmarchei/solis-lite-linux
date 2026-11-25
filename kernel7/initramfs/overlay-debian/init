@@ -1,0 +1,36 @@
+#!/bin/sh
+# Skyroam Solis Lite - stage 3 initramfs, first process.
+# Tries to boot the Debian system kept in an image file on Android's userdata
+# (/etc/solis/debian-lib).  If that is not possible, or not wanted, everything
+# is put back as it was - eMMC read-only - and this continues as the rescue
+# system of stage 2 (busybox init, /etc/inittab).
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+mkdir -p /dev/pts /dev/shm
+mount -t devpts -o gid=5,mode=620 devpts /dev/pts
+mount -t tmpfs -o mode=1777 tmpfs /dev/shm
+mount -t tmpfs -o mode=755 tmpfs /run
+mount -t tmpfs -o mode=1777 tmpfs /tmp
+mount -t configfs configfs /sys/kernel/config 2>/dev/null
+mount -t debugfs debugfs /sys/kernel/debug 2>/dev/null
+mount -t pstore pstore /sys/fs/pstore 2>/dev/null
+
+echo "solis-init: initramfs /init reached (stage 3: Debian from userdata, rescue system as fallback)" > /dev/kmsg
+
+. /etc/solis/debian-lib
+deb_boot
+# Only reached if Debian was not started.
+dlog "NOT booting Debian: ${DEB_REASON:-unknown reason}"
+dlog "continuing as the rescue system (USB network, telnet, HTTP, 600 s reboot deadline)"
+mkdir -p /run/www
+cp "$DEB_LOG" /run/www/debian-boot.txt 2>/dev/null
+echo "$DEB_REASON" > /run/solis-debian.reason
+# If the attempt got as far as the slow steps a helper has been servicing the
+# watchdog (deb_wdt_start); its exit closes the device and the rescue system's
+# monitor opens it again within a second or two.
+deb_wdt_stop
+
+exec /sbin/init

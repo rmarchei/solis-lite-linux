@@ -1,0 +1,250 @@
+"""
+The emulated machine for the stage 3 tests (see run.sh, mkdisk.sh, test.py).
+
+Two channels into the guest:
+  console  the PL011 the kernel logs to; under Debian a root shell (autologin)
+  serial   a 16550 on PCI = ttyS0, where the rescue system keeps a root shell
+           (on the device that is the internal UART)
+"""
+import base64
+import gzip
+import hashlib
+import os
+import re
+import selectors
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+OUT = HERE.parent.parent / "out" / "debian" / "qemu"
+LOGS = OUT / "logs"
+# Where the per-test copies of the card live.  SOLIS_QEMU_WORK should point at
+# a tmpfs directory: QEMU's SD card model writes its image 512 bytes at a time,
+# synchronously, with the whole emulated machine waiting.  On a copy-on-write or
+# compressing filesystem that makes the card crawl (1 MiB/s) and freezes the
+# guest for seconds at a time - long enough for the software watchdog to fire,
+# which then looks like a failure of the system under test.
+WORK = Path(os.environ.get("SOLIS_QEMU_WORK") or OUT)
+UD_START = 3948544          # userdata: first sector, number of sectors
+UD_SIZE = 11288543
+UD_END = UD_START + UD_SIZE
+CARD = 16777216
+ANSI = re.compile(r"\x1b\[[0-9;?]*[a-zA-Z]|\x1b[()][A-Z0-9]|\r")
+
+
+def sha_region(path, start_sector, n_sectors):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        f.seek(start_sector * 512)
+        left = n_sectors * 512
+        while left:
+            b = f.read(min(left, 4 << 20))
+            if not b:
+                break
+            h.update(b)
+            left -= len(b)
+    return h.hexdigest()
+
+
+def outside_userdata(path):
+    """Checksums of everything on the card that is not the userdata partition."""
+    return (sha_region(path, 0, UD_START), sha_region(path, UD_END, CARD - UD_END))
+
+
+def read_sectors(path, start, n):
+    with open(path, "rb") as f:
+        f.seek(start * 512)
+        return f.read(n * 512)
+
+
+def work_copy(variant, name):
+    WORK.mkdir(parents=True, exist_ok=True)
+    dst = WORK / f"work-{name}.img"
+    if dst.exists():
+        dst.unlink()
+    src = variant if isinstance(variant, Path) else OUT / f"emmc-{variant}.img"
+    subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src), str(dst)], check=True)
+    return dst
+
+
+def initrd_with(name, files):
+    """The production stage 3 initramfs, byte for byte, with a second cpio
+    archive appended that adds `files` ({path: text}, mode 0755).  The kernel
+    unpacks concatenated archives in order, so these files are simply there in
+    addition - used to put slow stand-ins for single commands in front of the
+    real ones in /usr/local/bin, which comes first in the scripts' PATH."""
+    out = b""
+    entries = [(n.lstrip("/"), 0o100755, t.encode()) for n, t in files.items()] + [("TRAILER!!!", 0, b"")]
+    for ino, (path, mode, data) in enumerate(entries, 1000):
+        nm = path.encode() + b"\0"
+        fields = (ino, mode, 0, 0, 1, 0, len(data), 0, 0, 0, 0, len(nm), 0)
+        out += ("070701" + "".join("%08X" % f for f in fields)).encode() + nm
+        out += b"\0" * (-len(out) % 4) + data
+        out += b"\0" * (-len(out) % 4)
+    WORK.mkdir(parents=True, exist_ok=True)
+    dst = WORK / f"initramfs-{name}.cpio.gz"
+    dst.write_bytes((OUT.parent.parent / "initramfs_debian.cpio.gz").read_bytes() + gzip.compress(out, mtime=0))
+    return dst
+
+
+def helper(*args, **kw):
+    return subprocess.run([str(HERE / "h"), *args], capture_output=True, text=True, **kw)
+
+
+class Channel:
+    def __init__(self, fileobj, write, log):
+        self.f = fileobj
+        self.write = write
+        self.log = log
+        self.buf = ""
+        self.all = ""
+        self.n = 0
+
+    def feed(self, data):
+        self.log.write(data)
+        self.log.flush()
+        text = ANSI.sub("", data.decode("utf-8", "replace"))
+        self.buf += text
+        self.all += text
+
+
+class Machine:
+    def __init__(self, image, logname, qemu_args=(), serial=True, initrd=None):
+        LOGS.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ)
+        self.sockpath = None
+        if initrd:
+            env["SOLIS_INITRD"] = str(initrd)
+        if serial:
+            self.sockpath = f"/tmp/solis-qemu-{os.getpid()}-{logname}.sock"
+            if os.path.exists(self.sockpath):
+                os.unlink(self.sockpath)
+            env["SOLIS_SERIAL_SOCK"] = self.sockpath
+        self.p = subprocess.Popen([str(HERE / "run.sh"), str(image), *qemu_args], stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env)
+        os.set_blocking(self.p.stdout.fileno(), False)
+        self.sel = selectors.DefaultSelector()
+        self.con = Channel(self.p.stdout, self._con_write, open(LOGS / f"{logname}.log", "wb"))
+        self.sel.register(self.p.stdout, selectors.EVENT_READ, self.con)
+        self.ser = None
+        if serial:
+            s = socket.socket(socket.AF_UNIX)
+            for _ in range(100):
+                try:
+                    s.connect(self.sockpath)
+                    break
+                except OSError:
+                    time.sleep(0.1)
+            s.setblocking(False)
+            self.sock = s
+            self.ser = Channel(s, self._ser_write, open(LOGS / f"{logname}.serial.log", "wb"))
+            self.sel.register(s, selectors.EVENT_READ, self.ser)
+
+    def _con_write(self, b):
+        self.p.stdin.write(b)
+        self.p.stdin.flush()
+
+    def _ser_write(self, b):
+        self.sock.sendall(b)
+
+    @property
+    def all(self):
+        return self.con.all
+
+    def _pump(self, wait):
+        got = False
+        for key, _ in self.sel.select(wait):
+            ch = key.data
+            try:
+                data = ch.f.read() if ch is self.con else ch.f.recv(65536)
+            except (BlockingIOError, ConnectionResetError):
+                continue
+            if data:
+                ch.feed(data)
+                got = True
+            elif ch is self.ser:
+                self.sel.unregister(ch.f)
+        return got
+
+    def expect(self, pattern, timeout, ch=None):
+        """Wait for a regex in what a channel printed since its last match."""
+        ch = ch or self.con
+        rx = re.compile(pattern, re.S)
+        end = time.time() + timeout
+        while True:
+            m = rx.search(ch.buf)
+            if m:
+                ch.buf = ch.buf[m.end():]
+                return m
+            if time.time() > end:
+                return None
+            if not self._pump(1.0) and self.p.poll() is not None:
+                self._pump(0.1)
+                m = rx.search(ch.buf)
+                if m:
+                    ch.buf = ch.buf[m.end():]
+                return m
+
+    def send(self, text, ch=None):
+        (ch or self.con).write(text.encode())
+
+    def sh(self, cmd, timeout=90, ch=None):
+        """Run a command in a guest root shell; returns (exit status, output)."""
+        ch = ch or self.con
+        ch.n += 1
+        b, e = f"@@B{ch.n}@@", f"@@E{ch.n}@@"
+        # the markers are assembled by the shell so that the echo of the typed
+        # line cannot be mistaken for them
+        self.send(f"echo '@@'B{ch.n}'@@'; {cmd}; echo '@@'E{ch.n}'@@'$?\n", ch)
+        m = self.expect(re.escape(b) + r"\n(.*?)" + re.escape(e) + r"(\d+)", timeout, ch)
+        if not m:
+            return (-1, "<no answer>")
+        return (int(m.group(2)), m.group(1).strip())
+
+    def script(self, text, timeout=120, ch=None, shell="bash"):
+        """Run a multi-line script in the guest (non-interactive, so no
+        job-control chatter); returns (exit status, output)."""
+        b = base64.b64encode(text.encode()).decode()
+        return self.sh(f"echo {b} | base64 -d > /run/t.sh; {shell} /run/t.sh 2>/dev/null", timeout, ch)
+
+    # the rescue system's shell on ttyS0
+    def rescue_shell(self, timeout=240):
+        """Wait until the rescue system's shell on ttyS0 answers."""
+        end = time.time() + timeout
+        while time.time() < end:
+            self.send("\n", self.ser)
+            if self.expect(r"solis:.*# ", 5, self.ser):
+                self.send("stty -echo; export PS1='rescue# '\n", self.ser)
+                self.expect(r"rescue# ", 10, self.ser)
+                return True
+        return False
+
+    def rsh(self, cmd, timeout=90):
+        return self.sh(cmd, timeout, self.ser)
+
+    def rscript(self, text, timeout=180):
+        return self.script(text, timeout, self.ser, shell="sh")
+
+    def wait_exit(self, timeout):
+        end = time.time() + timeout
+        while self.p.poll() is None and time.time() < end:
+            self._pump(1.0)
+        self._pump(0.2)
+        return self.p.poll() is not None
+
+    def kill(self):
+        if self.p.poll() is None:
+            self.p.terminate()
+            try:
+                self.p.wait(10)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+        self._pump(0.2)
+        self.con.log.close()
+        if self.ser:
+            self.ser.log.close()
+            self.sock.close()
+        if self.sockpath and os.path.exists(self.sockpath):
+            os.unlink(self.sockpath)

@@ -1,0 +1,19 @@
+#!/bin/sh
+# Use the USB host as gateway.  The host has to forward and NAT 172.16.42.0/24,
+# e.g. on a Linux host:
+#   sysctl -w net.ipv4.ip_forward=1
+#   nft add table ip solis; nft 'add chain ip solis post { type nat hook postrouting priority 100; }'
+#   nft add rule ip solis post ip saddr 172.16.42.0/24 masquerade
+# Usage: solis-uplink [dns-server]      (default 1.1.1.1)
+#        solis-uplink off
+. /usr/local/lib/solis/functions
+if [ "$1" = off ]; then
+	ip route del default via "$HOST_IP" dev usb0 2>/dev/null
+	resolvectl revert usb0 2>/dev/null
+	echo "uplink through the USB host removed"
+	exit 0
+fi
+dns=${1:-1.1.1.1}
+ip route replace default via "$HOST_IP" dev usb0 || exit 1
+resolvectl dns usb0 "$dns" && resolvectl domain usb0 '~.'
+echo "default route via $HOST_IP, DNS $dns"

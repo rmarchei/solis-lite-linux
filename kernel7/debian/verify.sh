@@ -1,0 +1,111 @@
+#!/bin/sh
+# Offline checks of the Debian image and of the tree it was packed from
+# (out/debian/rootfs).  Programs of the image run under qemu-user in the same
+# unprivileged namespace the build uses.  Exit status 0 = all passed.
+here=$(cd "$(dirname "$0")" && pwd)
+out=${SOLIS_DEBIAN_OUT:-$(cd "$here/.." && pwd)/out/debian}
+ns="$here/ns.sh"
+R="$out/rootfs"
+img="$out/debian.img"
+fail=0
+
+ok() { echo "  ok    $*"; }
+bad() { echo "  FAIL  $*"; fail=1; }
+t() { # t <description> <command...>
+	d=$1
+	shift
+	if "$@" > "$out/verify.last" 2>&1; then ok "$d"; else bad "$d: $(tail -n 2 "$out/verify.last" | tr '\n' ' ')"; fi
+}
+inroot() { "$ns" chroot "$R" "$@"; }
+
+echo "== image"
+t "sha256 matches debian.img.sha256" sh -c "cd '$out' && sha256sum -c debian.img.sha256"
+t "gzip copy decompresses to the same image" sh -c "[ \"\$(gzip -dc '$out/debian.img.gz' | sha256sum | cut -d' ' -f1)\" = \"\$(cut -d' ' -f1 '$out/debian.img.sha256')\" ]"
+t "e2fsck -fn: clean" e2fsck -fn "$img"
+f=$(dumpe2fs -h "$img" 2>/dev/null)
+echo "$f" | grep -q '^Filesystem volume name: *solis-debian$' && ok "label solis-debian" || bad "label"
+echo "$f" | grep -q '^Filesystem state: *clean$' && ok "state clean" || bad "state"
+echo "$f" | grep -q 'has_journal' && ok "journal present" || bad "no journal"
+[ "$(echo "$f" | sed -n 's/^Block count: *//p')" = 786432 ] && ok "3072 MiB (786432 blocks of 4096)" || bad "size"
+[ "$(debugfs -R 'cat /etc/solis/release' "$img" 2>/dev/null | head -n1)" = "Solis Lite Debian image" ] && ok "image holds the tree (/etc/solis/release readable)" || bad "release file not in the image"
+n=$(debugfs -R 'ls -l /dev' "$img" 2>/dev/null | grep . | grep -c -v ' \.\.\? *$')
+[ "$n" = 0 ] && ok "/dev is empty in the image (devtmpfs at run time)" || bad "/dev holds $n entries"
+
+echo "== programs of the image under qemu-user"
+# through a shell: started directly it would be PID 1 of the namespace and
+# try to be the init system
+t "systemd --version" inroot sh -c '/usr/lib/systemd/systemd --version' 
+head -n 1 "$out/verify.last" | sed 's/^/        /'
+t "sshd -t (configuration valid; with a throw-away host key)" inroot sh -c \
+	'mkdir -p /run/sshd && ssh-keygen -q -t ed25519 -N "" -f /tmp/k && sshd -t -h /tmp/k'
+t "sshd effective settings: USB address only, password only for solis on 172.16.42.0/24" inroot sh -c \
+	'mkdir -p /run/sshd && ssh-keygen -q -t ed25519 -N "" -f /tmp/k &&
+	 [ "$(sshd -T -h /tmp/k | grep -x -c -e "listenaddress 172.16.42.1:22" -e "passwordauthentication no" -e "permitrootlogin without-password")" = 3 ] &&
+	 sshd -T -h /tmp/k -C user=solis,addr=172.16.42.2 | grep -qx "passwordauthentication yes" &&
+	 sshd -T -h /tmp/k -C user=solis,addr=192.168.1.5 | grep -qx "passwordauthentication no" &&
+	 sshd -T -h /tmp/k -C user=root,addr=172.16.42.2 | grep -qx "passwordauthentication no"'
+t "default sudo user 'solis' exists (uid 1000, in sudo group)" inroot sh -c \
+	'[ "$(id -u solis)" = 1000 ] && id -nG solis | grep -qw sudo && sudo -V > /dev/null'
+t "systemd-analyze verify: the solis units" inroot sh -c \
+	'o=$(systemd-analyze verify --man=no /etc/systemd/system/solis-*.service /etc/systemd/system/solis-*.timer 2>&1 | grep -v -e "Failed to connect" -e "proceeding" -e "not found" -e "^$"); [ -z "$o" ] || { echo "$o"; exit 1; }'
+t "networkd configuration parses (usb0)" inroot sh -c \
+	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
+t "shell syntax of the solis scripts" inroot sh -c \
+	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/sbin/solis-uplink; do sh -n $f || exit 1; done'
+t "dpkg: nothing half-installed" inroot sh -c '[ -z "$(dpkg --audit)" ]'
+t "apt can read its configuration and sources (deb.debian.org, no snapshot)" inroot sh -c \
+	'apt-get indextargets > /dev/null && grep -q "URIs: http://deb.debian.org/debian$" /etc/apt/sources.list.d/debian.sources && ! grep -rq snapshot /etc/apt'
+
+echo "== configuration"
+en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
+for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
+	solis-usb-gadget.service solis-status.service solis-failsafe.service solis-rtc-clock.service \
+	solis-boot-report.timer solis-sshd-keygen.service; do
+	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
+done
+for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer \
+	systemd-pstore.service systemd-networkd-wait-online.service; do
+	[ "$(en $u)" = masked ] && ok "$u masked" || bad "$u is $(en $u)"
+done
+[ "$(inroot systemctl get-default)" = multi-user.target ] && ok "default target multi-user" || bad "default target"
+c() { # c <description> <test run as namespace root on the tree>
+	d=$1
+	shift
+	if "$ns" run sh -c "cd '$R' && $*" > /dev/null 2>&1; then ok "$d"; else bad "$d"; fi
+}
+c "watchdog: RuntimeWatchdogSec=15s, RebootWatchdogSec=30s" "grep -qx RuntimeWatchdogSec=15s etc/systemd/system.conf.d/solis-watchdog.conf && grep -qx RebootWatchdogSec=30s etc/systemd/system.conf.d/solis-watchdog.conf"
+c "journal volatile, no /var/log/journal" "grep -qx Storage=volatile etc/systemd/journald.conf.d/solis.conf && [ ! -e var/log/journal ]"
+c "machine-id empty (made on first boot)" "[ -f etc/machine-id ] && [ ! -s etc/machine-id ]"
+c "no SSH host keys shipped" "! ls etc/ssh/ssh_host_* 2>/dev/null | grep -q ."
+c "root: password locked, authorized_keys 0600 in a 0700 directory" "grep -q '^root:[!*]' etc/shadow && [ \"\$(stat -c %a root/.ssh)\" = 700 ] && [ \"\$(stat -c '%a %u' root/.ssh/authorized_keys)\" = '600 0' ]"
+c "solis: password hash present, authorized_keys 0600 owned by 1000:1000" "grep -q '^solis:[\$]6[\$]' etc/shadow && [ \"\$(stat -c '%a %u %g' home/solis/.ssh)\" = '700 1000 1000' ] && [ \"\$(stat -c '%a %u %g' home/solis/.ssh/authorized_keys)\" = '600 1000 1000' ]"
+c "resolv.conf is systemd-resolved's stub" "[ \"\$(readlink etc/resolv.conf)\" = ../run/systemd/resolve/stub-resolv.conf ]"
+c "no hwclock, no fdisk/parted/sgdisk, no mmc-utils" "! ls usr/sbin/hwclock sbin/hwclock usr/sbin/fdisk usr/sbin/parted usr/sbin/sgdisk usr/bin/mmc 2>/dev/null | grep -q ."
+c "container leftovers of the base tree removed" "! ls etc/apt/apt.conf.d/docker-* etc/dpkg/dpkg.cfg.d/docker-* usr/sbin/policy-rc.d 2>/dev/null | grep -q ."
+c "fstab: / by label, userdata noauto,nofail" "grep -q '^LABEL=solis-debian  */ ' etc/fstab && grep -q '^/dev/mmcblk0p33 .*noauto,nofail' etc/fstab"
+c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "grep -q SYSTEMD_WANTS etc/udev/rules.d/91-solis-ttygs0.rules && grep -q -- '--autologin root' 'etc/systemd/system/serial-getty@.service.d/autologin.conf'"
+nk=$(grep -c . "$out/authorized_keys" 2>/dev/null || true)
+nk=${nk:-0}
+c "authorized_keys in the image is the builder's copy" "cmp -s root/.ssh/authorized_keys '$out/authorized_keys'"
+if grep -q -- '-cert-v01@openssh.com' "$out/authorized_keys"; then
+	bad "authorized_keys holds an OpenSSH certificate: the image's sshd trusts no CA, that entry can never log in"
+else
+	ok "authorized_keys holds no certificate"
+fi
+if grep -v -E '^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]+( .*)?$' "$out/authorized_keys" | grep -q .; then
+	bad "authorized_keys holds a line that is not an ordinary public key"
+else
+	ok "every authorized_keys line is an ordinary public key ($(cut -d' ' -f1 "$out/authorized_keys" | sort | uniq -c | tr -s ' \n' ' '))"
+fi
+if [ "$nk" != 0 ]; then
+	t "ssh-keygen in the image accepts every authorized_keys line" inroot sh -c \
+		'[ "$(ssh-keygen -l -f /root/.ssh/authorized_keys | wc -l)" = "$(grep -c . /root/.ssh/authorized_keys)" ]'
+else
+	ok "no personal SSH keys embedded by default (USB password login as solis + /dev/ttyACM0)"
+fi
+echo "        SSH public keys installed for solis/root: $nk (out/debian/authorized_keys; not printed)"
+echo "        packages: $(wc -l < "$out/packages.manifest"), tree: $(wc -l < "$out/rootfs.files") entries, $(du -sh "$out/debian.img.gz" | cut -f1) compressed"
+
+rm -f "$out/verify.last"
+[ "$fail" = 0 ] && echo "ALL CHECKS PASSED" || echo "SOME CHECKS FAILED"
+exit $fail

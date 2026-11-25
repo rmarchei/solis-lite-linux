@@ -1,0 +1,9 @@
+[Unit]
+Description=Solis: boot report to the kernel log (pstore)
+Documentation=file:/usr/local/lib/solis/boot-report
+
+[Service]
+# Not oneshot: the script waits for the boot to finish, and a start job that is
+# still running would itself keep the boot from ever counting as finished.
+Type=exec
+ExecStart=/usr/local/lib/solis/boot-report
