@@ -1,0 +1,54 @@
+// VERBATIM extract, not a buildable tree.
+// source: ../kernel7/phase1/live_fdt.dts
+//   lines 1566-1570
+//   lines 1285-1299
+//   lines 3334-3342
+//   lines 360-368
+// Only these header comments and the per-node '// lines' markers were added.
+
+// lines 1566-1570
+	emi@10219000 {
+		compatible = "mediatek,emi";
+		reg = <0x00 0x10219000 0x00 0x1000 0x00 0x1021a000 0x00 0x1000 0x00 0x10226000 0x00 0x1000>;
+		interrupts = <0x00 0x90 0x08 0x00 0x91 0x04 0x00 0x98 0x04>;
+	};
+
+// lines 1285-1299
+	pwrap@1000d000 {
+		compatible = "mediatek,pwrap";
+		reg = <0x00 0x1000d000 0x00 0x1000>;
+		interrupts = <0x00 0xaf 0x04>;
+
+		pmic_irq {
+			compatible = "mediatek,pmic-eint";
+			interrupt-controller;
+			linux,phandle = <0x3e>;
+			phandle = <0x3e>;
+			interrupt-parent = <0x2e>;
+			interrupts = <0xb6 0x04 0x3a 0x01>;
+			status = "okay";
+		};
+	};
+
+// lines 3334-3342
+	pmic_clock_buffer_ctrl {
+		compatible = "mediatek,pmic_clock_buffer";
+		mediatek,clkbuf-quantity = <0x07>;
+		mediatek,clkbuf-config = <0x02 0x01 0x01 0x02 0x00 0x00 0x00>;
+		mediatek,clkbuf-driving-current = <0xffffffff 0xffffffff 0xffffffff 0xffffffff 0xffffffff 0xffffffff 0xffffffff>;
+		linux,phandle = <0x5a>;
+		phandle = <0x5a>;
+		status = "okay";
+	};
+
+// lines 360-368
+	intpol-controller@0x10200620 {
+		compatible = "mediatek,mt6739-sysirq", "mediatek,mt6577-sysirq";
+		interrupt-controller;
+		#interrupt-cells = <0x03>;
+		interrupt-parent = <0x02>;
+		reg = <0x00 0x10200620 0x00 0x20>;
+		linux,phandle = <0x01>;
+		phandle = <0x01>;
+	};
+

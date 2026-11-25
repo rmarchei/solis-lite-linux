@@ -1,0 +1,16 @@
+// VERBATIM extract, not a buildable tree.
+// source: ../kernel7/phase1/live_fdt.dts
+//   lines 334-342
+// Only these header comments and the per-node '// lines' markers were added.
+
+// lines 334-342
+		consys-reserve-memory {
+			compatible = "mediatek,consys-reserve-memory";
+			#address-cells = <0x02>;
+			#size-cells = <0x02>;
+			no-map;
+			size = <0x00 0x200000>;
+			alignment = <0x00 0x200000>;
+			alloc-ranges = <0x00 0x40000000 0x00 0x38000000>;
+		};
+

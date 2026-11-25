@@ -1,0 +1,13 @@
+# Options of the gen2 Wi-Fi driver port (wlan_drv_gen2.ko + wmt_chrdev_wifi.ko).
+# Owned by the wlan worker. Merge after wifi-mtk.fragment, which enables
+# CONFIG_MTK_COMBO_WIFI=m itself.
+#
+# Engineering-mode operations (MCR/EEPROM/efuse/NVRAM read/write, sw-ctrl, RF
+# test mode, firmware memory dump, TDLS unit tests, /dev/ampc0): factory/RF tools
+# only, can change chip state irreversibly. Off.
+# CONFIG_MTK_COMBO_WIFI_ENG_MODE is not set
+# Android Wi-Fi HAL nl80211 vendor commands and events: unused by standard Linux
+# user space (wpa_supplicant, hostapd, iw). Off.
+# CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR is not set
+# nl80211 testmode (MediaTek tools, AGPS events, sw-ctrl tunnel): off.
+# CONFIG_NL80211_TESTMODE is not set

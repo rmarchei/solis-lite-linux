@@ -1,0 +1,15 @@
+// VERBATIM extract, not a buildable tree.
+// source: ../kernel7/phase1/live_fdt.dts
+//   lines 2758-2765
+// Only these header comments and the per-node '// lines' markers were added.
+
+// lines 2758-2765
+	wifi@180f0000 {
+		compatible = "mediatek,wifi";
+		reg = <0x00 0x180f0000 0x00 0x5c>;
+		interrupts = <0x00 0xea 0x08>;
+		dma_addrmask = <0x24>;
+		clocks = <0x19 0x28>;
+		clock-names = "wifi-dma";
+	};
+

@@ -1,0 +1,7 @@
+# SoC-side glue for CONSYS (Wi-Fi port), merged after solis_defconfig and wifi-base.fragment.
+# MTK_SCPSYS_PM_DOMAINS: mtk-pm-domains genpd provider for the MT6739 CONN domain (selects PM_GENERIC_DOMAINS).
+CONFIG_MTK_SCPSYS_PM_DOMAINS=y
+# REGULATOR_MT6357: MT6357 LDO driver for vcn18/vcn28/vcn33_bt/vcn33_wifi (built in, the CONSYS supplies).
+CONFIG_REGULATOR_MT6357=y
+# RESET_CONTROLLER: mtk_wdt exposes the TOPRGU CONN MCU reset through it (already y in solis_defconfig; stated for clarity).
+CONFIG_RESET_CONTROLLER=y

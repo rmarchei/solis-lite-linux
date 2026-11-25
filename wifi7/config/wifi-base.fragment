@@ -1,0 +1,20 @@
+# Wi-Fi port base config fragment, merged on top of solis_defconfig.
+# MODULES / MODULE_UNLOAD: the vendor-derived Wi-Fi/CONSYS drivers are built and reloaded as modules.
+CONFIG_MODULES=y
+CONFIG_MODULE_UNLOAD=y
+# MODVERSIONS stays off: out-of-tree-style modules need no symbol CRCs.
+# CONFIG_MODVERSIONS is not set
+# WIRELESS: gates the whole wireless Kconfig menu.
+CONFIG_WIRELESS=y
+# CFG80211: core wireless configuration API (built in).
+CONFIG_CFG80211=y
+# CFG80211_WEXT: wireless-extensions compat (iwconfig, wext ioctls); selects WEXT_CORE.
+CONFIG_CFG80211_WEXT=y
+# WLAN: enables the drivers/net/wireless menu.
+CONFIG_WLAN=y
+# FW_LOADER: Wi-Fi/CONSYS firmware is loaded via request_firmware().
+CONFIG_FW_LOADER=y
+# RFKILL: rfkill switch support expected by cfg80211 drivers.
+CONFIG_RFKILL=y
+# PACKET: AF_PACKET sockets for wpa_supplicant/DHCP clients.
+CONFIG_PACKET=y

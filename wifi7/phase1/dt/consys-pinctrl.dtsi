@@ -1,0 +1,51 @@
+// VERBATIM extract, not a buildable tree.
+// source: ../kernel7/phase1/live_fdt.dts
+//   lines 764-767
+//   lines 769-779
+//   lines 781-790
+//   lines 792-801
+// Only these header comments and the per-node '// lines' markers were added.
+
+// lines 764-767
+		consys_default {
+			linux,phandle = <0xa7>;
+			phandle = <0xa7>;
+		};
+
+// lines 769-779
+		gpslna@0 {
+			linux,phandle = <0xa8>;
+			phandle = <0xa8>;
+
+			pins_cmd_dat {
+				pins = <0x7600>;
+				slew-rate = <0x00>;
+				bias-disable;
+				output-low;
+			};
+		};
+
+// lines 781-790
+		gpslna@1 {
+			linux,phandle = <0xa9>;
+			phandle = <0xa9>;
+
+			pins_cmd_dat {
+				pins = <0x7600>;
+				slew-rate = <0x01>;
+				output-high;
+			};
+		};
+
+// lines 792-801
+		gpslna@2 {
+			linux,phandle = <0xaa>;
+			phandle = <0xaa>;
+
+			pins_cmd_dat {
+				pins = <0x7600>;
+				slew-rate = <0x01>;
+				output-low;
+			};
+		};
+

@@ -1,0 +1,20 @@
+# MediaTek connectivity stack (BTIF + WMT common + CONSYS Wi-Fi), merged after
+# solis_defconfig and wifi-base.fragment.
+# MTK_BTIF: vendor BTIF UART+APDMA transport driver (btif.ko, vendor module name), the STP link to CONSYS.
+CONFIG_MTK_BTIF=m
+# MTK_COMBO: WMT/STP common driver (wmt_drv.ko): CONSYS power, firmware patch download, STP mux.
+CONFIG_MTK_COMBO=m
+# MTK_COMBO_CHIP_CONSYS_6739: build the MT6739 CONSYS platform file (platform/mt6739.c) into wmt_drv.
+CONFIG_MTK_COMBO_CHIP_CONSYS_6739=y
+# MTK_COMBO_WIFI: gen2 Wi-Fi driver + wmtWifi adaptor (ported by the wlan worker).
+CONFIG_MTK_COMBO_WIFI=m
+# MTK_COMBO_LEGACY_UAPI: Android loader/launcher/test interfaces (/dev/wmtdetect, /dev/stpwmt, /dev/btif,
+# BGW netlink, STP_DBG genl, /proc/driver/wmt_aee). Off: the kernel does the loader and launcher work itself.
+# CONFIG_MTK_COMBO_LEGACY_UAPI is not set
+# MTK_COMBO_DEBUG_PROC: vendor debug command files (/proc/driver/wmt_dbg, stp_sdio_*, BTIF "flag"), root-only
+# when on. Off: debugging only.
+# CONFIG_MTK_COMBO_DEBUG_PROC is not set
+# Selected automatically, listed for reference: MTK_WCN_MAINLINE (shim module), ZLIB_DEFLATE
+# (STP coredump compression), CRC32. MTK_COMBO depends on MMC, TTY and NET (all =y in solis_defconfig).
+# The CONSYS platform resources (MT6357 regulators, CONN power domain, TOPRGU reset) come from
+# config/wifi-soc.fragment, merged before this file.

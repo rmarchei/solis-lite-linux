@@ -1,0 +1,118 @@
+wifi tip:              b830251e495d3111176c1168a77f763129e89200
+wifi tree:             5c9f32648bb10d52539efa813b292d2fee8d4be7
+solis-base-r7 tree:    9aeb7a546ab98d296afc4baa6309d19b524aa9ac
+base snapshot:
+  source_repo: . (git, read-only object access)
+  source_commit: 385747ccdd57efd1769696ecde0938d8818d3ed6
+  source_subject: kernel7: Stage 2 (Rev 7) eMMC/pinctrl/PMIC/RTC verified live (Trial #4)
+  source_date: Tue Nov 24 19:18:05 2026 +0100
+  source_path: kernel7/patches/
+  files:
+patch count:           155
+integrated groups (patch range, count, tip commit):
+  Import of the vendor sources (BTIF, build-in adapter, WMT co 0017-0024    8  3e1350ff903d6f9ea61c32d40767ff8f0ef30989
+  SoC glue (CONN power domain, MT6357 regulators, TOPRGU reset 0025-0029    5  077e1cc4a9feb05e0191b0238e6ad52b7e7f1b15
+  BTIF + WMT port                                              0030-0065   36  2638df2a6eacddd7b55d514b4a84c34c24bf586e
+  Wi-Fi (gen2 driver + adaptor)                                0066-0105   40  6c5b480139ccc7a2b967cb776821d2510ab534b8
+  Config fragment (arch/arm/configs/solis_wifi.config)         0106-0106    1  fc3a11543ce3a0e03a9a79fa77accb6ab103e1ef
+  Audit fixes (after the config commit)                        0107-0171   65  b830251e495d3111176c1168a77f763129e89200
+fix branch source tips (live branches): fix-wmt 37f626e50  fix-wlan 51e16c387
+  note: the integrated order is not the branch order for the last two WMT commits (they follow the 7 Wi-Fi fixes)
+audit fix map (patches/AUDIT-FIX-MAP.txt; no, new SHA, old SHA, branch, subject):
+  0107 14a3aad8e1215bcb8b6beca1fb699c7cdb11c45f 0e77d6f40f58a2dbde17d4c14a5bb7bc4692ed6d fix-wmt misc: mediatek: mtk_wcn_mainline: confirm CONN power transitions with both SPM acks, latch faults
+  0108 3c1bdc4d2a087cde53c6d5d9757b72cec42fb794 a2aeabe5c2b858c3df287617ac69bd576934d97f fix-wmt wmt: consys: account every rail operation individually
+  0109 f0cb577ca003aba4e9ab327d4c25e8cef3751030 e13eb8362cebff4ac84fc4031e26e519ab32fcf5 fix-wmt wmt: keep CONSYS rails and WMT state while CONN is not confirmed off
+  0110 c28cff69d973bb919c7bc4db41b2201b82e36dc0 fce77c4ed4bd0c64fcb6211c2f8058bf03ab1c36 fix-wmt wmt: validate firmware-supplied EMI ranges; no CONN debug reads outside the mapping or the domain
+  0111 02be6245a93fa3cee11046cd062e4b0931ab6a09 642b37df053280350e1478b526a3d977c2ac6383 fix-wmt misc: mediatek: enforce the CONSYS memory-region contract before the EMI remap
+  0112 70acc0070566d07a9e122f3aa6a7ce5d55ba1635 a0b29b3965991ee976b39a6c7954a1d2e6f40937 fix-wmt btif: bound the DMA polls and the IRQ drains, fix the clock refcount, propagate init failures
+  0113 141e0487555e1ca6a8b88994f787c2e3957f73d4 eb55962a5dba5b9bb62d1ddeda9322ab6c292620 fix-wmt wmt: unregistering a callback waits for its in-flight invocations
+  0114 ae5dcf1cee57d4bc39e7a5e7b2814ebe1c6b38a7 99a2ab85dfb5690fab17fc7601af8d0a80f843e2 fix-wmt wmt: debug procfs: bound the coex dump, parse every token on its own
+  0115 080a9c0b26d123b66334cac1358a86ebbd189625 cd4df90721e7238b724ae7a1bb6e97f0d82ee437 fix-wmt wmt: stp_sdio: stop flushing the system workqueue on unload
+  0116 dee4a6cdb0809f660ae09709d33915e5b5c5ba18 f51f074b9182f294405d8d46857408bc3696ef54 fix-wmt wmt: wmt_conf: do not store an uninitialised value for a bad number
+  0117 fa49c37c4cbe51f8a8e389600dc8fe9172cda36c 0b6f01777a4ab3138f9048521b994759ed2d8598 fix-wmt wmt: stp_dbg: bound the firmware assert-string copies
+  0118 bfab630554ff658456349469b08f22af090573ce 8086d67cf47894e270c821badb76a11ffb7d90dd fix-wmt wmt, btif: kthread_create() failure is an ERR_PTR, not NULL
+  0119 94313d863c21c927d23158ded426dc509fd19c30 96fb041c5ba523b53ad234404b1515c67e625447 fix-wmt wmt: stop the STP timers synchronously before their owners go away
+  0120 755ba768359f5cef27f6d0884481ac2f8b4565cf 3ae02cd081b3257c5dbb4469085fa44b2883c5b5 fix-wmt wmt: core: a failed hardware reset fails the whole-chip reset step
+  0121 2796b80f9758a1f36edb8268b9fe90f3eebc5079 b52f9d9e2858bd063eab8f9d80faf31e947bd1f1 fix-wmt wmt: lib: never recycle a WMT op that mtk_wmtd can still touch
+  0122 2af1db5ed3259933485550690f6dda2db8fb82f6 cad57f14c8e69fbf6cfaec134c808c6b2b483e75 fix-wmt wmt: reset: bound the HW_RST wait by the real worst case, never queue overlapping resets
+  0123 3b5265fb55439f98029e05a77511f945de465955 0365b23589c933b4377cffe2d391d013a4bc7383 fix-wmt wmt: reset: exactly one RESET_END per RESET_START, one reset at a time
+  0124 67795daf9e3eab4f4d05f1ef7fb14a70c88346fe 82b6225a65568ac36feb95331e1b76e9feb51592 fix-wmt misc: mediatek: read-only CONSYS pre-flight report at probe, pre-flight-only mode
+  0125 be620732d94b84c0c326e513e3dd4d6f78608633 abd5afd596b2a0413aa870aea30379815211d7f0 fix-wlan wlan: ahb: PDMA - fail setup errors, never start on a bad address, prove the engine idle
+  0126 9109f3bcad8a336c9d5847574826e619765fb936 5cceeaa399540f0f77c78415814cefbbcd249815 fix-wlan wlan: teardown - quiesce entries, own the halt lock, check thread creation
+  0127 b35f68a12a6a76bd27e1395e1676eedd1aed8b1d f0f4b124d2e41a3a4423cb2b9170922e820fc19e fix-wlan wlan: reset - callback lifetime, adaptor reset state machine, powered after failure
+  0128 a4a1b62098145a49fd4b2a6af4e259e389f56627 6e98c038903b9bcf3f92e4bc76b6fedf38fef7ba fix-wlan wlan: firmware - validate the MTKW container before anything is sent
+  0129 2055f342f93c30ac26d6f03b027c4c6d6b88037f 07e2c3c08ad120dd690b4270118267fa4049719c fix-wlan wlan: qosmap - RCU replacement of the QoS map, validate the element against the frame
+  0130 a2c2a7ffeff3dacb9e9b4e0db2ad959f5559b28e d7cc713d4e4310f93ac654d667cd68eeeea77b6c fix-wlan wlan: regulatory - latch "out of sync" when a push fails, gate scan/connect/AP/TX
+  0131 79fdb68837f677a208847acf30e48a846418140c 51e16c387f4c3880782e2bdd3f13c5d01bb527b6 fix-wlan wlan: firmware - bound the -EAGAIN retry of the Wi-Fi RAM code request
+  0132 45d9be49eea449677ce822e7beee1d569aed3da0 75d1ca8e023bd94089c1fab594a05d2c0ce6a386 fix-wmt wmt: correct the documented whole-chip reset bound (comments only)
+  0133 2b280819bbae927e0e220d236346cccfa66ff356 37f626e50f90e6c5fb7f011524ac988361622d59 fix-wmt wmt: in-kernel launcher: skip the FW log mode write in pre-flight mode
+  0134 eddb8ac5721bffe22b8ec5e12cd6e472bcb03d31   misc: mediatek: require safe-OFF proof for CONN fault/probe and guard CONN debug MMIO
+  0135 06cb12b1b4f7b317480a2ca23b70caf4dc9815da   misc: mediatek: btif: propagate DMA stop errors and retain clocks/vFIFOs on fault
+  0136 f16475df1c114b1d7a4df2b87a358d03299a9bd9   wlan: ahb: PDMA - coherent bounce buffer, transfer serialization, suppress direct unbind
+  0137 8d8c26112ea75fc6db51b604f81b9b319b0202fd   wmt: capture async op decision before enqueue and keep reset latch while worker runs
+  0138 f764a223304f3c16ed4dac2896066007961404ab   wlan: reset generation/writer deadline and regulatory gate before replacement push
+  0139 b9295bb1648c26b6e134005177fe08c0b9512641   wmt/btif: propagate transport fault quarantine end-to-end and verify DMA EN idle
+  0140 1cc1eabc541ed3085bcf74937e995e40c7f4932e   wlan: keep regulatory gate closed until channel validated or disconnect completes
+  0141 1a48b844852284b7aadd11224e6798098dbac062   wlan: ahb: serialize HIF port programming and interrupt masking with PDMA
+  0142 ca5ce97be7bb205540c5e7c76d29d2f5c95fe91a   wmt/btif/mainline: harden quarantine lifetime, reset order, BTIF IRQ/dpidle, func_off
+  0143 0e1202281bd07e0c7c0fb805d46ace1a3d936de7   wlan: ahb: latch CONSYS transport fault when PDMA cannot be proven idle
+  0144 c5be3f44cd80334a41185d9cd3e612a13272df9d   wmt/btif: fix reset STP open state, BTIF clock unprepare quarantine, and PSM dpidle errors
+  0145 966e242bf93d28f782d00690076f250c2797eb1e   wlan: ahb: latch CONSYS transport fault inside HifPdmaQuarantine() and glResetHif() clock error
+  0146 413f025df27e5a8b29f3419ee764d01a44078c0b   wmt/btif: fail-closed PSM wake/sleep handshakes, BTIF wake clock unwind, closed-STP no-op
+  0147 0377ff220f2942c0e77dc3ef8ba05325f5408412   wmt: psm: cancel coredump sleep, recover sleep timeout with seq guard, fix failed-wake dedup
+  0148 6238f84e53073605abaf1178b44fda9966ed7e79   wmt: psm: guard coredump before/during deep-idle, reject seq=0 completions, clear traffic block on cancel
+  0149 6374e4e8fd50cae9e99670c7f1581ddee36f0ce8   wmt: psm: serialize coredump start/end with host deep-idle entry/exit and wake_lock
+  0150 8b6e5cdaf2a91e8dae5d8f16dde1d4b4894eed7c   wmt: psm/stp: serialize reset_gen with deep-idle, block traffic during coredump, classify INFO frames before dump start
+  0151 d60a3a66b004b252c93a8ab2cdd2d4b9108c186f   wmt: close PSM reset/coredump FIFO drain, block recovery, and op-pool races
+  0152 78d3bb064683c8da1c21aec786238e43f4af2549   i2c: mt65xx: fix IRQ mask/clock-gate race and flush MTK clk-gate MMIO writes
+  0153 5aed27274d679c60bbc86467b37a63a44d8b242a   wmt: serialize coredump publication with PSM FIFO drain and peek-before-consume
+  0154 b4efc95da0b783c8cb7c2882b47f839a3dee52e7   i2c: mt65xx: disable IRQ across clock-off intervals and quiesce DMA before unmap
+  0155 f3bb70d3cc055caa097c8895de5a6021119492b1   wmt: stp: abort TX retry worker and ACKs once coredump flag is published
+  0156 d8247eede5f04c6bca7a5f500a7dc453cad6e567   i2c: mt65xx: poll AP_DMA idle after reset, preserve stuck buffers, handle ARB_LOST
+  0157 ebec7037f28668d30f0d4641dcc5378f63251eeb   wmt/btif: skip TX-retry BTIF diagnostics on abort and lock BTIF user_list
+  0158 b55a34c0ff281ecbe7e27946c6655ea5e89194ae   i2c: mt65xx: latch stuck-DMA fault, use adapter-owned DMA buffers, handle isolated ARB_LOST
+  0159 cb45bdc631c8990406741a175a9fe74b3e87bc31   i2c: mt65xx: verify AP_DMA idle in probe, resume, and before starting transfers
+  0160 04679dea4af574263403efa598c063d94ccbcdd6   wmt/btif: enforce transport-fault quarantine across STP retry/TX and BTIF TX/diag paths
+  0161 d02b7bf50c2f7e694cb91b699c8085f071f04bb3   wmt: osal: clear pThread->pThread in osal_thread_stop() to prevent double kthread_stop() rmmod hang
+  0162 777dc31ff4d487a1944f4f1c02ad217db3d2f5f7   misc: mediatek: accept cold-boot MT6739 CONN bus-protect 0/0 and hardware-driven SRCLKEN_IN3
+  0163 9ad76c4a6894b02fa949fb1f12c905f8e9f121c2   wmt/btif: block mid-retry assert escalation and SLEEP deep-idle clock gating on global transport fault
+  0164 bf3266190abfe78043ac2f7c2c976a0e7277b00a   wmt/btif: coordinate transport-fault BTIF wake with PSM sleep and join STP workers before teardown
+  0165 46ba3c7fa28254a7ac3921d66812a38ce22d950f   wmt/stp: shut down BTM/STP/PSM timers on teardown and unwind partial STP/PSM init
+  0166 ffd31f24df0f4c1cf4b11654b0e0a17e648d9078   wmt/osal: propagate FIFO init errors cleanly and cancel assert/reset fallback during teardown
+  0167 da546ab21043e16360a74b713c23405a4fb65eed   wmt: serialize rActiveOpQ closure with insertion and cancel queued ops on wmtd exit
+  0168 cf37866c1c78b16488afe0045a32a5425061a3f1   wlan-gen2: fix kalSnprintf underflow, procUninitProcFs vfree, and 5 GHz reg subband coalescing
+  0169 0947d5c6e8b44c125701c858ca60aeb24a448941   i2c: mt65xx: match MT6739 stock CLOCK_DIV (0x0404), DMA sync handshake, and clock order
+  0170 00704484a2c32fa4e0f0b4a80d176ed10e69788e   clk/wdt: add MT6739 read-only boot telemetry for ARMPLL_LL/CKDIV1 and TOPRGU REQ_*
+  0171 b830251e495d3111176c1168a77f763129e89200   wlan-gen2: drop unsupported 5 GHz/6 GHz channels and unwind partial per-interface procfs
+patches/AUDIT-FIX-MAP.txt sha256: 1e28b048eaec0cc0d104d7980ed03aa703504ff19ddbabd1a9d1e3f2a8b9c25d
+out/firmware/SHA256SUMS sha256:   1907f2ec5f0cc812de4b70d6a82f137cd69677aa4060443821a29277ea5eb835
+patches/SHA256SUMS sha256:       e8539893a664c679871f096a2901e13b05e20f35d11d4abeed6bb8bdaef99cba
+base-patches/SHA256SUMS sha256:  a401d35dd9a6041822bbcbcf9fe053c8801fac78099c5c8b78c135b909b0edf3
+kernel release:        7.3.6-solis-wifi7
+toolchain:             arm-linux-gnueabi-gcc (GCC) 14.2.0
+warnings (total):      125
+verification verdict:  RESULT: trees identical, build OK, all binaries byte-identical
+overlay check:
+  RESULT: PASS
+  RESULT mt6739-skyroam-solis-lite.dtb: PASS
+  RESULT: PASS
+  RESULT mt6739-skyroam-solis-lite-stage2.dtb: PASS
+  RESULT: PASS
+  RESULT mt6739-skyroam-solis-lite-wifi.dtb: PASS
+out/boot sha256:
+  d6244928eb08946e0ce8d1ca49381224a6c74d0145091396a67d039167a6a971  boot/Module.symvers
+  19d2f3a6c007d8c4244895e72e7986bca6e84f4400f2b9c64fe092dc6e871028  boot/System.map
+  4afceacd62a2f9ed7bef27f2e563d17fe66203437d644333be4c9a18f353f6a6  boot/config-7.3.6-solis-wifi
+  4bfb1214ccafea743842015688b28c0588a54d1327567994e34f936daaaf2018  boot/mt6739-skyroam-solis-lite-stage2.dtb
+  c877c3adf7aa5658aa5654c98da2ddf24d542d4ee7b764724f0b31a2fda423bd  boot/mt6739-skyroam-solis-lite-wifi.dtb
+  cb93aa9c28d9611f846d5e8cf7c1b9bdbb08b3e5af3af1edb02609c320aff177  boot/mt6739-skyroam-solis-lite.dtb
+  d1d2c7f6b77b903b0d6f439c4cebabb69cf14ca3220486be5447764a39546215  boot/zImage
+modules (.ko) sha256:
+  a085573b0b7388aea7edcd8633864fd879c1cd80ad76d044fdbf3d06544efece  modules/lib/modules/7.3.6-solis-wifi7/kernel/drivers/misc/mediatek/btif/common/btif.ko
+  3dd9f1fcd48f117d75030ce15ec65925581dbcc2e6f51bdd5679e6e7342e8ec2  modules/lib/modules/7.3.6-solis-wifi7/kernel/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.ko
+  197b51a6106f810c4f809399a8025ff6c2abc81e5b64c7ea0b5614a0d4c5b354  modules/lib/modules/7.3.6-solis-wifi7/kernel/drivers/misc/mediatek/connectivity/wlan/gen2/wlan_drv_gen2.ko
+  4f93d068bfced232ec68c30dd9c27cf2f2709548efe0ce43e47aecb2a6adb26e  modules/lib/modules/7.3.6-solis-wifi7/kernel/drivers/misc/mediatek/connectivity/wmt/wmt_drv.ko
+  a08917355294feb35a87bdef2c2beda65364d0093f11d2d1c5000e91ceb13adc  modules/lib/modules/7.3.6-solis-wifi7/kernel/drivers/misc/mediatek/mtk_wcn_mainline.ko
+  7dc914d6f25c8ab067e238377c0af69203bb7fcf308d003757ebb471aa28a154  modules/lib/modules/7.3.6-solis-wifi7/kernel/lib/zlib_deflate/zlib_deflate.ko
+---
+generated: 2026-11-25T20:13:56Z (excluded from comparisons)

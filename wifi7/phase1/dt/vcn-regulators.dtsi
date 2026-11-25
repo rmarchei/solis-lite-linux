@@ -1,0 +1,50 @@
+// VERBATIM extract, not a buildable tree.
+// source: ../kernel7/phase1/live_fdt.dts
+//   lines 3969-3976
+//   lines 3978-3985
+//   lines 3987-3995
+//   lines 3997-4005
+// Only these header comments and the per-node '// lines' markers were added.
+
+// lines 3969-3976
+			ldo_vcn33_bt {
+				regulator-name = "vcn33_bt";
+				regulator-min-microvolt = <0x325aa0>;
+				regulator-max-microvolt = <0x3567e0>;
+				regulator-enable-ramp-delay = <0x108>;
+				linux,phandle = <0x78>;
+				phandle = <0x78>;
+			};
+
+// lines 3978-3985
+			ldo_vcn33_wifi {
+				regulator-name = "vcn33_wifi";
+				regulator-min-microvolt = <0x325aa0>;
+				regulator-max-microvolt = <0x3567e0>;
+				regulator-enable-ramp-delay = <0x108>;
+				linux,phandle = <0x79>;
+				phandle = <0x79>;
+			};
+
+// lines 3987-3995
+			ldo_vcn28 {
+				compatible = "regulator-fixed";
+				regulator-name = "vcn28";
+				regulator-min-microvolt = <0x2ab980>;
+				regulator-max-microvolt = <0x2ab980>;
+				regulator-enable-ramp-delay = <0x108>;
+				linux,phandle = <0x7a>;
+				phandle = <0x7a>;
+			};
+
+// lines 3997-4005
+			ldo_vcn18 {
+				compatible = "regulator-fixed";
+				regulator-name = "vcn18";
+				regulator-min-microvolt = <0x1b7740>;
+				regulator-max-microvolt = <0x1b7740>;
+				regulator-enable-ramp-delay = <0x108>;
+				linux,phandle = <0x7b>;
+				phandle = <0x7b>;
+			};
+
