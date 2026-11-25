@@ -4,12 +4,9 @@ Date: Tue, 24 Nov 2026 16:29:14 +0100
 Subject: [PATCH] ARM: configs: solis_defconfig: Stage 2 eMMC read-only guard
  and 64 minors
 
----
- arch/arm/configs/solis_defconfig | 3 ++-
- 1 file changed, 2 insertions(+), 1 deletion(-)
 
 diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
-index e16a5ab82..d478804e6 100644
+index e16a5ab82a8df87c24e55771cb6056585100462e..d478804e6c109dfdda0bfc80d0c23b87a1c8bfb2 100644
 --- a/arch/arm/configs/solis_defconfig
 +++ b/arch/arm/configs/solis_defconfig
 @@ -54,7 +54,7 @@ CONFIG_HIGHMEM=y
@@ -29,6 +26,3 @@ index e16a5ab82..d478804e6 100644
  CONFIG_MMC_MTK=y
  CONFIG_NEW_LEDS=y
  CONFIG_LEDS_CLASS=y
--- 
-2.56.0
-

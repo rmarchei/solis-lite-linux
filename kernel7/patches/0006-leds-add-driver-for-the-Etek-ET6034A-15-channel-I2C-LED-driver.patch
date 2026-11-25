@@ -4,19 +4,10 @@ Date: Tue, 24 Nov 2026 13:14:22 +0100
 Subject: [PATCH] leds: add driver for the Etek ET6034A 15-channel I2C LED
  driver
 
----
- .../bindings/leds/etek,et6034a.yaml           |  77 +++++++
- .../devicetree/bindings/vendor-prefixes.yaml  |   2 +
- drivers/leds/Kconfig                          |  13 ++
- drivers/leds/Makefile                         |   1 +
- drivers/leds/leds-et6034a.c                   | 213 ++++++++++++++++++
- 5 files changed, 306 insertions(+)
- create mode 100644 Documentation/devicetree/bindings/leds/etek,et6034a.yaml
- create mode 100644 drivers/leds/leds-et6034a.c
 
 diff --git a/Documentation/devicetree/bindings/leds/etek,et6034a.yaml b/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
 new file mode 100644
-index 000000000..b00c5ad87
+index 0000000000000000000000000000000000000000..b00c5ad875ff93facc5c303ef6929cc63a6d75cc
 --- /dev/null
 +++ b/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
 @@ -0,0 +1,77 @@
@@ -98,7 +89,7 @@ index 000000000..b00c5ad87
 +        };
 +    };
 diff --git a/Documentation/devicetree/bindings/vendor-prefixes.yaml b/Documentation/devicetree/bindings/vendor-prefixes.yaml
-index 9bee5cec0..7c8f1ca70 100644
+index 9bee5cec0b8a4c7022e2168cc5a9c43212b2dc38..7c8f1ca707a5c5cc0064189e2e5c5bbc10e6e30f 100644
 --- a/Documentation/devicetree/bindings/vendor-prefixes.yaml
 +++ b/Documentation/devicetree/bindings/vendor-prefixes.yaml
 @@ -571,6 +571,8 @@ patternProperties:
@@ -111,7 +102,7 @@ index 9bee5cec0..7c8f1ca70 100644
      description: NI Ettus Research
    "^eukrea,.*":
 diff --git a/drivers/leds/Kconfig b/drivers/leds/Kconfig
-index d0d318223..a5b1007f8 100644
+index d0d3182236be4cc75e911f3f6c93455d99527253..a5b1007f81f03fcbac5373c46f2999a83bca18a4 100644
 --- a/drivers/leds/Kconfig
 +++ b/drivers/leds/Kconfig
 @@ -214,6 +214,19 @@ config LEDS_CROS_EC
@@ -135,7 +126,7 @@ index d0d318223..a5b1007f8 100644
  	tristate "LED Support for Crane EL15203000"
  	depends on LEDS_CLASS
 diff --git a/drivers/leds/Makefile b/drivers/leds/Makefile
-index a68244bd5..b6c5730cb 100644
+index a68244bd50fb1ac1272916ef1cc9a5ed3f162b97..b6c5730cb9d8a3c1493022059a9025c9bf7b99fd 100644
 --- a/drivers/leds/Makefile
 +++ b/drivers/leds/Makefile
 @@ -107,6 +107,7 @@ obj-$(CONFIG_LEDS_EXPRESSWIRE)		+= leds-expresswire.o
@@ -148,7 +139,7 @@ index a68244bd5..b6c5730cb 100644
  
 diff --git a/drivers/leds/leds-et6034a.c b/drivers/leds/leds-et6034a.c
 new file mode 100644
-index 000000000..8a82e9649
+index 0000000000000000000000000000000000000000..8a82e9649707dd17438e3107deba618421b3450c
 --- /dev/null
 +++ b/drivers/leds/leds-et6034a.c
 @@ -0,0 +1,213 @@
@@ -365,6 +356,3 @@ index 000000000..8a82e9649
 +
 +MODULE_DESCRIPTION("Etek ET6034A 15-channel I2C LED driver");
 +MODULE_LICENSE("GPL");
--- 
-2.56.0
-

@@ -11,12 +11,9 @@ with RuntimeWatchdogSec) only fills its journal with it.
 Add a writable "ping_log" parameter, on by default so the rescue images
 behave as before.  A long-running system turns it off with
   echo N > /sys/module/mtk_wdt/parameters/ping_log
----
- drivers/watchdog/mtk_wdt.c | 10 +++++++++-
- 1 file changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
-index 843951645..9a1485786 100644
+index 8439516459e3b661047024115d8175d354cfdb57..9a1485786c764847747eac55e2dfcafc67ecad7d 100644
 --- a/drivers/watchdog/mtk_wdt.c
 +++ b/drivers/watchdog/mtk_wdt.c
 @@ -73,6 +73,7 @@
@@ -50,6 +47,3 @@ index 843951645..9a1485786 100644
  MODULE_PARM_DESC(nowayout, "Watchdog cannot be stopped once started (default="
  			__MODULE_STRING(WATCHDOG_NOWAYOUT) ")");
  
--- 
-2.56.0
-

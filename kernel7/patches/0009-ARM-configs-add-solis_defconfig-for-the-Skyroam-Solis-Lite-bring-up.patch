@@ -4,14 +4,10 @@ Date: Tue, 24 Nov 2026 13:14:22 +0100
 Subject: [PATCH] ARM: configs: add solis_defconfig for the Skyroam Solis Lite
  bring-up
 
----
- arch/arm/configs/solis_defconfig | 298 +++++++++++++++++++++++++++++++
- 1 file changed, 298 insertions(+)
- create mode 100644 arch/arm/configs/solis_defconfig
 
 diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
 new file mode 100644
-index 000000000..e16a5ab82
+index 0000000000000000000000000000000000000000..e16a5ab82a8df87c24e55771cb6056585100462e
 --- /dev/null
 +++ b/arch/arm/configs/solis_defconfig
 @@ -0,0 +1,298 @@
@@ -313,6 +309,3 @@ index 000000000..e16a5ab82
 +# CONFIG_RCU_TRACE is not set
 +# CONFIG_FTRACE is not set
 +# CONFIG_RUNTIME_TESTING_MENU is not set
--- 
-2.56.0
-

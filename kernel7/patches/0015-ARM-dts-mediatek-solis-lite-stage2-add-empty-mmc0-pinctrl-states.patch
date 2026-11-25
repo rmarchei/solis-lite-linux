@@ -4,12 +4,9 @@ Date: Tue, 24 Nov 2026 16:29:14 +0100
 Subject: [PATCH] ARM: dts: mediatek: solis-lite-stage2: add empty mmc0 pinctrl
  states
 
----
- .../mt6739-skyroam-solis-lite-stage2.dts      | 26 ++++++++++++++-----
- 1 file changed, 19 insertions(+), 7 deletions(-)
 
 diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
-index 2dc8abc8c..1253a6696 100644
+index 2dc8abc8c2d96d8f0dd1e88fc061621b66637c94..1253a66963c1122ab20add7ce91d3c7d801d1a85 100644
 --- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
 +++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
 @@ -6,14 +6,18 @@
@@ -53,6 +50,3 @@ index 2dc8abc8c..1253a6696 100644
  	status = "okay";
  };
  
--- 
-2.56.0
-

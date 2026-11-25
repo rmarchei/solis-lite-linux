@@ -23,13 +23,9 @@ et6034a_probe and later during LED timer updates):
 
 Backported unchanged from the wifi7 series (commit 78d3bb064683, patch
 0152 there): both files are byte-identical to that tree.
----
- drivers/clk/mediatek/clk-gate.c | 10 +++++++
- drivers/i2c/busses/i2c-mt65xx.c | 46 +++++++++++++++++++++++----------
- 2 files changed, 43 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/clk/mediatek/clk-gate.c b/drivers/clk/mediatek/clk-gate.c
-index bd2fcd489..dfec28598 100644
+index bd2fcd489a3fd8631f3cf6d8fa033f39723360f6..dfec2859854c4e83cc26625def968e9f0b2b6bef 100644
 --- a/drivers/clk/mediatek/clk-gate.c
 +++ b/drivers/clk/mediatek/clk-gate.c
 @@ -51,31 +51,41 @@ static int mtk_cg_bit_is_set(struct clk_hw *hw)
@@ -75,7 +71,7 @@ index bd2fcd489..dfec28598 100644
  
  static int mtk_cg_enable(struct clk_hw *hw)
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
-index 3c1bb7ae7..8e2a30d45 100644
+index 3c1bb7ae7c387cf4d55b638204c046b726d88430..8e2a30d45201870871d223d8bbbfbd69e50388c5 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
 @@ -335,6 +335,7 @@ struct mtk_i2c {
@@ -208,6 +204,3 @@ index 3c1bb7ae7..8e2a30d45 100644
  
  	i2c_set_adapdata(&i2c->adap, i2c);
  	ret = i2c_add_adapter(&i2c->adap);
--- 
-2.56.0
-

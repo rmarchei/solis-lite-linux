@@ -3,12 +3,9 @@ From: solis-port <solis-port@localhost>
 Date: Tue, 24 Nov 2026 13:14:22 +0100
 Subject: [PATCH] ARM: mediatek: add MACH_MT6739 (GICv3, architected timer)
 
----
- arch/arm/mach-mediatek/Kconfig | 10 ++++++++++
- 1 file changed, 10 insertions(+)
 
 diff --git a/arch/arm/mach-mediatek/Kconfig b/arch/arm/mach-mediatek/Kconfig
-index 64ec487c1..44b18955a 100644
+index 64ec487c13abd81dd9a866d29b8f47d9ed42490e..44b18955a61ad9e3e78e969d7ef867c3aaa1af3f 100644
 --- a/arch/arm/mach-mediatek/Kconfig
 +++ b/arch/arm/mach-mediatek/Kconfig
 @@ -31,6 +31,16 @@ config MACH_MT6592
@@ -28,6 +25,3 @@ index 64ec487c1..44b18955a 100644
  config MACH_MT7623
  	bool "MediaTek MT7623 SoCs support"
  	default ARCH_MEDIATEK
--- 
-2.56.0
-

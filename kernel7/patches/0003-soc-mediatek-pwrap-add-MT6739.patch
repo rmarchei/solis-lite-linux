@@ -5,12 +5,9 @@ Subject: [PATCH] soc: mediatek: pwrap: add MT6739
 
 Register-compatible with MT8365 in every offset that could be checked
 against a vendor MT6739 kernel.
----
- drivers/soc/mediatek/mtk-pmic-wrap.c | 23 +++++++++++++++++++++++
- 1 file changed, 23 insertions(+)
 
 diff --git a/drivers/soc/mediatek/mtk-pmic-wrap.c b/drivers/soc/mediatek/mtk-pmic-wrap.c
-index 0bcd85826..d1c7f624f 100644
+index 0bcd8582637550c90c1c6df619077b7df7bb0048..d1c7f624fb174204e3e5a050df89ea16522e954a 100644
 --- a/drivers/soc/mediatek/mtk-pmic-wrap.c
 +++ b/drivers/soc/mediatek/mtk-pmic-wrap.c
 @@ -2406,6 +2406,28 @@ static const struct pmic_wrapper_type pwrap_mt8195 = {
@@ -50,6 +47,3 @@ index 0bcd85826..d1c7f624f 100644
  	{ .compatible = "mediatek,mt6765-pwrap", .data = &pwrap_mt6765 },
  	{ .compatible = "mediatek,mt6779-pwrap", .data = &pwrap_mt6779 },
  	{ .compatible = "mediatek,mt6795-pwrap", .data = &pwrap_mt6795 },
--- 
-2.56.0
-

@@ -13,12 +13,9 @@ allnoconfig base had dropped.
 
 CONFIG_RTC_SYSTOHC stays off and the forced command line keeps
 mmcblk.default_ro_main=1.
----
- arch/arm/configs/solis_defconfig | 14 ++++++++++++--
- 1 file changed, 12 insertions(+), 2 deletions(-)
 
 diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
-index d478804e6..2ccb3ef28 100644
+index d478804e6c109dfdda0bfc80d0c23b87a1c8bfb2..2ccb3ef28b3b9a340363784d2e0b6610a4265338 100644
 --- a/arch/arm/configs/solis_defconfig
 +++ b/arch/arm/configs/solis_defconfig
 @@ -5,7 +5,6 @@ CONFIG_POSIX_MQUEUE=y
@@ -81,6 +78,3 @@ index d478804e6..2ccb3ef28 100644
  # CONFIG_CRYPTO_HW is not set
  # CONFIG_CRC_OPTIMIZATIONS is not set
  # CONFIG_XZ_DEC_X86 is not set
--- 
-2.56.0
-

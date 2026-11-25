@@ -5,18 +5,9 @@ Subject: [PATCH] ARM: dts: mediatek: add MT6739 and the Skyroam Solis Lite
 
 Stage 1 (mt6739-skyroam-solis-lite.dts) leaves PMIC, charger and GPIO
 alone; stage 2 adds pinctrl, the PMIC wrapper and the MT6357 key and RTC.
----
- arch/arm/boot/dts/mediatek/Makefile           |   2 +
- .../mt6739-skyroam-solis-lite-stage2.dts      |  64 +++
- .../mediatek/mt6739-skyroam-solis-lite.dts    | 379 ++++++++++++++++++
- arch/arm/boot/dts/mediatek/mt6739.dtsi        | 283 +++++++++++++
- 4 files changed, 728 insertions(+)
- create mode 100644 arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
- create mode 100644 arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
- create mode 100644 arch/arm/boot/dts/mediatek/mt6739.dtsi
 
 diff --git a/arch/arm/boot/dts/mediatek/Makefile b/arch/arm/boot/dts/mediatek/Makefile
-index 37c4cded0..29a32f551 100644
+index 37c4cded0eae8cfcdc61c58fd1d986ae14c3de93..29a32f551dab659452e57f465528d77039f10ea1 100644
 --- a/arch/arm/boot/dts/mediatek/Makefile
 +++ b/arch/arm/boot/dts/mediatek/Makefile
 @@ -1,5 +1,7 @@
@@ -29,7 +20,7 @@ index 37c4cded0..29a32f551 100644
  	mt6572-lenovo-a369i.dtb \
 diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
 new file mode 100644
-index 000000000..2dc8abc8c
+index 0000000000000000000000000000000000000000..2dc8abc8c2d96d8f0dd1e88fc061621b66637c94
 --- /dev/null
 +++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
 @@ -0,0 +1,64 @@
@@ -99,7 +90,7 @@ index 000000000..2dc8abc8c
 +};
 diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
 new file mode 100644
-index 000000000..ff91c29b3
+index 0000000000000000000000000000000000000000..ff91c29b3841342c6857de50a9e53ef93ab60c49
 --- /dev/null
 +++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
 @@ -0,0 +1,379 @@
@@ -484,7 +475,7 @@ index 000000000..ff91c29b3
 +};
 diff --git a/arch/arm/boot/dts/mediatek/mt6739.dtsi b/arch/arm/boot/dts/mediatek/mt6739.dtsi
 new file mode 100644
-index 000000000..c82bcbc04
+index 0000000000000000000000000000000000000000..c82bcbc04115f9697f4f8d1cd32c0a96677c58d7
 --- /dev/null
 +++ b/arch/arm/boot/dts/mediatek/mt6739.dtsi
 @@ -0,0 +1,283 @@
@@ -771,6 +762,3 @@ index 000000000..c82bcbc04
 +		};
 +	};
 +};
--- 
-2.56.0
-

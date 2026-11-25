@@ -6,20 +6,10 @@ Subject: [PATCH] pinctrl: mediatek: add MT6739 pin controller
 Pin, function, EINT and register field tables generated from a vendor
 Linux 4.4.95 MT6739 kernel (see kernel7/tools/stock_pinctrl_dump.py and
 gen_pinctrl_mt6739.py).  Not yet exercised on hardware.
----
- arch/arm/boot/dts/mediatek/mt6739-pinfunc.h   |  993 ++++++++++
- drivers/pinctrl/mediatek/Kconfig              |   12 +
- drivers/pinctrl/mediatek/Makefile             |    1 +
- drivers/pinctrl/mediatek/pinctrl-mt6739.c     |  600 ++++++
- drivers/pinctrl/mediatek/pinctrl-mtk-mt6739.h | 1692 +++++++++++++++++
- 5 files changed, 3298 insertions(+)
- create mode 100644 arch/arm/boot/dts/mediatek/mt6739-pinfunc.h
- create mode 100644 drivers/pinctrl/mediatek/pinctrl-mt6739.c
- create mode 100644 drivers/pinctrl/mediatek/pinctrl-mtk-mt6739.h
 
 diff --git a/arch/arm/boot/dts/mediatek/mt6739-pinfunc.h b/arch/arm/boot/dts/mediatek/mt6739-pinfunc.h
 new file mode 100644
-index 000000000..40ad3704d
+index 0000000000000000000000000000000000000000..40ad3704dce24e738a059f0ed6bedb6cbd8ddbfc
 --- /dev/null
 +++ b/arch/arm/boot/dts/mediatek/mt6739-pinfunc.h
 @@ -0,0 +1,993 @@
@@ -1017,7 +1007,7 @@ index 000000000..40ad3704d
 +
 +#endif /* __MT6739_PINFUNC_H */
 diff --git a/drivers/pinctrl/mediatek/Kconfig b/drivers/pinctrl/mediatek/Kconfig
-index 30ef3dc5d..364d590d5 100644
+index 30ef3dc5dfb144a7ba129e4540987d919e9b65e2..364d590d5ecb89a726cf2dea29b1da73e5ef4cd7 100644
 --- a/drivers/pinctrl/mediatek/Kconfig
 +++ b/drivers/pinctrl/mediatek/Kconfig
 @@ -133,6 +133,18 @@ config PINCTRL_MT2712
@@ -1040,7 +1030,7 @@ index 30ef3dc5d..364d590d5 100644
  	tristate "MediaTek MT6765 pin control"
  	depends on OF
 diff --git a/drivers/pinctrl/mediatek/Makefile b/drivers/pinctrl/mediatek/Makefile
-index 6ee3833dc..fdc66a5a2 100644
+index 6ee3833dc6e200fde56715d8c2129ab1e39be473..fdc66a5a2e0f6aee84092853412b92614588e2f2 100644
 --- a/drivers/pinctrl/mediatek/Makefile
 +++ b/drivers/pinctrl/mediatek/Makefile
 @@ -18,6 +18,7 @@ obj-$(CONFIG_PINCTRL_MT2701)		+= pinctrl-mt2701.o
@@ -1053,7 +1043,7 @@ index 6ee3833dc..fdc66a5a2 100644
  obj-$(CONFIG_PINCTRL_MT6795)		+= pinctrl-mt6795.o
 diff --git a/drivers/pinctrl/mediatek/pinctrl-mt6739.c b/drivers/pinctrl/mediatek/pinctrl-mt6739.c
 new file mode 100644
-index 000000000..5e00b7448
+index 0000000000000000000000000000000000000000..5e00b744879d248537580a0a41db3153a853e56c
 --- /dev/null
 +++ b/drivers/pinctrl/mediatek/pinctrl-mt6739.c
 @@ -0,0 +1,600 @@
@@ -1659,7 +1649,7 @@ index 000000000..5e00b7448
 +MODULE_DESCRIPTION("MediaTek MT6739 Pinctrl Driver");
 diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-mt6739.h b/drivers/pinctrl/mediatek/pinctrl-mtk-mt6739.h
 new file mode 100644
-index 000000000..0e6207b94
+index 0000000000000000000000000000000000000000..0e6207b9484340518efc0073364ab4e3b91d9c91
 --- /dev/null
 +++ b/drivers/pinctrl/mediatek/pinctrl-mtk-mt6739.h
 @@ -0,0 +1,1692 @@
@@ -3355,6 +3345,3 @@ index 000000000..0e6207b94
 +};
 +
 +#endif /* __PINCTRL_MTK_MT6739_H */
--- 
-2.56.0
-

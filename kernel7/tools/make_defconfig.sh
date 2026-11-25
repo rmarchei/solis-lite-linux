@@ -2,10 +2,11 @@
 # Regenerate arch/arm/configs/solis_defconfig from config/solis.fragment
 # (allnoconfig + fragment), then report any fragment option that did not stick.
 set -e
-. "$(dirname "$0")/../env.sh"
+K7=$(cd "$(dirname "$0")/.." && pwd)
+. "$K7/env.sh"
 mkdir -p "$KOUT"
-make -s -C "$KSRC" O="$KOUT" KCONFIG_ALLCONFIG="$K7/config/solis.fragment" allnoconfig
-make -s -C "$KSRC" O="$KOUT" savedefconfig
+make -s -C "$KSRC" O="$KOUT" $KARGS KCONFIG_ALLCONFIG="$K7/config/solis.fragment" allnoconfig
+make -s -C "$KSRC" O="$KOUT" $KARGS savedefconfig
 cp "$KOUT/defconfig" "$KSRC/arch/arm/configs/solis_defconfig"
 missing=0
 while IFS= read -r line; do
@@ -20,7 +21,7 @@ done < "$K7/config/solis.fragment"
 # config/solis.defaults-off.  Anything else is reported.
 ALLDEF="$K7/out/cfg-alldef"
 mkdir -p "$ALLDEF"
-make -s -C "$KSRC" O="$ALLDEF" KCONFIG_ALLCONFIG="$K7/config/solis.fragment" alldefconfig
+make -s -C "$KSRC" O="$ALLDEF" $KARGS KCONFIG_ALLCONFIG="$K7/config/solis.fragment" alldefconfig
 ys() { grep -E '^CONFIG_[A-Za-z0-9_]*=y$' "$1" | sed 's/^CONFIG_//; s/=y$//' | sort; }
 ys "$ALLDEF/.config" > "$K7/out/.alldef.y"
 ys "$KOUT/.config" > "$K7/out/.real.y"

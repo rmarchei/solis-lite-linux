@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:54:03 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739: attach the CONN domain through a
+ child node
+
+For a device with exactly one power-domains entry the driver core powers
+the domain up before the driver's probe() runs: platform_probe() calls
+dev_pm_domain_attach(), and genpd_dev_pm_attach() always attaches a
+single-domain device with power-on (the PD_FLAG_ATTACH_POWER_ON flag is
+only honoured for ACPI).  On consys and wifi that would start the
+CONSYS MCU, whose TOPRGU reset is released by default, before the
+consys driver has done what the vendor sequence does first: program
+the EMI remap (once, at probe), switch on the supplies and assert the
+MCU reset.
+
+- consys: move power-domains into a compatible-less child node,
+  conn-power.  The consys driver creates a platform device for it and
+  attaches with dev_pm_domain_attach_by_id(), which registers a genpd
+  virtual device without powering the domain; the driver then switches
+  CONN with runtime PM on that virtual device exactly where the vendor
+  code enabled and disabled its "conn" clock.  The parent keeps only a
+  SYNC_STATE_ONLY fw_devlink proxy link to the power controller.
+- wifi: drop power-domains.  The vendor kernel has none there, the Wi-Fi
+  driver only touches the host interface while the connectivity driver
+  holds CONN on, and binding the Wi-Fi driver would otherwise power
+  CONN as well.
+
+No change to the stage 1/2 trees beyond their (disabled) consys and
+wifi nodes.
+
+Not tested on hardware.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739.dtsi b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+index 122857ec0ff6fbea3c75b1a685781928d61bdea6..999a582a289e9c29736d51a11b9233dc764b7a07 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+@@ -342,19 +342,39 @@ soc_consys: consys@18070000 {
+ 			      <0 0x10006000 0 0x1000>;
+ 			interrupts = <GIC_SPI 233 IRQ_TYPE_LEVEL_LOW>,
+ 				     <GIC_SPI 235 IRQ_TYPE_EDGE_FALLING>;
+-			power-domains = <&spm MT6739_POWER_DOMAIN_CONN>;
+ 			mediatek,infracfg = <&infracfg>;
+ 			status = "disabled";
++
++			/*
++			 * The CONN power domain is deliberately not referenced
++			 * by consys itself.  For a device with a single
++			 * power-domains entry the driver core powers the domain
++			 * up before the driver's probe() runs (platform_probe()
++			 * attaches through genpd_dev_pm_attach() with power-on),
++			 * which would start the CONSYS MCU before its driver has
++			 * programmed the EMI remap, switched on the supplies and
++			 * asserted the MCU reset.  The driver attaches through
++			 * this child with dev_pm_domain_attach_by_id(), which
++			 * does not power the domain, and switches it explicitly
++			 * where the vendor code enables the "conn" clock.
++			 */
++			conn-power {
++				power-domains = <&spm MT6739_POWER_DOMAIN_CONN>;
++			};
+ 		};
+ 
+-		/* Wi-Fi host interface, inside the CONN power domain */
++		/*
++		 * Wi-Fi host interface.  It sits in the CONN power domain, but
++		 * has no power-domains property on purpose: binding its driver
++		 * would power the domain (see consys); CONN is switched by the
++		 * consys driver only, as on the vendor kernel.
++		 */
+ 		wifi: wifi@180f0000 {
+ 			compatible = "mediatek,wifi";
+ 			reg = <0 0x180f0000 0 0x5c>;
+ 			interrupts = <GIC_SPI 234 IRQ_TYPE_LEVEL_LOW>;
+ 			clocks = <&infracfg CLK_INFRA_AP_DMA>;
+ 			clock-names = "wifi-dma";
+-			power-domains = <&spm MT6739_POWER_DOMAIN_CONN>;
+ 			status = "disabled";
+ 		};
+ 	};

@@ -4,12 +4,9 @@ Date: Tue, 24 Nov 2026 16:29:13 +0100
 Subject: [PATCH] mmc: block: add default_ro_main boot parameter for read-only
  bring-up
 
----
- drivers/mmc/core/block.c | 8 ++++++--
- 1 file changed, 6 insertions(+), 2 deletions(-)
 
 diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
-index e760d13ee..d2a2436d9 100644
+index e760d13ee325e7a565335b6df8927e92f8266ffd..d2a2436d9f7b62e2cd8216078f965c0e843d47e6 100644
 --- a/drivers/mmc/core/block.c
 +++ b/drivers/mmc/core/block.c
 @@ -90,6 +90,10 @@ static DEFINE_MUTEX(block_mutex);
@@ -41,6 +38,3 @@ index e760d13ee..d2a2436d9 100644
  					MMC_BLK_DATA_AREA_MAIN, 0);
  }
  
--- 
-2.56.0
-

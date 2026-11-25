@@ -16,12 +16,9 @@ Close the remaining two I2C DMA error-path gaps:
 
 Backported unchanged from the wifi7 series (commit d8247eede5f0, patch
 0156 there): the file is byte-identical to that tree.
----
- drivers/i2c/busses/i2c-mt65xx.c | 62 ++++++++++++++++++++++++++-------
- 1 file changed, 49 insertions(+), 13 deletions(-)
 
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
-index d3adab0ef..02f8b75c9 100644
+index d3adab0ef5241a4c4aafbab73e4ce058d66b84e3..02f8b75c9f31be676a59d704488c5ba1bb1f21e7 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
 @@ -1067,7 +1067,9 @@ static int mtk_i2c_do_transfer(struct mtk_i2c *i2c, struct i2c_msg *msgs,
@@ -119,6 +116,3 @@ index d3adab0ef..02f8b75c9 100644
  	return 0;
  }
  
--- 
-2.56.0
-

@@ -6,12 +6,9 @@ Subject: [PATCH] i2c: mt65xx: latch stuck-DMA fault, use adapter-owned DMA
 
 Backported unchanged from the wifi7 series (commit b55a34c0ff28, patch
 0158 there): the file is byte-identical to that tree.
----
- drivers/i2c/busses/i2c-mt65xx.c | 85 +++++++++++++++++++++++----------
- 1 file changed, 61 insertions(+), 24 deletions(-)
 
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
-index 02f8b75c9..070bc7a71 100644
+index 02f8b75c9f31be676a59d704488c5ba1bb1f21e7..070bc7a71da6b53913ceb779969a31678d826045 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
 @@ -335,6 +335,7 @@ struct mtk_i2c {
@@ -246,6 +243,3 @@ index 02f8b75c9..070bc7a71 100644
  	i2c_mark_adapter_suspended(&i2c->adap);
  	clk_bulk_unprepare(I2C_MT65XX_CLK_MAX, i2c->clocks);
  
--- 
-2.56.0
-

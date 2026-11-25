@@ -468,11 +468,31 @@ ENV
 	"$d/bin/busybox" true || return 1
 }
 
+# Kernel modules that came with this boot image (lib/modules/<release> in the
+# initramfs: the Wi-Fi stack of boot_mainline7_debian_wifi.img) are handed to
+# Debian in /run, which is moved into the new root. Best effort: Debian boots
+# normally without them, and nothing loads them unless solis-wifi.service runs.
+DEB_MODROOT=/run/solis-modules
+deb_modules_export() {
+	local rel n
+	rel=$(uname -r)
+	[ -d "/lib/modules/$rel" ] || return 0
+	if mkdir -p "$DEB_MODROOT/lib/modules" && cp -a "/lib/modules/$rel" "$DEB_MODROOT/lib/modules/"; then
+		n=$(find "$DEB_MODROOT/lib/modules/$rel" -name '*.ko' | wc -l)
+		dlog "kernel modules for $rel handed over in $DEB_MODROOT ($n modules)"
+	else
+		rm -rf "$DEB_MODROOT"
+		dlog "could not hand over the kernel modules for $rel; continuing without them"
+	fi
+	return 0
+}
+
 # Only from /init (PID 1).  Does not return on success.
 deb_handover() {
 	local view
 	view=$DEB_ROOT_MNT/mnt/userdata
 	deb_shutdown_env || { deb_fail "cannot set up /run/initramfs"; return 1; }
+	deb_modules_export
 	# Android's filesystem has to stay mounted read-write - the loop device
 	# lives on it.  That mount is parked in /run/initramfs/backing, where the
 	# shutdown environment finds it again and can unmount it properly.

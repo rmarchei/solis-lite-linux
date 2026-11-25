@@ -9,12 +9,9 @@ and RST_TD at bits 13:12, like MT6331 (vendor accessors
 mt6357_upmu_set_rg_pwrkey_rst_en/_td, homekey_rst_en).  The MT6397 masks
 used so far clear the real enable bits, which switches the power-key
 hardware reset off, and the home key entry used an index as its mask.
----
- drivers/input/keyboard/mtk-pmic-keys.c | 13 ++++++++++---
- 1 file changed, 10 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
-index c78d9f6d9..d33972b70 100644
+index c78d9f6d97c4f7a77b4c44cee3b93e4712a19aec..d33972b70142d8ad05b5c0f218f174351f75ef3c 100644
 --- a/drivers/input/keyboard/mtk-pmic-keys.c
 +++ b/drivers/input/keyboard/mtk-pmic-keys.c
 @@ -93,17 +93,24 @@ static const struct mtk_pmic_regs mt6331_regs = {
@@ -45,6 +42,3 @@ index c78d9f6d9..d33972b70 100644
  };
  
  static const struct mtk_pmic_regs mt6358_regs = {
--- 
-2.56.0
-

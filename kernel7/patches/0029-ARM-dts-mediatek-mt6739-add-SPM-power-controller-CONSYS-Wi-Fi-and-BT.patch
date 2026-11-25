@@ -1,0 +1,147 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:31:19 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739: add SPM power controller, CONSYS,
+ Wi-Fi and BTIF
+
+Describe the connectivity hardware of the MT6739, all disabled:
+
+- syscon@10006000 (SPM) with the power controller and only its CONN
+  domain;
+- consys@18070000, the connectivity subsystem, with the four register
+  ranges in the order the vendor driver maps them (CONSYS MCU config
+  0x18070000/0x200, TOPRGU 0x10007000/0x100, TOPCKGEN+INFRACFG_AO
+  0x10000000/0x2000, SPM 0x10006000/0x1000), its interrupts (SPI 233
+  level low: BGF wakeup, SPI 235 falling edge: unused by the vendor
+  stack), the CONN power domain and the INFRACFG_AO syscon for the EMI
+  remap register;
+- wifi@180f0000, the Wi-Fi host interface (SPI 234 level low, AP DMA
+  clock "wifi-dma"), which sits in the CONN domain;
+- btif@1100c000, the BTIF UART and its AP DMA TX/RX channels at
+  0x11000600/0x11000680 (SPI 112, 108, 109, level low), clocks "btifc"
+  and "apdmac".
+
+Addresses, sizes, interrupt numbers and trigger types are those of the
+vendor device tree LK hands to the stock 4.4 kernel on the Skyroam
+Solis Lite (consys@18070000, wifi@180f0000, btif@1100c000 in the live
+FDT); the clocks are the gates the vendor tree references (infracfg_ao
+gates 26 and 40, CLK_INFRA_BTIF and CLK_INFRA_AP_DMA here).  The
+vendor BTIF driver reads reg and interrupts as raw u32 cells, which the
+2+2 address/size cells and 3-cell sysirq specifiers keep as on stock.
+
+Supplies, reserved memory, the PMIC phandle and the MCU reset are board
+properties and are added by the board file.  The consys node is
+labelled soc_consys: "consys" is one of the labels the vendor ODM
+overlay resolves.
+
+Not tested on hardware.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739.dtsi b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+index c82bcbc04115f9697f4f8d1cd32c0a96677c58d7..122857ec0ff6fbea3c75b1a685781928d61bdea6 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+@@ -20,6 +20,7 @@
+ #include <dt-bindings/interrupt-controller/arm-gic.h>
+ #include <dt-bindings/interrupt-controller/irq.h>
+ #include <dt-bindings/phy/phy.h>
++#include <dt-bindings/power/mediatek,mt6739-power.h>
+ 
+ / {
+ 	compatible = "mediatek,mt6739";
+@@ -158,6 +159,31 @@ pinctrl: pinctrl@10005000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * SPM.  Only the connectivity power domain is described, so
++		 * that genpd never touches the domains owned by the bootloader
++		 * and the modem (MD1, MFG, DIS, ...).
++		 */
++		scpsys: syscon@10006000 {
++			compatible = "mediatek,mt6739-scpsys", "syscon",
++				     "simple-mfd";
++			reg = <0 0x10006000 0 0x1000>;
++			status = "disabled";
++
++			spm: power-controller {
++				compatible = "mediatek,mt6739-power-controller";
++				#address-cells = <1>;
++				#size-cells = <0>;
++				#power-domain-cells = <1>;
++				access-controllers = <&infracfg>;
++
++				power-domain@MT6739_POWER_DOMAIN_CONN {
++					reg = <MT6739_POWER_DOMAIN_CONN>;
++					#power-domain-cells = <0>;
++				};
++			};
++		};
++
+ 		apmixedsys: clock-controller@1000c000 {
+ 			compatible = "mediatek,mt6739-apmixedsys", "syscon";
+ 			reg = <0 0x1000c000 0 0x1000>;
+@@ -237,6 +263,26 @@ soc_i2c2: i2c@11009000 {
+ 			status = "disabled";
+ 		};
+ 
++		/*
++		 * BTIF, the UART-like link to the connectivity MCU, and its
++		 * two AP DMA channels (TX, RX).  The vendor driver reads reg
++		 * and interrupts as raw cells: keep 2+2 address/size cells and
++		 * 3-cell interrupts in exactly this order.
++		 */
++		btif: btif@1100c000 {
++			compatible = "mediatek,btif";
++			reg = <0 0x1100c000 0 0x1000>,
++			      <0 0x11000600 0 0x80>,
++			      <0 0x11000680 0 0x80>;
++			interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_LOW>,
++				     <GIC_SPI 108 IRQ_TYPE_LEVEL_LOW>,
++				     <GIC_SPI 109 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg CLK_INFRA_BTIF>,
++				 <&infracfg CLK_INFRA_AP_DMA>;
++			clock-names = "btifc", "apdmac";
++			status = "disabled";
++		};
++
+ 		usb: usb@11200000 {
+ 			compatible = "mediatek,mt6739-musb", "mediatek,mtk-musb";
+ 			reg = <0 0x11200000 0 0x1000>;
+@@ -279,5 +325,37 @@ u2port0: usb-phy@11cc0800 {
+ 				#phy-cells = <1>;
+ 			};
+ 		};
++
++		/*
++		 * Connectivity subsystem (CONSYS).  reg is in the order the
++		 * vendor driver maps it: CONSYS MCU configuration, TOPRGU,
++		 * TOPCKGEN through INFRACFG_AO, SPM; the last three overlap
++		 * the watchdog, clock and SPM nodes.  The board adds resets,
++		 * memory-region, mediatek,pmic and the supplies.  Labelled
++		 * soc_consys because "consys" belongs to the vendor overlay.
++		 */
++		soc_consys: consys@18070000 {
++			compatible = "mediatek,mt6739-consys";
++			reg = <0 0x18070000 0 0x200>,
++			      <0 0x10007000 0 0x100>,
++			      <0 0x10000000 0 0x2000>,
++			      <0 0x10006000 0 0x1000>;
++			interrupts = <GIC_SPI 233 IRQ_TYPE_LEVEL_LOW>,
++				     <GIC_SPI 235 IRQ_TYPE_EDGE_FALLING>;
++			power-domains = <&spm MT6739_POWER_DOMAIN_CONN>;
++			mediatek,infracfg = <&infracfg>;
++			status = "disabled";
++		};
++
++		/* Wi-Fi host interface, inside the CONN power domain */
++		wifi: wifi@180f0000 {
++			compatible = "mediatek,wifi";
++			reg = <0 0x180f0000 0 0x5c>;
++			interrupts = <GIC_SPI 234 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg CLK_INFRA_AP_DMA>;
++			clock-names = "wifi-dma";
++			power-domains = <&spm MT6739_POWER_DOMAIN_CONN>;
++			status = "disabled";
++		};
+ 	};
+ };

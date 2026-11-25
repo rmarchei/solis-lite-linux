@@ -12,12 +12,9 @@ about a minute later (observed on hardware after a panic).
 
 Give the TOPRGU restart handler a higher priority on this SoC, and only
 register the reset controller for SoCs that actually declare resets.
----
- drivers/watchdog/mtk_wdt.c | 22 +++++++++++++++++++---
- 1 file changed, 19 insertions(+), 3 deletions(-)
 
 diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
-index d9c30e4c8..cb3abda54 100644
+index d9c30e4c80e3ff382c06a2188f253f4b966b0018..cb3abda54ea54914416892f7390686b65fb45a29 100644
 --- a/drivers/watchdog/mtk_wdt.c
 +++ b/drivers/watchdog/mtk_wdt.c
 @@ -82,12 +82,25 @@ struct mtk_wdt_dev {
@@ -76,6 +73,3 @@ index d9c30e4c8..cb3abda54 100644
  	{ .compatible = "mediatek,mt6795-wdt", .data = &mt6795_data },
  	{ .compatible = "mediatek,mt7986-wdt", .data = &mt7986_data },
  	{ .compatible = "mediatek,mt7988-wdt", .data = &mt7988_data },
--- 
-2.56.0
-

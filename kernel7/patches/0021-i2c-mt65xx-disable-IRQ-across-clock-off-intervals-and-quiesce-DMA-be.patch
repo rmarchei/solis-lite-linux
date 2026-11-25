@@ -18,12 +18,9 @@ Close two remaining safety gaps in i2c-mt65xx:
 
 Backported unchanged from the wifi7 series (commit b4efc95da0b7, patch
 0154 there): the file is byte-identical to that tree.
----
- drivers/i2c/busses/i2c-mt65xx.c | 58 ++++++++++++++++++++++-----------
- 1 file changed, 39 insertions(+), 19 deletions(-)
 
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
-index 8e2a30d45..d3adab0ef 100644
+index 8e2a30d45201870871d223d8bbbfbd69e50388c5..d3adab0ef5241a4c4aafbab73e4ce058d66b84e3 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
 @@ -615,6 +615,7 @@ static void mtk_i2c_init_hw(struct mtk_i2c *i2c)
@@ -154,6 +151,3 @@ index 8e2a30d45..d3adab0ef 100644
  
  	i2c_set_adapdata(&i2c->adap, i2c);
  	ret = i2c_add_adapter(&i2c->adap);
--- 
-2.56.0
-

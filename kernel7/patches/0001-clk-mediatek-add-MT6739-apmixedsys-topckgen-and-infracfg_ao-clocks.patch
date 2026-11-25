@@ -6,17 +6,9 @@ Subject: [PATCH] clk: mediatek: add MT6739 apmixedsys, topckgen and
 
 Tables generated from the clock tables of a vendor Linux 4.4.95 MT6739
 kernel (see kernel7/tools/stock_clk_dump.py and gen_clk_mt6739.py).
----
- drivers/clk/mediatek/Kconfig                  |   9 +
- drivers/clk/mediatek/Makefile                 |   1 +
- drivers/clk/mediatek/clk-mt6739.c             | 630 ++++++++++++++++++
- .../dt-bindings/clock/mediatek,mt6739-clk.h   | 169 +++++
- 4 files changed, 809 insertions(+)
- create mode 100644 drivers/clk/mediatek/clk-mt6739.c
- create mode 100644 include/dt-bindings/clock/mediatek,mt6739-clk.h
 
 diff --git a/drivers/clk/mediatek/Kconfig b/drivers/clk/mediatek/Kconfig
-index ba1ca9c90..3da457e9f 100644
+index ba1ca9c90dbf1e7922b287f67ed4b4090e45c265..3da457e9fac1b8f51db2e465c64f1fa07e2814b0 100644
 --- a/drivers/clk/mediatek/Kconfig
 +++ b/drivers/clk/mediatek/Kconfig
 @@ -161,6 +161,15 @@ config COMMON_CLK_MT6735_VENCSYS
@@ -36,7 +28,7 @@ index ba1ca9c90..3da457e9f 100644
         bool "Clock driver for MediaTek MT6765"
         depends on (ARCH_MEDIATEK && ARM64) || COMPILE_TEST
 diff --git a/drivers/clk/mediatek/Makefile b/drivers/clk/mediatek/Makefile
-index 892a54eeb..93609e521 100644
+index 892a54eeb2810c707fb4c241683637d5c7afc097..93609e52183fbc952686d3d7d187cf98bd0a8983 100644
 --- a/drivers/clk/mediatek/Makefile
 +++ b/drivers/clk/mediatek/Makefile
 @@ -7,6 +7,7 @@ obj-$(CONFIG_COMMON_CLK_MT6735_IMGSYS) += clk-mt6735-imgsys.o
@@ -49,7 +41,7 @@ index 892a54eeb..93609e521 100644
  obj-$(CONFIG_COMMON_CLK_MT6765_CAMSYS) += clk-mt6765-cam.o
 diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
 new file mode 100644
-index 000000000..60d5950a0
+index 0000000000000000000000000000000000000000..60d5950a04cf7dd9d858e265caee6f22f0a69dc5
 --- /dev/null
 +++ b/drivers/clk/mediatek/clk-mt6739.c
 @@ -0,0 +1,630 @@
@@ -685,7 +677,7 @@ index 000000000..60d5950a0
 +MODULE_LICENSE("GPL");
 diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
 new file mode 100644
-index 000000000..80fb91876
+index 0000000000000000000000000000000000000000..80fb91876b41834045ad012dd0724235edb3da88
 --- /dev/null
 +++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
 @@ -0,0 +1,169 @@
@@ -858,6 +850,3 @@ index 000000000..80fb91876
 +#define CLK_INFRA_NFI_1X                   79
 +
 +#endif /* _DT_BINDINGS_CLK_MEDIATEK_MT6739_H */
--- 
-2.56.0
-

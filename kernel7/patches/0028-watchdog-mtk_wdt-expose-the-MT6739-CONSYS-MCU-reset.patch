@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:29:54 +0100
+Subject: [PATCH] watchdog: mtk_wdt: expose the MT6739 CONSYS MCU reset
+
+The MT6739 connectivity subsystem holds its MCU in reset through TOPRGU
+WDT_SWSYSRST (0x10007018) bit 12 while it is powered up.  The vendor
+connectivity driver (wmt platform/mt6739.c consys_hw_reset_bit_set(),
+same code in the shipped wmt_drv.ko) does a read-modify-write of that
+register with the 0x88 key in bits 31:24:
+
+  assert:   v | 0x88000000 | BIT(12)
+  deassert: (v & ~BIT(12)) | 0x88000000
+
+which is exactly what toprgu_reset_update() writes for reset id 12 on a
+SoC without WDT_SWSYSRST_EN.  Give mt6739_data a reset count of 13 so
+that id 12 can be requested, and add a binding header with its name
+(CONN_MCU_SW_RST, as the same bit is called on MT8183).  Only bit 12 is
+verified for MT6739; the lower ids are merely reachable, nothing refers
+to them.  Registering the reset controller writes no register.
+
+Also list mediatek,mt6739-wdt (with the mt6589 fallback, as used by the
+MT6739 DT) in the binding.
+
+Not tested on hardware.
+
+diff --git a/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml b/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml
+index 953629cb9558b1157d853cbbbee05b7b28b2a1cd..e06b87f5f2814b0735f8eeceff8072616fc66389 100644
+--- a/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml
++++ b/Documentation/devicetree/bindings/watchdog/mediatek,mtk-wdt.yaml
+@@ -36,6 +36,7 @@ properties:
+               - mediatek,mt2701-wdt
+               - mediatek,mt6572-wdt
+               - mediatek,mt6582-wdt
++              - mediatek,mt6739-wdt
+               - mediatek,mt6797-wdt
+               - mediatek,mt7622-wdt
+               - mediatek,mt7623-wdt
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 1cbded96126ae586578d57943f268ea73a90689f..14b5a8f013344d956609ac85a070b4e63906b5bf 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -73,6 +73,7 @@
+ #define DRV_NAME		"mtk-wdt"
+ #define DRV_VERSION		"1.0"
+ 
++#define MT6739_TOPRGU_SW_RST_NUM	13
+ #define MT7988_TOPRGU_SW_RST_NUM	24
+ 
+ static bool nowayout = WATCHDOG_NOWAYOUT;
+@@ -112,6 +113,7 @@ static const struct mtk_wdt_data mt2712_data = {
+  * a minute later.  Reset through TOPRGU before PSCI is tried.
+  */
+ static const struct mtk_wdt_data mt6739_data = {
++	.toprgu_sw_rst_num = MT6739_TOPRGU_SW_RST_NUM,
+ 	.restart_priority = 192,
+ };
+ 
+diff --git a/include/dt-bindings/reset/mediatek,mt6739-resets.h b/include/dt-bindings/reset/mediatek,mt6739-resets.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..87d8b08a2b47086e9fd6fde3aa438896c67dd83d
+--- /dev/null
++++ b/include/dt-bindings/reset/mediatek,mt6739-resets.h
+@@ -0,0 +1,9 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++
++#ifndef _DT_BINDINGS_RESET_MEDIATEK_MT6739_RESETS_H
++#define _DT_BINDINGS_RESET_MEDIATEK_MT6739_RESETS_H
++
++/* TOPRGU (watchdog) software system resets, WDT_SWSYSRST bit numbers */
++#define MT6739_TOPRGU_CONN_MCU_SW_RST	12
++
++#endif /* _DT_BINDINGS_RESET_MEDIATEK_MT6739_RESETS_H */

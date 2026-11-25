@@ -43,14 +43,9 @@ layer and already require CAP_SYS_RAWIO.
 
 Bring-up patch for the Skyroam Solis Lite; not proposed for upstream in
 this form.
----
- drivers/mmc/core/block.c | 147 +++++++++++++++++++++++++++++++++++++++
- drivers/mmc/core/block.h |   1 +
- drivers/mmc/core/queue.c |   5 ++
- 3 files changed, 153 insertions(+)
 
 diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
-index d2a2436d9..539c0af5f 100644
+index d2a2436d9f7b62e2cd8216078f965c0e843d47e6..539c0af5fdb249d1d8b97723dd967fb29717d55e 100644
 --- a/drivers/mmc/core/block.c
 +++ b/drivers/mmc/core/block.c
 @@ -146,6 +146,17 @@ struct mmc_blk_data {
@@ -225,7 +220,7 @@ index d2a2436d9..539c0af5f 100644
  	NULL,
  };
 diff --git a/drivers/mmc/core/block.h b/drivers/mmc/core/block.h
-index 31153f656..08df0e369 100644
+index 31153f656f412917bd91a0dd5caf42ab4673b2c5..08df0e369c78a43b7aac74dbe7aa14cfd86d11ca 100644
 --- a/drivers/mmc/core/block.h
 +++ b/drivers/mmc/core/block.h
 @@ -10,6 +10,7 @@ void mmc_blk_cqe_recovery(struct mmc_queue *mq);
@@ -237,7 +232,7 @@ index 31153f656..08df0e369 100644
  void mmc_blk_mq_recovery(struct mmc_queue *mq);
  
 diff --git a/drivers/mmc/core/queue.c b/drivers/mmc/core/queue.c
-index 5d187e063..4455466cc 100644
+index 5d187e063da864e31f7ded59b806a41cda8a182d..4455466cc1c644df90947ae7f23b44d7080a6f0d 100644
 --- a/drivers/mmc/core/queue.c
 +++ b/drivers/mmc/core/queue.c
 @@ -255,6 +255,11 @@ static blk_status_t mmc_mq_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -252,6 +247,3 @@ index 5d187e063..4455466cc 100644
  	issue_type = mmc_issue_type(mq, req);
  
  	spin_lock_irq(&mq->lock);
--- 
-2.56.0
-

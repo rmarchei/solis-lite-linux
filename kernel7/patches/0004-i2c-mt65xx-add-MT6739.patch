@@ -4,12 +4,9 @@ Date: Tue, 24 Nov 2026 13:14:21 +0100
 Subject: [PATCH] i2c: mt65xx: add MT6739
 
 v1 register layout plus a low-period timing register (LTIMING) at 0x2c.
----
- drivers/i2c/busses/i2c-mt65xx.c | 52 +++++++++++++++++++++++++++++++++
- 1 file changed, 52 insertions(+)
 
 diff --git a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
-index 307925fb7..3c1bb7ae7 100644
+index 307925fb78e361d469357ceb21e6fce449f4f88b..3c1bb7ae7c387cf4d55b638204c046b726d88430 100644
 --- a/drivers/i2c/busses/i2c-mt65xx.c
 +++ b/drivers/i2c/busses/i2c-mt65xx.c
 @@ -200,6 +200,44 @@ static const u16 mt_i2c_regs_v1[] = {
@@ -85,6 +82,3 @@ index 307925fb7..3c1bb7ae7 100644
  	{ .compatible = "mediatek,mt7622-i2c", .data = &mt7622_compat },
  	{ .compatible = "mediatek,mt7981-i2c", .data = &mt7981_compat },
  	{ .compatible = "mediatek,mt7986-i2c", .data = &mt7986_compat },
--- 
-2.56.0
-

@@ -1,0 +1,103 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Wed, 25 Nov 2026 20:35:33 +0100
+Subject: [PATCH] clk/wdt: add MT6739 read-only boot telemetry for
+ ARMPLL_LL/CKDIV1 and TOPRGU REQ_*
+
+Log two read-only boot-time snapshots inherited from preloader/LK to settle
+the remaining early-boot lockup hypotheses without modifying hardware state:
+
+- In clk_mt6739_apmixed_probe(): read ARMPLL_LL_CON0/CON1 (apmixedsys+0x200/204)
+  and MCUCFG mux/CKDIV1 (0x1001b000 + 0x00/0x2c via temporary ioremap/iounmap)
+  to record the bootloader's CPU frequency against static VPROC = 1.15 V.
+- In mtk_wdt_probe(): include TOPRGU REQ_MODE (0x30) and REQ_IRQ_EN (0x34) in
+  the existing inherited register log line (bounds-checked against res size).
+
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+index 60d5950a04cf7dd9d858e265caee6f22f0a69dc5..dce485ca24f0e3d483a9c0b9129eb3f634415c1d 100644
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -431,9 +431,16 @@ static const struct mtk_clk_desc infra_desc = {
+ #define MT6739_PLL_FMIN		(1000UL * MHZ)
+ #define MT6739_CON0_RST_BAR	BIT(24)
+ 
++#define MT6739_ARMPLL_LL_CON0	0x200
++#define MT6739_ARMPLL_LL_CON1	0x204
+ #define MT6739_MAINPLL_CON0	0x220
+ #define MT6739_MAINPLL_DIV_EN	GENMASK(30, 28)	/* syspll_d7, _d5, _d3 */
+ 
++#define MT6739_MCUCFG_BASE	0x1001b000
++#define MT6739_MCUCFG_SIZE	0x40
++#define MT6739_MCUCFG_MUX	0x00
++#define MT6739_MCUCFG_CKDIV1	0x2c
++
+ #define MT6739_PLL_PWR_ON	BIT(0)	/* xPLL_PWR_CON0 */
+ #define MT6739_PLL_EN		BIT(0)	/* xPLL_CON0 */
+ 
+@@ -547,6 +554,26 @@ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ 	base = of_iomap(pdev->dev.of_node, 0);
+ 	if (!base)
+ 		return -ENOMEM;
++	{
++		u32 con0 = readl(base + MT6739_ARMPLL_LL_CON0);
++		u32 con1 = readl(base + MT6739_ARMPLL_LL_CON1);
++		u32 posdiv = (con1 >> 24) & 0x7;
++		u32 dds = con1 & 0x3fffff;
++		u32 khz = posdiv <= 4 ?
++			(u32)(((u64)dds * 26000ULL) >> (14 + posdiv)) : 0;
++		void __iomem *mcucfg = ioremap(MT6739_MCUCFG_BASE,
++					       MT6739_MCUCFG_SIZE);
++		bool has_mcucfg = !!mcucfg;
++		u32 mux = has_mcucfg ? readl(mcucfg + MT6739_MCUCFG_MUX) : 0;
++		u32 ckdiv1 = has_mcucfg ? readl(mcucfg + MT6739_MCUCFG_CKDIV1) : 0;
++
++		if (mcucfg)
++			iounmap(mcucfg);
++		dev_info(&pdev->dev,
++			 "boot CPU clock: armpll_ll con0=%#x con1=%#x (~%u kHz) mcucfg_mux=%#x ckdiv1=%#x%s\n",
++			 con0, con1, khz, mux, ckdiv1,
++			 has_mcucfg ? "" : " (mcucfg unmapped)");
++	}
+ 	writel(readl(base + MT6739_MAINPLL_CON0) | MT6739_MAINPLL_DIV_EN,
+ 	       base + MT6739_MAINPLL_CON0);
+ 	iounmap(base);
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 9a1485786c764847747eac55e2dfcafc67ecad7d..1cbded96126ae586578d57943f268ea73a90689f 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -62,6 +62,9 @@
+ #define WDT_SWSYSRST		0x18U
+ #define WDT_SWSYS_RST_KEY	0x88000000
+ 
++#define WDT_REQ_MODE		0x30
++#define WDT_REQ_IRQ_EN		0x34
++
+ #define WDT_SWSYSRST_EN		0xfc
+ 
+ /* Free-running count, read by the vendor kernel's and ATF's register dumps */
+@@ -516,12 +519,19 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 
+ 	watchdog_set_drvdata(&mtk_wdt->wdt_dev, mtk_wdt);
+ 
+-	dev_info(dev, "inherited: mode %#x length %#x status %#x counter %#x%s\n",
+-		 readl(mtk_wdt->wdt_base + WDT_MODE),
+-		 readl(mtk_wdt->wdt_base + WDT_LENGTH),
+-		 readl(mtk_wdt->wdt_base + WDT_STA),
+-		 mtk_wdt_dbg_counter(mtk_wdt),
+-		 mtk_wdt->has_counter ? "" : " (not mapped)");
++	{
++		bool has_req = resource_size(res) >= WDT_REQ_IRQ_EN + sizeof(u32);
++
++		dev_info(dev,
++			 "inherited: mode %#x length %#x status %#x req_mode %#x req_irq_en %#x counter %#x%s\n",
++			 readl(mtk_wdt->wdt_base + WDT_MODE),
++			 readl(mtk_wdt->wdt_base + WDT_LENGTH),
++			 readl(mtk_wdt->wdt_base + WDT_STA),
++			 has_req ? readl(mtk_wdt->wdt_base + WDT_REQ_MODE) : 0,
++			 has_req ? readl(mtk_wdt->wdt_base + WDT_REQ_IRQ_EN) : 0,
++			 mtk_wdt_dbg_counter(mtk_wdt),
++			 mtk_wdt->has_counter ? "" : " (not mapped)");
++	}
+ 
+ 	mtk_wdt_init(&mtk_wdt->wdt_dev);
+ 

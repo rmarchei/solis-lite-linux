@@ -1,0 +1,208 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: wifi7 port <wifi7@localhost>
+Date: Tue, 24 Nov 2026 16:29:20 +0100
+Subject: [PATCH] pmdomain: mediatek: add MT6739 CONN power domain
+
+Add MT6739 support to mtk-pm-domains with a single domain, the
+connectivity subsystem (CONSYS), which hosts the Wi-Fi/BT/GPS/FM MCU.
+Only CONN is described so that genpd can never touch the other MTCMOS
+domains (MD1, MFG, DIS, ...), which the bootloader and the modem own.
+
+The register values come from the MT6739 vendor kernel (Linux 4.4 BSP)
+as shipped on the Skyroam Solis Lite: spm_mtcmos_ctrl_conn() and
+spm_topaxi_protect_ready1() in the vendor kernel image, cross-checked
+against the GPL connectivity platform code (wmt common_main
+platform/include/mt6739.h: CONSYS_TOP1_PWR_CTRL 0x32c,
+CONSYS_PWR_CONN_ACK(_S) 0x180/0x184 bit 1, CONSYS_PROT_MASK bits 13/14):
+
+  control         SPM + 0x32c, RST_B/ISO/PWR_ON/PWR_ON_2ND/CLK_DIS = bits 0-4
+  status          SPM + 0x180 and SPM + 0x184, bit 1 (PWR_STATUS_CONN)
+  SRAM            none (the vendor sequence touches no SRAM PDN bit)
+  bus protection  INFRACFG_AO SET 0x2a0, CLR 0x2a4, STA1 0x228, bits 13|14
+
+The vendor power-on writes the bus-protection CLR register and returns
+without polling STA1, so use BUS_PROT_WR_IGN.  On power-off it sets the
+protection and waits for both acknowledge bits, as BUS_PROT_WR does.
+
+Unlike the otherwise identical MT8183 CONN entry, mark the domain
+KEEP_DEFAULT_OFF: the driver must not power CONN up at probe.  Doing so
+would release the CONSYS MCU from its MTCMOS reset while its TOPRGU
+software reset is deasserted (the reset default) and before its driver
+has switched on the supplies and programmed the EMI remap; with
+stay_on, genpd would then keep it running until sync_state.
+
+The SPM node becomes a syscon parent of the power controller, and the
+bus-protection regmap is passed through access-controllers (the
+per-domain mediatek,infracfg phandle is deprecated).
+
+Not tested on hardware.
+
+diff --git a/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml b/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml
+index 9f073d0c28ef960624cdfb2b054b085690f5baad..ab978e667617d09f624f0d7b0b59a846aeefef44 100644
+--- a/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml
++++ b/Documentation/devicetree/bindings/mfd/mediatek,mt8195-scpsys.yaml
+@@ -19,6 +19,7 @@ properties:
+   compatible:
+     items:
+       - enum:
++          - mediatek,mt6739-scpsys
+           - mediatek,mt6795-scpsys
+           - mediatek,mt6893-scpsys
+           - mediatek,mt8167-scpsys
+diff --git a/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml b/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml
+index d03e4a9251635970d756bc0955f251d037b38bea..7511351bc7df32f59889ab12ca27e741c8db7a1b 100644
+--- a/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml
++++ b/Documentation/devicetree/bindings/power/mediatek,power-controller.yaml
+@@ -24,6 +24,7 @@ properties:
+   compatible:
+     enum:
+       - mediatek,mt6735-power-controller
++      - mediatek,mt6739-power-controller
+       - mediatek,mt6795-power-controller
+       - mediatek,mt6858-power-controller
+       - mediatek,mt6893-power-controller
+@@ -103,6 +104,7 @@ $defs:
+       reg:
+         description: |
+           Power domain index. Valid values are defined in:
++              "include/dt-bindings/power/mediatek,mt6739-power.h" - for MT6739 type power domain.
+               "include/dt-bindings/power/mt6795-power.h" - for MT8167 type power domain.
+               "include/dt-bindings/power/mediatek,mt6858-power.h" - for MT6858 type power domain.
+               "include/dt-bindings/power/mediatek,mt6893-power.h" - for MT6893 type power domain.
+@@ -175,6 +177,18 @@ allOf:
+             - description: handle to IPE_SUB0 register block
+             - description: handle to VLPCFG register block
+ 
++  - if:
++      properties:
++        compatible:
++          contains:
++            enum:
++              - mediatek,mt6739-power-controller
++    then:
++      properties:
++        access-controllers:
++          items:
++            - description: handle to INFRACFG_AO register block
++
+   - if:
+       properties:
+         compatible:
+diff --git a/drivers/pmdomain/mediatek/mt6739-pm-domains.h b/drivers/pmdomain/mediatek/mt6739-pm-domains.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..d429742e23c4daed224f9833e6ad9f1ea60ac6c6
+--- /dev/null
++++ b/drivers/pmdomain/mediatek/mt6739-pm-domains.h
+@@ -0,0 +1,55 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++
++#ifndef __SOC_MEDIATEK_MT6739_PM_DOMAINS_H
++#define __SOC_MEDIATEK_MT6739_PM_DOMAINS_H
++
++#include "mtk-pm-domains.h"
++#include <dt-bindings/power/mediatek,mt6739-power.h>
++
++/*
++ * MT6739 power domain support
++ *
++ * Only the connectivity subsystem is described.  The values are those of
++ * the vendor kernel's CONN MTCMOS sequence (spm_mtcmos_ctrl_conn in the
++ * MT6739 4.4 BSP): control at SPM+0x32c with no SRAM power-down bits, power
++ * acknowledge in bit 1 of SPM+0x180 and SPM+0x184, and bus protection
++ * through INFRACFG_AO TOPAXI_PROTECTEN SET/CLR/STA1 bits 13 and 14.  The
++ * vendor sequence does not wait for the bus protection to be released on
++ * power-on, hence BUS_PROT_WR_IGN.
++ *
++ * The domain is left alone at probe (KEEP_DEFAULT_OFF): powering it up then
++ * would start the CONSYS MCU with its TOPRGU reset released and none of the
++ * setup its driver performs first (supplies, EMI remap, MCU reset assert).
++ */
++static enum scpsys_bus_prot_block scpsys_bus_prot_blocks_mt6739[] = {
++	BUS_PROT_BLOCK_INFRA,
++};
++
++static const struct scpsys_domain_data scpsys_domain_data_mt6739[] = {
++	[MT6739_POWER_DOMAIN_CONN] = {
++		.name = "conn",
++		.sta_mask = PWR_STATUS_CONN,
++		.ctl_offs = 0x032c,
++		.pwr_sta_offs = 0x0180,
++		.pwr_sta2nd_offs = 0x0184,
++		.sram_pdn_bits = 0,
++		.sram_pdn_ack_bits = 0,
++		.bp_cfg = {
++			BUS_PROT_WR_IGN(INFRA,
++					MT6739_TOP_AXI_PROT_EN_CONN,
++					MT6739_TOP_AXI_PROT_EN_SET,
++					MT6739_TOP_AXI_PROT_EN_CLR,
++					MT6739_TOP_AXI_PROT_EN_STA1),
++		},
++		.caps = MTK_SCPD_KEEP_DEFAULT_OFF,
++	},
++};
++
++static const struct scpsys_soc_data mt6739_scpsys_data = {
++	.domains_data = scpsys_domain_data_mt6739,
++	.num_domains = ARRAY_SIZE(scpsys_domain_data_mt6739),
++	.bus_prot_blocks = scpsys_bus_prot_blocks_mt6739,
++	.num_bus_prot_blocks = ARRAY_SIZE(scpsys_bus_prot_blocks_mt6739),
++};
++
++#endif /* __SOC_MEDIATEK_MT6739_PM_DOMAINS_H */
+diff --git a/drivers/pmdomain/mediatek/mtk-pm-domains.c b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+index f0fa79e01f9c3703b74172291c71f4c554302f9d..69e8ed34924da0443399359b906be48f5b24495b 100644
+--- a/drivers/pmdomain/mediatek/mtk-pm-domains.c
++++ b/drivers/pmdomain/mediatek/mtk-pm-domains.c
+@@ -19,6 +19,7 @@
+ #include <linux/soc/mediatek/mtk_sip_svc.h>
+ 
+ #include "mt6735-pm-domains.h"
++#include "mt6739-pm-domains.h"
+ #include "mt6795-pm-domains.h"
+ #include "mt6858-pm-domains.h"
+ #include "mt6893-pm-domains.h"
+@@ -1285,6 +1286,10 @@ static const struct of_device_id scpsys_of_match[] = {
+ 		.compatible = "mediatek,mt6735-power-controller",
+ 		.data = &mt6735_scpsys_data,
+ 	},
++	{
++		.compatible = "mediatek,mt6739-power-controller",
++		.data = &mt6739_scpsys_data,
++	},
+ 	{
+ 		.compatible = "mediatek,mt6795-power-controller",
+ 		.data = &mt6795_scpsys_data,
+diff --git a/include/dt-bindings/power/mediatek,mt6739-power.h b/include/dt-bindings/power/mediatek,mt6739-power.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..4c9ad168e7643a39bd2d95aabfb276b44c67b028
+--- /dev/null
++++ b/include/dt-bindings/power/mediatek,mt6739-power.h
+@@ -0,0 +1,12 @@
++/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
++
++#ifndef _DT_BINDINGS_POWER_MT6739_POWER_H
++#define _DT_BINDINGS_POWER_MT6739_POWER_H
++
++/*
++ * Only the connectivity (CONSYS) domain is described so far.  Further
++ * domains get new, higher indices; existing ones never change.
++ */
++#define MT6739_POWER_DOMAIN_CONN	0
++
++#endif /* _DT_BINDINGS_POWER_MT6739_POWER_H */
+diff --git a/include/linux/soc/mediatek/infracfg.h b/include/linux/soc/mediatek/infracfg.h
+index 9956e18c5ffa93a6b7f03df8f7c30b63bef0488f..48f48fceabe4c4696b0b01af2f614e14a92256ef 100644
+--- a/include/linux/soc/mediatek/infracfg.h
++++ b/include/linux/soc/mediatek/infracfg.h
+@@ -439,6 +439,11 @@
+ 						 BIT(26) | BIT(27) | \
+ 						 BIT(28))
+ 
++#define MT6739_TOP_AXI_PROT_EN_STA1		0x228
++#define MT6739_TOP_AXI_PROT_EN_SET		0x2a0
++#define MT6739_TOP_AXI_PROT_EN_CLR		0x2a4
++#define MT6739_TOP_AXI_PROT_EN_CONN		(BIT(13) | BIT(14))
++
+ #define INFRA_TOPAXI_PROTECTEN			0x0220
+ #define INFRA_TOPAXI_PROTECTSTA1		0x0228
+ #define INFRA_TOPAXI_PROTECTEN_SET		0x0260

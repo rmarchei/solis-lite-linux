@@ -4,12 +4,9 @@ Date: Tue, 24 Nov 2026 16:29:13 +0100
 Subject: [PATCH] Input: mtk-pmic-keys: enable MT6357 release IRQ and harden
  reset setup
 
----
- drivers/input/keyboard/mtk-pmic-keys.c | 68 +++++++++++++++++++++++---
- 1 file changed, 60 insertions(+), 8 deletions(-)
 
 diff --git a/drivers/input/keyboard/mtk-pmic-keys.c b/drivers/input/keyboard/mtk-pmic-keys.c
-index d33972b70..74942662d 100644
+index d33972b70142d8ad05b5c0f218f174351f75ef3c..74942662d50cc8a44eb9580e1d0a9d47bf433e2b 100644
 --- a/drivers/input/keyboard/mtk-pmic-keys.c
 +++ b/drivers/input/keyboard/mtk-pmic-keys.c
 @@ -111,6 +111,7 @@ static const struct mtk_pmic_regs mt6357_regs = {
@@ -132,6 +129,3 @@ index d33972b70..74942662d 100644
  	platform_set_drvdata(pdev, keys);
  
  	return 0;
--- 
-2.56.0
-
