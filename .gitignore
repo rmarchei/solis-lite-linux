@@ -25,8 +25,62 @@
 /kernel7/initramfs/alpine-root/
 /kernel7/*.img
 
-# Wi-Fi port work-in-progress (kept untracked until audited & separated from vendor firmware blobs)
-/wifi7/
+# Wi-Fi port: sources, patches, notes and tools are committed; kernel trees, builds,
+# vendor blobs, unit captures and scratch never are.
+/wifi7/src/
+/wifi7/tmp/
+/wifi7/ref/
+/wifi7/review/
+/wifi7/base-patches-r4/
+# build logs carry absolute host paths; trial logs carry device data (dmesg, ramoops,
+# scans with SSIDs/BSSIDs, MAC addresses, serials)
+/wifi7/logs/
+/wifi7/logs_trial*/
+# stock files extracted from the unit's dump (proprietary vendor firmware, modules,
+# binaries) and their disassembly
+/wifi7/phase1/stock/
+/wifi7/phase1/analysis-stack/
+/wifi7/phase1/analysis-soc/
+# out/ is generated: default-deny, only the identity sheets are kept
+/wifi7/out/*
+!/wifi7/out/MANIFEST.txt
+!/wifi7/out/RELEASE.txt
+!/wifi7/out/SHA256SUMS
+!/wifi7/out/boot_mainline7_wifi.sha256
+# the same again by name, so that these stay ignored even if the default-deny is relaxed
+/wifi7/out/firmware/
+/wifi7/out/*.img
+/wifi7/out/initramfs*
+/wifi7/out/alpine-wifi-extra/
+/wifi7/out/build-*/
+/wifi7/out/modules/
+/wifi7/out/boot/
+
+# Safety nets, anywhere in the tree: images, archives, kernel binaries, vendor firmware
+# and NVRAM, trial captures, keys and Wi-Fi credentials
+*.img
+*.cpio
+*.cpio.gz
+*.ko
+*.dtb
+*.dtbo
+WIFI_RAM_CODE_*
+ROMv2_lm_patch_*
+WMT_SOC.cfg
+**/nvram/WIFI
+**/nvram/WIFI_CUSTOM
+**/logs_trial*/
+*scan_full*
+id_rsa*
+id_ed25519*
+id_ecdsa*
+*.pem
+*.key
+*.psk
+authorized_keys
+known_hosts
+wpa_supplicant*.conf
+hostapd*.conf
 
 # Editor / OS junk
 *.swp
