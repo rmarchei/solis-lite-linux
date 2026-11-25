@@ -1,0 +1,2 @@
+# Preserve raw bytes in exported patches (wifi7/patches/0022 contains a vendor Windows-1252 comment byte).
+*.patch -text

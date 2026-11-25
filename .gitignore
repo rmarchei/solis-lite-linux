@@ -67,6 +67,9 @@
 WIFI_RAM_CODE_*
 ROMv2_lm_patch_*
 WMT_SOC.cfg
+libcustom_nvram.so
+*.bin
+*.pcap
 **/nvram/WIFI
 **/nvram/WIFI_CUSTOM
 **/logs_trial*/

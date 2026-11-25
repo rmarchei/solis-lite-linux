@@ -3,6 +3,7 @@
 # Usage: stage-firmware.sh [--src DIR] [--dest DIR] [--with-unit-mac NVRAM_IMG]
 #                          [--allow-hash-mismatch]
 set -eu
+umask 022
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 W7=$(dirname "$HERE")
@@ -10,12 +11,14 @@ SRC=$W7/phase1/stock/vendor
 DEST=$W7/out/firmware
 UNIT_IMG=
 ALLOW_MISMATCH=0
+PINS=$W7/firmware.pins
 
-# sha256 of the stock build (phase1/stock/MANIFEST.sha256)
-SHA_WMT_SOC=f4b112fd042dd1025017e35998e25ec0befeb05cfe424f38bf27e3222299ce0d
-SHA_PATCH_0=f5915b6915b977f15a9ebdab6aebc053c3829338c0028a02f0b7ebffceeccbc7
-SHA_PATCH_1=6b758cb33f673920dbefda797cb7582565e48f6b9bbfcd3dfd00b3334e8fc708
-SHA_RAMCODE=10eefb33e21bcdc8c621a97b51c3980b9c74ddde3c96d6a9a7fea7b0f7727bd3
+pin() { awk -v f="$1" '$2 == f { print $1 }' "$PINS"; }
+SHA_WMT_SOC=$(pin WMT_SOC.cfg)
+SHA_PATCH_0=$(pin ROMv2_lm_patch_1_0_hdr.bin)
+SHA_PATCH_1=$(pin ROMv2_lm_patch_1_1_hdr.bin)
+SHA_RAMCODE=$(pin WIFI_RAM_CODE_6755)
+SHA_NVRAM_LIB=$(pin libcustom_nvram.so)
 
 die() { echo "stage-firmware: error: $*" >&2; exit 1; }
 
@@ -50,8 +53,14 @@ check "$SRC/firmware/WMT_SOC.cfg" $SHA_WMT_SOC
 check "$SRC/firmware/ROMv2_lm_patch_1_0_hdr.bin" $SHA_PATCH_0
 check "$SRC/firmware/ROMv2_lm_patch_1_1_hdr.bin" $SHA_PATCH_1
 check "$SRC/firmware/WIFI_RAM_CODE_6755" $SHA_RAMCODE
-[ -f "$SRC/lib/libcustom_nvram.so" ] || die "missing input: $SRC/lib/libcustom_nvram.so"
-if [ -n "$UNIT_IMG" ]; then [ -f "$UNIT_IMG" ] || die "nvram image not found: $UNIT_IMG"; fi
+check "$SRC/lib/libcustom_nvram.so" $SHA_NVRAM_LIB
+if [ -n "$UNIT_IMG" ]; then
+    [ -f "$UNIT_IMG" ] || die "nvram image not found: $UNIT_IMG"
+    mkdir -p "$DEST"
+    case "$(cd "$DEST" && pwd)/" in
+        "$W7"/out/*) die "--with-unit-mac must not write below wifi7/out: give --dest outside the repository" ;;
+    esac
+fi
 
 # 2. copy
 FW=$DEST/lib/firmware/mediatek/mt6739

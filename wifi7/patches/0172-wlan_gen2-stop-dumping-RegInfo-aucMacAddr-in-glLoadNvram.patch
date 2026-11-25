@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Wed, 25 Nov 2026 22:45:14 +0100
+Subject: [PATCH] wlan_gen2: stop dumping RegInfo/aucMacAddr in glLoadNvram
+
+glLoadNvram() called DBGLOG_MEM8_IE_ONE_LINE() starting at OFFSET_OF(REG_INFO_T, aucMacAddr) for sizeof(REG_INFO_T) bytes at INIT INFO level, which leaked the unit's MAC address to dmesg/pstore on power-on and over-read past REG_INFO_T by startAddr bytes. Remove the dump and unused locals.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index b47a722519b6e13eb63c7be3ecbdec580c5e8f21..fcc138fa5a449ad72410f1b3b05a7e44b324f608 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -678,7 +678,7 @@ static UINT_16 wlanSelectQueue(struct net_device *dev, struct sk_buff *skb,
+ /*----------------------------------------------------------------------------*/
+ static void glLoadNvram(IN P_GLUE_INFO_T prGlueInfo, OUT P_REG_INFO_T prRegInfo)
+ {
+-	UINT_32 i, j, len, startAddr;
++	UINT_32 i, j;
+ 	UINT_8 aucTmp[2];
+ 	PUINT_8 pucDest;
+ 
+@@ -832,9 +832,11 @@ static void glLoadNvram(IN P_GLUE_INFO_T prGlueInfo, OUT P_REG_INFO_T prRegInfo)
+ 		DBGLOG(INIT, TRACE, "FCC Tx power channel band edge [%d, %d]\n",
+ 			prRegInfo->aucChannelBandEdge[0], prRegInfo->aucChannelBandEdge[1]);
+ #endif
+-		startAddr = OFFSET_OF(REG_INFO_T, aucMacAddr);
+-		len = sizeof(REG_INFO_T);
+-		DBGLOG_MEM8_IE_ONE_LINE(INIT, INFO, "RegInfo", (PUINT_8)prRegInfo + startAddr, len);
++		/*
++		 * Do not dump RegInfo starting at aucMacAddr: it logged the
++		 * unit's MAC address into dmesg/pstore at INIT INFO level and
++		 * over-read past sizeof(REG_INFO_T) by OFFSET_OF(aucMacAddr).
++		 */
+ 	} else {
+ 		prGlueInfo->fgNvramAvailable = FALSE;
+ 	}
