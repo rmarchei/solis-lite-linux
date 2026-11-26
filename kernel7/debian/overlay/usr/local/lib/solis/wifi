@@ -23,7 +23,7 @@ BAD_OFF='WMT turn off WIFI fail|CONN power-off NOT confirmed|fault latched|delib
 
 WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
 WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto
-WIFI_LOG_LEVEL=0x05:0x03 WIFI_UNLOAD=no
+WIFI_LOG_LEVEL=0xff:0x03 WIFI_UNLOAD=no
 [ -r "$CONF" ] && . "$CONF"
 case "$WIFI_SETTLE_SECS" in '' | *[!0-9]*) WIFI_SETTLE_SECS=30 ;; esac
 

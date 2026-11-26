@@ -41,7 +41,11 @@ if [ -d /sys/class/power_supply/battery ]; then
 		soc_t="; soc $(cat "$z/temp" 2>/dev/null)mC"
 		break
 	done
-	r power "bat $(cat /sys/class/power_supply/battery/status 2>/dev/null) $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% $(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)uV $(cat /sys/class/power_supply/battery/temp 2>/dev/null)dC; chg online=$(cat /sys/class/power_supply/bq256xx-charger/online 2>/dev/null) $(cat /sys/class/power_supply/bq256xx-charger/status 2>/dev/null)${soc_t}"
+	cpu_f=
+	if [ -r /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq ]; then
+		cpu_f="; cpu $(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_cur_freq 2>/dev/null)kHz ($(cat /sys/devices/system/cpu/cpufreq/policy0/scaling_governor 2>/dev/null))"
+	fi
+	r power "bat $(cat /sys/class/power_supply/battery/status 2>/dev/null) $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% $(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)uV $(cat /sys/class/power_supply/battery/temp 2>/dev/null)dC; chg online=$(cat /sys/class/power_supply/bq256xx-charger/online 2>/dev/null) $(cat /sys/class/power_supply/bq256xx-charger/status 2>/dev/null)${soc_t}${cpu_f}"
 else
 	r power "not present"
 fi

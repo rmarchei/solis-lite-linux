@@ -70,3 +70,13 @@ for z in /sys/class/thermal/thermal_zone*; do
 	*) echo "SoC temp:   $(awk -v t="$mc" 'BEGIN { printf "%.1f C", t / 1000 }')" ;;
 	esac
 done
+
+CPU=/sys/devices/system/cpu/cpufreq/policy0
+if [ -d "$CPU" ]; then
+	khz=$(rd "$CPU/scaling_cur_freq")
+	gov=$(rd "$CPU/scaling_governor")
+	case "$khz" in
+	''|*[!0-9]*) ;;
+	*) echo "CPU freq:   $((khz / 1000)) MHz (${gov:-unknown})" ;;
+	esac
+fi
