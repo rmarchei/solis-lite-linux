@@ -1,0 +1,18 @@
+License and Provenance Summary
+==============================
+
+1. Linux kernel patches (`kernel7/patches/`, `wifi7/patches/`):
+   Licensed under the GNU General Public License version 2 only (GPL-2.0-only),
+   matching the Linux kernel and the imported upstream MediaTek GPLv2 drivers
+   (whose original upstream commits and SPDX/GPLv2 notices are preserved in the
+   import patches).
+
+2. Scripts, configuration, overlays, and documentation in this repository:
+   Licensed under the GNU General Public License version 2 only (GPL-2.0-only)
+   unless a file carries a different SPDX-License-Identifier header (e.g.
+   dual GPL-2.0-only OR MIT on device tree files).
+
+3. Proprietary vendor firmware:
+   No MediaTek or Skyroam proprietary firmware blobs, NVRAM records, or unit-
+   unique data are distributed in this repository. Users supply or read their
+   own device's partitions at run time.

@@ -1,0 +1,4 @@
+linux-7.3.6.tar.xz https://cdn.kernel.org/pub/linux/kernel/v7.x/linux-7.3.6.tar.xz
+x86_64-gcc-14.2.0-nolibc-arm-linux-gnueabi.tar.xz https://cdn.kernel.org/pub/tools/crosstool/files/bin/x86_64/14.2.0/x86_64-gcc-14.2.0-nolibc-arm-linux-gnueabi.tar.xz
+bc-7.0.3.tar.xz https://github.com/gavinhoward/bc/releases/download/7.0.3/bc-7.0.3.tar.xz
+alpine-minirootfs-3.24.4-armv7.tar.gz https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/armv7/alpine-minirootfs-3.24.4-armv7.tar.gz

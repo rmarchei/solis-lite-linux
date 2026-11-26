@@ -1,0 +1,210 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 00:22:29 +0100
+Subject: [PATCH] iio: adc: mt6359-auxadc: fix MT6357 channel registers,
+ VCDT/ISENSE requests, and scale
+
+Match the MT6357 AUXADC channel table to stock AP register addresses (BATADC
+0x10b6, ISENSE 0x10ba, TSX 0x10a8) and request bits (ISENSE bit 1, VCDT bit 2),
+guard unpopulated channel descriptors from writing register 0, divide
+IIO_CHAN_INFO_SCALE by 1 << realbits so iio_read_channel_processed() returns
+millivolts, disable the impedance channel on MT6357, and skip boot AUXADC reset
+(.no_reset = true, matching stock).
+
+diff --git a/drivers/iio/adc/mt6359-auxadc.c b/drivers/iio/adc/mt6359-auxadc.c
+index 88b0e26309e5d30d34fb54937f2dfdbdbc34999f..f3209aaf8eae389aae140d444a1aae2a6275c321 100644
+--- a/drivers/iio/adc/mt6359-auxadc.c
++++ b/drivers/iio/adc/mt6359-auxadc.c
+@@ -150,6 +150,7 @@ struct mtk_pmic_auxadc_chan {
+  * @imp_adc_num:    ADC channel for battery impedance readings
+  * @is_spmi:        Defines whether this PMIC communicates over SPMI
+  * @no_reset:       If true, this PMIC does not support ADC reset
++ * @req_set_clr:    If true, request registers have atomic _SET (+2) / _CLR (+4) aliases
+  * @read_imp:       Callback to read impedance channels
+  */
+ struct mtk_pmic_auxadc_info {
+@@ -163,6 +164,7 @@ struct mtk_pmic_auxadc_info {
+ 	u8 imp_adc_num;
+ 	bool is_spmi;
+ 	bool no_reset;
++	bool req_set_clr;
+ 	int (*read_imp)(struct mt6359_auxadc *adc_dev,
+ 			const struct iio_chan_spec *chan, int *vbat, int *ibat);
+ };
+@@ -205,39 +207,32 @@ struct mtk_pmic_auxadc_info {
+ }
+ 
+ static const struct iio_chan_spec mt6357_auxadc_channels[] = {
+-	MTK_PMIC_IIO_CHAN(MT6357, bat_adc, BATADC, 0, 15, IIO_RESISTANCE),
+-	MTK_PMIC_IIO_CHAN(MT6357, isense, ISENSE, 1, 12, IIO_CURRENT),
+-	MTK_PMIC_IIO_CHAN(MT6357, cdt_v, VCDT, 2, 12, IIO_TEMP),
+-	MTK_PMIC_IIO_CHAN(MT6357, batt_temp, BAT_TEMP, 3, 12, IIO_TEMP),
++	MTK_PMIC_IIO_CHAN(MT6357, bat_adc, BATADC, 23, 15, IIO_VOLTAGE),
++	MTK_PMIC_IIO_CHAN(MT6357, isense, ISENSE, 25, 15, IIO_VOLTAGE),
++	MTK_PMIC_IIO_CHAN(MT6357, cdt_v, VCDT, 2, 12, IIO_VOLTAGE),
++	MTK_PMIC_IIO_CHAN(MT6357, batt_temp, BAT_TEMP, 3, 12, IIO_VOLTAGE),
+ 	MTK_PMIC_IIO_CHAN(MT6357, chip_temp, CHIP_TEMP, 4, 12, IIO_TEMP),
+-	MTK_PMIC_IIO_CHAN(MT6357, acc_det, ACCDET, 5, 12, IIO_RESISTANCE),
++	MTK_PMIC_IIO_CHAN(MT6357, acc_det, ACCDET, 5, 12, IIO_VOLTAGE),
+ 	MTK_PMIC_IIO_CHAN(MT6357, dcxo_v, VDCXO, 6, 12, IIO_VOLTAGE),
+-	MTK_PMIC_IIO_CHAN(MT6357, tsx_temp, TSX_TEMP, 7, 15, IIO_TEMP),
++	MTK_PMIC_IIO_CHAN(MT6357, tsx_temp, TSX_TEMP, 16, 15, IIO_TEMP),
+ 	MTK_PMIC_IIO_CHAN(MT6357, hp_ofs_cal, HPOFS_CAL, 9, 15, IIO_RESISTANCE),
+ 	MTK_PMIC_IIO_CHAN(MT6357, dcxo_temp, DCXO_TEMP, 36, 15, IIO_TEMP),
+ 	MTK_PMIC_IIO_CHAN(MT6357, vcore_temp, VCORE_TEMP, 40, 12, IIO_TEMP),
+ 	MTK_PMIC_IIO_CHAN(MT6357, vproc_temp, VPROC_TEMP, 41, 12, IIO_TEMP),
+-
+-	/* Battery impedance channels */
+-	MTK_PMIC_IIO_CHAN(MT6357, batt_v, VBAT, 0, 15, IIO_VOLTAGE),
+ };
+ 
+-static const struct mtk_pmic_auxadc_chan mt6357_auxadc_ch_desc[] = {
++static const struct mtk_pmic_auxadc_chan mt6357_auxadc_ch_desc[PMIC_AUXADC_CHAN_MAX] = {
+ 	MTK_PMIC_ADC_CHAN(BATADC, PMIC_AUXADC_RQST0, 0, PMIC_AUXADC_IMP0, 8, 128, 3, 1),
+-	MTK_PMIC_ADC_CHAN(ISENSE, PMIC_AUXADC_RQST0, 0, PMIC_AUXADC_IMP0, 8, 128, 3, 1),
+-	MTK_PMIC_ADC_CHAN(VCDT, PMIC_AUXADC_RQST0, 0, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
++	MTK_PMIC_ADC_CHAN(ISENSE, PMIC_AUXADC_RQST0, 1, PMIC_AUXADC_IMP0, 8, 128, 3, 1),
++	MTK_PMIC_ADC_CHAN(VCDT, PMIC_AUXADC_RQST0, 2, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(BAT_TEMP, PMIC_AUXADC_RQST0, 3, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(CHIP_TEMP, PMIC_AUXADC_RQST0, 4, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(ACCDET, PMIC_AUXADC_RQST0, 5, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(TSX_TEMP, PMIC_AUXADC_RQST0, 7, PMIC_AUXADC_IMP0, 8, 128, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(HPOFS_CAL, PMIC_AUXADC_RQST0, 9, PMIC_AUXADC_IMP0, 8, 256, 1, 1),
+-	MTK_PMIC_ADC_CHAN(DCXO_TEMP, PMIC_AUXADC_RQST0, 10, PMIC_AUXADC_IMP0, 8, 16, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(VBIF, PMIC_AUXADC_RQST0, 11, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(VCORE_TEMP, PMIC_AUXADC_RQST1, 5, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+ 	MTK_PMIC_ADC_CHAN(VPROC_TEMP, PMIC_AUXADC_RQST1, 6, PMIC_AUXADC_IMP0, 8, 8, 1, 1),
+-
+-	/* Battery impedance channels */
+-	MTK_PMIC_ADC_CHAN(VBAT, 0, 0, PMIC_AUXADC_IMP0, 8, 128, 3, 1),
+ };
+ 
+ static const u16 mt6357_auxadc_regs[] = {
+@@ -554,8 +549,8 @@ static const struct mtk_pmic_auxadc_info mt6357_chip_info = {
+ 	.num_channels = ARRAY_SIZE(mt6357_auxadc_channels),
+ 	.desc = mt6357_auxadc_ch_desc,
+ 	.regs = mt6357_auxadc_regs,
+-	.imp_adc_num = MT6357_IMP_ADC_NUM,
+-	.read_imp = mt6358_read_imp,
++	.no_reset = true,
++	.req_set_clr = true,
+ 	.vref_mV = 1800,
+ };
+ 
+@@ -627,17 +622,44 @@ static void mt6359_auxadc_reset(struct mt6359_auxadc *adc_dev)
+ 		regmap_write(regmap, cinfo->regs[PMIC_HK_TOP_WKEY], 0);
+ }
+ 
++static int mt6359_auxadc_start_req(struct mt6359_auxadc *adc_dev,
++				   const struct mtk_pmic_auxadc_chan *desc)
++{
++	const struct mtk_pmic_auxadc_info *cinfo = adc_dev->chip_info;
++	u16 reg = cinfo->regs[desc->req_idx];
++
++	/*
++	 * MT6357 provides atomic per-bit _SET (+0x2) and _CLR (+0x4) aliases
++	 * for AUXADC_RQST0 (0x110e -> 0x1110/0x1112) and AUXADC_RQST2
++	 * (0x1114 -> 0x1116/0x1118), preserving any unrelated bits asserted in
++	 * those shared request registers.
++	 */
++	if (cinfo->req_set_clr)
++		return regmap_write(adc_dev->regmap, reg + 2, desc->req_mask);
++
++	return regmap_write(adc_dev->regmap, reg, desc->req_mask);
++}
++
++static int mt6359_auxadc_stop_req(struct mt6359_auxadc *adc_dev,
++				  const struct mtk_pmic_auxadc_chan *desc)
++{
++	const struct mtk_pmic_auxadc_info *cinfo = adc_dev->chip_info;
++	u16 reg = cinfo->regs[desc->req_idx];
++
++	if (cinfo->req_set_clr)
++		return regmap_write(adc_dev->regmap, reg + 4, desc->req_mask);
++
++	return regmap_write(adc_dev->regmap, reg, 0);
++}
++
+ /**
+- * mt6359_auxadc_sample_adc_val() - Start ADC channel sampling and read value
++ * mt6359_auxadc_sample_adc_val() - Wait for ADC channel sampling and read value
+  * @adc_dev: Main driver structure
+  * @chan:    IIO Channel spec for requested ADC
+  * @out:     Preallocated variable to store the value read from HW
+  *
+- * This function starts the sampling for an ADC channel, waits until all
+- * of the samples are averaged and then reads the value from the HW.
+- *
+- * Note that the caller must stop the ADC sampling on its own, as this
+- * function *never* stops it.
++ * The caller must start the channel request before calling this function and
++ * stop it afterwards regardless of whether sampling succeeded or timed out.
+  *
+  * Return:
+  * Negative number for error;
+@@ -652,11 +674,6 @@ static int mt6359_auxadc_sample_adc_val(struct mt6359_auxadc *adc_dev,
+ 	u32 reg, rdy_mask, val, lval;
+ 	int ret;
+ 
+-	/* Request to start sampling for ADC channel */
+-	ret = regmap_write(regmap, cinfo->regs[desc->req_idx], desc->req_mask);
+-	if (ret)
+-		return ret;
+-
+ 	/* Wait until all samples are averaged */
+ 	fsleep(desc->num_samples * AUXADC_AVG_TIME_US);
+ 
+@@ -704,6 +721,9 @@ static int mt6359_auxadc_read_adc(struct mt6359_auxadc *adc_dev,
+ 	u8 ext_sel;
+ 	u32 val;
+ 
++	if (!desc->req_mask)
++		return -EOPNOTSUPP;
++
+ 	if (desc->ext_sel_idx >= 0) {
+ 		ext_sel = FIELD_PREP(MT6363_EXT_PURES_MASK, desc->ext_sel_pu);
+ 		ext_sel |= FIELD_PREP(MT6363_EXT_CHAN_MASK, desc->ext_sel_ch);
+@@ -715,6 +735,11 @@ static int mt6359_auxadc_read_adc(struct mt6359_auxadc *adc_dev,
+ 			return ret;
+ 	}
+ 
++	/* Request to start sampling for ADC channel; skip stop if start itself fails */
++	ret = mt6359_auxadc_start_req(adc_dev, desc);
++	if (ret)
++		return ret;
++
+ 	/*
+ 	 * Get sampled value, then stop sampling unconditionally; the gathered
+ 	 * value is good regardless of if the ADC could be stopped.
+@@ -728,9 +753,9 @@ static int mt6359_auxadc_read_adc(struct mt6359_auxadc *adc_dev,
+ 	 */
+ 	ret = mt6359_auxadc_sample_adc_val(adc_dev, chan, &val);
+ 
+-	adc_stop_err = regmap_write(regmap, cinfo->regs[desc->req_idx], 0);
++	adc_stop_err = mt6359_auxadc_stop_req(adc_dev, desc);
+ 	if (adc_stop_err) {
+-		dev_warn(adc_dev->dev, "Could not stop the ADC: %d\n,", adc_stop_err);
++		dev_warn(adc_dev->dev, "Could not stop the ADC: %d\n", adc_stop_err);
+ 		adc_dev->timed_out = true;
+ 	}
+ 
+@@ -769,14 +794,12 @@ static int mt6359_auxadc_read_raw(struct iio_dev *indio_dev,
+ 	int ret;
+ 
+ 	if (mask == IIO_CHAN_INFO_SCALE) {
+-		*val = desc->r_ratio.numerator * cinfo->vref_mV;
+-
+-		if (desc->r_ratio.denominator > 1) {
+-			*val2 = desc->r_ratio.denominator;
+-			return IIO_VAL_FRACTIONAL;
+-		}
++		if (!desc->r_ratio.denominator)
++			return -EOPNOTSUPP;
+ 
+-		return IIO_VAL_INT;
++		*val = desc->r_ratio.numerator * cinfo->vref_mV;
++		*val2 = desc->r_ratio.denominator << chan->scan_type.realbits;
++		return IIO_VAL_FRACTIONAL;
+ 	}
+ 
+ 	scoped_guard(mutex, &adc_dev->lock) {

@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 00:22:29 +0100
+Subject: [PATCH] power: supply: bq256xx: add read-only telemetry mode and fix
+ missing bat_info
+
+Add an opt-in 'skyroam,read-only' DT flag for strict telemetry-only binding:
+- regmap uses REGCACHE_NONE and writeable_reg returning false so zero I2C
+  writes can ever occur on probe, sysfs access, or unbind/reset;
+- verifies REG0B PART_INFORMATION (PN=0010, bit 2=0 for BQ25601/BQ25601D)
+  before registering the charger supply;
+- skips bq256xx_hw_init() and the empty duplicate bq256xx-battery supply.
+
+Also fix the upstream uninitialized bat_info dereference when monitored-battery
+is absent and switch HEALTH fault decoding from state.chrg_stat to
+state.chrg_fault.
+
+diff --git a/drivers/power/supply/bq256xx_charger.c b/drivers/power/supply/bq256xx_charger.c
+index 4b1f81b1ed8671a6579e6b8ed9a9fdb3eb222831..787f91bdace38499c2d66ae345a40abfe92f5f36 100644
+--- a/drivers/power/supply/bq256xx_charger.c
++++ b/drivers/power/supply/bq256xx_charger.c
+@@ -246,6 +246,7 @@ struct bq256xx_device {
+ 	const struct bq256xx_chip_info *chip_info;
+ 	struct bq256xx_state state;
+ 	int watchdog_timer;
++	bool read_only;
+ };
+ 
+ /**
+@@ -594,6 +595,12 @@ static int bq2560x_get_chrg_volt(struct bq256xx_device *bq)
+ 	vbatreg_reg_code = (battery_volt_lim & BQ256XX_VBATREG_MASK) >>
+ 						BQ256XX_VBATREG_BIT_SHIFT;
+ 
++	/* TI BQ25600/BQ25601 datasheet: 0x0f = 4.352 V special code, >=0x18 clamps to 4.624 V */
++	if (vbatreg_reg_code == 0x0f)
++		return 4352000;
++	if (vbatreg_reg_code >= 0x18)
++		return BQ2560X_VBATREG_MAX_uV;
++
+ 	return (vbatreg_reg_code * BQ2560X_VBATREG_STEP_uV)
+ 					+ BQ2560X_VBATREG_OFFSET_uV;
+ }
+@@ -884,8 +891,9 @@ static void bq256xx_charger_reset(void *data)
+ {
+ 	struct bq256xx_device *bq = data;
+ 
+-	regmap_update_bits(bq->regmap, BQ256XX_PART_INFORMATION,
+-					BQ256XX_REG_RST, BQ256XX_REG_RST);
++	if (!bq->read_only)
++		regmap_update_bits(bq->regmap, BQ256XX_PART_INFORMATION,
++				   BQ256XX_REG_RST, BQ256XX_REG_RST);
+ 
+ 	if (!IS_ERR_OR_NULL(bq->usb2_phy))
+ 		usb_unregister_notifier(bq->usb2_phy, &bq->usb_nb);
+@@ -903,6 +911,9 @@ static int bq256xx_set_charger_property(struct power_supply *psy,
+ 	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
+ 	int ret = -EINVAL;
+ 
++	if (bq->read_only)
++		return -EPERM;
++
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 		ret = bq->chip_info->bq256xx_set_iindpm(bq, val->intval);
+@@ -1014,7 +1025,7 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
+ 		} else if (state.bat_fault) {
+ 			val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
+ 		} else {
+-			switch (state.chrg_stat) {
++			switch (state.chrg_fault) {
+ 			case BQ256XX_CHRG_FAULT_INPUT:
+ 				val->intval =
+ 					POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+@@ -1044,7 +1055,8 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
+ 				val->intval = POWER_SUPPLY_HEALTH_HOT;
+ 				break;
+ 			default:
+-				val->intval = POWER_SUPPLY_HEALTH_GOOD;
++				if (val->intval == POWER_SUPPLY_HEALTH_UNKNOWN)
++					val->intval = POWER_SUPPLY_HEALTH_GOOD;
+ 				break;
+ 			}
+ 		}
+@@ -1161,7 +1173,7 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
+ 		return -EINVAL;
+ 	}
+ 
+-	return ret;
++	return 0;
+ }
+ 
+ static bool bq256xx_state_changed(struct bq256xx_device *bq,
+@@ -1223,6 +1235,11 @@ static enum power_supply_property bq256xx_battery_props[] = {
+ static int bq256xx_property_is_writeable(struct power_supply *psy,
+ 					 enum power_supply_property prop)
+ {
++	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
++
++	if (bq->read_only)
++		return 0;
++
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+@@ -1263,6 +1280,11 @@ static struct power_supply_desc bq256xx_battery_desc = {
+ };
+ 
+ 
++static bool bq256xx_never_writeable(struct device *dev, unsigned int reg)
++{
++	return false;
++}
++
+ static bool bq256xx_is_volatile_reg(struct device *dev, unsigned int reg)
+ {
+ 	switch (reg) {
+@@ -1544,6 +1566,9 @@ static int bq256xx_power_supply_init(struct bq256xx_device *bq,
+ 		return PTR_ERR(bq->charger);
+ 	}
+ 
++	if (bq->read_only)
++		return 0;
++
+ 	bq->battery = devm_power_supply_register(bq->dev,
+ 						      &bq256xx_battery_desc,
+ 						      psy_cfg);
+@@ -1556,7 +1581,8 @@ static int bq256xx_power_supply_init(struct bq256xx_device *bq,
+ 
+ static int bq256xx_hw_init(struct bq256xx_device *bq)
+ {
+-	struct power_supply_battery_info *bat_info;
++	struct power_supply_battery_info fallback_bat = {};
++	struct power_supply_battery_info *bat_info = NULL;
+ 	int wd_reg_val = BQ256XX_WATCHDOG_DIS;
+ 	int ret = 0;
+ 	int i;
+@@ -1583,6 +1609,7 @@ static int bq256xx_hw_init(struct bq256xx_device *bq)
+ 
+ 	if (ret) {
+ 		dev_warn(bq->dev, "battery info missing, default values will be applied\n");
++		bat_info = &fallback_bat;
+ 
+ 		bat_info->constant_charge_current_max_ua =
+ 				bq->chip_info->bq256xx_def_ichg;
+@@ -1611,41 +1638,43 @@ static int bq256xx_hw_init(struct bq256xx_device *bq)
+ 
+ 	ret = bq->chip_info->bq256xx_set_vindpm(bq, bq->init_data.vindpm);
+ 	if (ret)
+-		return ret;
++		goto out_put_bat;
+ 
+ 	ret = bq->chip_info->bq256xx_set_iindpm(bq, bq->init_data.iindpm);
+ 	if (ret)
+-		return ret;
++		goto out_put_bat;
+ 
+ 	ret = bq->chip_info->bq256xx_set_ichg(bq,
+ 				bq->chip_info->bq256xx_def_ichg);
+ 	if (ret)
+-		return ret;
++		goto out_put_bat;
+ 
+ 	ret = bq->chip_info->bq256xx_set_iprechg(bq,
+ 				bat_info->precharge_current_ua);
+ 	if (ret)
+-		return ret;
++		goto out_put_bat;
+ 
+ 	ret = bq->chip_info->bq256xx_set_vbatreg(bq,
+ 				bq->chip_info->bq256xx_def_vbatreg);
+ 	if (ret)
+-		return ret;
++		goto out_put_bat;
+ 
+ 	ret = bq->chip_info->bq256xx_set_iterm(bq,
+ 				bat_info->charge_term_current_ua);
+ 	if (ret)
+-		return ret;
++		goto out_put_bat;
+ 
+ 	if (bq->chip_info->bq256xx_set_ts_ignore) {
+ 		ret = bq->chip_info->bq256xx_set_ts_ignore(bq, bq->init_data.ts_ignore);
+ 		if (ret)
+-			return ret;
++			goto out_put_bat;
+ 	}
+ 
+-	power_supply_put_battery_info(bq->charger, bat_info);
++out_put_bat:
++	if (bat_info != &fallback_bat)
++		power_supply_put_battery_info(bq->charger, bat_info);
+ 
+-	return 0;
++	return ret;
+ }
+ 
+ static int bq256xx_parse_dt(struct bq256xx_device *bq,
+@@ -1682,12 +1711,46 @@ static int bq256xx_parse_dt(struct bq256xx_device *bq,
+ 	return 0;
+ }
+ 
++static int bq256xx_verify_part_id(struct bq256xx_device *bq, unsigned int *part_out)
++{
++	unsigned int part;
++	int ret;
++
++	ret = regmap_read(bq->regmap, BQ256XX_PART_INFORMATION, &part);
++	if (ret)
++		return ret;
++
++	switch (bq->chip_info->model_id) {
++	case BQ25600:
++		if ((part & GENMASK(6, 3)) != (0x0 << 3))
++			return -ENODEV;
++		break;
++	case BQ25600D:
++		if ((part & GENMASK(6, 3)) != (0x1 << 3))
++			return -ENODEV;
++		break;
++	case BQ25601:
++	case BQ25601D:
++		/* PN=0010, bit 2=0 (excludes SGM41511 which sets bit 2) */
++		if ((part & GENMASK(6, 2)) != (0x2 << 3))
++			return -ENODEV;
++		break;
++	default:
++		break;
++	}
++
++	*part_out = part;
++	return 0;
++}
++
+ static int bq256xx_probe(struct i2c_client *client)
+ {
+ 	const struct i2c_device_id *id = i2c_client_get_device_id(client);
+ 	struct device *dev = &client->dev;
+ 	struct bq256xx_device *bq;
+ 	struct power_supply_config psy_cfg = { };
++	const struct regmap_config *rmap_cfg;
++	unsigned int part_info = 0;
+ 
+ 	int ret;
+ 
+@@ -1698,19 +1761,41 @@ static int bq256xx_probe(struct i2c_client *client)
+ 	bq->client = client;
+ 	bq->dev = dev;
+ 	bq->chip_info = i2c_get_match_data(client);
++	bq->read_only = device_property_read_bool(dev, "skyroam,read-only");
+ 
+ 	mutex_init(&bq->lock);
+ 
+ 	strscpy(bq->model_name, id->name, sizeof(bq->model_name));
+ 
+-	bq->regmap = devm_regmap_init_i2c(client,
+-					bq->chip_info->bq256xx_regmap_config);
++	rmap_cfg = bq->chip_info->bq256xx_regmap_config;
++	if (bq->read_only) {
++		struct regmap_config *ro_cfg;
++
++		ro_cfg = devm_kmemdup(dev, rmap_cfg, sizeof(*ro_cfg), GFP_KERNEL);
++		if (!ro_cfg)
++			return -ENOMEM;
++		ro_cfg->cache_type = REGCACHE_NONE;
++		ro_cfg->reg_defaults = NULL;
++		ro_cfg->num_reg_defaults = 0;
++		ro_cfg->volatile_reg = NULL;
++		ro_cfg->writeable_reg = bq256xx_never_writeable;
++		rmap_cfg = ro_cfg;
++	}
++
++	bq->regmap = devm_regmap_init_i2c(client, rmap_cfg);
+ 
+ 	if (IS_ERR(bq->regmap)) {
+ 		dev_err(dev, "Failed to allocate register map\n");
+ 		return PTR_ERR(bq->regmap);
+ 	}
+ 
++	if (bq->read_only) {
++		ret = bq256xx_verify_part_id(bq, &part_info);
++		if (ret)
++			return dev_err_probe(dev, ret,
++					     "BQ256xx identity check failed\n");
++	}
++
+ 	i2c_set_clientdata(client, bq);
+ 
+ 	ret = bq256xx_parse_dt(bq, &psy_cfg, dev);
+@@ -1753,6 +1838,12 @@ static int bq256xx_probe(struct i2c_client *client)
+ 			return ret;
+ 	}
+ 
++	if (bq->read_only) {
++		dev_info(dev, "BQ256xx read-only telemetry mode (REG0B=0x%02x)\n",
++			 part_info);
++		return 0;
++	}
++
+ 	ret = bq256xx_hw_init(bq);
+ 	if (ret) {
+ 		dev_err(dev, "Cannot initialize the chip.\n");

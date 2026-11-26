@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 00:22:29 +0100
+Subject: [PATCH] ARM: dts: mediatek: solis-lite: add MT6357 AUXADC, read-only
+ BQ25601, and battery
+
+Enable read-only battery and charger telemetry in the stage 2 (and Wi-Fi)
+Solis Lite device trees and solis_defconfig:
+- MT6357 AUXADC under &pwrap/pmic;
+- VBUS voltage-divider (330k/39k) on VCDT;
+- Murata NCP15XH103 10k NTC (16.9k pull-up) generic-adc-thermal with
+  non-shutdown 45 degC 'hot' trip;
+- simple-battery OCV profile from stock bat_gm30 (4.352 V ceiling, 4243 mAh);
+- adc-battery consuming BATADC + NTC and linked to read-only BQ25601 at I2C1 0x6b.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index 1253a66963c1122ab20add7ce91d3c7d801d1a85..0eb0224cf2a79e85e983e61bcdf68825c1589f5f 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -19,17 +19,111 @@
+  *    button to hard-reset" work.  Do not change them unless you have another
+  *    way to reset the device.
+  *
+- * Still not touched: MT6357 regulators (driver not built), the BQ25601
+- * charger, GPIO direction/levels.
++ * Still not touched: MT6357 regulators (driver not built here), charger
++ * configuration writes (BQ25601 at 0x6b is bound read-only for telemetry),
++ * GPIO direction/levels.
+  */
+ 
+ #include "mt6739-skyroam-solis-lite.dts"
++#include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
+ #include <dt-bindings/input/input.h>
+ 
+ / {
+ 	aliases {
+ 		mmc0 = &mmc0;
+ 	};
++
++	/*
++	 * Stock bat_gm30 (selected by GPIO35=high) 25 degC OCV profile scaled
++	 * to usable capacity down to 3.35 V.  Stock forces BQ25601 CV code 0x0f
++	 * (4.352 V) regardless of the vendor DT's 4.40 V property, and the
++	 * profile peaks at 4.343 V, so 4.352 V is kept as the design ceiling.
++	 */
++	bat: battery-cell {
++		compatible = "simple-battery";
++		device-chemistry = "lithium-ion";
++		charge-full-design-microamp-hours = <4243000>;
++		energy-full-design-microwatt-hours = <16500000>;
++		voltage-min-design-microvolt = <3350000>;
++		voltage-max-design-microvolt = <4352000>;
++		constant-charge-voltage-max-microvolt = <4352000>;
++		constant-charge-current-max-microamp = <2000000>;
++		charge-term-current-microamp = <180000>;
++		precharge-current-microamp = <180000>;
++		factory-internal-resistance-micro-ohms = <106000>;
++		ocv-capacity-celsius = <25>;
++		ocv-capacity-table-0 = <4343000 100>, <4275820 95>, <4214896 90>, <4157504 85>,
++			<4101851 80>, <4058677 75>, <3989446 70>, <3959144 65>,
++			<3913174 60>, <3861316 55>, <3831017 50>, <3809102 45>,
++			<3791950 40>, <3778727 35>, <3765663 30>, <3748982 25>,
++			<3729621 20>, <3696123 15>, <3683870 10>, <3675900 8>,
++			<3634900 7>, <3594900 5>, <3444900 3>, <3409700 2>,
++			<3350000 0>;
++	};
++
++	/* VBUS divider on PMIC VCDT pin: 330 kOhm + 39 kOhm (stock pmic_get_vbus) */
++	vbus_adc: vbus-voltage {
++		compatible = "voltage-divider";
++		io-channels = <&pmic_adc MT6357_AUXADC_VCDT>;
++		output-ohms = <39000>;
++		full-ohms = <369000>;
++	};
++
++	/* Murata NCP15XH103 10 kOhm NTC with 16.9 kOhm pull-up to 1.8 V */
++	battery_ntc: thermal-sensor-battery {
++		compatible = "generic-adc-thermal";
++		#thermal-sensor-cells = <0>;
++		#io-channel-cells = <1>;
++		io-channels = <&pmic_adc MT6357_AUXADC_BAT_TEMP>;
++		io-channel-names = "sensor-channel";
++		/* <milli-Celsius millivolt>, V = 1800 * R / (16900 + R) */
++		temperature-lookup-table = <(-40000) 1657>, <(-35000) 1616>, <(-30000) 1566>, <(-25000) 1509>,
++			<(-20000) 1443>, <(-15000) 1369>, <(-10000) 1288>, <(-5000) 1201>,
++			<0 1111>, <5000 1018>, <10000 927>, <15000 837>,
++			<20000 750>, <25000 669>, <30000 594>, <35000 524>,
++			<40000 462>, <45000 406>, <50000 356>, <55000 311>,
++			<60000 272>, <65000 239>, <70000 210>, <75000 184>,
++			<80000 162>, <85000 142>;
++	};
++
++	thermal-zones {
++		battery-thermal {
++			polling-delay-passive = <0>;
++			polling-delay = <30000>;
++			thermal-sensors = <&battery_ntc>;
++
++			trips {
++				/* Non-shutdown trip matching stock max_charge_temperature */
++				battery-hot {
++					temperature = <45000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
++	};
++
++	battery {
++		compatible = "adc-battery";
++		io-channels = <&pmic_adc MT6357_AUXADC_BATADC>, <&battery_ntc 0>;
++		io-channel-names = "voltage", "temperature";
++		monitored-battery = <&bat>;
++		power-supplies = <&charger>;
++	};
++};
++
++&soc_i2c1 {
++	/*
++	 * TI BQ25601 charger (stock overrides DT 0x6a to 0x6b; REG0B=0x11).
++	 * Bound strictly read-only: zero I2C writes on probe, sysfs, or unbind,
++	 * preserving the chip's autonomous default protection mode.
++	 */
++	charger: charger@6b {
++		compatible = "ti,bq25601";
++		reg = <0x6b>;
++		monitored-battery = <&bat>;
++		skyroam,read-only;
++	};
+ };
+ 
+ &mmc0 {
+@@ -72,5 +166,10 @@ key-power {
+ 		rtc {
+ 			compatible = "mediatek,mt6357-rtc";
+ 		};
++
++		pmic_adc: adc {
++			compatible = "mediatek,mt6357-auxadc";
++			#io-channel-cells = <1>;
++		};
+ 	};
+ };
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+index ff91c29b3841342c6857de50a9e53ef93ab60c49..1591d74a068983a3f2f73d2a758e2f5152aa2f86 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+@@ -241,7 +241,7 @@ &uart0 {
+ 	status = "okay";
+ };
+ 
+-/* Also carries the BQ25601 charger at 0x6a, which is left to itself here */
++/* Also carries the BQ25601 charger at 0x6b, which is left to itself here */
+ &soc_i2c1 {
+ 	clock-frequency = <400000>;
+ 	status = "okay";
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index 2ccb3ef28b3b9a340363784d2e0b6610a4265338..5adcb44d2ed7b0be776dfddfa496c265eb13b031 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -172,8 +172,11 @@ CONFIG_GPIO_SYSFS=y
+ # CONFIG_GPIO_SYSFS_LEGACY is not set
+ CONFIG_POWER_RESET=y
+ CONFIG_POWER_SUPPLY=y
++CONFIG_GENERIC_ADC_BATTERY=y
+ CONFIG_CHARGER_BQ256XX=y
+ # CONFIG_HWMON is not set
++CONFIG_THERMAL=y
++CONFIG_GENERIC_ADC_THERMAL=y
+ CONFIG_WATCHDOG=y
+ CONFIG_WATCHDOG_OPEN_TIMEOUT=60
+ CONFIG_WATCHDOG_SYSFS=y
+@@ -240,6 +243,9 @@ CONFIG_MTK_PMIC_WRAP=y
+ # CONFIG_MTK_SCPSYS is not set
+ # CONFIG_MTK_SCPSYS_PM_DOMAINS is not set
+ # CONFIG_MTK_MFG_PM_DOMAIN is not set
++CONFIG_IIO=y
++CONFIG_MEDIATEK_MT6359_AUXADC=y
++CONFIG_IIO_RESCALE=y
+ # CONFIG_MST_IRQ is not set
+ CONFIG_PHY_MTK_TPHY=y
+ # CONFIG_ARM_PMU is not set

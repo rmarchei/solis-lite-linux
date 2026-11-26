@@ -29,3 +29,7 @@
 0029-ARM-dts-mediatek-mt6739-add-SPM-power-controller-CONSYS-Wi-Fi-and-BT.patch
 0030-ARM-dts-mediatek-add-Skyroam-Solis-Lite-Wi-Fi-bring-up-board.patch
 0031-ARM-dts-mediatek-mt6739-attach-the-CONN-domain-through-a-child-node.patch
+0032-iio-adc-mt6359-auxadc-fix-MT6357-channel-registers-VCDT-ISENSE-reque.patch
+0033-power-supply-bq256xx-add-read-only-telemetry-mode-and-fix-missing-ba.patch
+0034-power-supply-generic-adc-battery-expose-OCV-capacity-supplier-status.patch
+0035-ARM-dts-mediatek-solis-lite-add-MT6357-AUXADC-read-only-BQ25601-and-.patch

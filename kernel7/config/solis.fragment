@@ -218,8 +218,8 @@ CONFIG_LEDS_TRIGGER_ACTIVITY=y
 CONFIG_LEDS_TRIGGER_PATTERN=y
 CONFIG_LEDS_TRIGGER_NETDEV=y
 
-# --- input / RTC / charger (inert until a stage-2 DT enables them; the MT6357
-# regulator driver is deliberately not built yet)
+# --- input / RTC / charger / battery telemetry (inert until stage-2 DT enables
+# them; MT6357 regulators stay off in stage 2 and BQ25601 is read-only)
 CONFIG_INPUT=y
 CONFIG_INPUT_EVDEV=y
 CONFIG_INPUT_KEYBOARD=y
@@ -228,7 +228,14 @@ CONFIG_KEYBOARD_GPIO=y
 CONFIG_RTC_CLASS=y
 CONFIG_RTC_DRV_MT6397=y
 CONFIG_POWER_SUPPLY=y
+CONFIG_GENERIC_ADC_BATTERY=y
 CONFIG_CHARGER_BQ256XX=y
+CONFIG_IIO=y
+CONFIG_IIO_RESCALE=y
+CONFIG_MEDIATEK_MT6359_AUXADC=y
+CONFIG_THERMAL=y
+CONFIG_THERMAL_OF=y
+CONFIG_GENERIC_ADC_THERMAL=y
 
 # --- eMMC
 CONFIG_MMC=y

@@ -29,6 +29,10 @@ cd1e7d0a4e35affb893eb2488954e7e9271d5c912fc6f35c54519b4b2d34420b  0026-clk-wdt-a
 ae95a4541a842a7e016752226027baa6e9ce94c58f1663e89f468977fbac6784  0029-ARM-dts-mediatek-mt6739-add-SPM-power-controller-CONSYS-Wi-Fi-and-BT.patch
 f634538580f8a2751c1234ccc5deb69605c387c10460171251e70e6184d6369c  0030-ARM-dts-mediatek-add-Skyroam-Solis-Lite-Wi-Fi-bring-up-board.patch
 f65e9c54b161f2e5bbf1972a23ca9c645f0603f461c9dcd564049210034302bd  0031-ARM-dts-mediatek-mt6739-attach-the-CONN-domain-through-a-child-node.patch
-383191fb35705a49cc3923b0ddc2b137b5b4dc97a2cb1f68320b2eac2bccd369  series
-cf561b76619fce4cd185cb6dd6e23504ec93acb2744e4f0c8b7b4d3005d4e680  wifi.series
-7eaa0704f8fe2c85a091520a971e6e27f75250871dea9805cbd12a1584468b38  TREE_SHA
+129ac8e5c3e8f409c622ef297bf3cdcde4a805e6afe9093a16febf31c156fd13  0032-iio-adc-mt6359-auxadc-fix-MT6357-channel-registers-VCDT-ISENSE-reque.patch
+4206cefdd11a9686e823eba22f9d1f988b30438a294f9a588f09323c349c3388  0033-power-supply-bq256xx-add-read-only-telemetry-mode-and-fix-missing-ba.patch
+37b13ef31340b7cf60b216f3973e71561cc9f3db3cbe33bf0967330460706248  0034-power-supply-generic-adc-battery-expose-OCV-capacity-supplier-status.patch
+e1168a65354d85ff6afd79fc2be4e155031ffe1f5010c889348d170a2921859a  0035-ARM-dts-mediatek-solis-lite-add-MT6357-AUXADC-read-only-BQ25601-and-.patch
+2c379dfd876520ab2671abc5cf37612bcd2f9409bf09061471bd6269f9c9be93  series
+22fdedc92ed3d1e02011aa4b87100268361a52e7cc9991c35b7c8289d845e764  wifi.series
+ba7952ee53c1ffab75c460c700d10ba8334ab7ecee9ebf15b733c75d097e2251  TREE_SHA

@@ -142,3 +142,4 @@
 ../../wifi7/patches/0168-wlan-gen2-fix-kalSnprintf-underflow-procUninitProcFs-vfree-and-5-GHz.patch
 ../../wifi7/patches/0171-wlan-gen2-drop-unsupported-5-GHz-6-GHz-channels-and-unwind-partial-p.patch
 ../../wifi7/patches/0172-wlan_gen2-stop-dumping-RegInfo-aucMacAddr-in-glLoadNvram.patch
+../../wifi7/patches/0173-wlan_gen2-align-WIPHY_FLAG_PS_ON_BY_DEFAULT-with-initial-firmware-PS.patch
