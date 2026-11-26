@@ -144,3 +144,5 @@
 ../../wifi7/patches/0172-wlan_gen2-stop-dumping-RegInfo-aucMacAddr-in-glLoadNvram.patch
 ../../wifi7/patches/0173-wlan_gen2-align-WIPHY_FLAG_PS_ON_BY_DEFAULT-with-initial-firmware-PS.patch
 ../../wifi7/patches/0174-wmt-lib-demote-emi-virt-addr-log-to-dbg.patch
+../../wifi7/patches/0175-wlan_gen2-respect-NL80211_MFP_NO-and-support-NL80211_MFP_OPTIONAL.patch
+../../wifi7/patches/0176-wlan_gen2-demote-idle-TX-queue-and-stats-init-logs-from-WARN-to-INFO.patch

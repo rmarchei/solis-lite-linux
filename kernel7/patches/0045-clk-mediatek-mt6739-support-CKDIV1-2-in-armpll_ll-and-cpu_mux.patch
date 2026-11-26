@@ -1,0 +1,361 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 14:24:34 +0100
+Subject: [PATCH] clk: mediatek: mt6739: support CKDIV1 /2 in armpll_ll and
+ cpu_mux
+
+Fold MCUCFG CKDIV1[4:0] (0x1001b02c) into armpll_ll so 299..416 MHz rows use posdiv /2 + CKDIV1 /2 (code 0x0a, VCO 1196..1664 MHz) matching stock adjust_clkdiv write order (posdiv -> DDS -> CKDIV1) while confirmed on CPU mux 2 under mt6739_clk_lock. Include CKDIV1 in recalc_rate (fail-closed 0 on unknown codes), require valid /1 or /2 code before cpu_mux switches back to armpll_ll, and accept 0x00/0x08/0x0a at top_ao boot probe.
+
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+index 37e146bec9163be8ed441a2f4f8a945a5b5228ea..c75bc326e41ef53a3c07acc5715bb401621ba6e3 100644
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -451,18 +451,25 @@ static const struct mtk_clk_desc infra_desc = {
+ #define MT6739_TOP_CPU_INTER_REG	0x104
+ #define MT6739_TOP_CPU_INTER_EN	BIT(4)
+ 
+-#define MT6739_ARMPLL_MIN_HZ	(500UL * MHZ)
++#define MT6739_ARMPLL_MIN_HZ	(299UL * MHZ)
+ #define MT6739_ARMPLL_MAX_HZ	(1500UL * MHZ)
++#define MT6739_ARMPLL_VCO_MAX	(2000UL * MHZ)
+ #define MT6739_ARMPLL_DDS_MASK	0x3fffffU
+ #define MT6739_ARMPLL_PD_MASK	GENMASK(26, 24)
+ #define MT6739_ARMPLL_PD_SHIFT	24
+ #define MT6739_ARMPLL_PCW_CHG	BIT(31)
+ 
++#define MT6739_CKDIV1_MASK	GENMASK(4, 0)
++#define MT6739_CKDIV1_DIV1	0x08
++#define MT6739_CKDIV1_DIV2	0x0a
++#define MT6739_CKDIV1_DIV4	0x0b
++
+ struct mt6739_armpll {
+ 	struct clk_hw hw;
+ 	void __iomem *con0;
+ 	void __iomem *con1;
+ 	void __iomem *ao_mux;
++	void __iomem *ckdiv1;
+ 	void __iomem *fhctl;
+ };
+ 
+@@ -471,32 +478,70 @@ static inline struct mt6739_armpll *to_mt6739_armpll(struct clk_hw *hw)
+ 	return container_of(hw, struct mt6739_armpll, hw);
+ }
+ 
++/* Decode stock MCUCFG CKDIV1[4:0] shift, or -EINVAL on unknown codes */
++static int mt6739_ckdiv1_shift(u32 reg)
++{
++	switch (reg & MT6739_CKDIV1_MASK) {
++	case 0x00:			/* bootloader reset default (/1) */
++	case MT6739_CKDIV1_DIV1:
++		return 0;
++	case MT6739_CKDIV1_DIV2:
++		return 1;
++	case MT6739_CKDIV1_DIV4:
++		return 2;
++	default:
++		return -EINVAL;
++	}
++}
++
+ static int mt6739_armpll_calc(unsigned long rate, unsigned long parent_rate,
+-			      u32 *dds_out, u32 *pd_bits_out)
++			      u32 *dds_out, u32 *pd_bits_out,
++			      u32 *div_shift_out)
+ {
+-	u32 pd_bits;
+-	u64 dds, actual;
++	u32 pd_bits, div_shift, sh;
++	u64 dds, actual, vco;
+ 
+ 	if (!parent_rate || rate < MT6739_ARMPLL_MIN_HZ ||
+ 	    rate > MT6739_ARMPLL_MAX_HZ)
+ 		return -EINVAL;
+ 
+-	/* Match stock VCO band [1000 MHz, 2000 MHz]: /1 >= 1 GHz, /2 < 1 GHz */
+-	pd_bits = (rate >= 1000UL * MHZ) ? 0 : 1;
+-	dds = DIV_ROUND_CLOSEST_ULL((u64)rate << (14 + pd_bits), parent_rate);
++	/*
++	 * Match stock method table (VCO in [1000, 2000] MHz):
++	 *   >= 1000 MHz: posdiv /1, ckdiv1 /1
++	 *   500..999 MHz: posdiv /2, ckdiv1 /1
++	 *   299..499 MHz: posdiv /2, ckdiv1 /2
++	 */
++	if (rate >= 1000UL * MHZ) {
++		pd_bits = 0;
++		div_shift = 0;
++	} else if (rate >= 500UL * MHZ) {
++		pd_bits = 1;
++		div_shift = 0;
++	} else {
++		pd_bits = 1;
++		div_shift = 1;
++	}
++
++	sh = 14 + pd_bits + div_shift;
++	dds = DIV_ROUND_CLOSEST_ULL((u64)rate << sh, parent_rate);
+ 	if (dds == 0 || dds > MT6739_ARMPLL_DDS_MASK)
+ 		return -EINVAL;
+ 
+ 	/* Ensure rounded output rate never exceeds MAX_HZ (keeps determine/set consistent) */
+-	actual = ((u64)dds * parent_rate) >> (14 + pd_bits);
++	actual = ((u64)dds * parent_rate) >> sh;
+ 	if (actual > MT6739_ARMPLL_MAX_HZ) {
+ 		if (dds <= 1)
+ 			return -EINVAL;
+ 		dds--;
+ 	}
+ 
++	vco = ((u64)dds * parent_rate) >> 14;
++	if (vco < MT6739_PLL_FMIN || vco > MT6739_ARMPLL_VCO_MAX)
++		return -EINVAL;
++
+ 	*dds_out = (u32)dds;
+ 	*pd_bits_out = pd_bits;
++	*div_shift_out = div_shift;
+ 	return 0;
+ }
+ 
+@@ -541,6 +586,9 @@ static unsigned long mt6739_armpll_recalc_rate(struct clk_hw *hw,
+ {
+ 	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
+ 	u32 con1, pd_bits, dds;
++	u64 vco;
++	unsigned long rate;
++	int div_shift;
+ 
+ 	if (!(readl(pll->con0) & BIT(0)))
+ 		return 0;
+@@ -548,18 +596,44 @@ static unsigned long mt6739_armpll_recalc_rate(struct clk_hw *hw,
+ 	con1 = readl(pll->con1);
+ 	pd_bits = (con1 >> MT6739_ARMPLL_PD_SHIFT) & 0x7;
+ 	dds = con1 & MT6739_ARMPLL_DDS_MASK;
++	div_shift = mt6739_ckdiv1_shift(readl(pll->ckdiv1));
++
++	/*
++	 * Fail closed (rate 0) on unknown dividers, out-of-range VCO, or
++	 * divider pairings outside mt6739_armpll_calc()'s stock method table
++	 * so no illegal PLL/CKDIV1 state can alias a valid operating point.
++	 */
++	if (pd_bits > 1 || div_shift < 0 || div_shift > 1)
++		return 0;
+ 
+-	if (pd_bits > 4)
++	vco = ((u64)dds * parent_rate) >> 14;
++	if (vco < MT6739_PLL_FMIN || vco > MT6739_ARMPLL_VCO_MAX)
+ 		return 0;
+ 
+-	return (unsigned long)(((u64)dds * parent_rate) >> (14 + pd_bits));
++	rate = (unsigned long)(vco >> (pd_bits + div_shift));
++
++	if (rate < MT6739_ARMPLL_MIN_HZ || rate > MT6739_ARMPLL_MAX_HZ)
++		return 0;
++
++	if (rate >= 1000UL * MHZ) {
++		if (pd_bits != 0 || div_shift != 0)
++			return 0;
++	} else if (rate >= 500UL * MHZ) {
++		if (pd_bits != 1 || div_shift != 0)
++			return 0;
++	} else {
++		if (pd_bits != 1 || div_shift != 1)
++			return 0;
++	}
++
++	return rate;
+ }
+ 
+ static int mt6739_armpll_determine_rate(struct clk_hw *hw,
+ 					struct clk_rate_request *req)
+ {
+ 	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
+-	u32 dds, pd_bits;
++	u32 dds, pd_bits, div_shift;
+ 	int ret;
+ 
+ 	ret = mt6739_armpll_check_hw(pll, false);
+@@ -567,12 +641,12 @@ static int mt6739_armpll_determine_rate(struct clk_hw *hw,
+ 		return ret;
+ 
+ 	ret = mt6739_armpll_calc(req->rate, req->best_parent_rate,
+-				 &dds, &pd_bits);
++				 &dds, &pd_bits, &div_shift);
+ 	if (ret)
+ 		return ret;
+ 
+ 	req->rate = (unsigned long)(((u64)dds * req->best_parent_rate) >>
+-				    (14 + pd_bits));
++				    (14 + pd_bits + div_shift));
+ 	return 0;
+ }
+ 
+@@ -580,10 +654,11 @@ static int mt6739_armpll_set_rate(struct clk_hw *hw, unsigned long rate,
+ 				  unsigned long parent_rate)
+ {
+ 	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
+-	u32 dds, pd_bits, val, cur_pd;
+-	int ret;
++	unsigned long flags;
++	u32 dds, pd_bits, div_shift, val, cur_pd, cur_code, code;
++	int cur_shift, ret;
+ 
+-	ret = mt6739_armpll_calc(rate, parent_rate, &dds, &pd_bits);
++	ret = mt6739_armpll_calc(rate, parent_rate, &dds, &pd_bits, &div_shift);
+ 	if (ret)
+ 		return ret;
+ 
+@@ -591,7 +666,15 @@ static int mt6739_armpll_set_rate(struct clk_hw *hw, unsigned long rate,
+ 	if (ret)
+ 		return ret;
+ 
+-	/* Stock adjust_posdiv + adjust_armpll_dds sequence */
++	cur_code = readl(pll->ckdiv1) & MT6739_CKDIV1_MASK;
++	cur_shift = mt6739_ckdiv1_shift(cur_code);
++	if (cur_shift < 0 || cur_shift > 1) {
++		pr_err("armpll_ll: refusing retune with unsupported ckdiv1=%#x\n",
++		       cur_code);
++		return -EIO;
++	}
++
++	/* 1. Post-divider (stock adjust_posdiv) */
+ 	val = readl(pll->con1);
+ 	cur_pd = (val >> MT6739_ARMPLL_PD_SHIFT) & 0x7;
+ 	if (cur_pd != pd_bits) {
+@@ -601,12 +684,37 @@ static int mt6739_armpll_set_rate(struct clk_hw *hw, unsigned long rate,
+ 		(void)readl(pll->con1);
+ 		udelay(1);
+ 		val = readl(pll->con1);
++		if (((val >> MT6739_ARMPLL_PD_SHIFT) & 0x7) != pd_bits)
++			return -EIO;
+ 	}
+ 
++	/* 2. DDS (stock adjust_armpll_dds) */
+ 	val = (val & ~MT6739_ARMPLL_DDS_MASK) | MT6739_ARMPLL_PCW_CHG | dds;
+ 	writel(val, pll->con1);
+ 	(void)readl(pll->con1);
+ 	udelay(20);
++	val = readl(pll->con1);
++	if ((val & (MT6739_ARMPLL_PD_MASK | MT6739_ARMPLL_DDS_MASK)) !=
++	    ((pd_bits << MT6739_ARMPLL_PD_SHIFT) | dds))
++		return -EIO;
++
++	/* 3. CKDIV1 (stock adjust_clkdiv): only on divider change, only on mux 2 */
++	if (cur_shift != (int)div_shift) {
++		code = div_shift ? MT6739_CKDIV1_DIV2 : MT6739_CKDIV1_DIV1;
++		spin_lock_irqsave(&mt6739_clk_lock, flags);
++		if (((readl(pll->ao_mux) >> 8) & 0xf) != 2) {
++			spin_unlock_irqrestore(&mt6739_clk_lock, flags);
++			return -EBUSY;
++		}
++		val = readl(pll->ckdiv1);
++		writel((val & ~MT6739_CKDIV1_MASK) | code, pll->ckdiv1);
++		val = readl(pll->ckdiv1);
++		spin_unlock_irqrestore(&mt6739_clk_lock, flags);
++		if ((val & MT6739_CKDIV1_MASK) != code)
++			return -EIO;
++		pr_debug("armpll_ll: ckdiv1 %#x -> %#x (rate=%lu)\n",
++			 cur_code, code, rate);
++	}
+ 
+ 	return 0;
+ }
+@@ -682,11 +790,14 @@ static int mt6739_cpu_mux_set_parent(struct clk_hw *hw, u8 index)
+ 		u32 con0 = readl(mux->armpll_con0);
+ 		u32 fh_hp = readl(mux->fhctl + 0x00);
+ 		u32 fh_cfg = readl(mux->fhctl + 0x38);
+-
+-		/* Require ARMPLL_LL enabled and FHCTL inactive before selecting it */
+-		if (!(con0 & BIT(0)) || (fh_hp & BIT(0)) || (fh_cfg & BIT(0))) {
+-			pr_err("cpu_mux: refusing switch to armpll (con0=%#x fh_hp=%#x fh_cfg=%#x); retaining intermediate clock and gate\n",
+-			       con0, fh_hp, fh_cfg);
++		u32 ckdiv1 = readl(mux->ao_base + MT6739_MCUCFG_CKDIV1);
++		int div_shift = mt6739_ckdiv1_shift(ckdiv1);
++
++		/* Require ARMPLL_LL enabled, FHCTL inactive, and valid /1 or /2 CKDIV1 */
++		if (!(con0 & BIT(0)) || (fh_hp & BIT(0)) || (fh_cfg & BIT(0)) ||
++		    div_shift < 0 || div_shift > 1) {
++			pr_err("cpu_mux: refusing switch to armpll (con0=%#x fh_hp=%#x fh_cfg=%#x ckdiv1=%#x); retaining intermediate clock and gate\n",
++			       con0, fh_hp, fh_cfg, ckdiv1);
+ 			return -EBUSY;
+ 		}
+ 
+@@ -713,6 +824,34 @@ static int mt6739_cpu_mux_set_parent(struct clk_hw *hw, u8 index)
+ 	return -EINVAL;
+ }
+ 
++static unsigned long mt6739_cpu_mux_recalc_rate(struct clk_hw *hw,
++						unsigned long parent_rate)
++{
++	struct mt6739_cpu_mux *mux = to_mt6739_cpu_mux(hw);
++	u32 sel = (readl(mux->ao_base + MT6739_MCUCFG_MUX) >> 8) & 0xf;
++	struct clk_hw *parent = clk_hw_get_parent(hw);
++	const char *pname = parent ? clk_hw_get_name(parent) : NULL;
++
++	if (sel == 1 && pname && !strcmp(pname, "armpll_ll")) {
++		int div_shift = mt6739_ckdiv1_shift(readl(mux->ao_base +
++							  MT6739_MCUCFG_CKDIV1));
++
++		if (!(readl(mux->armpll_con0) & BIT(0)))
++			return 0;
++		if (div_shift < 0 || div_shift > 1 ||
++		    parent_rate < MT6739_ARMPLL_MIN_HZ ||
++		    parent_rate > MT6739_ARMPLL_MAX_HZ ||
++		    (div_shift == 1 && parent_rate >= 500UL * MHZ) ||
++		    (div_shift == 0 && parent_rate < 500UL * MHZ))
++			return 0;
++		return parent_rate;
++	}
++	if (sel == 2 && pname && !strcmp(pname, "cpu_inter"))
++		return parent_rate;
++
++	return 0;
++}
++
+ static int mt6739_cpu_mux_determine_rate(struct clk_hw *hw,
+ 					 struct clk_rate_request *req)
+ {
+@@ -723,6 +862,7 @@ static int mt6739_cpu_mux_determine_rate(struct clk_hw *hw,
+ static const struct clk_ops mt6739_cpu_mux_ops = {
+ 	.get_parent = mt6739_cpu_mux_get_parent,
+ 	.set_parent = mt6739_cpu_mux_set_parent,
++	.recalc_rate = mt6739_cpu_mux_recalc_rate,
+ 	.determine_rate = mt6739_cpu_mux_determine_rate,
+ };
+ 
+@@ -862,11 +1002,12 @@ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ 		u32 ts_con1 = readl(base + 0x0604);
+ 		u32 posdiv = (con1 >> 24) & 0x7;
+ 		u32 dds = con1 & 0x3fffff;
+-		u32 khz = posdiv <= 4 ?
+-			(u32)(((u64)dds * 26000ULL) >> (14 + posdiv)) : 0;
+ 		void __iomem *topck = ioremap(0x10000100, 0x10);
+ 		u32 mux = readl(ao_mux + MT6739_MCUCFG_MUX);
+ 		u32 ckdiv1 = readl(ao_mux + MT6739_MCUCFG_CKDIV1);
++		int div_shift = mt6739_ckdiv1_shift(ckdiv1);
++		u32 khz = (posdiv <= 4 && div_shift >= 0) ?
++			(u32)(((u64)dds * 26000ULL) >> (14 + posdiv + div_shift)) : 0;
+ 		u32 fh_hp_en = readl(fhctl + 0x00);
+ 		u32 fh_arm_cfg = readl(fhctl + 0x38);
+ 		u32 top_104 = topck ? readl(topck + 0x04) : 0;
+@@ -904,6 +1045,7 @@ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ 	armpll->con0 = base + MT6739_ARMPLL_LL_CON0;
+ 	armpll->con1 = base + MT6739_ARMPLL_LL_CON1;
+ 	armpll->ao_mux = ao_mux + MT6739_MCUCFG_MUX;
++	armpll->ckdiv1 = ao_mux + MT6739_MCUCFG_CKDIV1;
+ 	armpll->fhctl = fhctl;
+ 	armpll->hw.init = &armpll_init;
+ 
+@@ -985,10 +1127,11 @@ static int clk_mt6739_top_ao_probe(struct platform_device *pdev)
+ 	if (!armpll_con0 || !fhctl)
+ 		return -ENOMEM;
+ 
+-	/* Verify safe /1 boot state on ARMPLL_LL before enabling CPU mux */
++	/* Verify safe /1 or /2 boot state on ARMPLL_LL before enabling CPU mux */
+ 	boot_mux = (readl(ao_base + MT6739_MCUCFG_MUX) >> 8) & 0xf;
+-	boot_div = readl(ao_base + MT6739_MCUCFG_CKDIV1) & 0x1f;
+-	if (boot_mux != 1 || (boot_div != 0x0 && boot_div != 0x8)) {
++	boot_div = readl(ao_base + MT6739_MCUCFG_CKDIV1) & MT6739_CKDIV1_MASK;
++	if (boot_mux != 1 || mt6739_ckdiv1_shift(boot_div) < 0 ||
++	    mt6739_ckdiv1_shift(boot_div) > 1) {
+ 		dev_err(&pdev->dev,
+ 			"unexpected CPU clock boot state (mux=%#x ckdiv1=%#x); refusing cpu_mux\n",
+ 			boot_mux, boot_div);

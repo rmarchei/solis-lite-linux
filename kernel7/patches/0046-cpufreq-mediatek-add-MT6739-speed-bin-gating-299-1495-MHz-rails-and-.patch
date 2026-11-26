@@ -1,0 +1,500 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 14:24:34 +0100
+Subject: [PATCH] cpufreq: mediatek: add MT6739 speed-bin gating, 299-1495 MHz
+ rails, and reboot handover
+
+Update MT6739 platform data for the full 16-row stock OPP table (max_volt_shift 200 mV for 299 MHz 0.950 V / 1.150 V, proc_max_volt 1.30625 V for 1495 MHz). Decode SoC eFuse segment (0x250) and speed-bin (0x720) cells via nvmem before adding the OPP table, gating level-1 turbo rows fail-closed with dev_pm_opp_set_supported_hw(). Set a 10 ms schedutil transition delay, latch fault after 3 consecutive restored PLL failures, and park the CPU at 962 MHz (CKDIV1 /1, boot-compatible rails) via a reboot notifier before orderly restart/shutdown.
+
+diff --git a/drivers/cpufreq/mediatek-cpufreq.c b/drivers/cpufreq/mediatek-cpufreq.c
+index 44fc24f7f5721b43bcec7a56ea92fde32efd9f79..a566bc1ebbcc1e5caeb7409cc2a87cec491c2b1e 100644
+--- a/drivers/cpufreq/mediatek-cpufreq.c
++++ b/drivers/cpufreq/mediatek-cpufreq.c
+@@ -10,20 +10,28 @@
+ #include <linux/cpumask.h>
+ #include <linux/minmax.h>
+ #include <linux/module.h>
++#include <linux/nvmem-consumer.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+ #include <linux/pm_opp.h>
++#include <linux/reboot.h>
+ #include <linux/regulator/consumer.h>
+ 
++#define MTK_CPUFREQ_MAX_RESTORED_FAILS	3
++#define MT6739_SAFE_REBOOT_HZ		(962UL * 1000000UL)
++#define MT6739_TRANSITION_DELAY_US	10000
++
+ struct mtk_cpufreq_platform_data {
+ 	int min_volt_shift;
++	int step_volt_shift;
+ 	int max_volt_shift;
+ 	int proc_max_volt;
+ 	int sram_min_volt;
+ 	int sram_max_volt;
+ 	bool ccifreq_supported;
+ 	bool sram_required;
++	bool speedbin_nvmem;
+ };
+ 
+ /*
+@@ -57,10 +65,30 @@ struct mtk_cpu_dvfs_info {
+ 	unsigned long current_freq;
+ 	const struct mtk_cpufreq_platform_data *soc_data;
+ 	int vtrack_max;
++	int opp_token;
++	unsigned int restored_fail_count;
++	struct notifier_block reboot_nb;
++	bool reboot_nb_registered;
++	bool shutting_down;
++	unsigned long safe_reboot_freq;
++	int safe_reboot_vproc;
+ 	bool ccifreq_bound;
+ 	bool faulted;
+ };
+ 
++/* Match stock _mt_cpufreq_get_cpu_level() segment/bin eFuse decode */
++static unsigned int mt6739_cpu_level(u32 seg_word, u32 bin_word)
++{
++	u32 seg = seg_word & 0xff;
++	u32 bin = (bin_word >> 20) & 0x3;
++	bool l1 = !(seg & ~0x88U) || seg == 0x90 ||
++		  (seg & ~0x88U) == 0x40 || seg == 0xd0;
++
++	if (l1 && bin == 3)
++		return 1;
++	return ((seg & ~0x80U) == 0x2e) ? 2 : 0;
++}
++
+ static struct platform_device *cpufreq_pdev;
+ 
+ static LIST_HEAD(dvfs_info_list);
+@@ -84,6 +112,8 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
+ 	struct regulator *proc_reg = info->proc_reg;
+ 	struct regulator *sram_reg = info->sram_reg;
+ 	int pre_vproc, pre_vsram, new_vsram, vsram, vproc, ret;
++	int step_shift = soc_data->step_volt_shift ?
++			 soc_data->step_volt_shift : soc_data->max_volt_shift;
+ 	int proc_rb, sram_rb;
+ 	int retry = info->vtrack_max;
+ 
+@@ -116,8 +146,13 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
+ 
+ 	do {
+ 		if (pre_vproc <= new_vproc) {
+-			vsram = clamp(pre_vproc + soc_data->max_volt_shift,
+-				      soc_data->sram_min_volt, new_vsram);
++			int raw_target_vsram = new_vproc +
++					       soc_data->min_volt_shift;
++			int planned_vsram = min(pre_vproc + step_shift,
++						raw_target_vsram);
++
++			vsram = clamp(planned_vsram, soc_data->sram_min_volt,
++				      soc_data->sram_max_volt);
+ 			ret = regulator_set_voltage(sram_reg, vsram,
+ 						    soc_data->sram_max_volt);
+ 
+@@ -147,11 +182,14 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
+ 				vsram = sram_rb;
+ 			}
+ 
+-			if (vsram == soc_data->sram_max_volt ||
+-			    new_vsram == soc_data->sram_min_volt)
++			if (vsram == new_vsram &&
++			    (planned_vsram >= raw_target_vsram ||
++			     vsram == soc_data->sram_max_volt))
+ 				vproc = new_vproc;
+ 			else
+-				vproc = vsram - soc_data->min_volt_shift;
++				vproc = min(new_vproc,
++					    max(pre_vproc,
++						vsram - soc_data->min_volt_shift));
+ 
+ 			ret = regulator_set_voltage(proc_reg, vproc,
+ 						    soc_data->proc_max_volt);
+@@ -185,8 +223,15 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
+ 				vproc = proc_rb;
+ 			}
+ 		} else {
+-			vproc = max(new_vproc,
+-				    pre_vsram - soc_data->max_volt_shift);
++			int step_floor = pre_vsram - step_shift;
++
++			if (pre_vsram == soc_data->sram_min_volt &&
++			    step_floor >= pre_vproc)
++				vproc = max(new_vproc,
++					    pre_vsram - soc_data->max_volt_shift);
++			else
++				vproc = min(pre_vproc,
++					    max(new_vproc, step_floor));
+ 			ret = regulator_set_voltage(proc_reg, vproc,
+ 						    soc_data->proc_max_volt);
+ 			if (ret) {
+@@ -216,8 +261,9 @@ static int mtk_cpufreq_voltage_tracking(struct mtk_cpu_dvfs_info *info,
+ 			if (vproc == new_vproc)
+ 				vsram = new_vsram;
+ 			else
+-				vsram = max(new_vsram,
+-					    vproc + soc_data->min_volt_shift);
++				vsram = clamp(vproc + soc_data->min_volt_shift,
++					      soc_data->sram_min_volt,
++					      soc_data->sram_max_volt);
+ 
+ 			ret = regulator_set_voltage(sram_reg, vsram,
+ 						    soc_data->sram_max_volt);
+@@ -340,6 +386,35 @@ static int mtk_cpufreq_verify_rails(struct mtk_cpu_dvfs_info *info,
+ 	return 0;
+ }
+ 
++static bool mtk_cpufreq_valid_restore_rate(struct mtk_cpu_dvfs_info *info,
++					   struct clk *armpll,
++					   unsigned long rate)
++{
++	unsigned long min_hz = 0, max_hz = ULONG_MAX;
++	struct dev_pm_opp *opp;
++
++	if (!rate)
++		return false;
++
++	if (!info->soc_data->sram_required)
++		return true;
++
++	opp = dev_pm_opp_find_freq_ceil(info->cpu_dev, &min_hz);
++	if (IS_ERR(opp))
++		return false;
++	dev_pm_opp_put(opp);
++
++	opp = dev_pm_opp_find_freq_floor(info->cpu_dev, &max_hz);
++	if (IS_ERR(opp))
++		return false;
++	dev_pm_opp_put(opp);
++
++	if (rate < min_hz || rate > max_hz)
++		return false;
++
++	return clk_round_rate(armpll, rate) == (long)rate;
++}
++
+ static int mtk_cpufreq_transition_locked(struct mtk_cpu_dvfs_info *info,
+ 					 unsigned long freq_hz, int vproc)
+ {
+@@ -349,6 +424,9 @@ static int mtk_cpufreq_transition_locked(struct mtk_cpu_dvfs_info *info,
+ 	unsigned long pre_freq_hz;
+ 	int pre_vproc, inter_vproc, target_vproc, ret;
+ 
++	if (info->shutting_down)
++		return -EBUSY;
++
+ 	if (info->faulted) {
+ 		dev_err(cpu_dev,
+ 			"cpu%d: DVFS fault latched; refusing transition\n",
+@@ -445,20 +523,31 @@ static int mtk_cpufreq_transition_locked(struct mtk_cpu_dvfs_info *info,
+ 	}
+ 	if (ret) {
+ 		unsigned long restored_hz = clk_get_rate(armpll);
++		bool pre_valid = mtk_cpufreq_valid_restore_rate(info, armpll,
++								pre_freq_hz);
+ 
+ 		dev_err(cpu_dev,
+ 			"cpu%d: failed to scale cpu clock rate (%d)\n",
+ 			info->opp_cpu, ret);
+-		if (pre_freq_hz && restored_hz != pre_freq_hz) {
++		if (pre_valid && restored_hz != pre_freq_hz) {
+ 			(void)clk_set_rate(armpll, pre_freq_hz);
+ 			restored_hz = clk_get_rate(armpll);
+ 		}
+-		if (pre_freq_hz && restored_hz == pre_freq_hz) {
++		if (pre_valid && restored_hz == pre_freq_hz) {
+ 			int rret = clk_set_parent(cpu_clk, armpll);
+ 
+ 			if (!rret) {
+ 				if (mtk_cpufreq_set_voltage(info, pre_vproc))
+ 					info->pre_vproc = 0;
++				if (info->soc_data->sram_required &&
++				    ++info->restored_fail_count >=
++				    MTK_CPUFREQ_MAX_RESTORED_FAILS) {
++					dev_err(cpu_dev,
++						"cpu%d: %u consecutive restored PLL failures; latching fault\n",
++						info->opp_cpu,
++						info->restored_fail_count);
++					info->faulted = true;
++				}
+ 				return ret;
+ 			}
+ 			dev_err(cpu_dev,
+@@ -512,10 +601,93 @@ static int mtk_cpufreq_transition_locked(struct mtk_cpu_dvfs_info *info,
+ 		}
+ 	}
+ 
++	info->restored_fail_count = 0;
+ 	info->current_freq = freq_hz;
+ 	return 0;
+ }
+ 
++static bool mtk_cpufreq_verify_parked(struct mtk_cpu_dvfs_info *info,
++				      unsigned long *rate_out,
++				      int *vproc_out, int *vsram_out,
++				      bool *on_inter_out)
++{
++	const struct mtk_cpufreq_platform_data *soc_data = info->soc_data;
++	struct clk *parent = clk_get_parent(info->cpu_clk);
++	unsigned long parent_rate = parent ? clk_get_rate(parent) : 0;
++	unsigned long cpu_rate = clk_get_rate(info->cpu_clk);
++	int vproc = regulator_get_voltage(info->proc_reg);
++	int vsram = info->sram_reg ? regulator_get_voltage(info->sram_reg) : 0;
++	int want_vsram = clamp(info->safe_reboot_vproc + soc_data->min_volt_shift,
++			       soc_data->sram_min_volt, soc_data->sram_max_volt);
++	bool on_inter = !parent || clk_is_match(parent, info->inter_clk);
++
++	if (rate_out)
++		*rate_out = parent_rate ? parent_rate : cpu_rate;
++	if (vproc_out)
++		*vproc_out = vproc;
++	if (vsram_out)
++		*vsram_out = vsram;
++	if (on_inter_out)
++		*on_inter_out = on_inter;
++
++	if (info->faulted || on_inter ||
++	    cpu_rate != info->safe_reboot_freq ||
++	    parent_rate != info->safe_reboot_freq)
++		return false;
++	if (vproc != info->safe_reboot_vproc)
++		return false;
++	if (info->sram_reg && vsram != want_vsram)
++		return false;
++
++	return true;
++}
++
++static int mtk_cpufreq_reboot_notifier(struct notifier_block *nb,
++				       unsigned long action, void *data)
++{
++	struct mtk_cpu_dvfs_info *info =
++		container_of(nb, struct mtk_cpu_dvfs_info, reboot_nb);
++	unsigned long rate = 0;
++	int vproc = 0, vsram = 0, ret = 0;
++	bool on_inter = false, parked;
++
++	if (action != SYS_RESTART && action != SYS_HALT &&
++	    action != SYS_POWER_OFF)
++		return NOTIFY_DONE;
++
++	mutex_lock(&info->reg_lock);
++	if (!info->shutting_down && info->safe_reboot_freq) {
++		parked = mtk_cpufreq_verify_parked(info, &rate, &vproc, &vsram,
++						   &on_inter);
++		if (!parked && !info->faulted) {
++			/*
++			 * Re-read actual hardware rails rather than trusting
++			 * cached pre_vproc or current_freq.
++			 */
++			info->pre_vproc = 0;
++			ret = mtk_cpufreq_transition_locked(info,
++							    info->safe_reboot_freq,
++							    info->safe_reboot_vproc);
++			parked = mtk_cpufreq_verify_parked(info, &rate, &vproc,
++							   &vsram, &on_inter);
++		}
++		if (parked)
++			dev_info(info->cpu_dev,
++				 "cpu%d: parked at %lu Hz for reboot (vproc=%d uV vsram=%d uV)\n",
++				 info->opp_cpu, rate, vproc, vsram);
++		else
++			dev_warn(info->cpu_dev,
++				 "cpu%d: reboot park unverified (want %lu Hz/%d uV; got %lu Hz vproc=%d uV vsram=%d uV inter=%d faulted=%d ret=%d)\n",
++				 info->opp_cpu, info->safe_reboot_freq,
++				 info->safe_reboot_vproc, rate, vproc, vsram,
++				 on_inter, info->faulted, ret);
++	}
++	info->shutting_down = true;
++	mutex_unlock(&info->reg_lock);
++
++	return NOTIFY_DONE;
++}
++
+ static int mtk_cpufreq_set_target(struct cpufreq_policy *policy,
+ 				  unsigned int index)
+ {
+@@ -571,7 +743,8 @@ static int mtk_cpufreq_opp_notifier(struct notifier_block *nb,
+ 		freq = dev_pm_opp_get_freq(opp);
+ 
+ 		mutex_lock(&info->reg_lock);
+-		if (!info->faulted && info->current_freq == freq) {
++		if (!info->faulted && !info->shutting_down &&
++		    info->current_freq == freq) {
+ 			volt = dev_pm_opp_get_voltage(opp);
+ 			ret = mtk_cpufreq_set_voltage(info, volt);
+ 			if (ret)
+@@ -583,7 +756,8 @@ static int mtk_cpufreq_opp_notifier(struct notifier_block *nb,
+ 		freq = dev_pm_opp_get_freq(opp);
+ 
+ 		/* case of current opp item is disabled */
+-		if (info->current_freq == freq) {
++		if (!info->faulted && !info->shutting_down &&
++		    info->current_freq == freq) {
+ 			freq = 1;
+ 			new_opp = dev_pm_opp_find_freq_ceil(info->cpu_dev,
+ 							    &freq);
+@@ -703,10 +877,49 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
+ 		goto out_disable_sram_reg;
+ 	}
+ 
++	/* Gate speed-bin OPPs before adding the OPP table */
++	if (info->soc_data->speedbin_nvmem &&
++	    of_property_present(cpu_dev->of_node, "nvmem-cells")) {
++		u32 seg = 0, bin = 0, hw;
++		int r1, r2;
++
++		r1 = nvmem_cell_read_u32(cpu_dev, "segment", &seg);
++		if (r1 == -EPROBE_DEFER) {
++			ret = r1;
++			goto out_disable_sram_reg;
++		}
++		r2 = nvmem_cell_read_u32(cpu_dev, "speed-bin", &bin);
++		if (r2 == -EPROBE_DEFER) {
++			ret = r2;
++			goto out_disable_sram_reg;
++		}
++		if (r1 || r2) {
++			dev_warn(cpu_dev,
++				 "cpu%d: speed bin unreadable (%d/%d); restricting to base OPPs\n",
++				 cpu, r1, r2);
++			hw = BIT(2);
++		} else {
++			unsigned int level = mt6739_cpu_level(seg, bin);
++
++			hw = BIT(level);
++			dev_info(cpu_dev,
++				 "cpu%d: CPU speed-bin level %u (efuse 0x250=%#x 0x720=%#x)\n",
++				 cpu, level, seg, bin);
++		}
++
++		ret = dev_pm_opp_set_supported_hw(cpu_dev, &hw, 1);
++		if (ret < 0) {
++			dev_err_probe(cpu_dev, ret,
++				      "cpu%d: failed to set supported hw\n", cpu);
++			goto out_disable_sram_reg;
++		}
++		info->opp_token = ret;
++	}
++
+ 	ret = dev_pm_opp_of_cpumask_add_table(&info->cpus);
+ 	if (ret) {
+ 		dev_err_probe(cpu_dev, ret, "cpu%d: no OPP table\n", cpu);
+-		goto out_disable_sram_reg;
++		goto out_put_supported_hw;
+ 	}
+ 
+ 	ret = clk_prepare_enable(info->cpu_clk);
+@@ -806,8 +1019,36 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
+ 		goto out_disable_inter_clock;
+ 	}
+ 
++	if (info->soc_data->sram_required) {
++		unsigned long safe_hz = MT6739_SAFE_REBOOT_HZ;
++
++		opp = dev_pm_opp_find_freq_ceil(cpu_dev, &safe_hz);
++		if (IS_ERR(opp)) {
++			ret = dev_err_probe(cpu_dev, PTR_ERR(opp),
++					    "cpu%d: no OPP >= safe reboot rate %lu Hz\n",
++					    cpu, safe_hz);
++			goto out_unregister_opp_nb;
++		}
++		info->safe_reboot_freq = safe_hz;
++		info->safe_reboot_vproc = dev_pm_opp_get_voltage(opp);
++		dev_pm_opp_put(opp);
++
++		info->reboot_nb.notifier_call = mtk_cpufreq_reboot_notifier;
++		ret = register_reboot_notifier(&info->reboot_nb);
++		if (ret) {
++			dev_err_probe(cpu_dev, ret,
++				      "cpu%d: failed to register reboot notifier\n",
++				      cpu);
++			goto out_unregister_opp_nb;
++		}
++		info->reboot_nb_registered = true;
++	}
++
+ 	return 0;
+ 
++out_unregister_opp_nb:
++	dev_pm_opp_unregister_notifier(cpu_dev, &info->opp_nb);
++
+ out_disable_inter_clock:
+ 	clk_disable_unprepare(info->inter_clk);
+ 
+@@ -817,6 +1058,10 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
+ out_free_opp_table:
+ 	dev_pm_opp_of_cpumask_remove_table(&info->cpus);
+ 
++out_put_supported_hw:
++	if (info->opp_token > 0)
++		dev_pm_opp_put_supported_hw(info->opp_token);
++
+ out_disable_sram_reg:
+ 	if (info->sram_reg)
+ 		regulator_disable(info->sram_reg);
+@@ -846,18 +1091,24 @@ static int mtk_cpu_dvfs_info_init(struct mtk_cpu_dvfs_info *info, int cpu)
+ 
+ static void mtk_cpu_dvfs_info_release(struct mtk_cpu_dvfs_info *info)
+ {
+-	regulator_disable(info->proc_reg);
+-	regulator_put(info->proc_reg);
++	if (info->reboot_nb_registered) {
++		unregister_reboot_notifier(&info->reboot_nb);
++		info->reboot_nb_registered = false;
++	}
++	dev_pm_opp_unregister_notifier(info->cpu_dev, &info->opp_nb);
++	dev_pm_opp_of_cpumask_remove_table(&info->cpus);
++	if (info->opp_token > 0)
++		dev_pm_opp_put_supported_hw(info->opp_token);
++	clk_disable_unprepare(info->inter_clk);
++	clk_put(info->inter_clk);
++	clk_disable_unprepare(info->cpu_clk);
++	clk_put(info->cpu_clk);
+ 	if (info->sram_reg) {
+ 		regulator_disable(info->sram_reg);
+ 		regulator_put(info->sram_reg);
+ 	}
+-	clk_disable_unprepare(info->cpu_clk);
+-	clk_put(info->cpu_clk);
+-	clk_disable_unprepare(info->inter_clk);
+-	clk_put(info->inter_clk);
+-	dev_pm_opp_of_cpumask_remove_table(&info->cpus);
+-	dev_pm_opp_unregister_notifier(info->cpu_dev, &info->opp_nb);
++	regulator_disable(info->proc_reg);
++	regulator_put(info->proc_reg);
+ 	if (info->soc_data->ccifreq_supported)
+ 		put_device(info->cci_dev);
+ }
+@@ -887,6 +1138,11 @@ static int mtk_cpufreq_init(struct cpufreq_policy *policy)
+ 	policy->freq_table = freq_table;
+ 	policy->driver_data = info;
+ 	policy->clk = info->cpu_clk;
++	if (info->soc_data->sram_required) {
++		policy->cpuinfo.transition_latency =
++			dev_pm_opp_get_max_transition_latency(info->cpu_dev);
++		policy->transition_delay_us = MT6739_TRANSITION_DELAY_US;
++	}
+ 
+ 	return 0;
+ }
+@@ -977,12 +1233,14 @@ static const struct mtk_cpufreq_platform_data mt2701_platform_data = {
+ 
+ static const struct mtk_cpufreq_platform_data mt6739_platform_data = {
+ 	.min_volt_shift = 100000,
+-	.max_volt_shift = 175000,
+-	.proc_max_volt = 1225000,
++	.step_volt_shift = 175000,
++	.max_volt_shift = 200000,
++	.proc_max_volt = 1306250,
+ 	.sram_min_volt = 1150000,
+ 	.sram_max_volt = 1312500,
+ 	.ccifreq_supported = false,
+ 	.sram_required = true,
++	.speedbin_nvmem = true,
+ };
+ 
+ static const struct mtk_cpufreq_platform_data mt7622_platform_data = {

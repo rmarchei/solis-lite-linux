@@ -1,0 +1,3329 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 14:24:46 +0100
+Subject: [PATCH] wlan_gen2: respect NL80211_MFP_NO and support
+ NL80211_MFP_OPTIONAL properly
+
+Stop rsnPerformPolicySelection() from silently enabling fgMgmtProtection and rewriting u4Mfp to RSN_AUTH_MFP_OPTIONAL when userspace passes NL80211_MFP_NO against an MFP-capable (WPA2/WPA3 transition) AP. Without an IGTK installed by wpa_supplicant, WIFI_RAM_CODE_6755 leaves its AIS BIP flag clear and transmits Block Ack action frames (ADDBA_REQ/ADDBA_RSP) unencrypted, causing the AP to drop TX ADDBA_REQ and reject RX ADDBA_RSP with DELBA ReasonCode=37 (~108 ms latency spikes and continuous +RxBA/-RxBA churn).
+
+Also gate AES-128-CMAC emission in rsnGenerateRSNIE() on fgMgmtProtection, advertise NL80211_EXT_FEATURE_MFP_OPTIONAL and handle NL80211_MFP_OPTIONAL in mtk_cfg80211_connect(), re-evaluate rsnPerformPolicySelection() for the winning BSS after scan/roam search, restrict SHA256 AKM widening to RSN_AUTH_MFP_REQUIRED, and keep fgBipKeyInstalled in sync on pairwise key install and BIP key removal.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index c6b7b512948142f703b710a736d1e03c157aede5..bfeeb3acb78f5679a757935a5f69c65902b2f609 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -898,6 +898,44 @@ WLAN_STATUS wlanAdapterStop(IN P_ADAPTER_T prAdapter)
+ 	/* MGMT - unitialization */
+ 	nicUninitMGMT(prAdapter);
+ 
++#if CFG_SUPPORT_802_11W
++	/* port: wipe cached IGTK/BIP state and any queued key cmds before freeing adapter */
++	rsnClearAisBipKeyState(prAdapter);
++	if (prAdapter->prGlueInfo) {
++		P_QUE_T prCmdQue = &prAdapter->prGlueInfo->rCmdQueue;
++		QUE_T rTempCmdQue, rKeepCmdQue;
++		P_QUE_T prTempCmdQue = &rTempCmdQue;
++		P_QUE_T prKeepCmdQue = &rKeepCmdQue;
++		P_QUE_ENTRY_T prQueueEntry = NULL;
++		KAL_SPIN_LOCK_DECLARATION();
++
++		QUEUE_INITIALIZE(prTempCmdQue);
++		QUEUE_INITIALIZE(prKeepCmdQue);
++		KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++		QUEUE_MOVE_ALL(prTempCmdQue, prCmdQue);
++		KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++		QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry, P_QUE_ENTRY_T);
++		while (prQueueEntry) {
++			P_CMD_INFO_T prCmdInfo = (P_CMD_INFO_T) prQueueEntry;
++
++			if (prCmdInfo->fgIsConnectWep && prCmdInfo->pfCmdTimeoutHandler) {
++				prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++				cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
++			} else if (prCmdInfo->fgIsBipReinstall ||
++				   prCmdInfo->ucCID == CMD_ID_ADD_REMOVE_KEY) {
++				cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
++			} else {
++				QUEUE_INSERT_TAIL(prKeepCmdQue, prQueueEntry);
++			}
++			QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry, P_QUE_ENTRY_T);
++		}
++
++		KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++		QUEUE_CONCATENATE_QUEUES(prCmdQue, prKeepCmdQue);
++		KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	}
++#endif
+ 	/* System Service Uninitialization */
+ 	nicUninitSystemService(prAdapter);
+ 
+@@ -1091,10 +1129,115 @@ WLAN_STATUS wlanProcessCommandQueue(IN P_ADAPTER_T prAdapter, IN P_QUE_T prCmdQu
+ 					prCmdInfo->ucCmdSeqNum);
+ 			QUEUE_INSERT_TAIL(prMergeCmdQue, prQueueEntry);
+ 		} else if (eFrameAction == FRAME_ACTION_TX_PKT) {
+-			/* 4 <4> Send the command */
+-			rStatus = wlanSendCommand(prAdapter, prCmdInfo);
++#if CFG_SUPPORT_802_11W
++			/* Discard obsolete queued IGTK restore before HIF TX */
++			if (prCmdInfo->fgIsBipReinstall &&
++			    !rsnIsBipReinstallCurrent(prAdapter, prCmdInfo)) {
++				if (prCmdInfo->pucInfoBuffer) {
++					P_WIFI_CMD_T prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++					P_CMD_802_11_KEY prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++
++					memzero_explicit(prCmdKey->aucKeyMaterial,
++							 sizeof(prCmdKey->aucKeyMaterial));
++				}
++				DBGLOG(RSN, TRACE, "[MFP] Dropping obsolete queued BIP reinstall before TX\n");
++				cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
++				QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry, P_QUE_ENTRY_T);
++				continue;
++			}
++#endif
++			if (prCmdInfo->fgIsConnectWep) {
++				P_PARAM_CFG80211_CONNECT_T prReq =
++					(P_PARAM_CFG80211_CONNECT_T) prCmdInfo->pvInformationBuffer;
++				BOOLEAN fgDrop = FALSE;
++				BOOLEAN fgNowConnected;
++				BOOLEAN fgNeedInfra;
++
++				KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++				if (!prReq || prReq->eState == CFG80211_CONNECT_CANCELLED ||
++				    prReq->fgCancelRequested) {
++					fgDrop = TRUE;
++				} else {
++					prReq->eState = CFG80211_CONNECT_SENDING;
++				}
++				KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++				if (fgDrop) {
++					if (prCmdInfo->pfCmdTimeoutHandler)
++						prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++					cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
++					QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry, P_QUE_ENTRY_T);
++					continue;
++				}
++
++				/*
++				 * Re-evaluate live connection state right before TX:
++				 * keep pvPendingInfraCmd intact across WLAN_STATUS_RESOURCES
++				 * retries so a disconnect before retry still sends
++				 * CMD_ID_INFRASTRUCTURE strictly ahead of the WEP key
++				 * after verifying two TC4 credits; unused descriptors are
++				 * released on key TX success or request termination.
++				 */
++				fgNowConnected =
++					(prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX].eConnectionState ==
++					 PARAM_MEDIA_STATE_CONNECTED);
++				fgNeedInfra = (!fgNowConnected ||
++					       prAdapter->rWifiVar.rConnSettings.eOPMode != prReq->eOpMode);
++				prReq->fgApplyInfraReset = fgNeedInfra;
++
++				if (fgNeedInfra && prReq->pvPendingInfraCmd) {
++					P_CMD_INFO_T prInfraCmd = (P_CMD_INFO_T) prReq->pvPendingInfraCmd;
++					BOOLEAN fgHaveTwoTc4 = FALSE;
++
++					wlanReadFwStatus(prAdapter);
++					KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_RESOURCE);
++					if (prAdapter->rTxCtrl.rTc.aucFreeBufferCount[TC4_INDEX] >= 2)
++						fgHaveTwoTc4 = TRUE;
++					KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_TX_RESOURCE);
++
++					if (!fgHaveTwoTc4) {
++						rStatus = WLAN_STATUS_RESOURCES;
++					} else {
++						rStatus = wlanSendCommand(prAdapter, prInfraCmd);
++						if (rStatus == WLAN_STATUS_SUCCESS) {
++							prReq->pvPendingInfraCmd = NULL;
++							cmdBufFreeCmdInfo(prAdapter, prInfraCmd);
++							rStatus = wlanSendCommand(prAdapter, prCmdInfo);
++						}
++					}
++				} else {
++					rStatus = wlanSendCommand(prAdapter, prCmdInfo);
++				}
++			} else {
++				/* 4 <4> Send the command */
++				rStatus = wlanSendCommand(prAdapter, prCmdInfo);
++			}
+ 
+ 			if (rStatus == WLAN_STATUS_RESOURCES) {
++				if (prCmdInfo->fgIsConnectWep) {
++					P_PARAM_CFG80211_CONNECT_T prReq =
++						(P_PARAM_CFG80211_CONNECT_T) prCmdInfo->pvInformationBuffer;
++					BOOLEAN fgDrop = FALSE;
++
++					KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++					if (prReq) {
++						if (prReq->fgCancelRequested) {
++							prReq->eState = CFG80211_CONNECT_CANCELLED;
++							fgDrop = TRUE;
++						} else if (prReq->eState == CFG80211_CONNECT_SENDING) {
++							prReq->eState = CFG80211_CONNECT_PENDING;
++						}
++					}
++					KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++					if (fgDrop) {
++						if (prCmdInfo->pfCmdTimeoutHandler)
++							prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++						cmdBufFreeCmdInfo(prAdapter, prCmdInfo);
++						QUEUE_REMOVE_HEAD(prTempCmdQue, prQueueEntry, P_QUE_ENTRY_T);
++						continue;
++					}
++				}
+ 				QUEUE_INSERT_TAIL(prMergeCmdQue, prQueueEntry);
+ 				DBGLOG(TX, INFO,
+ 					"No TC4 resource to send cmd, CID=0x%x, SEQ=%d, CMD type=%d, OID=%d\n",
+@@ -1131,10 +1274,18 @@ WLAN_STATUS wlanProcessCommandQueue(IN P_ADAPTER_T prAdapter, IN P_QUE_T prCmdQu
+ #endif
+ 				} else {
+ 					/* send fail */
+-					if (prCmdInfo->fgIsOid) {
++					if (prCmdInfo->fgIsConnectWep && prCmdInfo->pfCmdTimeoutHandler) {
++						prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++					} else if (prCmdInfo->fgIsOid) {
+ 						kalOidComplete(prAdapter->prGlueInfo, prCmdInfo->fgSetQuery,
+ 							       prCmdInfo->u4SetInfoLen, rStatus);
+ 					}
++#if CFG_SUPPORT_802_11W
++					else if (prCmdInfo->fgIsBipReinstall &&
++						 prCmdInfo->pfCmdTimeoutHandler) {
++						prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++					}
++#endif
+ 					DBGLOG(TX, WARN, "Send CMD, status=%u, CID=%d, SEQ=%d, CMD type=%d, OID=%d\n",
+ 							rStatus, prCmdInfo->ucCID, prCmdInfo->ucCmdSeqNum,
+ 							prCmdInfo->eCmdType, prCmdInfo->fgIsOid);
+@@ -1306,6 +1457,20 @@ VOID wlanReleaseCommand(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo)
+ 	switch (prCmdInfo->eCmdType) {
+ 	case COMMAND_TYPE_GENERAL_IOCTL:
+ 	case COMMAND_TYPE_NETWORK_IOCTL:
++		if (prCmdInfo->fgIsConnectWep && prCmdInfo->pfCmdTimeoutHandler) {
++			prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++			break;
++		}
++#if CFG_SUPPORT_802_11W
++		if (prCmdInfo->fgIsBipReinstall && prCmdInfo->pfCmdTimeoutHandler) {
++			prCmdInfo->pfCmdTimeoutHandler(prAdapter, prCmdInfo);
++		} else if (prCmdInfo->ucCID == CMD_ID_ADD_REMOVE_KEY && prCmdInfo->pucInfoBuffer) {
++			P_WIFI_CMD_T prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++			P_CMD_802_11_KEY prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++
++			memzero_explicit(prCmdKey->aucKeyMaterial, sizeof(prCmdKey->aucKeyMaterial));
++		}
++#endif
+ 		if (prCmdInfo->fgIsOid) {
+ 			/* for OID command, we need to do complete() to wake up kalIoctl() */
+ 			kalOidComplete(prAdapter->prGlueInfo,
+@@ -1675,8 +1840,11 @@ wlanSetInformation(IN P_ADAPTER_T prAdapter,
+ 	 * OIDs during current measurement
+ 	 */
+ 	if (prAdapter->u4PsCurrentMeasureEn &&
+-	    (prAdapter->prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED))
++	    (prAdapter->prGlueInfo->eParamMediaStateIndicated == PARAM_MEDIA_STATE_CONNECTED)) {
++		if (pfnOidSetHandler == wlanoidSetCfg80211Connect)
++			return WLAN_STATUS_NOT_ACCEPTED;
+ 		return WLAN_STATUS_SUCCESS;
++	}
+ 	if (wlanEngModeRefused(pfnOidSetHandler))	/* port (hardening) */
+ 		return WLAN_STATUS_NOT_SUPPORTED;
+ #if 1
+@@ -1887,6 +2055,7 @@ static const PFN_OID_HANDLER_FUNC apfnRegGatedOid[] = {
+ #endif
+ 	wlanoidSetSsid,
+ 	wlanoidSetConnect,
++	wlanoidSetCfg80211Connect,
+ 	wlanoidSetBssid,
+ };
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+index b10a8bf86ba51450be860e16ed1602eac93e57ad..26c973b92a381ee962926436f33d197b2fc4885b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_oid.c
+@@ -948,6 +948,545 @@ wlanoidSetBssid(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer, IN UINT_32 u4Set
+ 	return WLAN_STATUS_SUCCESS;
+ }				/* end of wlanoidSetBssid() */
+ 
++static VOID nicCmdEventSetAddKey(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo, IN PUINT_8 pucEventBuf);
++
++VOID wlanCfg80211ConnectReqPut(IN P_GLUE_INFO_T prGlueInfo, IN P_PARAM_CFG80211_CONNECT_T prReq)
++{
++	BOOLEAN fgFree = FALSE;
++	GLUE_SPIN_LOCK_DECLARATION();
++
++	if (!prReq)
++		return;
++
++	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++	if (prReq->u4RefCnt > 0)
++		prReq->u4RefCnt--;
++	if (prReq->u4RefCnt == 0)
++		fgFree = TRUE;
++	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++	if (fgFree) {
++		memzero_explicit(prReq->aucWepKeyMaterial, sizeof(prReq->aucWepKeyMaterial));
++		kalMemFree(prReq, VIR_MEM_TYPE, sizeof(*prReq));
++	}
++}
++
++static VOID wlanCommitCfg80211Connect(IN P_ADAPTER_T prAdapter, IN P_PARAM_CFG80211_CONNECT_T prReq)
++{
++	P_GLUE_INFO_T prGlueInfo = prAdapter->prGlueInfo;
++	P_CONNECTION_SETTINGS_T prConnSettings = &prAdapter->rWifiVar.rConnSettings;
++	P_MSG_AIS_ABORT_T prAisAbortMsg = (P_MSG_AIS_ABORT_T) prReq->pvPendingJoinMsg;
++	P_CMD_INFO_T prInfraCmdInfo = (P_CMD_INFO_T) prReq->pvPendingInfraCmd;
++	UINT_32 u4DummyLen = 0;
++	UINT_32 i;
++	BOOLEAN fgIsValidSsid = TRUE;
++	BOOLEAN fgEqualSsid = FALSE;
++	BOOLEAN fgEqualBssid = FALSE;
++	const UINT_8 aucZeroMacAddr[] = NULL_MAC_ADDR;
++
++	prReq->pvPendingJoinMsg = NULL;
++	prReq->pvPendingInfraCmd = NULL;
++
++	if (prAdapter->fgIsRadioOff == TRUE)
++		prAdapter->fgIsRadioOff = FALSE;
++
++	if (prReq->fgApplyInfraReset) {
++		prConnSettings->eOPMode = prReq->eOpMode;
++		prConnSettings->fgWapiMode = FALSE;
++#if CFG_SUPPORT_WAPI
++		prGlueInfo->u2WapiAssocInfoIESz = 0;
++		kalMemZero(&prGlueInfo->aucWapiAssocInfoIEs, sizeof(prGlueInfo->aucWapiAssocInfoIEs));
++#endif
++		if (prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX].eConnectionState !=
++		    PARAM_MEDIA_STATE_CONNECTED) {
++			prAdapter->rWifiVar.rAisSpecificBssInfo.fgTransmitKeyExist = FALSE;
++#if CFG_SUPPORT_802_11W
++			prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
++			rsnClearAisBipKeyState(prAdapter);
++#endif
++		}
++#if CFG_SUPPORT_WPS2
++		kalMemZero(&prGlueInfo->aucWSCAssocInfoIE, sizeof(prGlueInfo->aucWSCAssocInfoIE));
++		prGlueInfo->u2WSCAssocInfoIELen = 0;
++#endif
++		if (prInfraCmdInfo) {
++			kalEnqueueCommand(prGlueInfo, (P_QUE_ENTRY_T) prInfraCmdInfo);
++			GLUE_SET_EVENT(prGlueInfo);
++		}
++	}
++
++	/* Commit validated crypto/MFP policy */
++	prGlueInfo->rWpaInfo.u4WpaVersion = prReq->u4WpaVersion;
++	prGlueInfo->rWpaInfo.u4KeyMgmt = 0;
++	prGlueInfo->rWpaInfo.u4CipherGroup = prReq->u4CipherGroup;
++	prGlueInfo->rWpaInfo.u4CipherPairwise = prReq->u4CipherPairwise;
++	prGlueInfo->rWpaInfo.u4AuthAlg = prReq->u4AuthAlg;
++#if CFG_SUPPORT_802_11W
++	prGlueInfo->rWpaInfo.u4Mfp = prReq->u4Mfp;
++	DBGLOG(RSN, TRACE, "MFP=%d\n", prGlueInfo->rWpaInfo.u4Mfp);
++#endif
++	prGlueInfo->rWpaInfo.fgPrivacyInvoke = prReq->fgPrivacyInvoke;
++
++	prConnSettings->rRsnInfo = prReq->rRsnInfo;
++	prConnSettings->u4DesiredAkmSuiteCount = prReq->u4DesiredAkmSuiteCount;
++	if (prReq->u4DesiredAkmSuiteCount)
++		kalMemCopy(prConnSettings->au4DesiredAkmSuites, prReq->au4DesiredAkmSuites,
++			   prReq->u4DesiredAkmSuiteCount * sizeof(UINT_32));
++
++	prGlueInfo->fgWpsActive = prReq->fgCarryWpsIE;
++#if CFG_SUPPORT_HOTSPOT_2_0
++	prGlueInfo->fgConnectHS20AP = FALSE;
++#endif
++#if CFG_SUPPORT_OKC
++	prConnSettings->fgOkcEnabled = prReq->fgOkcEnabled;
++	prConnSettings->fgOkcPmksaReady = FALSE;
++#endif
++
++#if CFG_SUPPORT_WAPI
++	if (prReq->fgHasWapiIE)
++		wlanoidSetWapiAssocInfo(prAdapter, prReq->aucWapiAssocIE, prReq->u2WapiAssocIELen, &u4DummyLen);
++#endif
++
++#if CFG_SUPPORT_WPS2
++	if (prReq->fgCarryWpsIE) {
++		wlanoidSetWSCAssocInfo(prAdapter, prReq->aucWscAssocIE, prReq->u2WscAssocIELen, &u4DummyLen);
++	} else {
++		kalMemZero(&prGlueInfo->aucWSCAssocInfoIE, sizeof(prGlueInfo->aucWSCAssocInfoIE));
++		prGlueInfo->u2WSCAssocInfoIELen = 0;
++	}
++#endif
++
++#if CFG_SUPPORT_HOTSPOT_2_0
++	if (prReq->fgHasHs20IE) {
++		wlanoidSetHS20Info(prAdapter, prReq->aucHs20IE, prReq->u2Hs20IELen, &u4DummyLen);
++	} else if (prReq->fgHasOsenIE) {
++		kalMemCopy(prGlueInfo->aucHS20AssocInfoIE, prReq->aucHs20IE, prReq->u2Hs20IELen);
++		prGlueInfo->u2HS20AssocInfoIELen = prReq->u2Hs20IELen;
++	}
++#endif
++
++	wlanoidSetAuthMode(prAdapter, &prReq->eAuthMode, sizeof(prReq->eAuthMode), &u4DummyLen);
++	wlanoidSetEncryptionStatus(prAdapter, &prReq->eEncStatus, sizeof(prReq->eEncStatus), &u4DummyLen);
++
++	/* Commit SSID / BSSID / connection policy and dispatch join mailbox message */
++	kalMemZero(prConnSettings->aucSSID, sizeof(prConnSettings->aucSSID));
++	kalMemZero(prConnSettings->aucBSSID, sizeof(prConnSettings->aucBSSID));
++	prConnSettings->eConnectionPolicy = CONNECT_BY_SSID_ANY;
++	prConnSettings->fgIsConnByBssidIssued = FALSE;
++
++	if (prReq->fgHasSsid) {
++		prConnSettings->eConnectionPolicy = CONNECT_BY_SSID_BEST_RSSI;
++		COPY_SSID(prConnSettings->aucSSID,
++			  prConnSettings->ucSSIDLen, prReq->aucSsid, (UINT_8) prReq->u4SsidLen);
++		if (EQUAL_SSID(prAdapter->rWlanInfo.rCurrBssId.rSsid.aucSsid,
++			       prAdapter->rWlanInfo.rCurrBssId.rSsid.u4SsidLen,
++			       prReq->aucSsid, prReq->u4SsidLen))
++			fgEqualSsid = TRUE;
++	}
++	if (prReq->fgHasBssid) {
++		if (!EQUAL_MAC_ADDR(aucZeroMacAddr, prReq->aucBssid) && IS_UCAST_MAC_ADDR(prReq->aucBssid)) {
++			prConnSettings->eConnectionPolicy = CONNECT_BY_BSSID;
++			prConnSettings->fgIsConnByBssidIssued = TRUE;
++			COPY_MAC_ADDR(prConnSettings->aucBSSID, prReq->aucBssid);
++			if (EQUAL_MAC_ADDR(prAdapter->rWlanInfo.rCurrBssId.arMacAddress, prReq->aucBssid))
++				fgEqualBssid = TRUE;
++		} else {
++			DBGLOG(OID, TRACE, "wrong bssid %pM to connect\n", prReq->aucBssid);
++		}
++	} else {
++		DBGLOG(OID, TRACE, "No Bssid set\n");
++	}
++	prConnSettings->u4FreqInKHz = prReq->u4CenterFreq;
++
++	if (kalGetMediaStateIndicated(prGlueInfo) == PARAM_MEDIA_STATE_CONNECTED) {
++		if (fgEqualSsid) {
++			prAisAbortMsg->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_ROAMING;
++			if (fgEqualBssid) {
++				kalSetMediaStateIndicated(prGlueInfo, PARAM_MEDIA_STATE_TO_BE_INDICATED);
++				prAisAbortMsg->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_REASSOCIATION;
++			}
++		} else {
++			DBGLOG(OID, TRACE, "DisBySsid\n");
++			kalIndicateStatusAndComplete(prGlueInfo, WLAN_STATUS_MEDIA_DISCONNECT, NULL, 0);
++			prAisAbortMsg->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_NEW_CONNECTION;
++		}
++	} else {
++		prAisAbortMsg->ucReasonOfDisconnect = DISCONNECT_REASON_CODE_NEW_CONNECTION;
++	}
++
++	if (prConnSettings->eOPMode == NET_TYPE_IBSS || prConnSettings->eOPMode == NET_TYPE_DEDICATED_IBSS) {
++		prConnSettings->u2BeaconPeriod = prAdapter->rWlanInfo.u2BeaconPeriod;
++		prConnSettings->u2AtimWindow = prAdapter->rWlanInfo.u2AtimWindow;
++	}
++
++	if (prAdapter->rWifiVar.fgSupportWZCDisassociation && prReq->u4SsidLen == ELEM_MAX_LEN_SSID &&
++	    prReq->fgHasSsid) {
++		fgIsValidSsid = FALSE;
++		for (i = 0; i < ELEM_MAX_LEN_SSID; i++) {
++			if (!((prReq->aucSsid[i] > 0) && (prReq->aucSsid[i] <= 0x1F))) {
++				fgIsValidSsid = TRUE;
++				break;
++			}
++		}
++	}
++
++	if (fgIsValidSsid)
++		prConnSettings->fgIsConnReqIssued = TRUE;
++	else {
++		prConnSettings->eReConnectLevel = RECONNECT_LEVEL_USER_SET;
++		prConnSettings->fgIsConnReqIssued = FALSE;
++	}
++
++	prAisAbortMsg->fgDelayIndication = (fgEqualSsid || fgEqualBssid) ? TRUE : FALSE;
++	prAisAbortMsg->rMsgHdr.eMsgId = MID_OID_AIS_FSM_JOIN_REQ;
++
++	mboxSendMsg(prAdapter, MBOX_ID_0, (P_MSG_HDR_T) prAisAbortMsg, MSG_SEND_METHOD_BUF);
++	cnmTimerStopTimer(prAdapter, &prAdapter->rScanNloTimeoutTimer);
++
++#if CFG_SUPPORT_OKC
++	if (prReq->fgHaveOkcPmkid)
++		wlanoidSetPmkid(prAdapter, &prReq->rOkcPmkid, prReq->rOkcPmkid.u4Length, &u4DummyLen);
++#endif
++
++	DBGLOG(OID, INFO, "ssid %s, bssid %pM, conn policy %d, disc reason %d\n",
++	       prConnSettings->aucSSID, prConnSettings->aucBSSID,
++	       prConnSettings->eConnectionPolicy, prAisAbortMsg->ucReasonOfDisconnect);
++}
++
++static VOID nicCmdEventCfg80211ConnectWepFail(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo)
++{
++	P_PARAM_CFG80211_CONNECT_T prReq;
++	KAL_SPIN_LOCK_DECLARATION();
++
++	ASSERT(prAdapter);
++	ASSERT(prCmdInfo);
++
++	if (prCmdInfo->pucInfoBuffer) {
++		P_WIFI_CMD_T prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++		P_CMD_802_11_KEY prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++
++		memzero_explicit(prCmdKey->aucKeyMaterial, sizeof(prCmdKey->aucKeyMaterial));
++	}
++
++	prReq = (P_PARAM_CFG80211_CONNECT_T) prCmdInfo->pvInformationBuffer;
++	prCmdInfo->pvInformationBuffer = NULL;
++	if (!prReq)
++		return;
++
++	if (prReq->pvPendingJoinMsg) {
++		cnmMemFree(prAdapter, prReq->pvPendingJoinMsg);
++		prReq->pvPendingJoinMsg = NULL;
++	}
++	if (prReq->pvPendingInfraCmd) {
++		cmdBufFreeCmdInfo(prAdapter, (P_CMD_INFO_T) prReq->pvPendingInfraCmd);
++		prReq->pvPendingInfraCmd = NULL;
++	}
++
++	KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	if (prReq->eState != CFG80211_CONNECT_CANCELLED)
++		prReq->eState = CFG80211_CONNECT_FAILED;
++	prReq->rResultStatus = WLAN_STATUS_FAILURE;
++	KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++	complete(&prReq->rDoneComp);
++	wlanCfg80211ConnectReqPut(prAdapter->prGlueInfo, prReq);
++}
++
++static VOID nicCmdEventCfg80211ConnectWepDone(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo,
++					      IN PUINT_8 pucEventBuf)
++{
++	P_PARAM_CFG80211_CONNECT_T prReq;
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++	P_WIFI_CMD_T prWifiCmd;
++	P_CMD_802_11_KEY prCmdKey;
++	KAL_SPIN_LOCK_DECLARATION();
++
++	ASSERT(prAdapter);
++	ASSERT(prCmdInfo);
++
++	prReq = (P_PARAM_CFG80211_CONNECT_T) prCmdInfo->pvInformationBuffer;
++	prCmdInfo->pvInformationBuffer = NULL;
++	if (!prReq)
++		return;
++
++	/* Release any unused pre-allocated CMD_ID_INFRASTRUCTURE descriptor */
++	if (prReq->pvPendingInfraCmd) {
++		cmdBufFreeCmdInfo(prAdapter, (P_CMD_INFO_T) prReq->pvPendingInfraCmd);
++		prReq->pvPendingInfraCmd = NULL;
++	}
++
++	wlanCommitCfg80211Connect(prAdapter, prReq);
++
++	/* Apply WEP transmit key state after commit so fgApplyInfraReset cannot clear it */
++	prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++	prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++	if (prCmdKey->ucTxKey)
++		prAisSpecBssInfo->fgTransmitKeyExist = TRUE;
++	prAisSpecBssInfo->ucKeyAlgorithmId = prCmdKey->ucAlgorithmId;
++	memzero_explicit(prCmdKey->aucKeyMaterial, sizeof(prCmdKey->aucKeyMaterial));
++
++	KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	prReq->eState = CFG80211_CONNECT_COMMITTED;
++	prReq->rResultStatus = WLAN_STATUS_SUCCESS;
++	KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++	complete(&prReq->rDoneComp);
++	wlanCfg80211ConnectReqPut(prAdapter->prGlueInfo, prReq);
++}
++
++WLAN_STATUS
++wlanoidSetCfg80211Connect(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen,
++			  OUT PUINT_32 pu4SetInfoLen)
++{
++	P_GLUE_INFO_T prGlueInfo;
++	P_PARAM_CFG80211_CONNECT_T prReq;
++	P_CONNECTION_SETTINGS_T prConnSettings;
++	P_MSG_AIS_ABORT_T prAisAbortMsg = NULL;
++	P_CMD_INFO_T prInfraCmdInfo = NULL;
++	P_CMD_INFO_T prWepCmdInfo = NULL;
++	BOOLEAN fgConnected;
++	BOOLEAN fgApplyInfraReset;
++	BOOLEAN fgCancelled = FALSE;
++	KAL_SPIN_LOCK_DECLARATION();
++
++	ASSERT(prAdapter);
++	ASSERT(pu4SetInfoLen);
++
++	*pu4SetInfoLen = sizeof(PARAM_CFG80211_CONNECT_T);
++	if (!pvSetBuffer || u4SetBufferLen != sizeof(PARAM_CFG80211_CONNECT_T))
++		return WLAN_STATUS_INVALID_LENGTH;
++
++	prReq = (P_PARAM_CFG80211_CONNECT_T) pvSetBuffer;
++	prGlueInfo = prAdapter->prGlueInfo;
++	prConnSettings = &prAdapter->rWifiVar.rConnSettings;
++
++	KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	if (prReq->eState == CFG80211_CONNECT_CANCELLED || prReq->fgCancelRequested)
++		fgCancelled = TRUE;
++	KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	if (fgCancelled)
++		return WLAN_STATUS_FAILURE;
++
++	if (prAdapter->rAcpiState == ACPI_STATE_D3) {
++		DBGLOG(OID, WARN, "Fail in cfg80211 connect! (ACPI=D%d)\n", prAdapter->rAcpiState);
++		return WLAN_STATUS_ADAPTER_NOT_READY;
++	}
++
++	if (prReq->u4SsidLen > 32 || (!prReq->fgHasSsid && !prReq->fgHasBssid))
++		return WLAN_STATUS_INVALID_LENGTH;
++
++	/* Sample op-mode on tx_thread so caller never races with live connection settings */
++	if (prConnSettings->eOPMode > NET_TYPE_AUTO_SWITCH)
++		prReq->eOpMode = NET_TYPE_AUTO_SWITCH;
++	else
++		prReq->eOpMode = prConnSettings->eOPMode;
++
++	if (prReq->eOpMode >= NET_TYPE_NUM || prReq->eAuthMode >= AUTH_MODE_NUM ||
++	    prReq->eEncStatus > ENUM_ENCRYPTION3_ENABLED)
++		return WLAN_STATUS_INVALID_DATA;
++
++	if ((prReq->eOpMode == NET_TYPE_IBSS || prReq->eOpMode == NET_TYPE_DEDICATED_IBSS) &&
++	    cnmAisIbssIsPermitted(prAdapter) == FALSE)
++		return WLAN_STATUS_FAILURE;
++
++	switch (prReq->eAuthMode) {
++#if CFG_SUPPORT_HOTSPOT_2_0
++	case AUTH_MODE_WPA_OSEN:
++#endif
++	case AUTH_MODE_WPA:
++	case AUTH_MODE_WPA_PSK:
++	case AUTH_MODE_WPA2:
++	case AUTH_MODE_WPA2_PSK:
++	case AUTH_MODE_WPA2_FT:
++	case AUTH_MODE_WPA2_FT_PSK:
++		if (prReq->eOpMode != NET_TYPE_INFRA)
++			return WLAN_STATUS_NOT_ACCEPTED;
++		break;
++	case AUTH_MODE_WPA_NONE:
++		if (prReq->eOpMode != NET_TYPE_IBSS)
++			return WLAN_STATUS_NOT_ACCEPTED;
++		break;
++	default:
++		break;
++	}
++
++	if (prReq->fgHasWepKey) {
++		if (prReq->u4WepKeyIdx >= MAX_KEY_NUM ||
++		    (prReq->u4WepKeyLen != WEP_40_LEN &&
++		     prReq->u4WepKeyLen != WEP_104_LEN &&
++		     prReq->u4WepKeyLen != 16))
++			return WLAN_STATUS_INVALID_DATA;
++	}
++
++#if CFG_SUPPORT_WAPI
++	if (prReq->fgHasWapiIE) {
++		P_WAPI_INFO_ELEM_T prWapiInfo = (P_WAPI_INFO_ELEM_T) prReq->aucWapiAssocIE;
++		UINT_16 u2AuthCnt = 0, u2PairCnt = 0;
++
++		if (prReq->u2WapiAssocIELen < 20 ||
++		    prReq->u2WapiAssocIELen > sizeof(prGlueInfo->aucWapiAssocInfoIEs) ||
++		    prWapiInfo->ucElemId != ELEM_ID_WAPI || prWapiInfo->ucLength < 18)
++			return WLAN_STATUS_INVALID_LENGTH;
++		WLAN_GET_FIELD_16((PUINT_8) &prWapiInfo->u2AuthKeyMgtSuiteCount, &u2AuthCnt);
++		WLAN_GET_FIELD_16(((PUINT_8) &prWapiInfo->aucAuthKeyMgtSuite1[0]) + 4, &u2PairCnt);
++		if (u2AuthCnt > 1 || u2PairCnt > 1)
++			return WLAN_STATUS_INVALID_LENGTH;
++	}
++#endif
++
++	fgConnected = (prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX].eConnectionState ==
++		       PARAM_MEDIA_STATE_CONNECTED);
++	fgApplyInfraReset = (!fgConnected || prConnSettings->eOPMode != prReq->eOpMode);
++
++	/* Pre-allocate all required resources before mutating any state */
++	prAisAbortMsg = (P_MSG_AIS_ABORT_T) cnmMemAlloc(prAdapter, RAM_TYPE_MSG, sizeof(MSG_AIS_ABORT_T));
++	if (!prAisAbortMsg) {
++		ASSERT(0);
++		return WLAN_STATUS_FAILURE;
++	}
++
++	/*
++	 * Pre-allocate CMD_ID_INFRASTRUCTURE whenever needed now, or for any
++	 * WEP connect so wlanProcessCommandQueue() can re-evaluate live
++	 * connection state right before TX without failing an allocation.
++	 */
++	if (fgApplyInfraReset || prReq->fgHasWepKey) {
++		P_WIFI_CMD_T prWifiCmd;
++		UINT_8 ucSeq = nicIncreaseCmdSeqNum(prAdapter);
++
++		prInfraCmdInfo = cmdBufAllocateCmdInfo(prAdapter, CMD_HDR_SIZE);
++		if (!prInfraCmdInfo) {
++			cnmMemFree(prAdapter, prAisAbortMsg);
++			return WLAN_STATUS_FAILURE;
++		}
++		prInfraCmdInfo->eCmdType = COMMAND_TYPE_GENERAL_IOCTL;
++		prInfraCmdInfo->eNetworkType = NETWORK_TYPE_AIS_INDEX;
++		prInfraCmdInfo->u2InfoBufLen = CMD_HDR_SIZE;
++		prInfraCmdInfo->pfCmdDoneHandler = nicCmdEventSetCommon;
++		prInfraCmdInfo->pfCmdTimeoutHandler = nicOidCmdTimeoutCommon;
++		prInfraCmdInfo->fgIsOid = FALSE;
++		prInfraCmdInfo->ucCID = CMD_ID_INFRASTRUCTURE;
++		prInfraCmdInfo->fgSetQuery = TRUE;
++		prInfraCmdInfo->fgNeedResp = FALSE;
++		prInfraCmdInfo->fgDriverDomainMCR = FALSE;
++		prInfraCmdInfo->ucCmdSeqNum = ucSeq;
++		prInfraCmdInfo->u4SetInfoLen = 0;
++		prInfraCmdInfo->pvInformationBuffer = NULL;
++		prInfraCmdInfo->u4InformationBufferLength = 0;
++
++		prWifiCmd = (P_WIFI_CMD_T) prInfraCmdInfo->pucInfoBuffer;
++		prWifiCmd->u2TxByteCount_UserPriority = prInfraCmdInfo->u2InfoBufLen;
++		prWifiCmd->ucCID = prInfraCmdInfo->ucCID;
++		prWifiCmd->ucSetQuery = prInfraCmdInfo->fgSetQuery;
++		prWifiCmd->ucSeqNum = prInfraCmdInfo->ucCmdSeqNum;
++	}
++
++	if (prReq->fgHasWepKey) {
++		P_WIFI_CMD_T prWifiCmd;
++		P_CMD_802_11_KEY prCmdKey;
++		const UINT_8 aucBcastAddr[] = BC_MAC_ADDR;
++		UINT_8 ucSeq = nicIncreaseCmdSeqNum(prAdapter);
++
++		prWepCmdInfo = cmdBufAllocateCmdInfo(prAdapter, CMD_HDR_SIZE + sizeof(CMD_802_11_KEY));
++		if (!prWepCmdInfo) {
++			if (prInfraCmdInfo)
++				cmdBufFreeCmdInfo(prAdapter, prInfraCmdInfo);
++			cnmMemFree(prAdapter, prAisAbortMsg);
++			return WLAN_STATUS_FAILURE;
++		}
++		prWepCmdInfo->eCmdType = COMMAND_TYPE_NETWORK_IOCTL;
++		prWepCmdInfo->eNetworkType = NETWORK_TYPE_AIS_INDEX;
++		prWepCmdInfo->u2InfoBufLen = CMD_HDR_SIZE + sizeof(CMD_802_11_KEY);
++		prWepCmdInfo->pfCmdDoneHandler = nicCmdEventCfg80211ConnectWepDone;
++		prWepCmdInfo->pfCmdTimeoutHandler = nicCmdEventCfg80211ConnectWepFail;
++		prWepCmdInfo->fgIsOid = FALSE;
++		prWepCmdInfo->fgIsConnectWep = TRUE;
++		prWepCmdInfo->ucCID = CMD_ID_ADD_REMOVE_KEY;
++		prWepCmdInfo->fgSetQuery = TRUE;
++		prWepCmdInfo->fgNeedResp = FALSE;
++		prWepCmdInfo->fgDriverDomainMCR = FALSE;
++		prWepCmdInfo->ucCmdSeqNum = ucSeq;
++		prWepCmdInfo->u4SetInfoLen = sizeof(CMD_802_11_KEY);
++		prWepCmdInfo->pvInformationBuffer = prReq;
++		prWepCmdInfo->u4InformationBufferLength = sizeof(*prReq);
++
++		prWifiCmd = (P_WIFI_CMD_T) prWepCmdInfo->pucInfoBuffer;
++		prWifiCmd->u2TxByteCount_UserPriority = prWepCmdInfo->u2InfoBufLen;
++		prWifiCmd->ucCID = prWepCmdInfo->ucCID;
++		prWifiCmd->ucSetQuery = prWepCmdInfo->fgSetQuery;
++		prWifiCmd->ucSeqNum = prWepCmdInfo->ucCmdSeqNum;
++
++		prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++		kalMemZero(prCmdKey, sizeof(CMD_802_11_KEY));
++		prCmdKey->ucAddRemove = 1;
++		prCmdKey->ucTxKey = 1;
++		prCmdKey->ucKeyType = 0;
++		prCmdKey->ucNetType = NETWORK_TYPE_AIS_INDEX;
++		prCmdKey->ucKeyId = (UINT_8) prReq->u4WepKeyIdx;
++		prCmdKey->ucKeyLen = (UINT_8) prReq->u4WepKeyLen;
++		prCmdKey->ucAlgorithmId = prReq->ucWepAlgId;
++		kalMemCopy(prCmdKey->aucPeerAddr, aucBcastAddr, MAC_ADDR_LEN);
++		kalMemCopy(prCmdKey->aucKeyMaterial, prReq->aucWepKeyMaterial, prCmdKey->ucKeyLen);
++
++		prReq->pvPendingJoinMsg = prAisAbortMsg;
++		prReq->pvPendingInfraCmd = prInfraCmdInfo;
++		prReq->fgApplyInfraReset = fgApplyInfraReset;
++
++		KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++		if (prReq->eState == CFG80211_CONNECT_CANCELLED || prReq->fgCancelRequested)
++			fgCancelled = TRUE;
++		KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++		if (fgCancelled) {
++			prReq->pvPendingJoinMsg = NULL;
++			prReq->pvPendingInfraCmd = NULL;
++			cmdBufFreeCmdInfo(prAdapter, prWepCmdInfo);
++			if (prInfraCmdInfo)
++				cmdBufFreeCmdInfo(prAdapter, prInfraCmdInfo);
++			cnmMemFree(prAdapter, prAisAbortMsg);
++			return WLAN_STATUS_FAILURE;
++		}
++
++		/*
++		 * Keep prInfraCmdInfo attached to prReq under this single queued
++		 * WEP command so cancellation drops both, live connection state
++		 * is re-checked right before TX, and CMD_ID_INFRASTRUCTURE is
++		 * always sent ahead of CMD_ID_ADD_REMOVE_KEY when needed.
++		 */
++		kalEnqueueCommand(prGlueInfo, (P_QUE_ENTRY_T) prWepCmdInfo);
++		GLUE_SET_EVENT(prGlueInfo);
++		return WLAN_STATUS_PENDING;
++	}
++
++	/* Non-WEP connect: mark COMMITTING before side effects, COMMITTED only after */
++	KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	if (prReq->eState == CFG80211_CONNECT_CANCELLED || prReq->fgCancelRequested) {
++		fgCancelled = TRUE;
++	} else {
++		prReq->eState = CFG80211_CONNECT_COMMITTING;
++	}
++	KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++
++	if (fgCancelled) {
++		if (prInfraCmdInfo)
++			cmdBufFreeCmdInfo(prAdapter, prInfraCmdInfo);
++		cnmMemFree(prAdapter, prAisAbortMsg);
++		return WLAN_STATUS_FAILURE;
++	}
++
++	prReq->pvPendingJoinMsg = prAisAbortMsg;
++	prReq->pvPendingInfraCmd = prInfraCmdInfo;
++	prReq->fgApplyInfraReset = fgApplyInfraReset;
++	wlanCommitCfg80211Connect(prAdapter, prReq);
++
++	KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	prReq->eState = CFG80211_CONNECT_COMMITTED;
++	prReq->rResultStatus = WLAN_STATUS_SUCCESS;
++	KAL_RELEASE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_QUE);
++	return WLAN_STATUS_SUCCESS;
++}
++
+ WLAN_STATUS
+ wlanoidSetConnect(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen)
+ {
+@@ -1426,34 +1965,56 @@ wlanoidSetInfrastructureMode(IN P_ADAPTER_T prAdapter,
+ 		}
+ 	}
+ 
+-	/* Save the new infrastructure mode setting. */
+-	prAdapter->rWifiVar.rConnSettings.eOPMode = eOpMode;
++	/* Enqueue firmware mode command before mutating live host state */
++	{
++		WLAN_STATUS rStatus;
++
++		rStatus = wlanSendSetQueryCmd(prAdapter,
++					      CMD_ID_INFRASTRUCTURE,
++					      TRUE,
++					      FALSE,
++					      TRUE,
++					      nicCmdEventSetCommon,
++					      nicOidCmdTimeoutCommon,
++					      0, NULL, pvSetBuffer, u4SetBufferLen);
++		if (rStatus == WLAN_STATUS_FAILURE)
++			return rStatus;
++
++		/* Save the new infrastructure mode setting. */
++		prAdapter->rWifiVar.rConnSettings.eOPMode = eOpMode;
+ 
+-	/* Clean up the Tx key flag */
+-	prAdapter->rWifiVar.rAisSpecificBssInfo.fgTransmitKeyExist = FALSE;
++		/* Reset per-connection RSN/AKM filter so WEXT never inherits stale cfg80211 suites */
++		kalMemZero(&prAdapter->rWifiVar.rConnSettings.rRsnInfo,
++			   sizeof(prAdapter->rWifiVar.rConnSettings.rRsnInfo));
++		prAdapter->rWifiVar.rConnSettings.u4DesiredAkmSuiteCount = 0;
+ 
+-	prAdapter->rWifiVar.rConnSettings.fgWapiMode = FALSE;
++		prAdapter->rWifiVar.rConnSettings.fgWapiMode = FALSE;
+ #if CFG_SUPPORT_WAPI
+-	prAdapter->prGlueInfo->u2WapiAssocInfoIESz = 0;
+-	kalMemZero(&prAdapter->prGlueInfo->aucWapiAssocInfoIEs, 42);
++		prAdapter->prGlueInfo->u2WapiAssocInfoIESz = 0;
++		kalMemZero(&prAdapter->prGlueInfo->aucWapiAssocInfoIEs, 42);
+ #endif
+ 
++		/*
++		 * Preserve live protection/key state while an association is
++		 * active; aisFsmDisconnect() or aisUpdateBssInfoForJOIN() will
++		 * clear or replace it on actual transition.
++		 */
++		if (prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX].eConnectionState !=
++		    PARAM_MEDIA_STATE_CONNECTED) {
++			prAdapter->rWifiVar.rAisSpecificBssInfo.fgTransmitKeyExist = FALSE;
+ #if CFG_SUPPORT_802_11W
+-	prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
+-	prAdapter->rWifiVar.rAisSpecificBssInfo.fgBipKeyInstalled = FALSE;
++			prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
++			rsnClearAisBipKeyState(prAdapter);
+ #endif
++		}
+ 
+ #if CFG_SUPPORT_WPS2
+-	kalMemZero(&prAdapter->prGlueInfo->aucWSCAssocInfoIE, 200);
+-	prAdapter->prGlueInfo->u2WSCAssocInfoIELen = 0;
++		kalMemZero(&prAdapter->prGlueInfo->aucWSCAssocInfoIE, 200);
++		prAdapter->prGlueInfo->u2WSCAssocInfoIELen = 0;
+ #endif
+ 
+-	return wlanSendSetQueryCmd(prAdapter,
+-				   CMD_ID_INFRASTRUCTURE,
+-				   TRUE,
+-				   FALSE,
+-				   TRUE,
+-				   nicCmdEventSetCommon, nicOidCmdTimeoutCommon, 0, NULL, pvSetBuffer, u4SetBufferLen);
++		return rStatus;
++	}
+ 
+ }				/* wlanoidSetInfrastructureMode */
+ 
+@@ -1701,29 +2262,46 @@ wlanoidSetAuthMode(IN P_ADAPTER_T prAdapter,
+ 		u4AkmSuite = 0;
+ 	}
+ 
+-	/* Enable the specific AKM suite only. */
+-	for (i = 0; i < MAX_NUM_SUPPORTED_AKM_SUITES; i++) {
+-		prEntry = &prAdapter->rMib.dot11RSNAConfigAuthenticationSuitesTable[i];
++	if (prAdapter->rWifiVar.rConnSettings.u4DesiredAkmSuiteCount > 0) {
++		UINT_32 k;
+ 
+-		if (prEntry->dot11RSNAConfigAuthenticationSuite == u4AkmSuite)
+-			prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = TRUE;
+-		else
++		/* Enable only the exact AKM suites requested by userspace. */
++		for (i = 0; i < MAX_NUM_SUPPORTED_AKM_SUITES; i++) {
++			prEntry = &prAdapter->rMib.dot11RSNAConfigAuthenticationSuitesTable[i];
+ 			prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = FALSE;
+-#if CFG_SUPPORT_802_11W
+-		if (kalGetMfpSetting(prAdapter->prGlueInfo) != RSN_AUTH_MFP_DISABLED) {
+-			if ((u4AkmSuite == RSN_AKM_SUITE_PSK) &&
+-			    prEntry->dot11RSNAConfigAuthenticationSuite == RSN_AKM_SUITE_PSK_SHA256) {
+-				DBGLOG(RSN, TRACE, "Enable RSN_AKM_SUITE_PSK_SHA256 AKM support\n");
+-				prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = TRUE;
+-
++			for (k = 0; k < prAdapter->rWifiVar.rConnSettings.u4DesiredAkmSuiteCount; k++) {
++				if (prEntry->dot11RSNAConfigAuthenticationSuite ==
++				    prAdapter->rWifiVar.rConnSettings.au4DesiredAkmSuites[k]) {
++					prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = TRUE;
++					break;
++				}
+ 			}
+-			if ((u4AkmSuite == RSN_AKM_SUITE_802_1X) &&
+-			    prEntry->dot11RSNAConfigAuthenticationSuite == RSN_AKM_SUITE_802_1X_SHA256) {
+-				DBGLOG(RSN, TRACE, "Enable RSN_AKM_SUITE_802_1X_SHA256 AKM support\n");
++		}
++	} else {
++		/* Legacy WEXT fallback: enable the specific AKM suite for eAuthMode. */
++		for (i = 0; i < MAX_NUM_SUPPORTED_AKM_SUITES; i++) {
++			prEntry = &prAdapter->rMib.dot11RSNAConfigAuthenticationSuitesTable[i];
++
++			if (prEntry->dot11RSNAConfigAuthenticationSuite == u4AkmSuite)
+ 				prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = TRUE;
++			else
++				prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = FALSE;
++#if CFG_SUPPORT_802_11W
++			/* port: only widen AKM to SHA256 when MFP is required, not optional */
++			if (kalGetMfpSetting(prAdapter->prGlueInfo) == RSN_AUTH_MFP_REQUIRED) {
++				if ((u4AkmSuite == RSN_AKM_SUITE_PSK) &&
++				    prEntry->dot11RSNAConfigAuthenticationSuite == RSN_AKM_SUITE_PSK_SHA256) {
++					DBGLOG(RSN, TRACE, "Enable RSN_AKM_SUITE_PSK_SHA256 AKM support\n");
++					prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = TRUE;
++				}
++				if ((u4AkmSuite == RSN_AKM_SUITE_802_1X) &&
++				    prEntry->dot11RSNAConfigAuthenticationSuite == RSN_AKM_SUITE_802_1X_SHA256) {
++					DBGLOG(RSN, TRACE, "Enable RSN_AKM_SUITE_802_1X_SHA256 AKM support\n");
++					prEntry->dot11RSNAConfigAuthenticationSuiteEnabled = TRUE;
++				}
+ 			}
+-		}
+ #endif
++		}
+ 	}
+ 
+ 	return WLAN_STATUS_SUCCESS;
+@@ -1902,6 +2480,10 @@ wlanoidSetReloadDefaults(IN P_ADAPTER_T prAdapter,
+ 		prAdapter->rWifiVar.rConnSettings.eAuthMode = AUTH_MODE_OPEN;
+ 		/* ENUM_ENCRYPTION_DISABLED; */
+ 		prAdapter->rWifiVar.rConnSettings.eEncStatus = ENUM_ENCRYPTION1_KEY_ABSENT;
++#if CFG_SUPPORT_802_11W
++		prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
++		rsnClearAisBipKeyState(prAdapter);
++#endif
+ 		{
+ 			P_GLUE_INFO_T prGlueInfo;
+ 			P_CMD_INFO_T prCmdInfo;
+@@ -2091,9 +2673,12 @@ wlanoidSetAddWep(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer, IN UINT_32 u4Se
+ 
+ 	prParamKey->u4Length = OFFSET_OF(PARAM_KEY_T, aucKeyMaterial) + prNewWepKey->u4KeyLength;
+ 
+-	wlanoidSetAddKey(prAdapter, (PVOID) prParamKey, prParamKey->u4Length, &u4SetLen);
++	{
++		WLAN_STATUS rStatus = wlanoidSetAddKey(prAdapter, (PVOID) prParamKey, prParamKey->u4Length, &u4SetLen);
+ 
+-	return WLAN_STATUS_PENDING;
++		memzero_explicit(keyBuffer, sizeof(keyBuffer));
++		return rStatus;
++	}
+ }				/* wlanoidSetAddWep */
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -2168,9 +2753,7 @@ wlanoidSetRemoveWep(IN P_ADAPTER_T prAdapter,
+ 
+ 	kalMemCopy(rRemoveKey.arBSSID, aucBCAddr, MAC_ADDR_LEN);
+ 
+-	wlanoidSetRemoveKey(prAdapter, (PVOID)&rRemoveKey, sizeof(PARAM_REMOVE_KEY_T), &u4SetLen);
+-
+-	return WLAN_STATUS_PENDING;
++	return wlanoidSetRemoveKey(prAdapter, (PVOID)&rRemoveKey, sizeof(PARAM_REMOVE_KEY_T), &u4SetLen);
+ }				/* wlanoidSetRemoveWep */
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -2193,6 +2776,268 @@ wlanoidSetRemoveWep(IN P_ADAPTER_T prAdapter,
+ * \note The setting buffer PARAM_KEY_T, which is set by NDIS, is unpacked.
+ */
+ /*----------------------------------------------------------------------------*/
++#if CFG_SUPPORT_802_11W
++static VOID nicCmdEventReinstallBipKeyFail(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo)
++{
++	P_BSS_INFO_T prAisBssInfo;
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++	BOOLEAN fgStillCurrent = TRUE;
++
++	ASSERT(prAdapter);
++
++	if (prCmdInfo) {
++		fgStillCurrent = rsnIsBipReinstallCurrent(prAdapter, prCmdInfo);
++		if (prCmdInfo->pucInfoBuffer) {
++			P_WIFI_CMD_T prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++			P_CMD_802_11_KEY prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++
++			memzero_explicit(prCmdKey->aucKeyMaterial, sizeof(prCmdKey->aucKeyMaterial));
++		}
++	}
++
++	if (!fgStillCurrent) {
++		DBGLOG(RSN, TRACE, "[MFP] Ignoring stale BIP reinstall failure\n");
++		return;
++	}
++
++	prAisBssInfo = &prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX];
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++
++	rsnClearAisBipKeyState(prAdapter);
++	if (prAisBssInfo->eConnectionState == PARAM_MEDIA_STATE_CONNECTED &&
++	    prAisSpecBssInfo->fgMgmtProtection) {
++		DBGLOG(RSN, ERROR, "[MFP] Failed to restore BIP after PTK rekey; disconnecting\n");
++		if (prAdapter->rWifiVar.rAisFsmInfo.eCurrentState != AIS_STATE_DISCONNECTING)
++			aisFsmStateAbort(prAdapter, DISCONNECT_REASON_CODE_DEAUTHENTICATED, FALSE);
++	}
++}
++
++static VOID nicCmdEventReinstallBipKey(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo, IN PUINT_8 pucEventBuf)
++{
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++	P_WIFI_CMD_T prWifiCmd;
++	P_CMD_802_11_KEY prCmdKey;
++	BOOLEAN fgStillCurrent;
++	UINT_8 ucKeyId;
++
++	ASSERT(prAdapter);
++	ASSERT(prCmdInfo);
++
++	prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++	prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++	ucKeyId = prCmdKey->ucKeyId;
++	fgStillCurrent = rsnIsBipReinstallCurrent(prAdapter, prCmdInfo);
++	memzero_explicit(prCmdKey->aucKeyMaterial, sizeof(prCmdKey->aucKeyMaterial));
++
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++
++	if (fgStillCurrent) {
++		prAisSpecBssInfo->fgBipKeyInstalled = TRUE;
++		DBGLOG(RSN, TRACE, "[MFP] Restored BIP key ID %u after PTK rekey\n", ucKeyId);
++	} else {
++		DBGLOG(RSN, TRACE, "[MFP] Ignoring stale BIP reinstall completion (key %u)\n", ucKeyId);
++	}
++}
++#endif
++
++static VOID nicCmdEventSetAddKey(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo, IN PUINT_8 pucEventBuf)
++{
++	P_BSS_INFO_T prAisBssInfo;
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++	P_WIFI_CMD_T prWifiCmd;
++	P_CMD_802_11_KEY prCmdKey;
++	BOOLEAN fgMatchAssoc;
++#if CFG_SUPPORT_802_11W
++	BOOLEAN fgReinstallBip = FALSE;
++	UINT_8 ucReinstallKeyId = 0;
++	UINT_32 u4ReinstallAssocGen = 0;
++	UINT_32 u4ReinstallSlotGen = 0;
++#endif
++
++	ASSERT(prAdapter);
++	ASSERT(prCmdInfo);
++
++	prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++	prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++	prAisBssInfo = &prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX];
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++	fgMatchAssoc = (prAisBssInfo->eConnectionState == PARAM_MEDIA_STATE_CONNECTED &&
++			EQUAL_MAC_ADDR(prCmdKey->aucPeerAddr, prAisBssInfo->aucBSSID));
++
++	if (prCmdKey->ucNetType == NETWORK_TYPE_AIS_INDEX && prCmdKey->ucAddRemove == 1) {
++		if (prCmdKey->ucTxKey)
++			prAisSpecBssInfo->fgTransmitKeyExist = TRUE;
++
++		prAisSpecBssInfo->ucKeyAlgorithmId = prCmdKey->ucAlgorithmId;
++
++#if CFG_SUPPORT_802_11W
++		if (prCmdKey->ucKeyType) {
++			if (fgMatchAssoc)
++				prAisSpecBssInfo->fgPairwiseKeyInstalled = TRUE;
++
++			/*
++			 * Firmware clears its AIS PMF TX flag ([adapter+10158])
++			 * whenever an AIS CCMP pairwise TX key is installed.
++			 * On a PTK rekey of an active MFP link where an IGTK is
++			 * already installed, re-send the active IGTK bound to
++			 * the current association generation and slot version.
++			 */
++			if (prCmdKey->ucTxKey && prCmdKey->ucAlgorithmId == CIPHER_SUITE_CCMP) {
++				prAisSpecBssInfo->fgBipKeyInstalled = FALSE;
++
++				if (prAisBssInfo->eConnectionState == PARAM_MEDIA_STATE_CONNECTED &&
++				    prAisSpecBssInfo->fgMgmtProtection &&
++				    prAisSpecBssInfo->ucBipKeyIdMask != 0) {
++					if (EQUAL_MAC_ADDR(prAisSpecBssInfo->aucBipAssocBssid,
++							   prAisBssInfo->aucBSSID)) {
++						UINT_8 ucId = prAisSpecBssInfo->ucLastBipKeyId;
++						UINT_8 ucSlot;
++
++						if ((ucId != 4 && ucId != 5) ||
++						    !(prAisSpecBssInfo->ucBipKeyIdMask & BIT(ucId - 4)))
++							ucId = (prAisSpecBssInfo->ucBipKeyIdMask & BIT(0)) ? 4 : 5;
++						ucSlot = ucId - 4;
++						ucReinstallKeyId = ucId;
++						u4ReinstallAssocGen = prAisSpecBssInfo->u4BipAssocGen;
++						u4ReinstallSlotGen = prAisSpecBssInfo->au4BipSlotGen[ucSlot];
++						fgReinstallBip = TRUE;
++					} else {
++						rsnClearAisBipKeyState(prAdapter);
++					}
++				}
++			}
++		} else if (prCmdKey->ucAlgorithmId == CIPHER_SUITE_BIP &&
++			   (prCmdKey->ucKeyId == 4 || prCmdKey->ucKeyId == 5) &&
++			   prCmdKey->ucKeyLen == CCMP_KEY_LEN) {
++			UINT_8 ucSlot = prCmdKey->ucKeyId - 4;
++
++			if (prAisSpecBssInfo->ucBipKeyIdMask != 0 &&
++			    UNEQUAL_MAC_ADDR(prAisSpecBssInfo->aucBipAssocBssid, prAisBssInfo->aucBSSID))
++				rsnClearAisBipKeyState(prAdapter);
++
++			if (++prAisSpecBssInfo->u4BipKeySeq == 0)
++				prAisSpecBssInfo->u4BipKeySeq = 1;
++			COPY_MAC_ADDR(prAisSpecBssInfo->aucBipAssocBssid, prAisBssInfo->aucBSSID);
++			COPY_MAC_ADDR(prAisSpecBssInfo->aucBipPeerAddr[ucSlot], prCmdKey->aucPeerAddr);
++			kalMemCopy(prAisSpecBssInfo->aucBipKeyMaterial[ucSlot],
++				   prCmdKey->aucKeyMaterial, CCMP_KEY_LEN);
++			prAisSpecBssInfo->au4BipSlotGen[ucSlot] = prAisSpecBssInfo->u4BipKeySeq;
++			prAisSpecBssInfo->ucBipKeyIdMask |= (UINT_8) BIT(ucSlot);
++			prAisSpecBssInfo->ucLastBipKeyId = prCmdKey->ucKeyId;
++			prAisSpecBssInfo->fgBipKeyInstalled = TRUE;
++		}
++#endif
++	}
++
++	memzero_explicit(prCmdKey->aucKeyMaterial, sizeof(prCmdKey->aucKeyMaterial));
++
++#if CFG_SUPPORT_802_11W
++	if (fgReinstallBip) {
++		P_CMD_INFO_T prBipCmdInfo;
++		P_WIFI_CMD_T prBipWifiCmd;
++		P_CMD_802_11_KEY prBipCmdKey;
++		UINT_8 ucSlot = ucReinstallKeyId - 4;
++
++		prBipCmdInfo = cmdBufAllocateCmdInfo(prAdapter, CMD_HDR_SIZE + sizeof(CMD_802_11_KEY));
++		if (!prBipCmdInfo) {
++			nicCmdEventReinstallBipKeyFail(prAdapter, NULL);
++		} else {
++			UINT_8 ucSeqNum = nicIncreaseCmdSeqNum(prAdapter);
++
++			prBipCmdInfo->eCmdType = COMMAND_TYPE_NETWORK_IOCTL;
++			prBipCmdInfo->eNetworkType = NETWORK_TYPE_AIS_INDEX;
++			prBipCmdInfo->u2InfoBufLen = CMD_HDR_SIZE + sizeof(CMD_802_11_KEY);
++			prBipCmdInfo->pfCmdDoneHandler = nicCmdEventReinstallBipKey;
++			prBipCmdInfo->pfCmdTimeoutHandler = nicCmdEventReinstallBipKeyFail;
++			prBipCmdInfo->fgIsOid = FALSE;
++			prBipCmdInfo->ucCID = CMD_ID_ADD_REMOVE_KEY;
++			prBipCmdInfo->fgSetQuery = TRUE;
++			prBipCmdInfo->fgNeedResp = FALSE;
++			prBipCmdInfo->fgDriverDomainMCR = FALSE;
++			prBipCmdInfo->ucCmdSeqNum = ucSeqNum;
++			prBipCmdInfo->u4SetInfoLen = sizeof(CMD_802_11_KEY);
++			prBipCmdInfo->pvInformationBuffer = NULL;
++			prBipCmdInfo->u4InformationBufferLength = 0;
++			prBipCmdInfo->fgIsBipReinstall = TRUE;
++			prBipCmdInfo->u4BipAssocGen = u4ReinstallAssocGen;
++			prBipCmdInfo->u4BipSlotGen = u4ReinstallSlotGen;
++
++			prBipWifiCmd = (P_WIFI_CMD_T) prBipCmdInfo->pucInfoBuffer;
++			prBipWifiCmd->u2TxByteCount_UserPriority = prBipCmdInfo->u2InfoBufLen;
++			prBipWifiCmd->ucCID = prBipCmdInfo->ucCID;
++			prBipWifiCmd->ucSetQuery = prBipCmdInfo->fgSetQuery;
++			prBipWifiCmd->ucSeqNum = prBipCmdInfo->ucCmdSeqNum;
++
++			prBipCmdKey = (P_CMD_802_11_KEY) prBipWifiCmd->aucBuffer;
++			kalMemZero(prBipCmdKey, sizeof(CMD_802_11_KEY));
++			prBipCmdKey->ucAddRemove = 1;
++			prBipCmdKey->ucNetType = NETWORK_TYPE_AIS_INDEX;
++			prBipCmdKey->ucAlgorithmId = CIPHER_SUITE_BIP;
++			prBipCmdKey->ucKeyId = ucReinstallKeyId;
++			prBipCmdKey->ucKeyLen = CCMP_KEY_LEN;
++			COPY_MAC_ADDR(prBipCmdKey->aucPeerAddr, prAisSpecBssInfo->aucBipPeerAddr[ucSlot]);
++			kalMemCopy(prBipCmdKey->aucKeyMaterial,
++				   prAisSpecBssInfo->aucBipKeyMaterial[ucSlot], CCMP_KEY_LEN);
++
++			kalEnqueueCommand(prAdapter->prGlueInfo, (P_QUE_ENTRY_T) prBipCmdInfo);
++			GLUE_SET_EVENT(prAdapter->prGlueInfo);
++		}
++	}
++#endif
++
++	nicCmdEventSetCommon(prAdapter, prCmdInfo, pucEventBuf);
++}
++
++static VOID nicCmdEventSetRemoveKey(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo, IN PUINT_8 pucEventBuf)
++{
++	P_BSS_INFO_T prAisBssInfo;
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++	P_WIFI_CMD_T prWifiCmd;
++	P_CMD_802_11_KEY prCmdKey;
++
++	ASSERT(prAdapter);
++	ASSERT(prCmdInfo);
++
++	prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++	prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++	prAisBssInfo = &prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX];
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++
++	if (prCmdKey->ucKeyType) {
++		prAisSpecBssInfo->fgTransmitKeyExist = FALSE;
++#if CFG_SUPPORT_802_11W
++		if (EQUAL_MAC_ADDR(prCmdKey->aucPeerAddr, prAisBssInfo->aucBSSID) ||
++		    EQUAL_MAC_ADDR(prCmdKey->aucPeerAddr, "\x00\x00\x00\x00\x00\x00"))
++			prAisSpecBssInfo->fgPairwiseKeyInstalled = FALSE;
++#endif
++	}
++#if CFG_SUPPORT_802_11W
++	else if (prCmdKey->ucKeyId == 0 &&
++		 EQUAL_MAC_ADDR(prCmdKey->aucPeerAddr, prAisBssInfo->aucBSSID)) {
++		prAisSpecBssInfo->fgPairwiseKeyInstalled = FALSE;
++	} else if (prCmdKey->ucKeyId == 4 || prCmdKey->ucKeyId == 5) {
++		UINT_8 ucSlot = prCmdKey->ucKeyId - 4;
++
++		memzero_explicit(prAisSpecBssInfo->aucBipKeyMaterial[ucSlot],
++				 sizeof(prAisSpecBssInfo->aucBipKeyMaterial[ucSlot]));
++		kalMemZero(prAisSpecBssInfo->aucBipPeerAddr[ucSlot], MAC_ADDR_LEN);
++		prAisSpecBssInfo->au4BipSlotGen[ucSlot] = 0;
++		prAisSpecBssInfo->ucBipKeyIdMask &= (UINT_8) (~BIT(ucSlot));
++
++		if (prAisSpecBssInfo->ucBipKeyIdMask == 0) {
++			prAisSpecBssInfo->fgBipKeyInstalled = FALSE;
++			prAisSpecBssInfo->ucLastBipKeyId = 0;
++			kalMemZero(prAisSpecBssInfo->aucBipAssocBssid, MAC_ADDR_LEN);
++		} else if (prAisSpecBssInfo->ucLastBipKeyId == prCmdKey->ucKeyId) {
++			prAisSpecBssInfo->ucLastBipKeyId =
++				(prAisSpecBssInfo->ucBipKeyIdMask & BIT(0)) ? 4 : 5;
++		}
++	}
++#endif
++
++	nicCmdEventSetCommon(prAdapter, prCmdInfo, pucEventBuf);
++}
++
+ WLAN_STATUS
+ _wlanoidSetAddKey(IN P_ADAPTER_T prAdapter,
+ 		  IN PVOID pvSetBuffer,
+@@ -2243,6 +3088,11 @@ _wlanoidSetAddKey(IN P_ADAPTER_T prAdapter,
+ 	if (prNewKey->u4KeyIndex & 0x0fffff00)
+ 		return WLAN_STATUS_INVALID_DATA;
+ 
++#if CFG_SUPPORT_802_11W
++	if ((prNewKey->u4KeyIndex & 0xff) >= MAX_KEY_NUM + 2)
++		return WLAN_STATUS_INVALID_DATA;
++#endif
++
+ 	/* Exception check, pairwise key must with transmit bit enabled */
+ 	if ((prNewKey->u4KeyIndex & BITS(30, 31)) == IS_UNICAST_KEY)
+ 		return WLAN_STATUS_INVALID_DATA;
+@@ -2280,9 +3130,6 @@ _wlanoidSetAddKey(IN P_ADAPTER_T prAdapter,
+ 		/* Todo:: Nothing */
+ 	}
+ 
+-	if (prNewKey->u4KeyIndex & IS_TRANSMIT_KEY)
+-		prAdapter->rWifiVar.rAisSpecificBssInfo.fgTransmitKeyExist = TRUE;
+-
+ 	prGlueInfo = prAdapter->prGlueInfo;
+ 	prCmdInfo = cmdBufAllocateCmdInfo(prAdapter, (CMD_HDR_SIZE + sizeof(CMD_802_11_KEY)));
+ 
+@@ -2298,7 +3145,7 @@ _wlanoidSetAddKey(IN P_ADAPTER_T prAdapter,
+ 	prCmdInfo->eCmdType = COMMAND_TYPE_NETWORK_IOCTL;
+ 	prCmdInfo->eNetworkType = NETWORK_TYPE_AIS_INDEX;
+ 	prCmdInfo->u2InfoBufLen = CMD_HDR_SIZE + sizeof(CMD_802_11_KEY);
+-	prCmdInfo->pfCmdDoneHandler = nicCmdEventSetCommon;
++	prCmdInfo->pfCmdDoneHandler = nicCmdEventSetAddKey;
+ 	prCmdInfo->pfCmdTimeoutHandler = nicOidCmdTimeoutCommon;
+ 	prCmdInfo->fgIsOid = fgIsOid;
+ 	prCmdInfo->ucCID = CMD_ID_ADD_REMOVE_KEY;
+@@ -2348,13 +3195,9 @@ _wlanoidSetAddKey(IN P_ADAPTER_T prAdapter,
+ 			prCmdKey->ucAlgorithmId = CIPHER_SUITE_WEP128;
+ 		else {
+ #if CFG_SUPPORT_802_11W
+-			if (prCmdKey->ucKeyId >= 4) {
+-				P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
+-
++			if (!prCmdKey->ucKeyType && (prCmdKey->ucKeyId == 4 || prCmdKey->ucKeyId == 5))
+ 				prCmdKey->ucAlgorithmId = CIPHER_SUITE_BIP;
+-				prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
+-				prAisSpecBssInfo->fgBipKeyInstalled = TRUE;
+-			} else
++			else
+ #endif
+ 				prCmdKey->ucAlgorithmId = CIPHER_SUITE_CCMP;
+ 			if (rsnCheckPmkidCandicate(prAdapter)) {
+@@ -2380,8 +3223,6 @@ _wlanoidSetAddKey(IN P_ADAPTER_T prAdapter,
+ 			prCmdKey->ucAlgorithmId = CIPHER_SUITE_TKIP;
+ 	}
+ 
+-	prAdapter->rWifiVar.rAisSpecificBssInfo.ucKeyAlgorithmId = prCmdKey->ucAlgorithmId;
+-
+ 	DBGLOG(RSN, TRACE, "prCmdKey->ucAlgorithmId=%d, key len=%d\n",
+ 			    prCmdKey->ucAlgorithmId, (UINT32) prNewKey->u4KeyLength);
+ 
+@@ -2434,6 +3275,11 @@ wlanoidSetAddKey(IN P_ADAPTER_T prAdapter, IN PVOID pvSetBuffer, IN UINT_32 u4Se
+ 	if (prNewKey->u4KeyIndex & 0x0fffff00)
+ 		return WLAN_STATUS_INVALID_DATA;
+ 
++#if CFG_SUPPORT_802_11W
++	if ((prNewKey->u4KeyIndex & 0xff) >= MAX_KEY_NUM + 2)
++		return WLAN_STATUS_INVALID_DATA;
++#endif
++
+ 	/* Exception check, pairwise key must with transmit bit enabled */
+ 	if ((prNewKey->u4KeyIndex & BITS(30, 31)) == BITS(30, 31)) {
+ 		if (EQUAL_MAC_ADDR(prNewKey->arBSSID, "\xff\xff\xff\xff\xff\xff"))
+@@ -2544,9 +3390,12 @@ wlanoidSetRemoveKey(IN P_ADAPTER_T prAdapter,
+ 		return WLAN_STATUS_INVALID_DATA;
+ 	}
+ 
+-	/* Clean up the Tx key flag */
+-	if (prRemovedKey->u4KeyIndex & IS_UNICAST_KEY)
+-		prAdapter->rWifiVar.rAisSpecificBssInfo.fgTransmitKeyExist = FALSE;
++#if CFG_SUPPORT_802_11W
++	if ((prRemovedKey->u4KeyIndex & 0x000000ff) >= MAX_KEY_NUM + 2) {
++		DBGLOG(OID, ERROR, "invalid key id: 0x%08x\n", prRemovedKey->u4KeyIndex);
++		return WLAN_STATUS_INVALID_DATA;
++	}
++#endif
+ 
+ 	prGlueInfo = prAdapter->prGlueInfo;
+ 	prCmdInfo = cmdBufAllocateCmdInfo(prAdapter, (CMD_HDR_SIZE + sizeof(CMD_802_11_KEY)));
+@@ -2562,7 +3411,7 @@ wlanoidSetRemoveKey(IN P_ADAPTER_T prAdapter,
+ 	prCmdInfo->eCmdType = COMMAND_TYPE_NETWORK_IOCTL;
+ 	prCmdInfo->eNetworkType = NETWORK_TYPE_AIS_INDEX;
+ 	prCmdInfo->u2InfoBufLen = CMD_HDR_SIZE + sizeof(CMD_802_11_KEY);
+-	prCmdInfo->pfCmdDoneHandler = nicCmdEventSetCommon;
++	prCmdInfo->pfCmdDoneHandler = nicCmdEventSetRemoveKey;
+ 	prCmdInfo->pfCmdTimeoutHandler = nicOidCmdTimeoutCommon;
+ 	prCmdInfo->fgIsOid = TRUE;
+ 	prCmdInfo->ucCID = CMD_ID_ADD_REMOVE_KEY;
+@@ -7730,7 +8579,7 @@ wlanoidSetWSCAssocInfo(IN P_ADAPTER_T prAdapter,
+ 	if (u4SetBufferLen == 0)
+ 		return WLAN_STATUS_INVALID_LENGTH;
+ 
+-	if (u4SetBufferLen > sizeof(prAdapter->prGlueInfo->aucWapiAssocInfoIEs))
++	if (u4SetBufferLen > sizeof(prAdapter->prGlueInfo->aucWSCAssocInfoIE))
+ 		return WLAN_STATUS_INVALID_LENGTH;
+ 
+ 	*pu4SetInfoLen = u4SetBufferLen;
+@@ -10135,7 +10984,8 @@ wlanoidSetHS20Info(IN P_ADAPTER_T prAdapter,
+ 	DEBUGFUNC("wlanoidSetHS20AssocInfo");
+ 	DBGLOG(OID, LOUD, "\r\n");
+ 
+-	if (u4SetBufferLen == 0)
++	if (u4SetBufferLen < sizeof(IE_HS20_INDICATION_T) ||
++	    u4SetBufferLen > sizeof(prAdapter->prGlueInfo->aucHS20AssocInfoIE))
+ 		return WLAN_STATUS_INVALID_LENGTH;
+ 
+ 	*pu4SetInfoLen = u4SetBufferLen;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h
+index d01a17558fcbfad9de22a4f0053b81753f71f6d3..4a2d1513dd64cb543a52bf9281102f7ab5e5bbcb 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/rsn.h
+@@ -177,6 +177,10 @@ VOID rsnGenerateWSCIE(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo);
+ #if CFG_SUPPORT_802_11W
+ UINT_32 rsnCheckBipKeyInstalled(IN P_ADAPTER_T prAdapter, IN P_STA_RECORD_T prStaRec);
+ 
++VOID rsnClearAisBipKeyState(IN P_ADAPTER_T prAdapter);
++
++BOOLEAN rsnIsBipReinstallCurrent(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo);
++
+ UINT_8 rsnCheckSaQueryTimeout(IN P_ADAPTER_T prAdapter);
+ 
+ void rsnStartSaQueryTimer(IN P_ADAPTER_T prAdapter);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/scan.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/scan.h
+index 966d87fb2e7481fa4d42725c4e96f757dd385a31..db18a5dd52a45b31180b398855083a25d4b9fc24 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/scan.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/mgmt/scan.h
+@@ -213,6 +213,9 @@ struct _BSS_DESC_T {
+ 	UINT_32 u4RsnSelectedGroupCipher;
+ 	UINT_32 u4RsnSelectedPairwiseCipher;
+ 	UINT_32 u4RsnSelectedAKMSuite;
++#if CFG_SUPPORT_802_11W
++	BOOLEAN fgMgmtProtection;
++#endif
+ 
+ 	UINT_16 u2RsnCap;
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/adapter.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/adapter.h
+index 072f97ec0d497cea93ae0b4e4eb2c27a22404fa0..518956eca84e67c4adfad56d9b86bc8ef0717a5a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/adapter.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/adapter.h
+@@ -178,6 +178,8 @@ typedef struct _CONNECTION_SETTINGS_T {
+ 
+ 	/* for RSN info store, when upper layer set rsn info */
+ 	RSN_INFO_T rRsnInfo;
++	UINT_32 u4DesiredAkmSuiteCount;
++	UINT_32 au4DesiredAkmSuites[MAX_NUM_SUPPORTED_AKM_SUITES];
+ 
+ #if CFG_SUPPORT_DETECT_SECURITY_MODE_CHANGE
+ 	BOOLEAN fgSecModeChangeStartTimer;
+@@ -456,6 +458,15 @@ struct _AIS_SPECIFIC_BSS_INFO_T {
+ 	PUINT_8 pucSaQueryTransId;
+ 	TIMER_T rSaQueryTimer;
+ 	BOOLEAN fgBipKeyInstalled;
++	BOOLEAN fgPairwiseKeyInstalled;
++	UINT_8 ucBipKeyIdMask;
++	UINT_8 ucLastBipKeyId;
++	UINT_32 u4BipAssocGen;
++	UINT_32 u4BipKeySeq;
++	UINT_32 au4BipSlotGen[2];
++	UINT_8 aucBipAssocBssid[MAC_ADDR_LEN];
++	UINT_8 aucBipPeerAddr[2][MAC_ADDR_LEN];
++	UINT_8 aucBipKeyMaterial[2][16];
+ #endif
+ 	struct ESS_CHNL_INFO arCurEssChnlInfo[CFG_MAX_NUM_OF_CHNL_INFO];
+ 	UINT_8 ucCurEssChnlInfoNum;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/cmd_buf.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/cmd_buf.h
+index 86089b1e3831f0d240670dd083b4cfdcec4037d8..486df5176cc571290da996d8a89e79db8ea8c77d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/cmd_buf.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/cmd_buf.h
+@@ -78,6 +78,12 @@ struct _CMD_INFO_T {
+ 	UINT_32 u4InqueTime;
+ 	UINT_32 u4SendToFwTime;
+ 	UINT_32 u4FwResponseTime;
++#if CFG_SUPPORT_802_11W
++	BOOLEAN fgIsBipReinstall;
++	UINT_32 u4BipAssocGen;
++	UINT_32 u4BipSlotGen;
++#endif
++	BOOLEAN fgIsConnectWep;
+ };
+ 
+ /*******************************************************************************
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/wlan_def.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/wlan_def.h
+index 4f7911257af0c4cd4821be649d77106de30da592..aabef50eaa9229c1a3f362b6315570c2dfedec22 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/wlan_def.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/wlan_def.h
+@@ -645,6 +645,9 @@ typedef struct _RSN_INFO_T {
+ 	UINT_32 au4AuthKeyMgtSuite[MAX_NUM_SUPPORTED_AKM_SUITES];
+ 	UINT_16 u2RsnCap;
+ 	BOOLEAN fgRsnCapPresent;
++#if CFG_SUPPORT_802_11W
++	UINT_32 u4GroupMgmtCipherSuite;
++#endif
+ } /*__KAL_ATTRIB_PACKED__*/ RSN_INFO_T, *P_RSN_INFO_T;
+ 
+ #define MAX_NUM_SUPPORTED_WAPI_AKM_SUITES    1	/* max number of supported AKM suites */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
+index 461d197730f5cb038d2c97efbfc59e3de2865b2a..9e273470fd7be9d388e0d0fde614dffe197faa55 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/wlan_oid.h
+@@ -1929,3 +1929,80 @@ WLAN_STATUS
+ wlanoidSetWifiLogLevel(IN P_ADAPTER_T prAdapter,
+ 			IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);
+ 
++#ifndef _PARAM_CFG80211_CONNECT_T_DEFINED
++#define _PARAM_CFG80211_CONNECT_T_DEFINED
++typedef enum _ENUM_CFG80211_CONNECT_STATE_T {
++	CFG80211_CONNECT_PENDING = 0,
++	CFG80211_CONNECT_SENDING,
++	CFG80211_CONNECT_COMMITTING,
++	CFG80211_CONNECT_COMMITTED,
++	CFG80211_CONNECT_FAILED,
++	CFG80211_CONNECT_CANCELLED,
++} ENUM_CFG80211_CONNECT_STATE_T;
++
++typedef struct _PARAM_CFG80211_CONNECT_T {
++	ENUM_CFG80211_CONNECT_STATE_T eState;
++	UINT_32 u4RefCnt;
++	BOOLEAN fgCancelRequested;
++	WLAN_STATUS rResultStatus;
++	struct completion rDoneComp;
++	BOOLEAN fgHasSsid;
++	BOOLEAN fgHasBssid;
++	UINT_32 u4SsidLen;
++	UINT_8 aucSsid[PARAM_MAX_LEN_SSID];
++	UINT_8 aucBssid[MAC_ADDR_LEN];
++	UINT_32 u4CenterFreq;
++
++	ENUM_PARAM_OP_MODE_T eOpMode;
++	ENUM_PARAM_AUTH_MODE_T eAuthMode;
++	ENUM_PARAM_ENCRYPTION_STATUS_T eEncStatus;
++	BOOLEAN fgPrivacyInvoke;
++	UINT_32 u4WpaVersion;
++	UINT_32 u4CipherGroup;
++	UINT_32 u4CipherPairwise;
++	UINT_32 u4AuthAlg;
++#if CFG_SUPPORT_802_11W
++	UINT_32 u4Mfp;
++#endif
++	RSN_INFO_T rRsnInfo;
++	UINT_32 u4DesiredAkmSuiteCount;
++	UINT_32 au4DesiredAkmSuites[MAX_NUM_SUPPORTED_AKM_SUITES];
++
++	BOOLEAN fgCarryWpsIE;
++	UINT_8 aucWscAssocIE[200];
++	UINT_16 u2WscAssocIELen;
++#if CFG_SUPPORT_WAPI
++	BOOLEAN fgHasWapiIE;
++	UINT_8 aucWapiAssocIE[42];
++	UINT_16 u2WapiAssocIELen;
++#endif
++#if CFG_SUPPORT_HOTSPOT_2_0
++	BOOLEAN fgHasHs20IE;
++	BOOLEAN fgHasOsenIE;
++	UINT_8 aucHs20IE[200];
++	UINT_16 u2Hs20IELen;
++#endif
++#if CFG_SUPPORT_OKC
++	BOOLEAN fgOkcEnabled;
++	BOOLEAN fgHaveOkcPmkid;
++	PARAM_PMKID_T rOkcPmkid;
++#endif
++	BOOLEAN fgHasWepKey;
++	UINT_32 u4WepKeyIdx;
++	UINT_32 u4WepKeyLen;
++	UINT_8 aucWepKeyMaterial[16];
++	UINT_8 ucWepAlgId;
++
++	/* Worker-owned staged allocations */
++	PVOID pvPendingJoinMsg;
++	PVOID pvPendingInfraCmd;
++	BOOLEAN fgApplyInfraReset;
++} PARAM_CFG80211_CONNECT_T, *P_PARAM_CFG80211_CONNECT_T;
++
++WLAN_STATUS
++wlanoidSetCfg80211Connect(IN P_ADAPTER_T prAdapter,
++			  IN PVOID pvSetBuffer, IN UINT_32 u4SetBufferLen, OUT PUINT_32 pu4SetInfoLen);
++
++VOID wlanCfg80211ConnectReqPut(IN P_GLUE_INFO_T prGlueInfo, IN P_PARAM_CFG80211_CONNECT_T prReq);
++#endif /* _PARAM_CFG80211_CONNECT_T_DEFINED */
++
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+index b32873d45932d0b39fe8ebc611ee216346acb531..8e13fb9c28df1fa95de9a1948d60574cc2807095 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+@@ -3541,12 +3541,28 @@ VOID aisUpdateBssInfoForJOIN(IN P_ADAPTER_T prAdapter, P_STA_RECORD_T prStaRec,
+ 
+ 	/* 3 <4> Update BSS_INFO_T from BSS_DESC_T */
+ 	prBssDesc = prAisFsmInfo->prTargetBssDesc;
+-	if (prBssDesc)
++	if (prBssDesc) {
+ 		COPY_SSID(rSsid.aucSsid, rSsid.u4SsidLen,
+ 			prBssDesc->aucSSID, prBssDesc->ucSSIDLen);
+-	else
++		if (prBssDesc->u4RsnSelectedAKMSuite != 0) {
++			prAisBssInfo->u4RsnSelectedGroupCipher = prBssDesc->u4RsnSelectedGroupCipher;
++			prAisBssInfo->u4RsnSelectedPairwiseCipher = prBssDesc->u4RsnSelectedPairwiseCipher;
++			prAisBssInfo->u4RsnSelectedAKMSuite = prBssDesc->u4RsnSelectedAKMSuite;
++		}
++	} else {
+ 		COPY_SSID(rSsid.aucSsid, rSsid.u4SsidLen,
+ 			prConnSettings->aucSSID, prConnSettings->ucSSIDLen);
++	}
++
++#if CFG_SUPPORT_802_11W
++	/*
++	 * port: publish the negotiated MFP state only after association
++	 * succeeds, and drop any BIP/PTK key tracking from a previous link.
++	 */
++	rsnClearAisBipKeyState(prAdapter);
++	prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection =
++		prBssDesc ? prBssDesc->fgMgmtProtection : FALSE;
++#endif
+ 
+ 	prBssDesc = scanSearchBssDescByBssidAndSsid(prAdapter, prAssocRspFrame->aucBSSID, TRUE, &rSsid);
+ 	if (prBssDesc) {
+@@ -3956,6 +3972,11 @@ VOID aisFsmDisconnect(IN P_ADAPTER_T prAdapter, IN BOOLEAN fgDelayIndication)
+ 	if (prAisBssInfo->ucReasonOfDisconnect != DISCONNECT_REASON_CODE_REASSOCIATION) {
+ 		aisChangeMediaState(prAdapter, PARAM_MEDIA_STATE_DISCONNECTED);
+ 
++#if CFG_SUPPORT_802_11W
++		prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
++		rsnClearAisBipKeyState(prAdapter);
++#endif
++
+ 		/* 4 <4.1> sync. with firmware */
+ 		nicUpdateBss(prAdapter, NETWORK_TYPE_AIS_INDEX);
+ 	}
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c
+index 0c4a03e556312207f12021151c52c8090ed027d1..746174f9039048b39b6c0cc23ed245458ab99e5d 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/rsn.c
+@@ -83,6 +83,11 @@ BOOLEAN rsnParseRsnIE(IN P_ADAPTER_T prAdapter, IN P_RSN_INFO_ELEM_T prInfoElem,
+ 	PUINT_8 pucPairSuite = NULL;
+ 	PUINT_8 pucAuthSuite = NULL;
+ 	PUINT_8 cp;
++	BOOLEAN fgCapPresent = FALSE;
++#if CFG_SUPPORT_802_11W
++	UINT_16 u2PmkidCount = 0;
++	UINT_32 u4GroupMgmtSuite = RSN_CIPHER_SUITE_AES_128_CMAC;
++#endif
+ 
+ 	DEBUGFUNC("rsnParseRsnIE");
+ 
+@@ -187,7 +192,49 @@ BOOLEAN rsnParseRsnIE(IN P_ADAPTER_T prAdapter, IN P_RSN_INFO_ELEM_T prInfoElem,
+ 			return FALSE;
+ 		}
+ 
++		fgCapPresent = TRUE;
+ 		WLAN_GET_FIELD_16(cp, &u2Cap);
++		cp += 2;
++		u4RemainRsnIeLen -= 2;
++
++#if CFG_SUPPORT_802_11W
++		if (u4RemainRsnIeLen == 0)
++			break;
++
++		/* Parse PMKID Count and skip PMKID List. */
++		if (u4RemainRsnIeLen < 2) {
++			DBGLOG(RSN, TRACE, "Fail to parse RSN IE in PMKID count (IE len: %d)\n",
++					    prInfoElem->ucLength);
++			return FALSE;
++		}
++
++		WLAN_GET_FIELD_16(cp, &u2PmkidCount);
++		cp += 2;
++		u4RemainRsnIeLen -= 2;
++
++		if ((UINT_32) u2PmkidCount > (UINT_32) u4RemainRsnIeLen / 16) {
++			DBGLOG(RSN, TRACE, "Fail to parse RSN IE in PMKID list (count=%u, rem=%d)\n",
++					    u2PmkidCount, u4RemainRsnIeLen);
++			return FALSE;
++		}
++		i = (UINT_32) u2PmkidCount * 16;
++		cp += i;
++		u4RemainRsnIeLen -= (INT_32) i;
++
++		if (u4RemainRsnIeLen == 0)
++			break;
++
++		/* Parse Group Management Cipher Suite (IEEE 802.11 9.4.2.24). */
++		if (u4RemainRsnIeLen < 4) {
++			DBGLOG(RSN, TRACE, "Fail to parse RSN IE in group mgmt cipher suite (IE len: %d)\n",
++					    prInfoElem->ucLength);
++			return FALSE;
++		}
++
++		WLAN_GET_FIELD_32(cp, &u4GroupMgmtSuite);
++		cp += 4;
++		u4RemainRsnIeLen -= 4;
++#endif
+ 	} while (FALSE);
+ 
+ 	/* Save the RSN information for the BSS. */
+@@ -271,7 +318,8 @@ BOOLEAN rsnParseRsnIE(IN P_ADAPTER_T prAdapter, IN P_RSN_INFO_ELEM_T prInfoElem,
+ 
+ 	prRsnInfo->u2RsnCap = u2Cap;
+ #if CFG_SUPPORT_802_11W
+-	prRsnInfo->fgRsnCapPresent = TRUE;
++	prRsnInfo->fgRsnCapPresent = fgCapPresent;
++	prRsnInfo->u4GroupMgmtCipherSuite = u4GroupMgmtSuite;
+ #endif
+ 	DBGLOG(RSN, LOUD, "RSN cap: 0x%04x\n", prRsnInfo->u2RsnCap);
+ 
+@@ -514,6 +562,9 @@ BOOLEAN rsnParseWpaIE(IN P_ADAPTER_T prAdapter, IN P_WPA_INFO_ELEM_T prInfoElem,
+ 		prWpaInfo->fgRsnCapPresent = FALSE;
+ 		prWpaInfo->u2RsnCap = 0;
+ 	}
++#if CFG_SUPPORT_802_11W
++	prWpaInfo->u4GroupMgmtCipherSuite = 0;
++#endif
+ 
+ 	return TRUE;
+ }				/* rsnParseWpaIE */
+@@ -564,35 +615,72 @@ BOOLEAN rsnSearchSupportedCipher(IN P_ADAPTER_T prAdapter, IN UINT_32 u4Cipher,
+ /*----------------------------------------------------------------------------*/
+ BOOLEAN rsnIsSuitableBSS(IN P_ADAPTER_T prAdapter, IN P_RSN_INFO_T prBssRsnInfo)
+ {
+-	UINT_8 i = 0;
++	P_RSN_INFO_T prConnRsnInfo = &prAdapter->rWifiVar.rConnSettings.rRsnInfo;
++	UINT_32 i, j;
+ 
+ 	DEBUGFUNC("rsnIsSuitableBSS");
+ 
+-	do {
+-		if ((prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4GroupKeyCipherSuite & 0x000000FF) !=
+-		    GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite)) {
+-			DBGLOG(RSN, WARN, "Break by GroupKeyCipherSuite\n");
+-			break;
+-		}
+-		for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
+-			if (((prAdapter->rWifiVar.rConnSettings.rRsnInfo.au4PairwiseKeyCipherSuite[0] & 0x000000FF) !=
+-			     GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i]))
+-			    && (i == prBssRsnInfo->u4PairwiseKeyCipherSuiteCount - 1)) {
+-				DBGLOG(RSN, WARN, "Break by PairwiseKeyCipherSuite\n");
+-				break;
++	if (prConnRsnInfo->u4GroupKeyCipherSuite &&
++	    (prConnRsnInfo->u4GroupKeyCipherSuite & 0x000000FF) !=
++	    GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite)) {
++		DBGLOG(RSN, WARN, "Break by GroupKeyCipherSuite\n");
++		return FALSE;
++	}
++
++	if (prConnRsnInfo->u4PairwiseKeyCipherSuiteCount > 0) {
++		BOOLEAN fgMatched = FALSE;
++
++		if (prBssRsnInfo->u4PairwiseKeyCipherSuiteCount == 1 &&
++		    GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[0]) == CIPHER_SUITE_NONE) {
++			UINT_8 ucGrpType = GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite);
++
++			for (j = 0; j < prConnRsnInfo->u4PairwiseKeyCipherSuiteCount; j++) {
++				UINT_8 ucWantType = (UINT_8)
++					(prConnRsnInfo->au4PairwiseKeyCipherSuite[j] & 0x000000FF);
++
++				if (ucWantType == ucGrpType) {
++					fgMatched = TRUE;
++					break;
++				}
++			}
++		} else {
++			for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount && !fgMatched; i++) {
++				UINT_8 ucBssType = GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i]);
++
++				for (j = 0; j < prConnRsnInfo->u4PairwiseKeyCipherSuiteCount; j++) {
++					if ((prConnRsnInfo->au4PairwiseKeyCipherSuite[j] & 0x000000FF) == ucBssType) {
++						fgMatched = TRUE;
++						break;
++					}
++				}
+ 			}
+ 		}
+-		for (i = 0; i < prBssRsnInfo->u4AuthKeyMgtSuiteCount; i++) {
+-			if (((prAdapter->rWifiVar.rConnSettings.rRsnInfo.au4AuthKeyMgtSuite[0] & 0x000000FF) !=
+-			     GET_SELECTOR_TYPE(prBssRsnInfo->au4AuthKeyMgtSuite[i]))
+-			    && (i == prBssRsnInfo->u4AuthKeyMgtSuiteCount - 1)) {
+-				DBGLOG(RSN, WARN, "Break by AuthKeyMgtSuite\n");
+-				break;
++		if (!fgMatched) {
++			DBGLOG(RSN, WARN, "Break by PairwiseKeyCipherSuite\n");
++			return FALSE;
++		}
++	}
++
++	if (prConnRsnInfo->u4AuthKeyMgtSuiteCount > 0) {
++		BOOLEAN fgMatched = FALSE;
++
++		for (i = 0; i < prBssRsnInfo->u4AuthKeyMgtSuiteCount && !fgMatched; i++) {
++			UINT_8 ucBssType = GET_SELECTOR_TYPE(prBssRsnInfo->au4AuthKeyMgtSuite[i]);
++
++			for (j = 0; j < prConnRsnInfo->u4AuthKeyMgtSuiteCount; j++) {
++				if ((prConnRsnInfo->au4AuthKeyMgtSuite[j] & 0x000000FF) == ucBssType) {
++					fgMatched = TRUE;
++					break;
++				}
+ 			}
+ 		}
+-		return TRUE;
+-	} while (FALSE);
+-	return FALSE;
++		if (!fgMatched) {
++			DBGLOG(RSN, WARN, "Break by AuthKeyMgtSuite\n");
++			return FALSE;
++		}
++	}
++
++	return TRUE;
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+@@ -663,6 +751,9 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 	P_RSN_INFO_T prBssRsnInfo;
+ 	ENUM_NETWORK_TYPE_INDEX_T eNetwotkType;
+ 	BOOLEAN fgIsWpsActive = (BOOLEAN) FALSE;
++#if CFG_SUPPORT_802_11W
++	BOOLEAN fgMgmtProtection = FALSE;
++#endif
+ 
+ 	DEBUGFUNC("rsnPerformPolicySelection");
+ 
+@@ -676,6 +767,9 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 	prBss->u4RsnSelectedGroupCipher = 0;
+ 	prBss->u4RsnSelectedAKMSuite = 0;
+ 	prBss->ucEncLevel = 0;
++#if CFG_SUPPORT_802_11W
++	prBss->fgMgmtProtection = FALSE;
++#endif
+ 
+ #if CFG_SUPPORT_WPS
+ 	fgIsWpsActive = kalWSCGetActiveState(prAdapter->prGlueInfo);
+@@ -762,37 +856,65 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 		return FALSE;
+ 	}
+ #endif
++	/* Enforce explicit userspace group cipher when provided via cfg80211 */
++	if (prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4GroupKeyCipherSuite &&
++	    (prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4GroupKeyCipherSuite & 0x000000FF) !=
++	    GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite)) {
++		DBGLOG(RSN, WARN, "Skip BSS: group cipher mismatch (want 0x%08x, bss 0x%08x)\n",
++		       prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4GroupKeyCipherSuite,
++		       prBssRsnInfo->u4GroupKeyCipherSuite);
++		return FALSE;
++	}
++
+ 	if (prBssRsnInfo->u4PairwiseKeyCipherSuiteCount == 1 &&
+ 	    GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[0]) == CIPHER_SUITE_NONE) {
+ 		/*
+ 		 * Since the pairwise cipher use the same cipher suite as the group
+ 		 * cipher in the BSS, we check the group cipher suite against the
+-		 * current encryption status.
++		 * current encryption status or explicit userspace pairwise list.
+ 		 */
+ 		fgSuiteSupported = FALSE;
+ 
+-		switch (prBssRsnInfo->u4GroupKeyCipherSuite) {
+-		case WPA_CIPHER_SUITE_CCMP:
+-		case RSN_CIPHER_SUITE_CCMP:
+-			if (prAdapter->rWifiVar.rConnSettings.eEncStatus == ENUM_ENCRYPTION3_ENABLED)
+-				fgSuiteSupported = TRUE;
+-			break;
++		if (prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4PairwiseKeyCipherSuiteCount > 0) {
++			UINT_32 k;
++			UINT_8 ucGrpType = GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite);
+ 
+-		case WPA_CIPHER_SUITE_TKIP:
+-		case RSN_CIPHER_SUITE_TKIP:
+-			if (prAdapter->rWifiVar.rConnSettings.eEncStatus == ENUM_ENCRYPTION2_ENABLED)
+-				fgSuiteSupported = TRUE;
+-			break;
++			for (k = 0; k < prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4PairwiseKeyCipherSuiteCount; k++) {
++				UINT_8 ucWantType = (UINT_8)
++					(prAdapter->rWifiVar.rConnSettings.rRsnInfo.au4PairwiseKeyCipherSuite[k] & 0x000000FF);
+ 
+-		case WPA_CIPHER_SUITE_WEP40:
+-		case WPA_CIPHER_SUITE_WEP104:
+-			if (prAdapter->rWifiVar.rConnSettings.eEncStatus == ENUM_ENCRYPTION1_ENABLED)
+-				fgSuiteSupported = TRUE;
+-			break;
++				if (ucWantType == ucGrpType &&
++				    rsnSearchSupportedCipher(prAdapter, prBssRsnInfo->u4GroupKeyCipherSuite, &j)) {
++					fgSuiteSupported = TRUE;
++					break;
++				}
++			}
++		} else {
++			switch (prBssRsnInfo->u4GroupKeyCipherSuite) {
++			case WPA_CIPHER_SUITE_CCMP:
++			case RSN_CIPHER_SUITE_CCMP:
++				if (prAdapter->rWifiVar.rConnSettings.eEncStatus == ENUM_ENCRYPTION3_ENABLED)
++					fgSuiteSupported = TRUE;
++				break;
++
++			case WPA_CIPHER_SUITE_TKIP:
++			case RSN_CIPHER_SUITE_TKIP:
++				if (prAdapter->rWifiVar.rConnSettings.eEncStatus == ENUM_ENCRYPTION2_ENABLED)
++					fgSuiteSupported = TRUE;
++				break;
++
++			case WPA_CIPHER_SUITE_WEP40:
++			case WPA_CIPHER_SUITE_WEP104:
++			case RSN_CIPHER_SUITE_WEP40:
++			case RSN_CIPHER_SUITE_WEP104:
++				if (prAdapter->rWifiVar.rConnSettings.eEncStatus == ENUM_ENCRYPTION1_ENABLED)
++					fgSuiteSupported = TRUE;
++				break;
++			}
+ 		}
+ 
+ 		if (fgSuiteSupported) {
+-			u4PairwiseCipher = WPA_CIPHER_SUITE_NONE;
++			u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[0];
+ 			u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
+ 		}
+ #if DBG
+@@ -807,51 +929,78 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 		DBGLOG(RSN, TRACE, "eEncStatus %d %d 0x%x\n", prAdapter->rWifiVar.rConnSettings.eEncStatus,
+ 				    (UINT_32) prBssRsnInfo->u4PairwiseKeyCipherSuiteCount,
+ 				    (UINT_32) prBssRsnInfo->au4PairwiseKeyCipherSuite[0]);
+-		/* Select pairwise/group ciphers */
+-		switch (prAdapter->rWifiVar.rConnSettings.eEncStatus) {
+-		case ENUM_ENCRYPTION3_ENABLED:
+-			for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
+-				if (GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
+-				    == CIPHER_SUITE_CCMP) {
+-					u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++		if (prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4PairwiseKeyCipherSuiteCount > 0) {
++			UINT_32 k;
++
++			/*
++			 * Select the first supported pairwise cipher common to
++			 * userspace's requested list (in preference order) and
++			 * the candidate BSS.
++			 */
++			for (k = 0; k < prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4PairwiseKeyCipherSuiteCount &&
++				    !u4PairwiseCipher; k++) {
++				UINT_8 ucWantType = (UINT_8)
++					(prAdapter->rWifiVar.rConnSettings.rRsnInfo.au4PairwiseKeyCipherSuite[k] & 0x000000FF);
++
++				for (i = 0; i < (INT_32) prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
++					UINT_32 u4Cand = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++
++					if (GET_SELECTOR_TYPE(u4Cand) == ucWantType &&
++					    rsnSearchSupportedCipher(prAdapter, u4Cand, &j)) {
++						u4PairwiseCipher = u4Cand;
++						break;
++					}
+ 				}
+ 			}
+-			u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
+-			break;
+-
+-		case ENUM_ENCRYPTION2_ENABLED:
+-			for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
+-				if (GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
+-				    == CIPHER_SUITE_TKIP) {
+-					u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++			if (u4PairwiseCipher)
++				u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
++		} else {
++			/* Legacy WEXT fallback: select pairwise/group ciphers from eEncStatus */
++			switch (prAdapter->rWifiVar.rConnSettings.eEncStatus) {
++			case ENUM_ENCRYPTION3_ENABLED:
++				for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
++					if (GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
++					    == CIPHER_SUITE_CCMP) {
++						u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++					}
+ 				}
+-			}
+-			if (GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite) == CIPHER_SUITE_CCMP)
+-				DBGLOG(RSN, WARN, "Cannot join CCMP BSS\n");
+-			else
+ 				u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
+-			break;
++				break;
+ 
+-		case ENUM_ENCRYPTION1_ENABLED:
+-			for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
+-				if (GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
+-				    == CIPHER_SUITE_WEP40 ||
+-				    GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
+-				    == CIPHER_SUITE_WEP104) {
+-					u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++			case ENUM_ENCRYPTION2_ENABLED:
++				for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
++					if (GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
++					    == CIPHER_SUITE_TKIP) {
++						u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++					}
+ 				}
+-			}
+-			if (GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite) ==
+-			    CIPHER_SUITE_CCMP ||
+-			    GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite) == CIPHER_SUITE_TKIP) {
+-				DBGLOG(RSN, WARN, "Cannot join CCMP/TKIP BSS\n");
+-			} else {
+-				u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
+-			}
+-			break;
++				if (GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite) == CIPHER_SUITE_CCMP)
++					DBGLOG(RSN, WARN, "Cannot join CCMP BSS\n");
++				else
++					u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
++				break;
+ 
+-		default:
+-			break;
++			case ENUM_ENCRYPTION1_ENABLED:
++				for (i = 0; i < prBssRsnInfo->u4PairwiseKeyCipherSuiteCount; i++) {
++					if (GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
++					    == CIPHER_SUITE_WEP40 ||
++					    GET_SELECTOR_TYPE(prBssRsnInfo->au4PairwiseKeyCipherSuite[i])
++					    == CIPHER_SUITE_WEP104) {
++						u4PairwiseCipher = prBssRsnInfo->au4PairwiseKeyCipherSuite[i];
++					}
++				}
++				if (GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite) ==
++				    CIPHER_SUITE_CCMP ||
++				    GET_SELECTOR_TYPE(prBssRsnInfo->u4GroupKeyCipherSuite) == CIPHER_SUITE_TKIP) {
++					DBGLOG(RSN, WARN, "Cannot join CCMP/TKIP BSS\n");
++				} else {
++					u4GroupCipher = prBssRsnInfo->u4GroupKeyCipherSuite;
++				}
++				break;
++
++			default:
++				break;
++			}
+ 		}
+ 	}
+ 
+@@ -889,8 +1038,11 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 	}
+ #endif
+ 
+-	/* Verify if selected pairwisse cipher is supported */
+-	fgSuiteSupported = rsnSearchSupportedCipher(prAdapter, u4PairwiseCipher, &i);
++	/* Verify if selected pairwise cipher is supported (group-key-only defers to group cipher) */
++	if (GET_SELECTOR_TYPE(u4PairwiseCipher) == CIPHER_SUITE_NONE)
++		fgSuiteSupported = TRUE;
++	else
++		fgSuiteSupported = rsnSearchSupportedCipher(prAdapter, u4PairwiseCipher, &i);
+ 
+ 	/* Verify if selected group cipher is supported */
+ 	if (fgSuiteSupported)
+@@ -908,22 +1060,36 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 	 * the given BSS, we fail to perform RSNA policy selection.
+ 	 */
+ 	/* Attempt to find any overlapping supported AKM suite. */
+-	if (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_FT_PSK &&
+-			rsnSearchAKMSuite(prAdapter, RSN_AKM_SUITE_FT_PSK, &j))
++	if (prAdapter->rWifiVar.rConnSettings.u4DesiredAkmSuiteCount > 0) {
++		UINT_32 k;
++
++		for (k = 0; k < prAdapter->rWifiVar.rConnSettings.u4DesiredAkmSuiteCount && !u4AkmSuite; k++) {
++			UINT_32 u4Want = prAdapter->rWifiVar.rConnSettings.au4DesiredAkmSuites[k];
++
++			for (i = 0; i < (INT_32) prBssRsnInfo->u4AuthKeyMgtSuiteCount; i++) {
++				if (prBssRsnInfo->au4AuthKeyMgtSuite[i] == u4Want &&
++				    rsnSearchAKMSuite(prAdapter, u4Want, &j)) {
++					u4AkmSuite = u4Want;
++					break;
++				}
++			}
++		}
++	} else if (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_FT_PSK &&
++			rsnSearchAKMSuite(prAdapter, RSN_AKM_SUITE_FT_PSK, &j)) {
+ 		u4AkmSuite = RSN_AKM_SUITE_FT_PSK;
+-	else if (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_FT &&
+-				rsnSearchAKMSuite(prAdapter, RSN_AKM_SUITE_FT_802_1X, &j))
++	} else if (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_FT &&
++				rsnSearchAKMSuite(prAdapter, RSN_AKM_SUITE_FT_802_1X, &j)) {
+ 		u4AkmSuite = RSN_AKM_SUITE_FT_802_1X;
+-	else
++	} else {
+ #if CFG_SUPPORT_802_11W
+-	if (i != 0)
+-		for (i = (prBssRsnInfo->u4AuthKeyMgtSuiteCount - 1); i >= 0; i--) {
++		for (i = (INT_32) prBssRsnInfo->u4AuthKeyMgtSuiteCount - 1; i >= 0; i--) {
+ #else
+-	for (i = 0; i < prBssRsnInfo->u4AuthKeyMgtSuiteCount; i++) {
++		for (i = 0; i < prBssRsnInfo->u4AuthKeyMgtSuiteCount; i++) {
+ #endif
+-		if (rsnSearchAKMSuite(prAdapter, prBssRsnInfo->au4AuthKeyMgtSuite[i], &j)) {
+-			u4AkmSuite = prBssRsnInfo->au4AuthKeyMgtSuite[i];
+-			break;
++			if (rsnSearchAKMSuite(prAdapter, prBssRsnInfo->au4AuthKeyMgtSuite[i], &j)) {
++				u4AkmSuite = prBssRsnInfo->au4AuthKeyMgtSuite[i];
++				break;
++			}
+ 		}
+ 	}
+ 
+@@ -948,41 +1114,64 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 			    (UINT_8) ((u4AkmSuite >> 16) & 0x000000FF), (UINT_8) ((u4AkmSuite >> 24) & 0x000000FF));
+ 
+ #if CFG_SUPPORT_802_11W
+-	DBGLOG(RSN, TRACE, "MFP setting = %d\n ", kalGetMfpSetting(prAdapter->prGlueInfo));
+-
+-	if (kalGetMfpSetting(prAdapter->prGlueInfo) == RSN_AUTH_MFP_REQUIRED) {
+-		if (!prBssRsnInfo->fgRsnCapPresent) {
+-			DBGLOG(RSN, TRACE, "Skip RSN IE, No MFP Required Capability.\n");
+-			return FALSE;
+-		} else if (!(prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPC)) {
+-			DBGLOG(RSN, TRACE, "Skip RSN IE, No MFP Required\n");
++	{
++		UINT_32 u4MfpSetting = kalGetMfpSetting(prAdapter->prGlueInfo);
++		BOOLEAN fgIsRsn = (prBssRsnInfo->ucElemId == ELEM_ID_RSN);
++		BOOLEAN fgApMfpc = fgIsRsn && prBssRsnInfo->fgRsnCapPresent &&
++				   ((prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPC) != 0);
++		BOOLEAN fgApMfpr = fgIsRsn && prBssRsnInfo->fgRsnCapPresent &&
++				   ((prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPR) != 0);
++		BOOLEAN fgGroupMgmtSupported = fgIsRsn &&
++			(prBssRsnInfo->u4GroupMgmtCipherSuite == RSN_CIPHER_SUITE_AES_128_CMAC);
++
++		DBGLOG(RSN, TRACE, "MFP setting = %u, AP MFPC=%d MFPR=%d GMCS=0x%08x\n",
++		       u4MfpSetting, fgApMfpc, fgApMfpr, prBssRsnInfo->u4GroupMgmtCipherSuite);
++
++		/* Invalid RSN Capabilities per IEEE 802.11: MFPR=1 requires MFPC=1 */
++		if (fgApMfpr && !fgApMfpc) {
++			DBGLOG(RSN, WARN, "[MFP] Skip BSS with invalid RSN cap (MFPR without MFPC)\n");
+ 			return FALSE;
+ 		}
+-		prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = TRUE;
+-	} else if (kalGetMfpSetting(prAdapter->prGlueInfo) == RSN_AUTH_MFP_OPTIONAL) {
+-		if (prBssRsnInfo->u2RsnCap && ((prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPR) ||
+-					       (prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPC))) {
+-			prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = TRUE;
++
++		if (u4MfpSetting == RSN_AUTH_MFP_REQUIRED) {
++			if (!fgApMfpc) {
++				DBGLOG(RSN, TRACE, "[MFP] Skip RSN IE: MFP required but AP lacks MFPC\n");
++				return FALSE;
++			}
++			if (!fgGroupMgmtSupported) {
++				DBGLOG(RSN, WARN, "[MFP] Skip RSN IE: unsupported group mgmt cipher 0x%08x\n",
++				       prBssRsnInfo->u4GroupMgmtCipherSuite);
++				return FALSE;
++			}
++			fgMgmtProtection = TRUE;
++		} else if (u4MfpSetting == RSN_AUTH_MFP_OPTIONAL) {
++			if (fgApMfpc && fgGroupMgmtSupported) {
++				fgMgmtProtection = TRUE;
++			} else if (fgApMfpr) {
++				DBGLOG(RSN, WARN, "[MFP] Skip RSN IE: AP requires MFP with unsupported GMCS 0x%08x\n",
++				       prBssRsnInfo->u4GroupMgmtCipherSuite);
++				return FALSE;
++			} else {
++				fgMgmtProtection = FALSE;
++			}
+ 		} else {
+-			prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
++			/*
++			 * port: userspace did not ask for MFP (NL80211_MFP_NO). Do not
++			 * advertise MFPC behind wpa_supplicant's back: without an IGTK
++			 * installed, firmware sends robust action frames (ADDBA/DELBA)
++			 * unprotected to an AP that now requires protection. Never
++			 * rewrite rWpaInfo.u4Mfp here.
++			 */
++			fgMgmtProtection = FALSE;
+ 		}
+-	} else {
+-		if (prBssRsnInfo->fgRsnCapPresent && prBssRsnInfo->u2RsnCap) {
+-			if (prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPC) {
+-				prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = TRUE;
+-				prAdapter->prGlueInfo->rWpaInfo.u4Mfp = RSN_AUTH_MFP_OPTIONAL;
+-			} else
+-				prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection = FALSE;
+-		}
+-	}
+-	if (prBssRsnInfo->fgRsnCapPresent && (prBssRsnInfo->u2RsnCap & ELEM_WPA_CAP_MFPR)) {
+-		if (prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection == FALSE) {
+-			DBGLOG(RSN, TRACE, "[MFP] Skip RSN IE, No MFP Required Capability\n");
++
++		if (fgApMfpr && !fgMgmtProtection) {
++			DBGLOG(RSN, TRACE, "[MFP] Skip RSN IE, AP requires MFP\n");
+ 			return FALSE;
+ 		}
+-	}
+-	DBGLOG(RSN, TRACE, "fgMgmtProtection = %d\n ", prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection);
+ 
++		DBGLOG(RSN, TRACE, "candidate fgMgmtProtection = %d\n", fgMgmtProtection);
++	}
+ #endif
+ 
+ 	if (GET_SELECTOR_TYPE(u4GroupCipher) == CIPHER_SUITE_CCMP) {
+@@ -998,6 +1187,9 @@ BOOLEAN rsnPerformPolicySelection(IN P_ADAPTER_T prAdapter, IN P_BSS_DESC_T prBs
+ 	prBss->u4RsnSelectedPairwiseCipher = u4PairwiseCipher;
+ 	prBss->u4RsnSelectedGroupCipher = u4GroupCipher;
+ 	prBss->u4RsnSelectedAKMSuite = u4AkmSuite;
++#if CFG_SUPPORT_802_11W
++	prBss->fgMgmtProtection = fgMgmtProtection;
++#endif
+ 
+ 	return TRUE;
+ 
+@@ -1275,23 +1467,38 @@ VOID rsnGenerateRSNIE(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo)
+ 		     (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_PSK) ||
+ 			 (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_FT_PSK) ||
+ 			 (prAdapter->rWifiVar.rConnSettings.eAuthMode == AUTH_MODE_WPA2_FT)))) {
++		P_BSS_DESC_T prTargetBssDesc =
++			(eNetworkId == NETWORK_TYPE_AIS_INDEX) ?
++			prAdapter->rWifiVar.rAisFsmInfo.prTargetBssDesc : NULL;
++		UINT_32 u4GroupCipher = prAdapter->rWifiVar.arBssInfo[eNetworkId].u4RsnSelectedGroupCipher;
++		UINT_32 u4PairwiseCipher = prAdapter->rWifiVar.arBssInfo[eNetworkId].u4RsnSelectedPairwiseCipher;
++		UINT_32 u4AkmSuite = prAdapter->rWifiVar.arBssInfo[eNetworkId].u4RsnSelectedAKMSuite;
++#if CFG_SUPPORT_802_11W
++		BOOLEAN fgTargetMgmtProt = prTargetBssDesc ? prTargetBssDesc->fgMgmtProtection : FALSE;
++#endif
++
++		if (prTargetBssDesc && prTargetBssDesc->u4RsnSelectedAKMSuite != 0) {
++			u4GroupCipher = prTargetBssDesc->u4RsnSelectedGroupCipher;
++			u4PairwiseCipher = prTargetBssDesc->u4RsnSelectedPairwiseCipher;
++			u4AkmSuite = prTargetBssDesc->u4RsnSelectedAKMSuite;
++		}
++
+ 		/* Construct a RSN IE for association request frame. */
+ 		RSN_IE(pucBuffer)->ucElemId = ELEM_ID_RSN;
+ 		RSN_IE(pucBuffer)->ucLength = ELEM_ID_RSN_LEN_FIXED;
+ 		WLAN_SET_FIELD_16(&RSN_IE(pucBuffer)->u2Version, 1);	/* Version */
+-		WLAN_SET_FIELD_32(&RSN_IE(pucBuffer)->u4GroupKeyCipherSuite,
+-			prAdapter->rWifiVar.arBssInfo[eNetworkId].u4RsnSelectedGroupCipher);	/* Group key suite */
++		WLAN_SET_FIELD_32(&RSN_IE(pucBuffer)->u4GroupKeyCipherSuite, u4GroupCipher);	/* Group key suite */
+ 		cp = (PUCHAR) &RSN_IE(pucBuffer)->aucPairwiseKeyCipherSuite1[0];
+ 		WLAN_SET_FIELD_16(&RSN_IE(pucBuffer)->u2PairwiseKeyCipherSuiteCount, 1);
+-		WLAN_SET_FIELD_32(cp, prAdapter->rWifiVar.arBssInfo[eNetworkId].u4RsnSelectedPairwiseCipher);
++		WLAN_SET_FIELD_32(cp, u4PairwiseCipher);
+ 		cp += 4;
+ 		WLAN_SET_FIELD_16(cp, 1);	/* AKM suite count */
+ 		cp += 2;
+-		WLAN_SET_FIELD_32(cp, prAdapter->rWifiVar.arBssInfo[eNetworkId].u4RsnSelectedAKMSuite);	/* AKM suite */
++		WLAN_SET_FIELD_32(cp, u4AkmSuite);	/* AKM suite */
+ 		cp += 4;
+ 		WLAN_SET_FIELD_16(cp, prAdapter->rWifiVar.arBssInfo[eNetworkId].u2RsnSelectedCapInfo);/* Capabilities */
+ #if CFG_SUPPORT_802_11W
+-		if (eNetworkId == NETWORK_TYPE_AIS_INDEX && prAdapter->rWifiVar.rAisSpecificBssInfo.fgMgmtProtection) {
++		if (eNetworkId == NETWORK_TYPE_AIS_INDEX && fgTargetMgmtProt) {
+ 			if (kalGetMfpSetting(prAdapter->prGlueInfo) == RSN_AUTH_MFP_REQUIRED) {
+ 				/* Both MFPC and MFPR need to be set if MFP required */
+ 				WLAN_SET_FIELD_16(cp, ELEM_WPA_CAP_MFPC | ELEM_WPA_CAP_MFPR);	/* Capabilities */
+@@ -1328,7 +1535,8 @@ VOID rsnGenerateRSNIE(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo)
+ 				cp += sizeof(PARAM_PMKID_VALUE);
+ 			}
+ #if CFG_SUPPORT_802_11W
+-			if (kalGetMfpSetting(prAdapter->prGlueInfo) != RSN_AUTH_MFP_DISABLED) {
++			/* port: emit group management suite only when MFP is active for target BSS */
++			if (fgTargetMgmtProt) {
+ 				if (!fgPmkidExist) {
+ 					/* Empty PMKID Count */
+ 					WLAN_SET_FIELD_16(cp, 0);	/* PMKID count */
+@@ -1945,12 +2153,77 @@ VOID rsnGenerateWSCIE(IN P_ADAPTER_T prAdapter, IN P_MSDU_INFO_T prMsduInfo)
+ *           FALSE
+ */
+ /*----------------------------------------------------------------------------*/
++VOID rsnClearAisBipKeyState(IN P_ADAPTER_T prAdapter)
++{
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++
++	if (!prAdapter)
++		return;
++
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++	prAisSpecBssInfo->u4BipAssocGen++;
++	prAisSpecBssInfo->au4BipSlotGen[0] = 0;
++	prAisSpecBssInfo->au4BipSlotGen[1] = 0;
++	prAisSpecBssInfo->fgBipKeyInstalled = FALSE;
++	prAisSpecBssInfo->fgPairwiseKeyInstalled = FALSE;
++	prAisSpecBssInfo->ucBipKeyIdMask = 0;
++	prAisSpecBssInfo->ucLastBipKeyId = 0;
++	kalMemZero(prAisSpecBssInfo->aucBipAssocBssid, sizeof(prAisSpecBssInfo->aucBipAssocBssid));
++	kalMemZero(prAisSpecBssInfo->aucBipPeerAddr, sizeof(prAisSpecBssInfo->aucBipPeerAddr));
++	memzero_explicit(prAisSpecBssInfo->aucBipKeyMaterial,
++			 sizeof(prAisSpecBssInfo->aucBipKeyMaterial));
++}
++
++BOOLEAN rsnIsBipReinstallCurrent(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo)
++{
++	P_BSS_INFO_T prAisBssInfo;
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++	P_WIFI_CMD_T prWifiCmd;
++	P_CMD_802_11_KEY prCmdKey;
++	UINT_8 ucSlot;
++
++	if (!prAdapter || !prCmdInfo || !prCmdInfo->fgIsBipReinstall || !prCmdInfo->pucInfoBuffer)
++		return FALSE;
++
++	prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++	prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++	if (prCmdKey->ucKeyId != 4 && prCmdKey->ucKeyId != 5)
++		return FALSE;
++	ucSlot = prCmdKey->ucKeyId - 4;
++
++	prAisBssInfo = &prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX];
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++
++	return (prAisBssInfo->eConnectionState == PARAM_MEDIA_STATE_CONNECTED &&
++		prAisSpecBssInfo->fgMgmtProtection &&
++		prAisSpecBssInfo->fgPairwiseKeyInstalled &&
++		prAisSpecBssInfo->u4BipAssocGen == prCmdInfo->u4BipAssocGen &&
++		prAisSpecBssInfo->ucLastBipKeyId == prCmdKey->ucKeyId &&
++		(prAisSpecBssInfo->ucBipKeyIdMask & BIT(ucSlot)) &&
++		prAisSpecBssInfo->au4BipSlotGen[ucSlot] == prCmdInfo->u4BipSlotGen &&
++		EQUAL_MAC_ADDR(prAisSpecBssInfo->aucBipAssocBssid, prAisBssInfo->aucBSSID));
++}
++
+ UINT_32 rsnCheckBipKeyInstalled(IN P_ADAPTER_T prAdapter, IN P_STA_RECORD_T prStaRec)
+ {
+-	if (prStaRec && prStaRec->ucNetTypeIndex == (UINT_8) NETWORK_TYPE_AIS_INDEX)
+-		return prAdapter->rWifiVar.rAisSpecificBssInfo.fgBipKeyInstalled;
+-	else
++	P_BSS_INFO_T prAisBssInfo;
++	P_AIS_SPECIFIC_BSS_INFO_T prAisSpecBssInfo;
++
++	if (!prAdapter || !prStaRec ||
++	    prStaRec->ucNetTypeIndex != (UINT_8) NETWORK_TYPE_AIS_INDEX)
++		return FALSE;
++
++	prAisBssInfo = &prAdapter->rWifiVar.arBssInfo[NETWORK_TYPE_AIS_INDEX];
++	prAisSpecBssInfo = &prAdapter->rWifiVar.rAisSpecificBssInfo;
++
++	if (prAisBssInfo->prStaRecOfAP != prStaRec ||
++	    UNEQUAL_MAC_ADDR(prStaRec->aucMacAddr, prAisBssInfo->aucBSSID))
+ 		return FALSE;
++
++	return (prAisSpecBssInfo->fgMgmtProtection &&
++		prAisSpecBssInfo->fgPairwiseKeyInstalled &&
++		prAisSpecBssInfo->ucBipKeyIdMask != 0 &&
++		prAisSpecBssInfo->fgBipKeyInstalled);
+ }
+ 
+ /*----------------------------------------------------------------------------*/
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/cmd_buf.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/cmd_buf.c
+index b2c31bdf82e6798b98335832a7b4b2c9e3a498f2..08b90b50f5f9664274e9f9f16ae2b8a79a234408 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/cmd_buf.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/cmd_buf.c
+@@ -147,6 +147,12 @@ P_CMD_INFO_T cmdBufAllocateCmdInfo(IN P_ADAPTER_T prAdapter, IN UINT_32 u4Length
+ 
+ 	if (prCmdInfo) {
+ 		/* Setup initial value in CMD_INFO_T */
++#if CFG_SUPPORT_802_11W
++		prCmdInfo->fgIsBipReinstall = FALSE;
++		prCmdInfo->u4BipAssocGen = 0;
++		prCmdInfo->u4BipSlotGen = 0;
++#endif
++		prCmdInfo->fgIsConnectWep = FALSE;
+ 		/* Start address of allocated memory */
+ 		prCmdInfo->pucInfoBuffer = cnmMemAlloc(prAdapter, RAM_TYPE_BUF, u4Length);
+ 
+@@ -205,9 +211,25 @@ VOID cmdBufFreeCmdInfo(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo)
+ 
+ 	if (prCmdInfo) {
+ 		if (prCmdInfo->pucInfoBuffer) {
++#if CFG_SUPPORT_802_11W
++			if (prCmdInfo->ucCID == CMD_ID_ADD_REMOVE_KEY &&
++			    prCmdInfo->u2InfoBufLen >= CMD_HDR_SIZE + sizeof(CMD_802_11_KEY)) {
++				P_WIFI_CMD_T prWifiCmd = (P_WIFI_CMD_T) prCmdInfo->pucInfoBuffer;
++				P_CMD_802_11_KEY prCmdKey = (P_CMD_802_11_KEY) prWifiCmd->aucBuffer;
++
++				memzero_explicit(prCmdKey->aucKeyMaterial,
++						 sizeof(prCmdKey->aucKeyMaterial));
++			}
++#endif
+ 			cnmMemFree(prAdapter, prCmdInfo->pucInfoBuffer);
+ 			prCmdInfo->pucInfoBuffer = NULL;
+ 		}
++#if CFG_SUPPORT_802_11W
++		prCmdInfo->fgIsBipReinstall = FALSE;
++		prCmdInfo->u4BipAssocGen = 0;
++		prCmdInfo->u4BipSlotGen = 0;
++#endif
++		prCmdInfo->fgIsConnectWep = FALSE;
+ 
+ 		KAL_ACQUIRE_SPIN_LOCK(prAdapter, SPIN_LOCK_CMD_RESOURCE);
+ 		QUEUE_INSERT_TAIL(&prAdapter->rFreeCmdList, &prCmdInfo->rQueEntry);
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_tx.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_tx.c
+index fd4d4c1868105478372d56b0aef5a465d240bf5c..654ad0da768d4802658ed161e9caca6b9eb4437a 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_tx.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/nic_tx.c
+@@ -1398,11 +1398,16 @@ WLAN_STATUS nicTxCmd(IN P_ADAPTER_T prAdapter, IN P_CMD_INFO_T prCmdInfo, IN UIN
+ 			  ucPortIdx,
+ 			  (UINT_32) u2OverallBufferLength,
+ 			  (PUINT_8) pucOutputBuf, (UINT_32) prAdapter->u4CoalescingBufCachedSize);
++	if (prCmdInfo->ucCID == CMD_ID_ADD_REMOVE_KEY)
++		memzero_explicit(pucOutputBuf, u2OverallBufferLength);
+ 	if (fgScanReqCmd == TRUE)
+ 		/*record scan request tx_desciption*/
+ 		wlanDebugScanRecord(prAdapter
+ 			, DBG_SCAN_WRITE_DONE);
+ 
++	if (HAL_TEST_FLAG(prAdapter, ADAPTER_FLAG_HW_ERR) || fgIsBusAccessFailed)
++		return WLAN_STATUS_FAILURE;
++
+ 	return WLAN_STATUS_SUCCESS;
+ }				/* end of nicTxCmd() */
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+index 44c722be517b0e3c442e7ddf33a32fcd565c92ef..7e06b7bd7cfe408f411a90b679dbc8ccfca89d27 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_cfg80211.c
+@@ -164,6 +164,27 @@ mtk_cfg80211_add_key(struct wiphy *wiphy,
+ 
+ 	kalMemZero(&rKey, sizeof(PARAM_KEY_T));
+ 
++#if CFG_SUPPORT_802_11W
++	if (key_index > 5) {
++		DBGLOG(REQ, WARN, "invalid key index (%u)\n", key_index);
++		return -EINVAL;
++	}
++	if (key_index >= 4) {
++		if (pairwise) {
++			DBGLOG(REQ, WARN, "pairwise BIP key not supported (idx=%u)\n", key_index);
++			return -EINVAL;
++		}
++		if (params->cipher != WLAN_CIPHER_SUITE_AES_CMAC) {
++			DBGLOG(REQ, WARN, "unsupported group mgmt cipher (0x%08x)\n", params->cipher);
++			return -EOPNOTSUPP;
++		}
++		if (params->key_len != 16) {
++			DBGLOG(REQ, WARN, "invalid BIP key length (%d)\n", params->key_len);
++			return -EINVAL;
++		}
++	}
++#endif
++
+ 	rKey.u4KeyIndex = key_index;
+ 
+ 	if (mac_addr) {
+@@ -271,15 +292,23 @@ int mtk_cfg80211_del_key(struct wiphy *wiphy, struct wireless_dev *wdev, int lin
+ 	ASSERT(prGlueInfo);
+ 
+ 	kalMemZero(&rRemoveKey, sizeof(PARAM_REMOVE_KEY_T));
++#if CFG_SUPPORT_802_11W
++	if (key_index > 5) {
++		DBGLOG(REQ, WARN, "invalid remove key index (%u)\n", key_index);
++		return -EINVAL;
++	}
++#endif
+ 	if (mac_addr)
+ 		COPY_MAC_ADDR(rRemoveKey.arBSSID, mac_addr);
+-	else if (key_index <= gucKeyIndex) {	/* new operation, reset gucKeyIndex */
++	else if (key_index >= 4 || key_index <= gucKeyIndex) {	/* new operation or BIP key, reset gucKeyIndex */
+ 		gucKeyIndex = 255;
+ 	} else {			/* bypass the next remove key operation */
+ 		gucKeyIndex = key_index;
+ 		return -EBUSY;
+ 	}
+ 	rRemoveKey.u4KeyIndex = key_index;
++	if (pairwise)
++		rRemoveKey.u4KeyIndex |= IS_UNICAST_KEY;
+ 	rRemoveKey.u4Length = sizeof(PARAM_REMOVE_KEY_T);
+ 
+ 	rStatus = kalIoctl(prGlueInfo,
+@@ -964,8 +993,6 @@ void mtk_cfg80211_abort_scan(struct wiphy *wiphy, struct wireless_dev *wdev)
+ 		DBGLOG(REQ, ERROR, "wlanoidAbortScan fail 0x%x\n", rStatus);
+ }
+ 
+-static UINT_8 wepBuf[48];
+-
+ /*----------------------------------------------------------------------------*/
+ /*!
+  * @brief This routine is responsible for requesting to connect to
+@@ -981,16 +1008,10 @@ int mtk_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev, struct cf
+ {
+ 	P_GLUE_INFO_T prGlueInfo = NULL;
+ 	WLAN_STATUS rStatus;
+-	UINT_32 u4BufLen;
+-	ENUM_PARAM_ENCRYPTION_STATUS_T eEncStatus;
+-	ENUM_PARAM_AUTH_MODE_T eAuthMode;
+-	UINT_32 cipher, u4AkmSuite = 0;
+-	PARAM_CONNECT_T rNewSsid;
+-	BOOLEAN fgCarryWPSIE = FALSE;
+-	ENUM_PARAM_OP_MODE_T eOpMode;
+-	P_CONNECTION_SETTINGS_T prConnSettings = NULL;
++	UINT_32 u4BufLen = 0;
++	UINT_32 cipher;
+ 	struct wireless_dev *wdev = NULL;
+-
++	P_PARAM_CFG80211_CONNECT_T prReq = NULL;
+ 
+ 	GLUE_QUIESCE_RETURN(-ENETDOWN);	/* port: quiesce gate */
+ 	prGlueInfo = (P_GLUE_INFO_T) wiphy_priv(wiphy);
+@@ -1016,373 +1037,365 @@ int mtk_cfg80211_connect(struct wiphy *wiphy, struct net_device *ndev, struct cf
+ 		return -EALREADY;
+ 	}
+ 
+-	DBGLOG(REQ, INFO, "[wlan] mtk_cfg80211_connect %p %zu\n", sme->ie, sme->ie_len);
+-	prConnSettings = &prGlueInfo->prAdapter->rWifiVar.rConnSettings;
+-
+-	if (prGlueInfo->prAdapter->rWifiVar.rConnSettings.eOPMode > NET_TYPE_AUTO_SWITCH)
+-		eOpMode = NET_TYPE_AUTO_SWITCH;
+-	else
+-		eOpMode = prGlueInfo->prAdapter->rWifiVar.rConnSettings.eOPMode;
+-
+-	rStatus = kalIoctl(prGlueInfo,
+-			   wlanoidSetInfrastructureMode,
+-			   &eOpMode, sizeof(eOpMode), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+-
+-	if (rStatus != WLAN_STATUS_SUCCESS) {
+-		DBGLOG(REQ, ERROR, "wlanoidSetInfrastructureMode fail 0x%x\n", rStatus);
+-		return -EFAULT;
++	if (sme->ssid_len > 32 || (!sme->bssid && !sme->ssid)) {
++		DBGLOG(REQ, WARN, "invalid SSID/BSSID connect params (ssid_len=%zu)\n", sme->ssid_len);
++		return -EINVAL;
+ 	}
+ 
+-	/* after set operation mode, key table are cleared */
++	DBGLOG(REQ, INFO, "[wlan] mtk_cfg80211_connect %p %zu\n", sme->ie, sme->ie_len);
++
++	prReq = (P_PARAM_CFG80211_CONNECT_T) kalMemAlloc(sizeof(*prReq), VIR_MEM_TYPE);
++	if (!prReq)
++		return -ENOMEM;
++	kalMemZero(prReq, sizeof(*prReq));
++	init_completion(&prReq->rDoneComp);
++	prReq->eState = CFG80211_CONNECT_PENDING;
++	prReq->rResultStatus = WLAN_STATUS_FAILURE;
++	prReq->u4RefCnt = 1;
++	prReq->eAuthMode = AUTH_MODE_OPEN;
++	prReq->u4WpaVersion = IW_AUTH_WPA_VERSION_DISABLED;
++	prReq->u4CipherGroup = IW_AUTH_CIPHER_NONE;
++	prReq->u4CipherPairwise = IW_AUTH_CIPHER_NONE;
++	prReq->u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM;
++	prReq->fgPrivacyInvoke = sme->privacy;
+ 
+-	/* reset wpa info */
+-	prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_DISABLED;
+-	prGlueInfo->rWpaInfo.u4KeyMgmt = 0;
+-	prGlueInfo->rWpaInfo.u4CipherGroup = IW_AUTH_CIPHER_NONE;
+-	prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_NONE;
+-	prGlueInfo->rWpaInfo.u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM;
+ #if CFG_SUPPORT_802_11W
+-	prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_DISABLED;
+ 	switch (sme->mfp) {
+ 	case NL80211_MFP_NO:
+-		prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_DISABLED;
++		prReq->u4Mfp = IW_AUTH_MFP_DISABLED;
+ 		break;
+ 	case NL80211_MFP_REQUIRED:
+-		prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_REQUIRED;
++		prReq->u4Mfp = IW_AUTH_MFP_REQUIRED;
++		break;
++	case NL80211_MFP_OPTIONAL:
++		prReq->u4Mfp = IW_AUTH_MFP_OPTIONAL;
+ 		break;
+ 	default:
+-		prGlueInfo->rWpaInfo.u4Mfp = IW_AUTH_MFP_DISABLED;
++		prReq->u4Mfp = IW_AUTH_MFP_DISABLED;
+ 		break;
+ 	}
+-	DBGLOG(RSN, TRACE, "MFP=%d\n", prGlueInfo->rWpaInfo.u4Mfp);
+ #endif
+ 
+ 	if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_1)
+-		prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA;
++		prReq->u4WpaVersion = IW_AUTH_WPA_VERSION_WPA;
+ 	else if (sme->crypto.wpa_versions & NL80211_WPA_VERSION_2)
+-		prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_WPA2;
++		prReq->u4WpaVersion = IW_AUTH_WPA_VERSION_WPA2;
+ 	else
+-		prGlueInfo->rWpaInfo.u4WpaVersion = IW_AUTH_WPA_VERSION_DISABLED;
++		prReq->u4WpaVersion = IW_AUTH_WPA_VERSION_DISABLED;
++
++	if (sme->key_len != 0 && prReq->u4WpaVersion == IW_AUTH_WPA_VERSION_DISABLED) {
++		if (!sme->key || sme->key_idx >= MAX_KEY_NUM ||
++		    (sme->key_len != WEP_40_LEN && sme->key_len != WEP_104_LEN && sme->key_len != 16)) {
++			DBGLOG(REQ, ERROR, "Invalid WEP key params (len=%u idx=%d)\n",
++			       sme->key_len, sme->key_idx);
++			wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++			return -EINVAL;
++		}
++		prReq->fgHasWepKey = TRUE;
++		prReq->u4WepKeyIdx = (UINT_32) sme->key_idx;
++		prReq->u4WepKeyLen = (UINT_32) sme->key_len;
++		if (sme->key_len == WEP_40_LEN)
++			prReq->ucWepAlgId = CIPHER_SUITE_WEP40;
++		else if (sme->key_len == WEP_104_LEN)
++			prReq->ucWepAlgId = CIPHER_SUITE_WEP104;
++		else
++			prReq->ucWepAlgId = CIPHER_SUITE_WEP128;
++		kalMemCopy(prReq->aucWepKeyMaterial, sme->key, sme->key_len);
++	}
+ 
+ 	switch (sme->auth_type) {
+ 	case NL80211_AUTHTYPE_OPEN_SYSTEM:
+-		prGlueInfo->rWpaInfo.u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM;
++		prReq->u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM;
+ 		break;
+ 	case NL80211_AUTHTYPE_SHARED_KEY:
+-		prGlueInfo->rWpaInfo.u4AuthAlg = IW_AUTH_ALG_SHARED_KEY;
++		prReq->u4AuthAlg = IW_AUTH_ALG_SHARED_KEY;
+ 		break;
+ #if CFG_SUPPORT_802_11R
+ 	case NL80211_AUTHTYPE_FT:
+-		prGlueInfo->rWpaInfo.u4AuthAlg = IW_AUTH_ALG_FT;
++		prReq->u4AuthAlg = IW_AUTH_ALG_FT;
+ 		break;
+ #endif
+ 	default:
+-		prGlueInfo->rWpaInfo.u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM | IW_AUTH_ALG_SHARED_KEY;
++		prReq->u4AuthAlg = IW_AUTH_ALG_OPEN_SYSTEM | IW_AUTH_ALG_SHARED_KEY;
+ 		break;
+ 	}
+ 
+ 	if (sme->crypto.n_ciphers_pairwise) {
+-		prGlueInfo->prAdapter->rWifiVar.rConnSettings.rRsnInfo.au4PairwiseKeyCipherSuite[0] =
+-		    sme->crypto.ciphers_pairwise[0];
+-		switch (sme->crypto.ciphers_pairwise[0]) {
+-		case WLAN_CIPHER_SUITE_WEP40:
+-			prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_WEP40;
+-			break;
+-		case WLAN_CIPHER_SUITE_WEP104:
+-			prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_WEP104;
+-			break;
+-		case WLAN_CIPHER_SUITE_TKIP:
+-			prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_TKIP;
+-			break;
+-		case WLAN_CIPHER_SUITE_CCMP:
+-			prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_CCMP;
+-			break;
+-		case WLAN_CIPHER_SUITE_AES_CMAC:
+-			prGlueInfo->rWpaInfo.u4CipherPairwise = IW_AUTH_CIPHER_CCMP;
+-			break;
+-		default:
+-			DBGLOG(REQ, WARN, "invalid cipher pairwise (%d)\n", sme->crypto.ciphers_pairwise[0]);
++		UINT_32 u4Idx;
++
++		if (sme->crypto.n_ciphers_pairwise > MAX_NUM_SUPPORTED_CIPHER_SUITES) {
++			DBGLOG(REQ, WARN, "too many pairwise ciphers (%d)\n", sme->crypto.n_ciphers_pairwise);
++			wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
+ 			return -EINVAL;
+ 		}
++		for (u4Idx = 0; u4Idx < sme->crypto.n_ciphers_pairwise; u4Idx++) {
++			UINT_32 u4PairCipher = sme->crypto.ciphers_pairwise[u4Idx];
++
++			prReq->rRsnInfo.au4PairwiseKeyCipherSuite[u4Idx] = u4PairCipher;
++			prReq->rRsnInfo.u4PairwiseKeyCipherSuiteCount++;
++			switch (u4PairCipher) {
++			case WLAN_CIPHER_SUITE_WEP40:
++				prReq->u4CipherPairwise |= IW_AUTH_CIPHER_WEP40;
++				break;
++			case WLAN_CIPHER_SUITE_WEP104:
++				prReq->u4CipherPairwise |= IW_AUTH_CIPHER_WEP104;
++				break;
++			case WLAN_CIPHER_SUITE_TKIP:
++				prReq->u4CipherPairwise |= IW_AUTH_CIPHER_TKIP;
++				break;
++			case WLAN_CIPHER_SUITE_CCMP:
++				prReq->u4CipherPairwise |= IW_AUTH_CIPHER_CCMP;
++				break;
++			case WLAN_CIPHER_SUITE_AES_CMAC:
++				prReq->u4CipherPairwise |= IW_AUTH_CIPHER_CCMP;
++				break;
++			default:
++				DBGLOG(REQ, WARN, "invalid cipher pairwise (%d)\n", u4PairCipher);
++				wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++				return -EINVAL;
++			}
++		}
+ 	}
+ 
+ 	if (sme->crypto.cipher_group) {
+-		prGlueInfo->prAdapter->rWifiVar.rConnSettings.rRsnInfo.u4GroupKeyCipherSuite = sme->crypto.cipher_group;
++		prReq->rRsnInfo.u4GroupKeyCipherSuite = sme->crypto.cipher_group;
+ 		switch (sme->crypto.cipher_group) {
+ 		case WLAN_CIPHER_SUITE_WEP40:
+-			prGlueInfo->rWpaInfo.u4CipherGroup = IW_AUTH_CIPHER_WEP40;
++			prReq->u4CipherGroup = IW_AUTH_CIPHER_WEP40;
+ 			break;
+ 		case WLAN_CIPHER_SUITE_WEP104:
+-			prGlueInfo->rWpaInfo.u4CipherGroup = IW_AUTH_CIPHER_WEP104;
++			prReq->u4CipherGroup = IW_AUTH_CIPHER_WEP104;
+ 			break;
+ 		case WLAN_CIPHER_SUITE_TKIP:
+-			prGlueInfo->rWpaInfo.u4CipherGroup = IW_AUTH_CIPHER_TKIP;
++			prReq->u4CipherGroup = IW_AUTH_CIPHER_TKIP;
+ 			break;
+ 		case WLAN_CIPHER_SUITE_CCMP:
+-			prGlueInfo->rWpaInfo.u4CipherGroup = IW_AUTH_CIPHER_CCMP;
++			prReq->u4CipherGroup = IW_AUTH_CIPHER_CCMP;
+ 			break;
+ 		case WLAN_CIPHER_SUITE_AES_CMAC:
+-			prGlueInfo->rWpaInfo.u4CipherGroup = IW_AUTH_CIPHER_CCMP;
++			prReq->u4CipherGroup = IW_AUTH_CIPHER_CCMP;
+ 			break;
+ 		case WLAN_CIPHER_SUITE_NO_GROUP_ADDR:
+ 			break;
+ 		default:
+ 			DBGLOG(REQ, WARN, "invalid cipher group (%d)\n", sme->crypto.cipher_group);
++			wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
+ 			return -EINVAL;
+ 		}
+ 	}
+ 
+ 	if (sme->crypto.n_akm_suites) {
+-		prGlueInfo->prAdapter->rWifiVar.rConnSettings.rRsnInfo.au4AuthKeyMgtSuite[0] =
+-		    sme->crypto.akm_suites[0];
+-		if (prGlueInfo->rWpaInfo.u4WpaVersion == IW_AUTH_WPA_VERSION_WPA) {
+-			switch (sme->crypto.akm_suites[0]) {
+-			case WLAN_AKM_SUITE_8021X:
+-				eAuthMode = AUTH_MODE_WPA;
+-				u4AkmSuite = WPA_AKM_SUITE_802_1X;
+-				break;
+-			case WLAN_AKM_SUITE_PSK:
+-				eAuthMode = AUTH_MODE_WPA_PSK;
+-				u4AkmSuite = WPA_AKM_SUITE_PSK;
+-				break;
+-			default:
+-				DBGLOG(REQ, WARN, "invalid auth mode (%d)\n", sme->crypto.akm_suites[0]);
+-				return -EINVAL;
+-			}
+-		} else if (prGlueInfo->rWpaInfo.u4WpaVersion == IW_AUTH_WPA_VERSION_WPA2) {
+-			switch (sme->crypto.akm_suites[0]) {
+-			case WLAN_AKM_SUITE_8021X:
+-				eAuthMode = AUTH_MODE_WPA2;
+-				u4AkmSuite = RSN_AKM_SUITE_802_1X;
+-				break;
+-			case WLAN_AKM_SUITE_PSK:
+-				eAuthMode = AUTH_MODE_WPA2_PSK;
+-				u4AkmSuite = RSN_AKM_SUITE_PSK;
+-				break;
++		UINT_32 u4Idx;
++
++		if (sme->crypto.n_akm_suites > MAX_NUM_SUPPORTED_AKM_SUITES) {
++			DBGLOG(REQ, WARN, "too many AKM suites (%d)\n", sme->crypto.n_akm_suites);
++			wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++			return -EINVAL;
++		}
++		for (u4Idx = 0; u4Idx < sme->crypto.n_akm_suites; u4Idx++) {
++			UINT_32 u4HostAkm = sme->crypto.akm_suites[u4Idx];
++			UINT_32 u4WireAkm = 0;
++			ENUM_PARAM_AUTH_MODE_T eSuiteAuthMode = AUTH_MODE_OPEN;
++
++			if (prReq->u4WpaVersion == IW_AUTH_WPA_VERSION_WPA) {
++				switch (u4HostAkm) {
++				case WLAN_AKM_SUITE_8021X:
++					eSuiteAuthMode = AUTH_MODE_WPA;
++					u4WireAkm = WPA_AKM_SUITE_802_1X;
++					break;
++				case WLAN_AKM_SUITE_PSK:
++					eSuiteAuthMode = AUTH_MODE_WPA_PSK;
++					u4WireAkm = WPA_AKM_SUITE_PSK;
++					break;
++				default:
++					DBGLOG(REQ, WARN, "invalid auth mode (0x%08x)\n", u4HostAkm);
++					wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++					return -EINVAL;
++				}
++			} else if (prReq->u4WpaVersion == IW_AUTH_WPA_VERSION_WPA2) {
++				switch (u4HostAkm) {
++				case WLAN_AKM_SUITE_8021X:
++					eSuiteAuthMode = AUTH_MODE_WPA2;
++					u4WireAkm = RSN_AKM_SUITE_802_1X;
++					break;
++				case WLAN_AKM_SUITE_PSK:
++					eSuiteAuthMode = AUTH_MODE_WPA2_PSK;
++					u4WireAkm = RSN_AKM_SUITE_PSK;
++					break;
+ #if CFG_SUPPORT_802_11W
+-			case WLAN_AKM_SUITE_8021X_SHA256:
+-				eAuthMode = AUTH_MODE_WPA2;
+-				u4AkmSuite = RSN_AKM_SUITE_802_1X_SHA256;
+-				break;
+-			case WLAN_AKM_SUITE_PSK_SHA256:
+-				eAuthMode = AUTH_MODE_WPA2_PSK;
+-				u4AkmSuite = RSN_AKM_SUITE_PSK_SHA256;
+-				break;
++				case WLAN_AKM_SUITE_8021X_SHA256:
++					eSuiteAuthMode = AUTH_MODE_WPA2;
++					u4WireAkm = RSN_AKM_SUITE_802_1X_SHA256;
++					break;
++				case WLAN_AKM_SUITE_PSK_SHA256:
++					eSuiteAuthMode = AUTH_MODE_WPA2_PSK;
++					u4WireAkm = RSN_AKM_SUITE_PSK_SHA256;
++					break;
+ #endif
+ #if CFG_SUPPORT_HOTSPOT_2_0
+-			case WLAN_AKM_SUITE_OSEN:
+-				eAuthMode = AUTH_MODE_WPA_OSEN;
+-				u4AkmSuite = WFA_AKM_SUITE_OSEN;
+-			break;
++				case WLAN_AKM_SUITE_OSEN:
++					eSuiteAuthMode = AUTH_MODE_WPA_OSEN;
++					u4WireAkm = WFA_AKM_SUITE_OSEN;
++					break;
+ #endif
+ #if CFG_SUPPORT_802_11R
+-			case WLAN_AKM_SUITE_FT_8021X:
+-				eAuthMode = AUTH_MODE_WPA2_FT;
+-				u4AkmSuite = RSN_AKM_SUITE_FT_802_1X;
+-				break;
+-			case WLAN_AKM_SUITE_FT_PSK:
+-				eAuthMode = AUTH_MODE_WPA2_FT_PSK;
+-				u4AkmSuite = RSN_AKM_SUITE_FT_PSK;
+-				break;
++				case WLAN_AKM_SUITE_FT_8021X:
++					eSuiteAuthMode = AUTH_MODE_WPA2_FT;
++					u4WireAkm = RSN_AKM_SUITE_FT_802_1X;
++					break;
++				case WLAN_AKM_SUITE_FT_PSK:
++					eSuiteAuthMode = AUTH_MODE_WPA2_FT_PSK;
++					u4WireAkm = RSN_AKM_SUITE_FT_PSK;
++					break;
+ #endif
+-			default:
+-				DBGLOG(REQ, WARN, "invalid auth mode (%d)\n", sme->crypto.akm_suites[0]);
++				default:
++					DBGLOG(REQ, WARN, "invalid auth mode (0x%08x)\n", u4HostAkm);
++					wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++					return -EINVAL;
++				}
++			} else {
++				DBGLOG(REQ, WARN, "AKM suite without WPA/WPA2 version (0x%08x)\n", u4HostAkm);
++				wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
+ 				return -EINVAL;
+ 			}
++
++			if (u4Idx == 0)
++				prReq->eAuthMode = eSuiteAuthMode;
++			prReq->rRsnInfo.au4AuthKeyMgtSuite[prReq->rRsnInfo.u4AuthKeyMgtSuiteCount++] = u4HostAkm;
++			prReq->au4DesiredAkmSuites[prReq->u4DesiredAkmSuiteCount++] = u4WireAkm;
+ 		}
+ 	}
+ 
+-	if (prGlueInfo->rWpaInfo.u4WpaVersion == IW_AUTH_WPA_VERSION_DISABLED) {
+-		switch (prGlueInfo->rWpaInfo.u4AuthAlg) {
++	if (prReq->u4WpaVersion == IW_AUTH_WPA_VERSION_DISABLED) {
++		switch (prReq->u4AuthAlg) {
+ 		case IW_AUTH_ALG_OPEN_SYSTEM:
+-			eAuthMode = AUTH_MODE_OPEN;
++			prReq->eAuthMode = AUTH_MODE_OPEN;
+ 			break;
+ #if CFG_SUPPORT_802_11R
+ 		case IW_AUTH_ALG_FT:
+-			eAuthMode = AUTH_MODE_NON_RSN_FT;
++			prReq->eAuthMode = AUTH_MODE_NON_RSN_FT;
+ 			break;
+ #endif
+ 		default:
+-			eAuthMode = AUTH_MODE_AUTO_SWITCH;
++			prReq->eAuthMode = AUTH_MODE_AUTO_SWITCH;
+ 			break;
+ 		}
+ 	}
+ 
+-	prGlueInfo->rWpaInfo.fgPrivacyInvoke = sme->privacy;
++	cipher = prReq->u4CipherGroup | prReq->u4CipherPairwise;
++	if (prReq->fgPrivacyInvoke) {
++		if (cipher & IW_AUTH_CIPHER_CCMP)
++			prReq->eEncStatus = ENUM_ENCRYPTION3_ENABLED;
++		else if (cipher & IW_AUTH_CIPHER_TKIP)
++			prReq->eEncStatus = ENUM_ENCRYPTION2_ENABLED;
++		else if (cipher & (IW_AUTH_CIPHER_WEP104 | IW_AUTH_CIPHER_WEP40))
++			prReq->eEncStatus = ENUM_ENCRYPTION1_ENABLED;
++		else if (cipher & IW_AUTH_CIPHER_NONE)
++			prReq->eEncStatus = ENUM_ENCRYPTION1_ENABLED;
++		else
++			prReq->eEncStatus = ENUM_ENCRYPTION_DISABLED;
++	} else {
++		prReq->eEncStatus = ENUM_ENCRYPTION_DISABLED;
++	}
+ 
+-	prGlueInfo->fgWpsActive = FALSE;
+-#if CFG_SUPPORT_HOTSPOT_2_0
+-	prGlueInfo->fgConnectHS20AP = FALSE;
+-#endif
+-	prConnSettings->fgOkcEnabled = FALSE;
+-	prConnSettings->fgOkcPmksaReady = FALSE;
++	/* Parse optional assoc IEs into prReq without touching live adapter state */
+ 	if (sme->ie && sme->ie_len > 0) {
+-		WLAN_STATUS rStatus;
+-		UINT_32 u4BufLen;
+ 		PUINT_8 prDesiredIE = NULL;
+-		PUINT_8 pucIEStart = (PUINT_8)sme->ie;
++		PUINT_8 pucIEStart = (PUINT_8) sme->ie;
+ 
+ #if CFG_SUPPORT_WAPI
+ 		if (wextSrchDesiredWAPIIE(pucIEStart, sme->ie_len, (PUINT_8 *) &prDesiredIE)) {
+-			rStatus = kalIoctl(prGlueInfo,
+-					   wlanoidSetWapiAssocInfo,
+-					   prDesiredIE, IE_SIZE(prDesiredIE), FALSE, FALSE, FALSE, FALSE, &u4BufLen);
+-
+-			if (rStatus != WLAN_STATUS_SUCCESS)
+-				DBGLOG(SEC, WARN, "[wapi] set wapi assoc info error:%x\n", rStatus);
++			if (IE_SIZE(prDesiredIE) < 20 ||
++			    IE_SIZE(prDesiredIE) > sizeof(prReq->aucWapiAssocIE)) {
++				DBGLOG(REQ, WARN, "invalid WAPI IE len (%u)\n", IE_SIZE(prDesiredIE));
++				wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++				return -EINVAL;
++			}
++			prReq->fgHasWapiIE = TRUE;
++			prReq->u2WapiAssocIELen = (UINT_16) IE_SIZE(prDesiredIE);
++			kalMemCopy(prReq->aucWapiAssocIE, prDesiredIE, prReq->u2WapiAssocIELen);
+ 		}
+ #endif
+ 
+-		DBGLOG(REQ, TRACE, "[wlan] wlanoidSetWapiAssocInfo: .fgWapiMode = %d\n",
+-				   prGlueInfo->prAdapter->rWifiVar.rConnSettings.fgWapiMode);
+-
+ #if CFG_SUPPORT_WPS2
+ 		if (wextSrchDesiredWPSIE(pucIEStart, sme->ie_len, 0xDD, (PUINT_8 *) &prDesiredIE)) {
+-			prGlueInfo->fgWpsActive = TRUE;
+-			fgCarryWPSIE = TRUE;
+-
+-			rStatus = kalIoctl(prGlueInfo,
+-					   wlanoidSetWSCAssocInfo,
+-					   prDesiredIE, IE_SIZE(prDesiredIE), FALSE, FALSE, FALSE, FALSE, &u4BufLen);
+-			if (rStatus != WLAN_STATUS_SUCCESS)
+-				DBGLOG(SEC, WARN, "WSC] set WSC assoc info error:%x\n", rStatus);
++			if (IE_SIZE(prDesiredIE) == 0 ||
++			    IE_SIZE(prDesiredIE) > sizeof(prReq->aucWscAssocIE)) {
++				DBGLOG(REQ, WARN, "invalid WPS IE len (%u)\n", IE_SIZE(prDesiredIE));
++				wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++				return -EINVAL;
++			}
++			prReq->fgCarryWpsIE = TRUE;
++			prReq->u2WscAssocIELen = (UINT_16) IE_SIZE(prDesiredIE);
++			kalMemCopy(prReq->aucWscAssocIE, prDesiredIE, prReq->u2WscAssocIELen);
+ 		}
+ #endif
+ 
+ #if CFG_SUPPORT_HOTSPOT_2_0
+ 		if (wextSrchDesiredHS20IE(pucIEStart, sme->ie_len, (PUINT_8 *) &prDesiredIE)) {
+-			rStatus = kalIoctl(prGlueInfo,
+-					   wlanoidSetHS20Info,
+-					   prDesiredIE, IE_SIZE(prDesiredIE), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+-			if (rStatus != WLAN_STATUS_SUCCESS) {
+-				/* Do nothing */
+-				/* printk(KERN_INFO "[HS20] set HS20 assoc info error:%lx\n", rStatus); */
++			if (IE_SIZE(prDesiredIE) < sizeof(IE_HS20_INDICATION_T) ||
++			    IE_SIZE(prDesiredIE) > sizeof(prReq->aucHs20IE)) {
++				DBGLOG(REQ, WARN, "invalid HS20 IE len (%u)\n", IE_SIZE(prDesiredIE));
++				wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++				return -EINVAL;
+ 			}
++			prReq->fgHasHs20IE = TRUE;
++			prReq->u2Hs20IELen = (UINT_16) IE_SIZE(prDesiredIE);
++			kalMemCopy(prReq->aucHs20IE, prDesiredIE, prReq->u2Hs20IELen);
+ 		} else if (wextSrchDesiredOsenIE(pucIEStart, sme->ie_len, (PUINT_8 *) &prDesiredIE)) {
+-			/* we can reuse aucHS20AssocInfoIE because hs20 indication IE is not present when OSEN exist */
+-			kalMemCopy(prGlueInfo->aucHS20AssocInfoIE, prDesiredIE, IE_SIZE(prDesiredIE));
+-			prGlueInfo->u2HS20AssocInfoIELen = (UINT_16)IE_SIZE(prDesiredIE);
+-		}
+-		if (wextSrchDesiredInterworkingIE(pucIEStart, sme->ie_len, (PUINT_8 *) &prDesiredIE)) {
+-			rStatus = kalIoctl(prGlueInfo,
+-					   wlanoidSetInterworkingInfo,
+-					   prDesiredIE, IE_SIZE(prDesiredIE), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+-			if (rStatus != WLAN_STATUS_SUCCESS) {
+-				/* Do nothing */
+-				/* printk(KERN_INFO "[HS20] set Interworking assoc info error:%lx\n", rStatus); */
+-			}
+-		}
+-		if (wextSrchDesiredRoamingConsortiumIE(pucIEStart, sme->ie_len, (PUINT_8 *) &prDesiredIE)) {
+-			rStatus = kalIoctl(prGlueInfo,
+-					   wlanoidSetRoamingConsortiumIEInfo,
+-					   prDesiredIE, IE_SIZE(prDesiredIE), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+-			if (rStatus != WLAN_STATUS_SUCCESS) {
+-				/* Do nothing */
+-				/* printk(KERN_INFO "[HS20] set RoamingConsortium assoc info error:%lx\n", rStatus); */
++			if (IE_SIZE(prDesiredIE) == 0 ||
++			    IE_SIZE(prDesiredIE) > sizeof(prReq->aucHs20IE)) {
++				DBGLOG(REQ, WARN, "invalid OSEN IE len (%u)\n", IE_SIZE(prDesiredIE));
++				wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
++				return -EINVAL;
+ 			}
++			prReq->fgHasOsenIE = TRUE;
++			prReq->u2Hs20IELen = (UINT_16) IE_SIZE(prDesiredIE);
++			kalMemCopy(prReq->aucHs20IE, prDesiredIE, prReq->u2Hs20IELen);
+ 		}
+ #endif
++
+ #if CFG_SUPPORT_OKC
+-		wextSrchOkcAndPMKID(pucIEStart, sme->ie_len, (PUINT_8 *)&prDesiredIE, &prConnSettings->fgOkcEnabled);
+-		if (prConnSettings->fgOkcEnabled) {
++		prDesiredIE = NULL;
++		wextSrchOkcAndPMKID(pucIEStart, sme->ie_len, (PUINT_8 *) &prDesiredIE, &prReq->fgOkcEnabled);
++		if (prReq->fgOkcEnabled) {
+ 			UINT_16 u2PmkIdCnt = 0;
+ 
+ 			if (prDesiredIE)
+-				u2PmkIdCnt = *(PUINT_16)prDesiredIE;
++				WLAN_GET_FIELD_16(prDesiredIE, &u2PmkIdCnt);
+ 			DBGLOG(REQ, TRACE, "u2PmkIdCnt %d\n", u2PmkIdCnt);
+ 			if (u2PmkIdCnt != 0 && sme->bssid && !EQUAL_MAC_ADDR("\x0\x0\x0\x0\x0\x0", sme->bssid) &&
+-				IS_UCAST_MAC_ADDR(sme->bssid)) {
+-				PARAM_PMKID_T rPmkid;
+-
+-				rPmkid.u4Length = (UINT_32)(sizeof(rPmkid) | (1 << 31));
+-				rPmkid.u4BSSIDInfoCount = 1;
+-				kalMemCopy(rPmkid.arBSSIDInfo[0].arBSSID, sme->bssid, MAC_ADDR_LEN);
+-				kalMemCopy(rPmkid.arBSSIDInfo[0].arPMKID, prDesiredIE+2, IW_PMKID_LEN);
+-				rStatus = kalIoctl(prGlueInfo,
+-					   wlanoidSetPmkid,
+-					   (PVOID)&rPmkid, rPmkid.u4Length, FALSE, FALSE, FALSE, FALSE, &u4BufLen);
+-				if (rStatus != WLAN_STATUS_SUCCESS)
+-					DBGLOG(REQ, WARN, "failed to add OKC PMKID\n");
++			    IS_UCAST_MAC_ADDR(sme->bssid)) {
++				prReq->rOkcPmkid.u4Length = (UINT_32)(sizeof(prReq->rOkcPmkid) | (1 << 31));
++				prReq->rOkcPmkid.u4BSSIDInfoCount = 1;
++				kalMemCopy(prReq->rOkcPmkid.arBSSIDInfo[0].arBSSID, sme->bssid, MAC_ADDR_LEN);
++				kalMemCopy(prReq->rOkcPmkid.arBSSIDInfo[0].arPMKID, prDesiredIE + 2, IW_PMKID_LEN);
++				prReq->fgHaveOkcPmkid = TRUE;
+ 			}
+ 		}
+ #endif
+-
+ 	}
+ 
+-	/* clear WSC Assoc IE buffer in case WPS IE is not detected */
+-	if (fgCarryWPSIE == FALSE) {
+-		kalMemZero(&prGlueInfo->aucWSCAssocInfoIE, 200);
+-		prGlueInfo->u2WSCAssocInfoIELen = 0;
+-	}
+-
+-	rStatus = kalIoctl(prGlueInfo,
+-			   wlanoidSetAuthMode, &eAuthMode, sizeof(eAuthMode), FALSE, FALSE, FALSE, FALSE, &u4BufLen);
+-	if (rStatus != WLAN_STATUS_SUCCESS)
+-		DBGLOG(REQ, WARN, "set auth mode error:%x\n", rStatus);
+-
+-	cipher = prGlueInfo->rWpaInfo.u4CipherGroup | prGlueInfo->rWpaInfo.u4CipherPairwise;
+-
+-	if (prGlueInfo->rWpaInfo.fgPrivacyInvoke) {
+-		if (cipher & IW_AUTH_CIPHER_CCMP) {
+-			eEncStatus = ENUM_ENCRYPTION3_ENABLED;
+-		} else if (cipher & IW_AUTH_CIPHER_TKIP) {
+-			eEncStatus = ENUM_ENCRYPTION2_ENABLED;
+-		} else if (cipher & (IW_AUTH_CIPHER_WEP104 | IW_AUTH_CIPHER_WEP40)) {
+-			eEncStatus = ENUM_ENCRYPTION1_ENABLED;
+-		} else if (cipher & IW_AUTH_CIPHER_NONE) {
+-			if (prGlueInfo->rWpaInfo.fgPrivacyInvoke)
+-				eEncStatus = ENUM_ENCRYPTION1_ENABLED;
+-			else
+-				eEncStatus = ENUM_ENCRYPTION_DISABLED;
+-		} else {
+-			eEncStatus = ENUM_ENCRYPTION_DISABLED;
+-		}
+-	} else {
+-		eEncStatus = ENUM_ENCRYPTION_DISABLED;
++	if (sme->channel)
++		prReq->u4CenterFreq = sme->channel->center_freq;
++	if (sme->ssid) {
++		prReq->fgHasSsid = TRUE;
++		prReq->u4SsidLen = sme->ssid_len;
++		if (sme->ssid_len)
++			kalMemCopy(prReq->aucSsid, sme->ssid, sme->ssid_len);
+ 	}
+-
+-	rStatus = kalIoctl(prGlueInfo,
+-			   wlanoidSetEncryptionStatus,
+-			   &eEncStatus, sizeof(eEncStatus), FALSE, FALSE, FALSE, FALSE, &u4BufLen);
+-	if (rStatus != WLAN_STATUS_SUCCESS)
+-		DBGLOG(REQ, WARN, "set encryption mode error:%x\n", rStatus);
+-
+-	if (sme->key_len != 0 && prGlueInfo->rWpaInfo.u4WpaVersion == IW_AUTH_WPA_VERSION_DISABLED) {
+-		P_PARAM_WEP_T prWepKey = (P_PARAM_WEP_T) wepBuf;
+-
+-		prWepKey->u4Length = 12 + sme->key_len;
+-		prWepKey->u4KeyLength = (UINT_32) sme->key_len;
+-		prWepKey->u4KeyIndex = (UINT_32) sme->key_idx;
+-		prWepKey->u4KeyIndex |= BIT(31);
+-		if (prWepKey->u4KeyLength > 32) {
+-			DBGLOG(REQ, ERROR, "Too long key length (%u)\n", prWepKey->u4KeyLength);
+-			return -EINVAL;
+-		}
+-		kalMemCopy(prWepKey->aucKeyMaterial, sme->key, prWepKey->u4KeyLength);
+-
+-		rStatus = kalIoctl(prGlueInfo,
+-				   wlanoidSetAddWep,
+-				   prWepKey, prWepKey->u4Length, FALSE, FALSE, TRUE, FALSE, &u4BufLen);
+-
+-		if (rStatus != WLAN_STATUS_SUCCESS) {
+-			DBGLOG(REQ, ERROR, "wlanoidSetAddWep fail 0x%x\n", rStatus);
+-			return -EFAULT;
+-		}
++	if (sme->bssid) {
++		prReq->fgHasBssid = TRUE;
++		kalMemCopy(prReq->aucBssid, sme->bssid, MAC_ADDR_LEN);
+ 	}
+ 
+-	if (sme->channel)
+-		rNewSsid.u4CenterFreq = sme->channel->center_freq;
+-	else
+-		rNewSsid.u4CenterFreq = 0;
+-	rNewSsid.pucBssid = (UINT_8 *)sme->bssid;
+-	rNewSsid.pucSsid = (UINT_8 *)sme->ssid;
+-	rNewSsid.u4SsidLen = sme->ssid_len;
+ 	rStatus = kalIoctl(prGlueInfo,
+-			   wlanoidSetConnect,
+-			   (PVOID)(&rNewSsid), sizeof(PARAM_CONNECT_T), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
++			   wlanoidSetCfg80211Connect,
++			   (PVOID) prReq, sizeof(*prReq), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
++	wlanCfg80211ConnectReqPut(prGlueInfo, prReq);
+ 
+ 	if (rStatus != WLAN_STATUS_SUCCESS) {
+-		DBGLOG(REQ, ERROR, "set SSID:%x\n", rStatus);
++		DBGLOG(REQ, ERROR, "cfg80211 connect failed: 0x%x\n", rStatus);
+ 		return -EINVAL;
+ 	}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 16ae7de5f9b6c1b2cd64c3bbbc464241bcd25154..e13a6f923aa569f41be12b32c88a678d6a5ad4a9 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1248,6 +1248,10 @@ static void createWirelessDevice(void)
+ #if CFG_SUPPORT_PWR_MGT
+ 	if (CFG_INIT_POWER_SAVE_PROF != ENUM_PSP_CONTINUOUS_ACTIVE)
+ 		prWiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
++#endif
++#if CFG_SUPPORT_802_11W
++	/* port: driver selects BSS during connect/roam, so advertise MFP_OPTIONAL */
++	wiphy_ext_feature_set(prWiphy, NL80211_EXT_FEATURE_MFP_OPTIONAL);
+ #endif
+ 	/* mainline: WIPHY_FLAG_SUPPORTS_SCHED_SCAN became max_sched_scan_reqs */
+ 	prWiphy->max_sched_scan_reqs = 1;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index e599c075a4b31c73b86ec06662e988eed866a85b..9041e207e1d7a09e712fa4896c935fe4957adcb5 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1665,8 +1665,11 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 	WLAN_STATUS ret = WLAN_STATUS_SUCCESS;
+ 	P_ADAPTER_T prAdapter = NULL;
+ 
+-	if (fgIsResetting == TRUE)
++	if (fgIsResetting == TRUE) {
++		if (pfnOidHandler == wlanoidSetCfg80211Connect)
++			return WLAN_STATUS_ADAPTER_NOT_READY;
+ 		return WLAN_STATUS_SUCCESS;
++	}
+ 
+ 	/* GLUE_SPIN_LOCK_DECLARATION(); */
+ 	ASSERT(prGlueInfo);
+@@ -1733,6 +1736,89 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 	}
+ 	rHaltCtrl.fgHeldByKalIoctl = TRUE;
+ 
++	/*
++	 * Dedicated exclusive-ownership handoff for cfg80211 connect requests:
++	 * never touches shared OidEntry, GLUE_FLAG_OID_BIT, or rPendComp, so an
++	 * earlier timed-out ordinary OID can never collide with or re-dispatch it.
++	 */
++	if (pfnOidHandler == wlanoidSetCfg80211Connect && pvInfoBuf) {
++		P_PARAM_CFG80211_CONNECT_T prConnReq = (P_PARAM_CFG80211_CONNECT_T) pvInfoBuf;
++		BOOLEAN fgQueued = FALSE;
++		GLUE_SPIN_LOCK_DECLARATION();
++
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++		if (prGlueInfo->pvPendingCfg80211Connect == NULL) {
++			prConnReq->u4RefCnt++;
++			prGlueInfo->pvPendingCfg80211Connect = prConnReq;
++			fgQueued = TRUE;
++		}
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++		if (!fgQueued) {
++			DBGLOG(OID, WARN, "kalIoctl: connect slot busy!\n");
++			ret = WLAN_STATUS_FAILURE;
++			up(&prGlueInfo->ioctl_sem);
++			rHaltCtrl.fgHeldByKalIoctl = FALSE;
++			kalHaltUnlock();
++			return ret;
++		}
++
++		set_bit(GLUE_FLAG_CONNECT_BIT, &prGlueInfo->ulFlag);
++		wake_up_interruptible(&prGlueInfo->waitq);
++
++		if (wait_for_completion_timeout(&prConnReq->rDoneComp, 30 * KAL_HZ)) {
++			ret = prConnReq->rResultStatus;
++			if (ret != WLAN_STATUS_SUCCESS)
++				DBGLOG(OID, WARN, "kalIoctl: connect ret ErrCode: %d\n", ret);
++		} else {
++			BOOLEAN fgReclaimed = FALSE;
++			BOOLEAN fgWaitDone = FALSE;
++
++			DBGLOG(OID, WARN, "kalIoctl: wait_for_completion_timeout occurred (connect)!\n");
++			wlanDebugCommandRecodDump();
++			wlanDumpTcResAndTxedCmd(NULL, 0);
++			cmdBufDumpCmdQueue(&prAdapter->rPendingCmdQueue, "waiting response CMD queue");
++			wlanDumpCommandFwStatus();
++
++			GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			if (prGlueInfo->pvPendingCfg80211Connect == prConnReq) {
++				prGlueInfo->pvPendingCfg80211Connect = NULL;
++				prConnReq->eState = CFG80211_CONNECT_CANCELLED;
++				prConnReq->fgCancelRequested = TRUE;
++				fgReclaimed = TRUE;
++				ret = WLAN_STATUS_FAILURE;
++			} else if (prConnReq->eState == CFG80211_CONNECT_COMMITTED) {
++				ret = WLAN_STATUS_SUCCESS;
++			} else if (prConnReq->eState == CFG80211_CONNECT_SENDING ||
++				   prConnReq->eState == CFG80211_CONNECT_COMMITTING) {
++				prConnReq->fgCancelRequested = TRUE;
++				fgWaitDone = TRUE;
++			} else {
++				if (prConnReq->eState == CFG80211_CONNECT_PENDING)
++					prConnReq->eState = CFG80211_CONNECT_CANCELLED;
++				prConnReq->fgCancelRequested = TRUE;
++				ret = WLAN_STATUS_FAILURE;
++			}
++			GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++			if (fgReclaimed) {
++				wlanCfg80211ConnectReqPut(prGlueInfo, prConnReq);
++			} else if (fgWaitDone) {
++				wait_for_completion(&prConnReq->rDoneComp);
++				GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++				ret = (prConnReq->eState == CFG80211_CONNECT_COMMITTED) ?
++				      WLAN_STATUS_SUCCESS : WLAN_STATUS_FAILURE;
++				GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			}
++		}
++
++		DBGLOG(OID, TEMP, "kalIoctl: done\n");
++		up(&prGlueInfo->ioctl_sem);
++		rHaltCtrl.fgHeldByKalIoctl = FALSE;
++		kalHaltUnlock();
++		return ret;
++	}
++
+ 	/* <2> TODO: thread-safe */
+ 
+ 	/* <3> point to the OidEntry of Glue layer */
+@@ -2144,6 +2230,36 @@ int tx_thread(void *data)
+ 		}
+ #endif
+ 
++		if (test_and_clear_bit(GLUE_FLAG_CONNECT_BIT, &prGlueInfo->ulFlag)) {
++			P_PARAM_CFG80211_CONNECT_T prConnReq = NULL;
++
++			GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			prConnReq = (P_PARAM_CFG80211_CONNECT_T) prGlueInfo->pvPendingCfg80211Connect;
++			prGlueInfo->pvPendingCfg80211Connect = NULL;
++			GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++			if (prConnReq) {
++				UINT_32 u4LocalInfoLen = 0;
++				WLAN_STATUS rConnectStatus;
++
++				rConnectStatus = wlanSetInformation(prGlueInfo->prAdapter,
++								    wlanoidSetCfg80211Connect,
++								    prConnReq,
++								    sizeof(*prConnReq),
++								    &u4LocalInfoLen);
++				if (rConnectStatus != WLAN_STATUS_PENDING) {
++					GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++					if (prConnReq->eState == CFG80211_CONNECT_PENDING)
++						prConnReq->eState = CFG80211_CONNECT_FAILED;
++					prConnReq->rResultStatus = rConnectStatus;
++					GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++					complete(&prConnReq->rDoneComp);
++					wlanCfg80211ConnectReqPut(prGlueInfo, prConnReq);
++				}
++			}
++		}
++
+ 		do {
+ 			if (test_and_clear_bit(GLUE_FLAG_OID_BIT, &prGlueInfo->ulFlag)) {
+ 				/* get current prIoReq */
+@@ -2163,6 +2279,7 @@ int tx_thread(void *data)
+ 						fgAllowOidHandle = TRUE;
+ 					else
+ 						fgAllowOidHandle = FALSE;
++
+ 					if (fgAllowOidHandle && (prIoReq->fgRead == FALSE)) {
+ 						prIoReq->rStatus = wlanSetInformation(prIoReq->prAdapter,
+ 										      prIoReq->pfnOidHandler,
+@@ -2316,6 +2433,59 @@ int tx_thread(void *data)
+ 	if (prGlueInfo->i4TxPendingSecurityFrameNum > 0)
+ 		kalClearSecurityFrames(prGlueInfo);
+ 
++	/* drop any undispatched cfg80211 connect request or queued WEP connect cmd before halt */
++	clear_bit(GLUE_FLAG_CONNECT_BIT, &prGlueInfo->ulFlag);
++	{
++		P_PARAM_CFG80211_CONNECT_T prConnReq = NULL;
++
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++		prConnReq = (P_PARAM_CFG80211_CONNECT_T) prGlueInfo->pvPendingCfg80211Connect;
++		prGlueInfo->pvPendingCfg80211Connect = NULL;
++		if (prConnReq) {
++			if (prConnReq->eState == CFG80211_CONNECT_PENDING)
++				prConnReq->eState = CFG80211_CONNECT_FAILED;
++			prConnReq->rResultStatus = WLAN_STATUS_ADAPTER_NOT_READY;
++		}
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++		if (prConnReq) {
++			complete(&prConnReq->rDoneComp);
++			wlanCfg80211ConnectReqPut(prGlueInfo, prConnReq);
++		}
++	}
++	{
++		QUE_T rTempCmdQue;
++		QUE_T rDropCmdQue;
++		P_QUE_ENTRY_T prEntry = NULL;
++		P_CMD_INFO_T prCmdInfo = NULL;
++
++		QUEUE_INITIALIZE(&rTempCmdQue);
++		QUEUE_INITIALIZE(&rDropCmdQue);
++
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++		QUEUE_MOVE_ALL(&rTempCmdQue, prCmdQue);
++		QUEUE_REMOVE_HEAD(&rTempCmdQue, prEntry, P_QUE_ENTRY_T);
++		while (prEntry) {
++			prCmdInfo = (P_CMD_INFO_T) prEntry;
++			if (prCmdInfo->fgIsConnectWep) {
++				QUEUE_INSERT_TAIL(&rDropCmdQue, prEntry);
++			} else {
++				QUEUE_INSERT_TAIL(prCmdQue, prEntry);
++			}
++			QUEUE_REMOVE_HEAD(&rTempCmdQue, prEntry, P_QUE_ENTRY_T);
++		}
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++		QUEUE_REMOVE_HEAD(&rDropCmdQue, prEntry, P_QUE_ENTRY_T);
++		while (prEntry) {
++			prCmdInfo = (P_CMD_INFO_T) prEntry;
++			if (prCmdInfo->pfCmdTimeoutHandler)
++				prCmdInfo->pfCmdTimeoutHandler(prGlueInfo->prAdapter, prCmdInfo);
++			cmdBufFreeCmdInfo(prGlueInfo->prAdapter, prCmdInfo);
++			QUEUE_REMOVE_HEAD(&rDropCmdQue, prEntry, P_QUE_ENTRY_T);
++		}
++	}
++
+ 	/* remove pending oid */
+ 	wlanReleasePendingOid(prGlueInfo->prAdapter, 0);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+index 82229cac5ba0955273fa9731dfbf154cb7e266cc..49782895b270677c560a57530df79d3c0ec2a403 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_wext.c
+@@ -755,22 +755,31 @@ BOOLEAN wextSrchOkcAndPMKID(IN PUINT_8 pucIEStart, IN INT_32 i4TotalIeLen, OUT P
+ 			/* if no Pairwise Cipher Count field, bypass */
+ 			if (i4InfoElemLen < i4LenToCheck + 2)
+ 				goto check_next;
+-			u2CipherCnt = *(PUINT_16)&pucIEStart[i4LenToCheck];
++			WLAN_GET_FIELD_16(&pucIEStart[i4LenToCheck], &u2CipherCnt);
+ 			i4LenToCheck += 2; /* include length of Pairwise Cipher Count field */
++			if (u2CipherCnt > (UINT_16)((i4InfoElemLen - i4LenToCheck) / 4))
++				goto check_next;
+ 			i4LenToCheck += u2CipherCnt * 4; /* include cipher list field */
+ 			/* if no AKM Count, bypass */
+ 			if (i4InfoElemLen < i4LenToCheck + 2)
+ 				goto check_next;
+-			u2AkmCnt = *(PUINT_16)&pucIEStart[i4LenToCheck];
++			WLAN_GET_FIELD_16(&pucIEStart[i4LenToCheck], &u2AkmCnt);
+ 			i4LenToCheck += 2; /* include length of AKM Count */
+-			i4LenToCheck += u2AkmCnt * 4 + 2; /* include akm list field */
+-			/*
+-			 * if IE length is 10 + u2CipherCnt * 4 + 2 + u2AkmCnt * 4 + 2 + 6,
+-			 * means PMKID count field is zero, and Group Mgmt Cipher may be exist
+-			 */
+-			if (i4InfoElemLen <= i4LenToCheck + 6)
++			if (u2AkmCnt > (UINT_16)((i4InfoElemLen - i4LenToCheck) / 4))
++				goto check_next;
++			i4LenToCheck += u2AkmCnt * 4 + 2; /* include akm list field and RSN cap */
++			/* Require PMKID count (2 bytes) + declared PMKID list (16 bytes each) inside RSN IE */
++			if (i4InfoElemLen < i4LenToCheck + 2 + IW_PMKID_LEN)
+ 				goto check_next;
+-			*ppucPMKID = pucIEStart + i4LenToCheck; /* return PMKID field and started at PMKID count */
++			{
++				UINT_16 u2PmkIdCnt = 0;
++
++				WLAN_GET_FIELD_16(&pucIEStart[i4LenToCheck], &u2PmkIdCnt);
++				if (u2PmkIdCnt == 0 ||
++				    u2PmkIdCnt > (UINT_16)((i4InfoElemLen - (i4LenToCheck + 2)) / IW_PMKID_LEN))
++					goto check_next;
++			}
++			*ppucPMKID = pucIEStart + i4LenToCheck; /* return PMKID field starting at PMKID count */
+ 			ucDone |= 2;
+ 		}
+ 		if (ucDone == 3)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 24994fa20029cb50eb80edbe275f57125ae7cb4e..3714fb1c1033fc09cdc36e7c2b2e8d6c026322d3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -236,6 +236,8 @@ extern const INT_32 mtk_sta_iface_combos_num;
+ #define GLUE_FLAG_HIF_LOOPBK_AUTO_BIT   (10)
+ #define GLUE_FLAG_RX_BIT            (11)
+ #define GLUE_FLAG_RX             BIT(GLUE_FLAG_RX_BIT)
++#define GLUE_FLAG_CONNECT_BIT       (12)
++#define GLUE_FLAG_CONNECT        BIT(GLUE_FLAG_CONNECT_BIT)
+ #define GLUE_FLAG_RX_PROCESS (GLUE_FLAG_HALT | GLUE_FLAG_RX)
+ 
+ #define GLUE_BOW_KFIFO_DEPTH        (1024)
+@@ -431,6 +433,9 @@ struct _GLUE_INFO_T {
+ 	/* current IO request for kalIoctl */
+ 	GL_IO_REQ_T OidEntry;
+ 
++	/* exclusive handoff slot for atomic cfg80211 connect requests */
++	PVOID pvPendingCfg80211Connect;
++
+ 	/* registry info */
+ 	REG_INFO_T rRegInfo;
+ 

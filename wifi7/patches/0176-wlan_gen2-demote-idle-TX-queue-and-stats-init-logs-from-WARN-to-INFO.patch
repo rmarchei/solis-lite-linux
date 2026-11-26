@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 14:26:30 +0100
+Subject: [PATCH] wlan_gen2: demote idle TX queue and stats init logs from WARN
+ to INFO
+
+wlanHardStartXmit() checks CHECK_FOR_TIMEOUT(now, rStasEnvReportDetectTime, 20s) && u4NumPending > 0 immediately after queuing a packet before tx_thread wakes to transmit it, firing a spurious TX WARN on every sporadic packet on an idle link. statsEnvReportDetect() also logs WARN on the first TX packet after connect while initializing rStatsEnvTxPeriodLastTime. Demote both from WARN to INFO so default WIFI_LOG_LEVEL=0xff:0x03 stays quiet.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/stats.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/stats.c
+index 08b2beea97fa3536ea31fff806133214e13dd205..1548014e90674800a00e45480985f894edb7dc4b 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/stats.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/stats.c
+@@ -921,7 +921,7 @@ VOID statsEnvReportDetect(ADAPTER_T *prAdapter, UINT8 ucStaRecIndex)
+ 	prAdapter->rStasEnvReportDetectTime = rCurTime;
+ 
+ 	if (prStaRec->rStatsEnvTxPeriodLastTime == 0) {
+-		DBGLOG(TX, WARN, "%s : rStatsEnvTxPeriodLastTime is 0!", __func__);
++		DBGLOG(TX, INFO, "%s : rStatsEnvTxPeriodLastTime is 0!", __func__);
+ 		prStaRec->rStatsEnvTxLastTime = rCurTime;
+ 		prStaRec->rStatsEnvTxPeriodLastTime = rCurTime;
+ 		return;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index e13a6f923aa569f41be12b32c88a678d6a5ad4a9..35f79adfab57b5d1af981b684b80a23d78267c11 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1663,7 +1663,7 @@ netdev_tx_t wlanHardStartXmit(struct sk_buff *prSkb, struct net_device *prDev)
+ 	GET_CURRENT_SYSTIME(&rCurTime);
+ 	if (CHECK_FOR_TIMEOUT(rCurTime, prGlueInfo->prAdapter->rStasEnvReportDetectTime,
+ 			  SEC_TO_SYSTIME(STATS_ENV_TX_DETECT_TIMEOUT_SEC)) && u4NumPending > 0) {
+-		DBGLOG(TX, WARN, "%s rCurTime=%u PendingPKT Num(%u %u %u %u)TC4 resource (%d %d %d %d %d)\n",
++		DBGLOG(TX, INFO, "%s rCurTime=%u PendingPKT Num(%u %u %u %u)TC4 resource (%d %d %d %d %d)\n",
+ 				__func__, rCurTime,
+ 				prGlueInfo->ai4TxPendingFrameNumPerQueue[NETWORK_TYPE_AIS_INDEX][0],
+ 				prGlueInfo->ai4TxPendingFrameNumPerQueue[NETWORK_TYPE_AIS_INDEX][1],
