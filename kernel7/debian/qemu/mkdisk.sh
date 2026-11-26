@@ -71,12 +71,31 @@ fill() { # fill <image>
 		dd of="$1" bs=512 seek=$((UD_START + UD_SIZE)) conv=notrunc status=none
 }
 
+deb_id() {
+	if [ -s "$out/debian.img.sha256" ]; then
+		awk '{print $1}' "$out/debian.img.sha256"
+	else
+		stat -c '%Y:%s' "$out/debian.img"
+	fi
+}
+
+p33_fresh() { # p33_fresh <variant>
+	[ -s "$W/p33-$1.img" ] || return 1
+	case "$1" in
+	normal | disabled | wifioff | needsfsck | corrupt)
+		[ -s "$W/p33-$1.deb" ] && [ "$(cat "$W/p33-$1.deb")" = "$(deb_id)" ] && return 0
+		return 1
+		;;
+	esac
+	return 0
+}
+
 userdata() { # userdata <variant>: make $W/p33-<variant>.img
 	f="$W/p33-$1.img"
-	rm -f "$f"
+	rm -f "$f" "$W/p33-$1.deb"
 	if [ "$1" = disabled ] || [ "$1" = wifioff ]; then
 		# the normal filesystem plus a flag file (loading 3 GiB again takes minutes)
-		[ -s "$W/p33-normal.img" ] || userdata normal
+		p33_fresh normal || userdata normal
 		f="$W/p33-$1.img"
 		cp --reflink=auto "$W/p33-normal.img" "$f"
 		rm -rf "$W/src-flag"
@@ -88,6 +107,7 @@ userdata() { # userdata <variant>: make $W/p33-<variant>.img
 		fi
 		"$h" sload.f2fs -f "$W/src-flag" "$f" > "$W/sload-$1.log" 2>&1 || { tail -5 "$W/sload-$1.log"; exit 1; }
 		rm -rf "$W/src-flag"
+		deb_id > "$W/p33-$1.deb"
 		return 0
 	fi
 	truncate -s $((UD_SIZE * 512)) "$f"
@@ -108,6 +128,7 @@ userdata() { # userdata <variant>: make $W/p33-<variant>.img
 	"$h" mkfs.f2fs -q "$f"
 	"$h" sload.f2fs -f "$src" "$f" > "$W/sload-$1.log" 2>&1 || { tail -5 "$W/sload-$1.log"; exit 1; }
 	rm -rf "$src"
+	deb_id > "$W/p33-$1.deb"
 }
 
 part_start() { # part_start <name> -> start sector
@@ -135,7 +156,7 @@ for v in "$@"; do
 		dd if="$W/p20-wifisrc.img" of="$img" bs=512 seek="$(part_start nvram)" conv=notrunc status=none
 		dd if="$W/p30-wifisrc.img" of="$img" bs=512 seek="$(part_start vendor)" conv=notrunc status=none
 	fi
-	[ -s "$W/p33-$u.img" ] || userdata "$u"
+	p33_fresh "$u" || userdata "$u"
 	dd if="$W/p33-$u.img" of="$img" bs=1M seek=$((UD_START / 2048)) conv=notrunc,sparse status=none
 	echo "$img: $(du -h "$img" | cut -f1) on disk"
 done

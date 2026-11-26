@@ -51,7 +51,7 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "shell syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink; do sh -n $f || exit 1; done'
+	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done'
 t "dpkg: nothing half-installed" inroot sh -c '[ -z "$(dpkg --audit)" ]'
 t "apt can read its configuration and sources (deb.debian.org, no snapshot)" inroot sh -c \
 	'apt-get indextargets > /dev/null && grep -q "URIs: http://deb.debian.org/debian$" /etc/apt/sources.list.d/debian.sources && ! grep -rq snapshot /etc/apt'
@@ -87,7 +87,9 @@ c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "g
 c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
 c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
-	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+c "unprivileged ping sysctl and /usr/sbin PATH profile present" \
+	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh"
 c "modprobe.d blacklists the five vendor modules" \
 	"[ \"\$(grep -c '^blacklist \\(mtk_wcn_mainline\\|btif\\|wmt_drv\\|wmt_chrdev_wifi\\|wlan_drv_gen2\\)\$' etc/modprobe.d/solis-wifi.conf)\" = 5 ]"
 if grep -q '^wifi firmware: none' "$out/release.txt"; then

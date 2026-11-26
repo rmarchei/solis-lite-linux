@@ -1,0 +1,63 @@
+#!/bin/sh
+# Read-only battery and charger telemetry summary for the Skyroam Solis Lite.
+set -eu
+BAT=/sys/class/power_supply/battery
+CHG=/sys/class/power_supply/bq256xx-charger
+
+rd() { [ -r "$1" ] && cat "$1" 2>/dev/null || true; }
+
+fmt_mv() {
+	case "${1:-}" in
+	''|*[!0-9-]*) echo "n/a" ;;
+	*) awk -v v="$1" 'BEGIN { printf "%.3f V", v / 1000000 }' ;;
+	esac
+}
+
+fmt_ma() {
+	case "${1:-}" in
+	''|*[!0-9-]*) echo "n/a" ;;
+	*) awk -v v="$1" 'BEGIN { printf "%d mA", v / 1000 }' ;;
+	esac
+}
+
+fmt_c() {
+	case "${1:-}" in
+	''|*[!0-9-]*) echo "n/a" ;;
+	*) awk -v v="$1" 'BEGIN { printf "%.1f C", v / 10 }' ;;
+	esac
+}
+
+if [ -d "$BAT" ]; then
+	echo "Battery:"
+	echo "  status:   $(rd "$BAT/status")"
+	echo "  capacity: $(rd "$BAT/capacity")%"
+	echo "  voltage:  $(fmt_mv "$(rd "$BAT/voltage_now")")"
+	echo "  temp:     $(fmt_c "$(rd "$BAT/temp")")"
+	echo "  health:   $(rd "$BAT/health")"
+	echo "  design:   $(fmt_mv "$(rd "$BAT/voltage_min_design")") .. $(fmt_mv "$(rd "$BAT/voltage_max_design")"), $(fmt_ma "$(rd "$BAT/charge_full_design")")h"
+else
+	echo "Battery: not present"
+fi
+
+if [ -d "$CHG" ]; then
+	echo "Charger ($(rd "$CHG/model_name")):"
+	echo "  online:   $(rd "$CHG/online")"
+	echo "  status:   $(rd "$CHG/status")"
+	echo "  health:   $(rd "$CHG/health")"
+	echo "  vreg:     $(fmt_mv "$(rd "$CHG/constant_charge_voltage")")"
+	echo "  ichg:     $(fmt_ma "$(rd "$CHG/constant_charge_current")")"
+	echo "  iindpm:   $(fmt_ma "$(rd "$CHG/input_current_limit")")"
+	echo "  vindpm:   $(fmt_mv "$(rd "$CHG/input_voltage_limit")")"
+else
+	echo "Charger: not present"
+fi
+
+for d in /sys/bus/iio/devices/iio:device*; do
+	[ "$(rd "$d/name")" = "vbus-voltage" ] || continue
+	raw=$(rd "$d/in_voltage0_raw")
+	scale=$(rd "$d/in_voltage0_scale")
+	if [ -n "$raw" ] && [ -n "$scale" ]; then
+		vbus=$(awk -v r="$raw" -v s="$scale" 'BEGIN { printf "%.3f V", (r * s) / 1000 }')
+		echo "VBUS:       $vbus"
+	fi
+done

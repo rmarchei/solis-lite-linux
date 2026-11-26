@@ -22,7 +22,7 @@ BAD='NOT confirmed|fault latched|deliberately leaked|still busy after|Maybe has 
 BAD_OFF='WMT turn off WIFI fail|CONN power-off NOT confirmed|fault latched|deliberately leaked|still busy after|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
 
 WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
-WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_UNLOAD=no
+WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto WIFI_UNLOAD=no
 [ -r "$CONF" ] && . "$CONF"
 case "$WIFI_SETTLE_SECS" in '' | *[!0-9]*) WIFI_SETTLE_SECS=30 ;; esac
 
@@ -40,6 +40,8 @@ stamp() {
 }
 unstamp() { rm -f "$STATE/attempt" && sync -f "$STATE"; }
 disable() { # disable <reason>: sticky until "solis-wifi enable"; keep attempt stamp if write/sync fails
+	led wifi_white 0
+	led wifi_red 64
 	if install -d -m 700 "$STATE" &&
 		printf '%s; boot=%s uptime=%s\n' "$1" "$(bootid)" "$(uptime_s)" > "$STATE/disabled.tmp" &&
 		sync "$STATE/disabled.tmp" &&
@@ -308,6 +310,8 @@ RADIO_ON_ATTEMPTED=0
 fail() { # clean failure if rollback is confirmed off; durable disable if power-off is unconfirmed
 	reason=$*
 	say "FAILED: $reason; rolling back"
+	led wifi_white 0
+	led wifi_red 64
 	rm -f "$RUN"/mode-*
 	off_mark="solis-wifi-off-$(cat /proc/sys/kernel/random/uuid)"
 	if [ "$RADIO_ON_ATTEMPTED" = 1 ]; then
@@ -390,11 +394,18 @@ up() {
 	RADIO_ON_ATTEMPTED=1
 	timeout 90 sh -c "printf $c > /dev/wmtWifi" || fail "printf $c > /dev/wmtWifi failed"
 	wait_for 30 "[ -d /sys/class/net/$i ]" || fail "$i did not appear"
+	if [ "$WIFI_MODE" = sta ]; then
+		case "$WIFI_POWER_SAVE" in
+		on | off) timeout 15 iw dev "$i" set power_save "$WIFI_POWER_SAVE" || say "note: iw power_save $WIFI_POWER_SAVE ignored" ;;
+		esac
+	fi
 	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
 	sleep "$WIFI_SETTLE_SECS"
 	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
 	unstamp
 	rm -f "$STATE/last-failure"
+	led wifi_red 0
+	led wifi_white 64
 	say "up: $i, country $WIFI_COUNTRY, $(uptime_s)s uptime"
 }
 
@@ -421,6 +432,8 @@ down() {
 		modprobe -d "$MODROOT" -r zlib_deflate 2>/dev/null || true
 	fi
 	unstamp
+	led wifi_white 0
+	led wifi_red 0
 	say "down"
 }
 
