@@ -38,3 +38,7 @@
 0038-thermal-drivers-mediatek-add-MT6739-SoC-die-thermal-sensor.patch
 0039-power-supply-generic-adc-battery-gate-FULL-100-clamp-near-design-max.patch
 0040-ARM-dts-mediatek-mt6739-enable-SoC-efuse-and-cpu-thermal-zone.patch
+0041-clk-mediatek-mt6739-add-ARMPLL_LL-and-topckgen_ao-CPU-mux-clocks.patch
+0042-regulator-mt6357-add-stock-5-us-fixed-settling-floor-to-ramp-delay.patch
+0043-cpufreq-mediatek-add-MT6739-support-and-blocklist-cpufreq-dt.patch
+0044-ARM-dts-mediatek-mt6739-enable-topckgen_ao-and-reduced-cpufreq.patch

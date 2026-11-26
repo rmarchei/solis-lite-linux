@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 10:57:53 +0100
+Subject: [PATCH] wmt_lib: demote periodic EMI virtual address logs to debug
+
+wmt_lib_get_fwinfor_from_emi() is polled every 3 s while Wi-Fi is active and prints kernel virtual pointers at INFO level into dmesg. Demote the three virtual-address prints to WMT_DBG_FUNC.
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+index 92b22047389c6f9ddae254a1d50314bdad7f225f..83d7f022b91264920c841ce1aac2581d73bb81b7 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_lib.c
+@@ -2419,7 +2419,7 @@ UINT8 *wmt_lib_get_fwinfor_from_emi(UINT8 section, UINT32 offset, UINT8 *buf, UI
+ 		if (!pAddr) {
+ 			WMT_ERR_FUNC("wmt-lib: get EMI virtual base address fail\n");
+ 		} else {
+-			WMT_INFO_FUNC("vir addr(0x%p)\n", pAddr);
++			WMT_DBG_FUNC("vir addr(0x%p)\n", pAddr);
+ 			osal_memcpy_fromio(&buf[0], pAddr, len);
+ 		}
+ 	} else {
+@@ -2438,14 +2438,14 @@ UINT8 *wmt_lib_get_fwinfor_from_emi(UINT8 section, UINT32 offset, UINT8 *buf, UI
+ 			if (!pAddr) {
+ 				WMT_ERR_FUNC("wmt-lib: get part1 EMI virtual base address fail\n");
+ 			} else {
+-				WMT_INFO_FUNC("part1 vir addr(0x%p)\n", pAddr);
++				WMT_DBG_FUNC("part1 vir addr(0x%p)\n", pAddr);
+ 				osal_memcpy_fromio(&buf[0], pAddr, sublen1);
+ 			}
+ 			pAddr = wmt_plat_get_emi_virt_range(p_consys_info->paged_trace_off, sublen2);
+ 			if (!pAddr) {
+ 				WMT_ERR_FUNC("wmt-lib: get part2 EMI virtual base address fail\n");
+ 			} else {
+-				WMT_INFO_FUNC("part2 vir addr(0x%p)\n", pAddr);
++				WMT_DBG_FUNC("part2 vir addr(0x%p)\n", pAddr);
+ 				osal_memcpy_fromio(&buf[sublen1], pAddr, sublen2);
+ 			}
+ 		} else {
+@@ -2453,7 +2453,7 @@ UINT8 *wmt_lib_get_fwinfor_from_emi(UINT8 section, UINT32 offset, UINT8 *buf, UI
+ 			if (!pAddr) {
+ 				WMT_ERR_FUNC("wmt-lib: get EMI virtual base address fail\n");
+ 			} else {
+-				WMT_INFO_FUNC("vir addr(0x%p)\n", pAddr);
++				WMT_DBG_FUNC("vir addr(0x%p)\n", pAddr);
+ 				osal_memcpy_fromio(&buf[0], pAddr, len);
+ 			}
+ 		}

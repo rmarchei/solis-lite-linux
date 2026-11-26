@@ -1,0 +1,226 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 12:50:58 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739: enable topckgen_ao and reduced
+ cpufreq
+
+Add topckgen_ao clock controller to mt6739.dtsi and enable the reduced
+speed-bin-independent 9-row OPP table (546..1105 MHz, CKDIV1=/1),
+always-on vproc/vsram_proc rails with stock 4500 uV/us slowest ramp
+delay (+5 us driver settling floor), passive 85 C CPU cooling map, and
+userspace-default mediatek-cpufreq configuration in solis_defconfig.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+index e24a2a51d91214d7eecd5428807886d7bfc5d0b7..579fd9821b14446319ad6e8b7e20dacea230fbed 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+@@ -18,8 +18,85 @@
+ 
+ #include "mt6739-skyroam-solis-lite-stage2.dts"
+ #include <dt-bindings/reset/mediatek,mt6739-resets.h>
++#include <dt-bindings/thermal/thermal.h>
+ 
+ / {
++	/*
++	 * Reduced MT6739 CPU OPP table (stock rows 4..12: 546..1105 MHz).
++	 * Identical across all MT6739 CPU speed bins (levels 0..3), CKDIV1=/1
++	 * throughout, VCO in [1001, 1924] MHz, and includes 1105 MHz >= 1092 MHz
++	 * mainpll intermediate clock (1.225 V).
++	 */
++	cpu_opp_table: opp-table-cpu {
++		compatible = "operating-points-v2";
++		opp-shared;
++
++		opp-546000000 {
++			opp-hz = /bits/ 64 <546000000>;
++			opp-microvolt = <1025000>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-624000000 {
++			opp-hz = /bits/ 64 <624000000>;
++			opp-microvolt = <1050000>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-702000000 {
++			opp-hz = /bits/ 64 <702000000>;
++			opp-microvolt = <1075000>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-845000000 {
++			opp-hz = /bits/ 64 <845000000>;
++			opp-microvolt = <1118750>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-910000000 {
++			opp-hz = /bits/ 64 <910000000>;
++			opp-microvolt = <1137500>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-962000000 {
++			opp-hz = /bits/ 64 <962000000>;
++			opp-microvolt = <1156250>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-1001000000 {
++			opp-hz = /bits/ 64 <1001000000>;
++			opp-microvolt = <1175000>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-1053000000 {
++			opp-hz = /bits/ 64 <1053000000>;
++			opp-microvolt = <1200000>;
++			clock-latency-ns = <1000000>;
++		};
++
++		opp-1105000000 {
++			opp-hz = /bits/ 64 <1105000000>;
++			opp-microvolt = <1225000>;
++			clock-latency-ns = <1000000>;
++		};
++	};
++
++	thermal-zones {
++		cpu-thermal {
++			cooling-maps {
++				map0 {
++					trip = <&cpu_passive>;
++					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
++				};
++			};
++		};
++	};
++
+ 	reserved-memory {
+ 		/*
+ 		 * CONSYS EMI window.  The vendor tree asks for 2 MiB, 2 MiB
+@@ -59,6 +136,30 @@ pmic: pmic {
+ 		 * the bootloader left them.
+ 		 */
+ 		regulators {
++			/*
++			 * CPU cluster rails for mediatek-cpufreq.  Both ranges
++			 * bracket live boot values (VPROC=1.150 V, VSRAM=1.250 V)
++			 * and stay always-on so cpufreq error/release paths can
++			 * never cut CPU power.  4500 uV/us is stock's slowest
++			 * falling slew rate; mt6357-regulator adds stock's +5 us
++			 * settling floor on every voltage step.
++			 */
++			mt6357_vproc: buck-vproc {
++				regulator-name = "vproc";
++				regulator-min-microvolt = <1025000>;
++				regulator-max-microvolt = <1225000>;
++				regulator-ramp-delay = <4500>;
++				regulator-always-on;
++			};
++
++			mt6357_vsram_proc: ldo-vsram-proc {
++				regulator-name = "vsram_proc";
++				regulator-min-microvolt = <1150000>;
++				regulator-max-microvolt = <1312500>;
++				regulator-ramp-delay = <4500>;
++				regulator-always-on;
++			};
++
+ 			mt6357_vcn18: ldo-vcn18 {
+ 				regulator-name = "vcn18";
+ 				regulator-min-microvolt = <1800000>;
+@@ -107,6 +208,43 @@ &wifi {
+ 	status = "okay";
+ };
+ 
++&cpu0 {
++	clocks = <&topckgen_ao CLK_TOP_AO_CPU_MUX>,
++		 <&topckgen_ao CLK_TOP_AO_CPU_INTER>;
++	clock-names = "cpu", "intermediate";
++	proc-supply = <&mt6357_vproc>;
++	sram-supply = <&mt6357_vsram_proc>;
++	operating-points-v2 = <&cpu_opp_table>;
++	#cooling-cells = <2>;
++};
++
++&cpu1 {
++	clocks = <&topckgen_ao CLK_TOP_AO_CPU_MUX>,
++		 <&topckgen_ao CLK_TOP_AO_CPU_INTER>;
++	clock-names = "cpu", "intermediate";
++	proc-supply = <&mt6357_vproc>;
++	sram-supply = <&mt6357_vsram_proc>;
++	operating-points-v2 = <&cpu_opp_table>;
++};
++
++&cpu2 {
++	clocks = <&topckgen_ao CLK_TOP_AO_CPU_MUX>,
++		 <&topckgen_ao CLK_TOP_AO_CPU_INTER>;
++	clock-names = "cpu", "intermediate";
++	proc-supply = <&mt6357_vproc>;
++	sram-supply = <&mt6357_vsram_proc>;
++	operating-points-v2 = <&cpu_opp_table>;
++};
++
++&cpu3 {
++	clocks = <&topckgen_ao CLK_TOP_AO_CPU_MUX>,
++		 <&topckgen_ao CLK_TOP_AO_CPU_INTER>;
++	clock-names = "cpu", "intermediate";
++	proc-supply = <&mt6357_vproc>;
++	sram-supply = <&mt6357_vsram_proc>;
++	operating-points-v2 = <&cpu_opp_table>;
++};
++
+ &btif {
+ 	status = "okay";
+ };
+diff --git a/arch/arm/boot/dts/mediatek/mt6739.dtsi b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+index af5b5a4e61cfa5ecc4f8db6b636d1a4e565eb31b..4f2c5bebea5e90352a203727b60a905d6f4132b2 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+@@ -201,6 +201,17 @@ pwrap: pwrap@1000d000 {
+ 			status = "disabled";
+ 		};
+ 
++		topckgen_ao: clock-controller@1001b000 {
++			compatible = "mediatek,mt6739-topckgen-ao";
++			reg = <0 0x1001b000 0 0x1000>;
++			#clock-cells = <1>;
++			mediatek,topckgen = <&topckgen>;
++			clocks = <&clk26m>,
++				 <&apmixedsys CLK_APMIXED_ARMPLL_LL>,
++				 <&apmixedsys CLK_APMIXED_MAINPLL>;
++			clock-names = "clk26m", "armpll", "mainpll";
++		};
++
+ 		sysirq: interrupt-controller@10200620 {
+ 			compatible = "mediatek,mt6739-sysirq",
+ 				     "mediatek,mt6577-sysirq";
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index 03c1b4eaaa76d9fd6cc983b5b2a3cb78b3a2217d..7dc5b0dfae0d40da4767c7f9748e76d6833e3834 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -58,6 +58,14 @@ CONFIG_HIGHMEM=y
+ # CONFIG_ARM_MODULE_PLTS is not set
+ CONFIG_CMDLINE="console=ttyS0,921600n8 rdinit=/init clk_ignore_unused regulator_ignore_unused watchdog.stop_on_reboot=0 mmcblk.default_ro_main=1 panic=5 oops=panic softlockup_panic=1 workqueue.watchdog_thresh=10 rcupdate.rcu_cpu_stall_timeout=10 loglevel=7 printk.devkmsg=on"
+ CONFIG_CMDLINE_FORCE=y
++CONFIG_CPU_FREQ=y
++CONFIG_CPU_FREQ_STAT=y
++CONFIG_CPU_FREQ_DEFAULT_GOV_USERSPACE=y
++CONFIG_CPU_FREQ_GOV_PERFORMANCE=y
++CONFIG_CPU_FREQ_GOV_POWERSAVE=y
++CONFIG_CPU_FREQ_GOV_SCHEDUTIL=y
++CONFIG_ARM_MEDIATEK_CPUFREQ=y
++# CONFIG_ARM_MEDIATEK_CPUFREQ_HW is not set
+ CONFIG_CPU_IDLE=y
+ CONFIG_ARM_CPUIDLE=y
+ CONFIG_VFP=y
+@@ -176,6 +184,7 @@ CONFIG_GENERIC_ADC_BATTERY=y
+ CONFIG_CHARGER_BQ256XX=y
+ # CONFIG_HWMON is not set
+ CONFIG_THERMAL=y
++CONFIG_CPU_THERMAL=y
+ CONFIG_MTK_THERMAL=y
+ CONFIG_MTK_SOC_THERMAL=y
+ CONFIG_GENERIC_ADC_THERMAL=y

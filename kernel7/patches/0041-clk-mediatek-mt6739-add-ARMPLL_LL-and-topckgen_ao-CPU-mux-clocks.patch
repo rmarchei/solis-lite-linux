@@ -1,0 +1,621 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 12:50:58 +0100
+Subject: [PATCH] clk: mediatek: mt6739: add ARMPLL_LL and topckgen_ao CPU mux
+ clocks
+
+Register armpll_ll (CLK_APMIXED_ARMPLL_LL) with CLK_IS_CRITICAL |
+CLK_GET_RATE_NOCACHE and dedicated ops that never write CON0 or
+PWR_CON0, validate CON0[0]==1 and FHCTL bit 0 inactive in both
+determine_rate and set_rate, return 0 from recalc_rate if CON0[0]==0,
+require confirmed CPU mux selector 2 before retuning, cap DDS rounding
+within MAX_HZ, and follow stock adjust_posdiv + adjust_armpll_dds
+ordering.
+
+Add the topckgen_ao (0x1001b000) driver exposing cpu_inter (non-rate-
+propagating 1:1 view of mainpll) and cpu_mux (CLK_IS_CRITICAL |
+CLK_SET_RATE_NO_REPARENT | CLK_GET_RATE_NOCACHE, reproducing stock
+_cpu_clock_switch with confirmed topckgen 0x10000104 bit 4 enable before
+selecting input 2, confirmed selector 2 readback, CON0.EN==1 and FHCTL
+bit 0 clear check before selecting input 1, confirmed selector 1
+readback before clearing bit 4, rejecting clk26m selection, and checking
+boot mux==1 and CKDIV1==/1).
+
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+index 79f7e61f2a6d7271875577897a3dce065272e24a..37e146bec9163be8ed441a2f4f8a945a5b5228ea 100644
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -11,12 +11,17 @@
+  * the scpsys power domains.
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/delay.h>
+ #include <linux/io.h>
++#include <linux/math64.h>
++#include <linux/mfd/syscon.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/of_address.h>
+ #include <linux/platform_device.h>
++#include <linux/regmap.h>
+ 
+ #include "clk-gate.h"
+ #include "clk-mtk.h"
+@@ -431,6 +436,7 @@ static const struct mtk_clk_desc infra_desc = {
+ #define MT6739_PLL_FMIN		(1000UL * MHZ)
+ #define MT6739_CON0_RST_BAR	BIT(24)
+ 
++#define MT6739_APMIXED_BASE	0x1000c000
+ #define MT6739_ARMPLL_LL_CON0	0x200
+ #define MT6739_ARMPLL_LL_CON1	0x204
+ #define MT6739_MAINPLL_CON0	0x220
+@@ -440,6 +446,285 @@ static const struct mtk_clk_desc infra_desc = {
+ #define MT6739_MCUCFG_SIZE	0x40
+ #define MT6739_MCUCFG_MUX	0x00
+ #define MT6739_MCUCFG_CKDIV1	0x2c
++#define MT6739_FHCTL_BASE	0x1000ce00
++#define MT6739_FHCTL_SIZE	0x40
++#define MT6739_TOP_CPU_INTER_REG	0x104
++#define MT6739_TOP_CPU_INTER_EN	BIT(4)
++
++#define MT6739_ARMPLL_MIN_HZ	(500UL * MHZ)
++#define MT6739_ARMPLL_MAX_HZ	(1500UL * MHZ)
++#define MT6739_ARMPLL_DDS_MASK	0x3fffffU
++#define MT6739_ARMPLL_PD_MASK	GENMASK(26, 24)
++#define MT6739_ARMPLL_PD_SHIFT	24
++#define MT6739_ARMPLL_PCW_CHG	BIT(31)
++
++struct mt6739_armpll {
++	struct clk_hw hw;
++	void __iomem *con0;
++	void __iomem *con1;
++	void __iomem *ao_mux;
++	void __iomem *fhctl;
++};
++
++static inline struct mt6739_armpll *to_mt6739_armpll(struct clk_hw *hw)
++{
++	return container_of(hw, struct mt6739_armpll, hw);
++}
++
++static int mt6739_armpll_calc(unsigned long rate, unsigned long parent_rate,
++			      u32 *dds_out, u32 *pd_bits_out)
++{
++	u32 pd_bits;
++	u64 dds, actual;
++
++	if (!parent_rate || rate < MT6739_ARMPLL_MIN_HZ ||
++	    rate > MT6739_ARMPLL_MAX_HZ)
++		return -EINVAL;
++
++	/* Match stock VCO band [1000 MHz, 2000 MHz]: /1 >= 1 GHz, /2 < 1 GHz */
++	pd_bits = (rate >= 1000UL * MHZ) ? 0 : 1;
++	dds = DIV_ROUND_CLOSEST_ULL((u64)rate << (14 + pd_bits), parent_rate);
++	if (dds == 0 || dds > MT6739_ARMPLL_DDS_MASK)
++		return -EINVAL;
++
++	/* Ensure rounded output rate never exceeds MAX_HZ (keeps determine/set consistent) */
++	actual = ((u64)dds * parent_rate) >> (14 + pd_bits);
++	if (actual > MT6739_ARMPLL_MAX_HZ) {
++		if (dds <= 1)
++			return -EINVAL;
++		dds--;
++	}
++
++	*dds_out = (u32)dds;
++	*pd_bits_out = pd_bits;
++	return 0;
++}
++
++static int mt6739_armpll_check_hw(struct mt6739_armpll *pll, bool check_mux)
++{
++	u32 mux_sel, fh_hp, fh_cfg;
++
++	if (!(readl(pll->con0) & BIT(0)))
++		return -EINVAL;
++
++	if (check_mux) {
++		/* Require confirmed intermediate clock (selector 2) before retuning ARMPLL_LL */
++		mux_sel = (readl(pll->ao_mux) >> 8) & 0xf;
++		if (mux_sel != 2) {
++			pr_err("armpll_ll: refusing retune while CPU mux=%#x (need 2)\n",
++			       mux_sel);
++			return -EBUSY;
++		}
++	}
++
++	/* Refuse DDS writes if hardware frequency hopping is active for ARMPLL_LL (id 0) */
++	fh_hp = readl(pll->fhctl + 0x00);
++	fh_cfg = readl(pll->fhctl + 0x38);
++	if ((fh_hp & BIT(0)) || (fh_cfg & BIT(0))) {
++		pr_err("armpll_ll: refusing DDS write with FHCTL active (hp=%#x cfg=%#x)\n",
++		       fh_hp, fh_cfg);
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
++static int mt6739_armpll_is_enabled(struct clk_hw *hw)
++{
++	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
++
++	return (readl(pll->con0) & BIT(0)) != 0;
++}
++
++static unsigned long mt6739_armpll_recalc_rate(struct clk_hw *hw,
++					       unsigned long parent_rate)
++{
++	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
++	u32 con1, pd_bits, dds;
++
++	if (!(readl(pll->con0) & BIT(0)))
++		return 0;
++
++	con1 = readl(pll->con1);
++	pd_bits = (con1 >> MT6739_ARMPLL_PD_SHIFT) & 0x7;
++	dds = con1 & MT6739_ARMPLL_DDS_MASK;
++
++	if (pd_bits > 4)
++		return 0;
++
++	return (unsigned long)(((u64)dds * parent_rate) >> (14 + pd_bits));
++}
++
++static int mt6739_armpll_determine_rate(struct clk_hw *hw,
++					struct clk_rate_request *req)
++{
++	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
++	u32 dds, pd_bits;
++	int ret;
++
++	ret = mt6739_armpll_check_hw(pll, false);
++	if (ret)
++		return ret;
++
++	ret = mt6739_armpll_calc(req->rate, req->best_parent_rate,
++				 &dds, &pd_bits);
++	if (ret)
++		return ret;
++
++	req->rate = (unsigned long)(((u64)dds * req->best_parent_rate) >>
++				    (14 + pd_bits));
++	return 0;
++}
++
++static int mt6739_armpll_set_rate(struct clk_hw *hw, unsigned long rate,
++				  unsigned long parent_rate)
++{
++	struct mt6739_armpll *pll = to_mt6739_armpll(hw);
++	u32 dds, pd_bits, val, cur_pd;
++	int ret;
++
++	ret = mt6739_armpll_calc(rate, parent_rate, &dds, &pd_bits);
++	if (ret)
++		return ret;
++
++	ret = mt6739_armpll_check_hw(pll, true);
++	if (ret)
++		return ret;
++
++	/* Stock adjust_posdiv + adjust_armpll_dds sequence */
++	val = readl(pll->con1);
++	cur_pd = (val >> MT6739_ARMPLL_PD_SHIFT) & 0x7;
++	if (cur_pd != pd_bits) {
++		val = (val & ~MT6739_ARMPLL_PD_MASK) |
++		      (pd_bits << MT6739_ARMPLL_PD_SHIFT);
++		writel(val, pll->con1);
++		(void)readl(pll->con1);
++		udelay(1);
++		val = readl(pll->con1);
++	}
++
++	val = (val & ~MT6739_ARMPLL_DDS_MASK) | MT6739_ARMPLL_PCW_CHG | dds;
++	writel(val, pll->con1);
++	(void)readl(pll->con1);
++	udelay(20);
++
++	return 0;
++}
++
++/* Critical always-on CPU PLL: CON0 / PWR_CON0 are never written */
++static const struct clk_ops mt6739_armpll_ops = {
++	.is_enabled = mt6739_armpll_is_enabled,
++	.recalc_rate = mt6739_armpll_recalc_rate,
++	.determine_rate = mt6739_armpll_determine_rate,
++	.set_rate = mt6739_armpll_set_rate,
++};
++
++struct mt6739_cpu_mux {
++	struct clk_hw hw;
++	void __iomem *ao_base;
++	void __iomem *armpll_con0;
++	void __iomem *fhctl;
++	struct regmap *topckgen;
++};
++
++static inline struct mt6739_cpu_mux *to_mt6739_cpu_mux(struct clk_hw *hw)
++{
++	return container_of(hw, struct mt6739_cpu_mux, hw);
++}
++
++static u8 mt6739_cpu_mux_get_parent(struct clk_hw *hw)
++{
++	struct mt6739_cpu_mux *mux = to_mt6739_cpu_mux(hw);
++	u32 sel = (readl(mux->ao_base + MT6739_MCUCFG_MUX) >> 8) & 0xf;
++
++	return sel <= 2 ? sel : 3;
++}
++
++static int mt6739_cpu_mux_set_parent(struct clk_hw *hw, u8 index)
++{
++	struct mt6739_cpu_mux *mux = to_mt6739_cpu_mux(hw);
++	unsigned long flags;
++	u32 val, rb;
++	int ret;
++
++	/* Stock _cpu_clock_switch: only allow armpll_ll (1) and cpu_inter (2) */
++	if (index == 2) {
++		unsigned int tmp = 0;
++
++		ret = regmap_update_bits(mux->topckgen,
++					 MT6739_TOP_CPU_INTER_REG,
++					 MT6739_TOP_CPU_INTER_EN,
++					 MT6739_TOP_CPU_INTER_EN);
++		if (ret)
++			return ret;
++		ret = regmap_read(mux->topckgen, MT6739_TOP_CPU_INTER_REG, &tmp);
++		if (ret || !(tmp & MT6739_TOP_CPU_INTER_EN)) {
++			pr_err("cpu_mux: intermediate gate enable not confirmed (ret=%d val=%#x)\n",
++			       ret, tmp);
++			return ret ? ret : -EIO;
++		}
++		udelay(3);
++		spin_lock_irqsave(&mt6739_clk_lock, flags);
++		val = readl(mux->ao_base + MT6739_MCUCFG_MUX);
++		val = (val & ~GENMASK(11, 8)) | (2U << 8);
++		writel(val, mux->ao_base + MT6739_MCUCFG_MUX);
++		rb = (readl(mux->ao_base + MT6739_MCUCFG_MUX) >> 8) & 0xf;
++		spin_unlock_irqrestore(&mt6739_clk_lock, flags);
++		if (rb != 2) {
++			pr_err("cpu_mux: switch to intermediate (2) not confirmed (sel=%#x)\n",
++			       rb);
++			return -EIO;
++		}
++		return 0;
++	}
++
++	if (index == 1) {
++		u32 con0 = readl(mux->armpll_con0);
++		u32 fh_hp = readl(mux->fhctl + 0x00);
++		u32 fh_cfg = readl(mux->fhctl + 0x38);
++
++		/* Require ARMPLL_LL enabled and FHCTL inactive before selecting it */
++		if (!(con0 & BIT(0)) || (fh_hp & BIT(0)) || (fh_cfg & BIT(0))) {
++			pr_err("cpu_mux: refusing switch to armpll (con0=%#x fh_hp=%#x fh_cfg=%#x); retaining intermediate clock and gate\n",
++			       con0, fh_hp, fh_cfg);
++			return -EBUSY;
++		}
++
++		spin_lock_irqsave(&mt6739_clk_lock, flags);
++		val = readl(mux->ao_base + MT6739_MCUCFG_MUX);
++		val = (val & ~GENMASK(11, 8)) | (1U << 8);
++		writel(val, mux->ao_base + MT6739_MCUCFG_MUX);
++		rb = (readl(mux->ao_base + MT6739_MCUCFG_MUX) >> 8) & 0xf;
++		spin_unlock_irqrestore(&mt6739_clk_lock, flags);
++		if (rb != 1) {
++			pr_err("cpu_mux: switch to armpll (1) not confirmed (sel=%#x); retaining intermediate gate\n",
++			       rb);
++			return -EIO;
++		}
++		ret = regmap_update_bits(mux->topckgen,
++					 MT6739_TOP_CPU_INTER_REG,
++					 MT6739_TOP_CPU_INTER_EN, 0);
++		if (ret)
++			pr_warn("cpu_mux: failed to clear intermediate enable: %d\n",
++				ret);
++		return 0;
++	}
++
++	return -EINVAL;
++}
++
++static int mt6739_cpu_mux_determine_rate(struct clk_hw *hw,
++					 struct clk_rate_request *req)
++{
++	req->rate = req->best_parent_rate;
++	return 0;
++}
++
++static const struct clk_ops mt6739_cpu_mux_ops = {
++	.get_parent = mt6739_cpu_mux_get_parent,
++	.set_parent = mt6739_cpu_mux_set_parent,
++	.determine_rate = mt6739_cpu_mux_determine_rate,
++};
+ 
+ #define MT6739_PLL_PWR_ON	BIT(0)	/* xPLL_PWR_CON0 */
+ #define MT6739_PLL_EN		BIT(0)	/* xPLL_CON0 */
+@@ -533,27 +818,44 @@ static const struct mtk_pll_data plls[] = {
+ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ {
+ 	struct clk_hw_onecell_data *clk_data;
+-	void __iomem *base;
++	struct resource *res;
++	struct mt6739_armpll *armpll;
++	static const char * const armpll_parents[] = { "clk26m" };
++	struct clk_init_data armpll_init = {
++		.name = "armpll_ll",
++		.ops = &mt6739_armpll_ops,
++		.parent_names = armpll_parents,
++		.num_parents = ARRAY_SIZE(armpll_parents),
++		.flags = CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE,
++	};
++	void __iomem *base, *ao_mux, *fhctl;
+ 	int ret;
+ 
+-	clk_data = mtk_devm_alloc_clk_data(&pdev->dev, ARRAY_SIZE(plls));
++	clk_data = mtk_devm_alloc_clk_data(&pdev->dev, ARRAY_SIZE(plls) + 1);
+ 	if (!clk_data)
+ 		return -ENOMEM;
+ 	platform_set_drvdata(pdev, clk_data);
+ 
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!res)
++		return -ENODEV;
++
+ 	/*
+-	 * MAINPLL_CON0[30:28] gate the /7, /5 and /3 outputs of the main PLL
+-	 * (1 = on).  The vendor driver flips each bit when its divider gains or
+-	 * loses the last user; mainline's fixed-factor clocks cannot gate, and
+-	 * a divider the bootloader happened to leave off would be a clock that
+-	 * reports a rate but does not tick.  So all three are switched on once
+-	 * here, with the same OR-in-a-bit write the vendor performs on the
+-	 * running PLL at run time.  It is the only write this driver makes to a
+-	 * live PLL; the cost is the idle power of three dividers.
++	 * Use devm_ioremap() (non-exclusive) so mtk_clk_register_plls() can
++	 * still map apmixedsys for the other PLLs, while we retain CON0/CON1
++	 * for armpll_ll.
+ 	 */
+-	base = of_iomap(pdev->dev.of_node, 0);
++	base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+ 	if (!base)
+ 		return -ENOMEM;
++
++	ao_mux = devm_ioremap(&pdev->dev, MT6739_MCUCFG_BASE,
++			      MT6739_MCUCFG_SIZE);
++	fhctl = devm_ioremap(&pdev->dev, MT6739_FHCTL_BASE,
++			     MT6739_FHCTL_SIZE);
++	if (!ao_mux || !fhctl)
++		return -ENOMEM;
++
+ 	{
+ 		u32 con0 = readl(base + MT6739_ARMPLL_LL_CON0);
+ 		u32 con1 = readl(base + MT6739_ARMPLL_LL_CON1);
+@@ -562,32 +864,31 @@ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ 		u32 dds = con1 & 0x3fffff;
+ 		u32 khz = posdiv <= 4 ?
+ 			(u32)(((u64)dds * 26000ULL) >> (14 + posdiv)) : 0;
+-		void __iomem *mcucfg = ioremap(MT6739_MCUCFG_BASE,
+-					       MT6739_MCUCFG_SIZE);
+-		void __iomem *fhctl = ioremap(0x1000ce00, 0x100);
+ 		void __iomem *topck = ioremap(0x10000100, 0x10);
+-		bool has_mcucfg = !!mcucfg;
+-		u32 mux = has_mcucfg ? readl(mcucfg + MT6739_MCUCFG_MUX) : 0;
+-		u32 ckdiv1 = has_mcucfg ? readl(mcucfg + MT6739_MCUCFG_CKDIV1) : 0;
+-		u32 fh_hp_en = fhctl ? readl(fhctl + 0x00) : 0;
+-		u32 fh_arm_cfg = fhctl ? readl(fhctl + 0x38) : 0;
++		u32 mux = readl(ao_mux + MT6739_MCUCFG_MUX);
++		u32 ckdiv1 = readl(ao_mux + MT6739_MCUCFG_CKDIV1);
++		u32 fh_hp_en = readl(fhctl + 0x00);
++		u32 fh_arm_cfg = readl(fhctl + 0x38);
+ 		u32 top_104 = topck ? readl(topck + 0x04) : 0;
+ 
+-		if (mcucfg)
+-			iounmap(mcucfg);
+-		if (fhctl)
+-			iounmap(fhctl);
+ 		if (topck)
+ 			iounmap(topck);
+ 		dev_info(&pdev->dev,
+-			 "boot CPU clock: armpll_ll con0=%#x con1=%#x (~%u kHz) mcucfg_mux=%#x ckdiv1=%#x%s fh_hp_en=%#x fh_arm_cfg=%#x top_104=%#x ts_con1=%#x\n",
++			 "boot CPU clock: armpll_ll con0=%#x con1=%#x (~%u kHz) mcucfg_mux=%#x ckdiv1=%#x fh_hp_en=%#x fh_arm_cfg=%#x top_104=%#x ts_con1=%#x\n",
+ 			 con0, con1, khz, mux, ckdiv1,
+-			 has_mcucfg ? "" : " (mcucfg unmapped)",
+ 			 fh_hp_en, fh_arm_cfg, top_104, ts_con1);
+ 	}
++	/*
++	 * MAINPLL_CON0[30:28] gate the /7, /5 and /3 outputs of the main PLL
++	 * (1 = on).  The vendor driver flips each bit when its divider gains or
++	 * loses the last user; mainline's fixed-factor clocks cannot gate, and
++	 * a divider the bootloader happened to leave off would be a clock that
++	 * reports a rate but does not tick.  So all three are switched on once
++	 * here, with the same OR-in-a-bit write the vendor performs on the
++	 * running PLL at run time.
++	 */
+ 	writel(readl(base + MT6739_MAINPLL_CON0) | MT6739_MAINPLL_DIV_EN,
+ 	       base + MT6739_MAINPLL_CON0);
+-	iounmap(base);
+ 
+ 	ret = mtk_clk_register_plls(&pdev->dev, plls, ARRAY_SIZE(plls),
+ 				    clk_data);
+@@ -595,6 +896,25 @@ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, ret,
+ 				     "failed to register PLLs\n");
+ 
++	armpll = devm_kzalloc(&pdev->dev, sizeof(*armpll), GFP_KERNEL);
++	if (!armpll) {
++		mtk_clk_unregister_plls(plls, ARRAY_SIZE(plls), clk_data);
++		return -ENOMEM;
++	}
++	armpll->con0 = base + MT6739_ARMPLL_LL_CON0;
++	armpll->con1 = base + MT6739_ARMPLL_LL_CON1;
++	armpll->ao_mux = ao_mux + MT6739_MCUCFG_MUX;
++	armpll->fhctl = fhctl;
++	armpll->hw.init = &armpll_init;
++
++	ret = devm_clk_hw_register(&pdev->dev, &armpll->hw);
++	if (ret) {
++		mtk_clk_unregister_plls(plls, ARRAY_SIZE(plls), clk_data);
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register armpll_ll\n");
++	}
++	clk_data->hws[CLK_APMIXED_ARMPLL_LL] = &armpll->hw;
++
+ 	ret = devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
+ 					  clk_data);
+ 	if (ret)
+@@ -610,6 +930,120 @@ static void clk_mt6739_apmixed_remove(struct platform_device *pdev)
+ 	mtk_clk_unregister_plls(plls, ARRAY_SIZE(plls), clk_data);
+ }
+ 
++static int clk_mt6739_top_ao_probe(struct platform_device *pdev)
++{
++	static const char * const cpu_mux_parents[] = {
++		"clk26m", "armpll_ll", "cpu_inter"
++	};
++	struct clk_init_data mux_init = {
++		.name = "cpu_mux",
++		.ops = &mt6739_cpu_mux_ops,
++		.parent_names = cpu_mux_parents,
++		.num_parents = ARRAY_SIZE(cpu_mux_parents),
++		.flags = CLK_IS_CRITICAL | CLK_SET_RATE_NO_REPARENT |
++			 CLK_GET_RATE_NOCACHE,
++	};
++	struct clk_hw_onecell_data *clk_data;
++	struct mt6739_cpu_mux *mux;
++	struct clk_hw *inter_hw;
++	struct clk *clk26m_clk, *armpll_clk, *mainpll_clk;
++	struct regmap *topckgen;
++	void __iomem *ao_base, *armpll_con0, *fhctl;
++	u32 boot_mux, boot_div;
++	int ret;
++
++	/* Ensure parent clocks are already registered before exposing cpu_mux */
++	clk26m_clk = devm_clk_get(&pdev->dev, "clk26m");
++	if (IS_ERR(clk26m_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(clk26m_clk),
++				     "failed to get clk26m\n");
++
++	armpll_clk = devm_clk_get(&pdev->dev, "armpll");
++	if (IS_ERR(armpll_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(armpll_clk),
++				     "failed to get armpll_ll\n");
++
++	mainpll_clk = devm_clk_get(&pdev->dev, "mainpll");
++	if (IS_ERR(mainpll_clk))
++		return dev_err_probe(&pdev->dev, PTR_ERR(mainpll_clk),
++				     "failed to get mainpll\n");
++
++	topckgen = syscon_regmap_lookup_by_phandle(pdev->dev.of_node,
++						   "mediatek,topckgen");
++	if (IS_ERR(topckgen))
++		return dev_err_probe(&pdev->dev, PTR_ERR(topckgen),
++				     "failed to get topckgen syscon\n");
++
++	ao_base = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(ao_base))
++		return PTR_ERR(ao_base);
++
++	armpll_con0 = devm_ioremap(&pdev->dev,
++				   MT6739_APMIXED_BASE + MT6739_ARMPLL_LL_CON0,
++				   4);
++	fhctl = devm_ioremap(&pdev->dev, MT6739_FHCTL_BASE, MT6739_FHCTL_SIZE);
++	if (!armpll_con0 || !fhctl)
++		return -ENOMEM;
++
++	/* Verify safe /1 boot state on ARMPLL_LL before enabling CPU mux */
++	boot_mux = (readl(ao_base + MT6739_MCUCFG_MUX) >> 8) & 0xf;
++	boot_div = readl(ao_base + MT6739_MCUCFG_CKDIV1) & 0x1f;
++	if (boot_mux != 1 || (boot_div != 0x0 && boot_div != 0x8)) {
++		dev_err(&pdev->dev,
++			"unexpected CPU clock boot state (mux=%#x ckdiv1=%#x); refusing cpu_mux\n",
++			boot_mux, boot_div);
++		return -ENODEV;
++	}
++
++	clk_data = mtk_devm_alloc_clk_data(&pdev->dev, 2);
++	if (!clk_data)
++		return -ENOMEM;
++
++	/*
++	 * Intermediate clock: 1:1 view of mainpll WITHOUT CLK_SET_RATE_PARENT
++	 * so a failed switch-back can never retune mainpll.
++	 */
++	inter_hw = devm_clk_hw_register_fixed_factor(&pdev->dev, "cpu_inter",
++						     "mainpll", 0, 1, 1);
++	if (IS_ERR(inter_hw))
++		return dev_err_probe(&pdev->dev, PTR_ERR(inter_hw),
++				     "failed to register cpu_inter\n");
++	clk_data->hws[CLK_TOP_AO_CPU_INTER] = inter_hw;
++
++	mux = devm_kzalloc(&pdev->dev, sizeof(*mux), GFP_KERNEL);
++	if (!mux)
++		return -ENOMEM;
++	mux->ao_base = ao_base;
++	mux->armpll_con0 = armpll_con0;
++	mux->fhctl = fhctl;
++	mux->topckgen = topckgen;
++	mux->hw.init = &mux_init;
++
++	ret = devm_clk_hw_register(&pdev->dev, &mux->hw);
++	if (ret)
++		return dev_err_probe(&pdev->dev, ret,
++				     "failed to register cpu_mux\n");
++	clk_data->hws[CLK_TOP_AO_CPU_MUX] = &mux->hw;
++
++	return devm_of_clk_add_hw_provider(&pdev->dev, of_clk_hw_onecell_get,
++					   clk_data);
++}
++
++static const struct of_device_id of_match_clk_mt6739_top_ao[] = {
++	{ .compatible = "mediatek,mt6739-topckgen-ao" },
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, of_match_clk_mt6739_top_ao);
++
++static struct platform_driver clk_mt6739_top_ao_drv = {
++	.probe = clk_mt6739_top_ao_probe,
++	.driver = {
++		.name = "clk-mt6739-top-ao",
++		.of_match_table = of_match_clk_mt6739_top_ao,
++		.suppress_bind_attrs = true,
++	},
++};
++
+ static const struct of_device_id of_match_clk_mt6739_apmixed[] = {
+ 	{ .compatible = "mediatek,mt6739-apmixedsys" },
+ 	{ /* sentinel */ }
+@@ -622,6 +1056,7 @@ static struct platform_driver clk_mt6739_apmixed_drv = {
+ 	.driver = {
+ 		.name = "clk-mt6739-apmixed",
+ 		.of_match_table = of_match_clk_mt6739_apmixed,
++		.suppress_bind_attrs = true,
+ 	},
+ };
+ 
+@@ -644,6 +1079,7 @@ static struct platform_driver clk_mt6739_drv = {
+ static struct platform_driver * const clk_mt6739_drivers[] = {
+ 	&clk_mt6739_apmixed_drv,
+ 	&clk_mt6739_drv,
++	&clk_mt6739_top_ao_drv,
+ };
+ 
+ /*
+diff --git a/include/dt-bindings/clock/mediatek,mt6739-clk.h b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+index 80fb91876b41834045ad012dd0724235edb3da88..16de21f369bdfd94bc6761bcde48859ff7cc5964 100644
+--- a/include/dt-bindings/clock/mediatek,mt6739-clk.h
++++ b/include/dt-bindings/clock/mediatek,mt6739-clk.h
+@@ -17,6 +17,11 @@
+ #define CLK_APMIXED_UNIVPLL                3	/* vendor 4 */
+ #define CLK_APMIXED_MSDCPLL                4	/* vendor 5 */
+ #define CLK_APMIXED_APLL1                  5	/* vendor 6 */
++#define CLK_APMIXED_ARMPLL_LL              6	/* CPU cluster PLL */
++
++/* TOPCKGEN_AO (CPU clock mux at 0x1001b000) */
++#define CLK_TOP_AO_CPU_MUX                 0
++#define CLK_TOP_AO_CPU_INTER               1
+ 
+ /* TOPCKGEN */
+ #define CLK_TOP_SYSPLL_CK                  0
