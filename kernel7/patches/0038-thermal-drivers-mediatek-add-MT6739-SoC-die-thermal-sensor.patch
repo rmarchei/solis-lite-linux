@@ -1,0 +1,566 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 09:26:30 +0100
+Subject: [PATCH] thermal/drivers/mediatek: add MT6739 SoC die thermal sensor
+
+Add MT6739 support (MTK_THERMAL_V4) to auxadc_thermal.c:
+- 1 thermal controller at 0x1100b000, 4 sensing points (TS_MCU1/2/3 at
+  mux 0/1/2 and TS_ABB at mux 16) on AUXADC channel 11 with APMIXEDSYS
+  TS_CON1 (+0x604) buffer control bits [5:4] cleared.
+- Stock 12-byte efuse calibration layout at 0x11c00188 with stock range
+  checks and fallback defaults, plus a boot dev_info summary.
+- Stock integer raw_to_mcelsius_v4() conversion formula (matching the
+  MT6739 gain scaling; mainline V1 reads ~3.6 degC low at 95 degC).
+- Bounded AHB handover before reprogramming: pause TEMP_MSRCTL1 (0x10e),
+  poll thermal_base+0xf18[31:16] == 0 (aborting probe with -EBUSY if
+  busy), and disable TEMP_MONCTL0/TEMP_ADCWRITECTRL only while idle.
+- Manage V4 auxadc/therm clocks explicitly with a single devm release
+  action that only disables and puts both clocks once AHB idle is
+  confirmed; on any handover or teardown timeout both clock votes are
+  intentionally retained so clocks are never gated under a busy master.
+- Match stock MT6739 AUXADC ch11 sequence (CON0 clear + CON1_CLR pre-init;
+  CON1_SET -> TEMP_MONCTL0 enable -> release pause post-init).
+- Return -EAGAIN from mtk_read_temp() when sensors have not yet produced
+  a valid sample, fix iounmap/NULL handling on probe paths, and assign
+  mt->dev before calibration read.
+
+diff --git a/drivers/thermal/mediatek/auxadc_thermal.c b/drivers/thermal/mediatek/auxadc_thermal.c
+index 9ee2e7283435acfcbb1a956303b6122a08affecc..ef102b9d6af5aa52bc2f2d0e16eaa9a6f4cde233 100644
+--- a/drivers/thermal/mediatek/auxadc_thermal.c
++++ b/drivers/thermal/mediatek/auxadc_thermal.c
+@@ -18,6 +18,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/slab.h>
+ #include <linux/io.h>
++#include <linux/iopoll.h>
+ #include <linux/thermal.h>
+ #include <linux/reset.h>
+ #include <linux/types.h>
+@@ -25,6 +26,7 @@
+ #include "../thermal_hwmon.h"
+ 
+ /* AUXADC Registers */
++#define AUXADC_CON0_V		0x000
+ #define AUXADC_CON1_SET_V	0x008
+ #define AUXADC_CON1_CLR_V	0x00c
+ #define AUXADC_CON2_V		0x010
+@@ -41,7 +43,10 @@
+ #define TEMP_MONIDET1		0x018
+ #define TEMP_MSRCTL0		0x038
+ #define TEMP_MSRCTL1		0x03c
++#define TEMP_MSRCTL1_PAUSE_MASK	0x10e
+ #define TEMP_AHBPOLL		0x040
++#define TEMP_AHB_STATUS		0xf18
++#define TEMP_AHB_BUSY_SHIFT	16
+ #define TEMP_AHBTO		0x044
+ #define TEMP_ADCPNP0		0x048
+ #define TEMP_ADCPNP1		0x04c
+@@ -168,6 +173,22 @@
+ #define CALIB_BUF1_O_SLOPE_SIGN_V3(x)	(((x) >> 19) & 0x1)
+ #define CALIB_BUF1_ID_V3(x)		(((x) >> 20) & 0x1)
+ 
++/*
++ * Layout of the fuses providing the calibration data for MT6739 (3 words at
++ * efuse offset 0x188: words 102..104 in LK atag,devinfo).
++ */
++#define CALIB_BUF0_VTS_TS1_V4(x)	(((x) >> 0) & 0x1ff)
++#define CALIB_BUF0_VTS_TS2_V4(x)	(((x) >> 9) & 0x1ff)
++#define CALIB_BUF0_VTS_TS3_V4(x)	(((x) >> 18) & 0x1ff)
++#define CALIB_BUF0_ID_V4(x)		(((x) >> 27) & 0x1)
++#define CALIB_BUF0_VALID_V4(x)		(((x) >> 28) & 0x1)
++#define CALIB_BUF0_O_SLOPE_SIGN_V4(x)	(((x) >> 29) & 0x1)
++#define CALIB_BUF1_ADC_OE_V4(x)		(((x) >> 0) & 0x3ff)
++#define CALIB_BUF1_ADC_GE_V4(x)		(((x) >> 10) & 0x3ff)
++#define CALIB_BUF1_DEGC_CALI_V4(x)	(((x) >> 20) & 0x3f)
++#define CALIB_BUF1_O_SLOPE_V4(x)	(((x) >> 26) & 0x3f)
++#define CALIB_BUF2_VTS_TSABB_V4(x)	(((x) >> 0) & 0x1ff)
++
+ enum {
+ 	VTS1,
+ 	VTS2,
+@@ -182,6 +203,7 @@ enum mtk_thermal_version {
+ 	MTK_THERMAL_V1 = 1,
+ 	MTK_THERMAL_V2,
+ 	MTK_THERMAL_V3,
++	MTK_THERMAL_V4,
+ };
+ 
+ /* MT2701 thermal sensors */
+@@ -346,6 +368,7 @@ struct mtk_thermal {
+ 
+ 	const struct mtk_thermal_data *conf;
+ 	struct mtk_thermal_bank banks[MAX_NUM_ZONES];
++	bool v4_retain_clks;
+ 
+ 	int (*raw_to_mcelsius)(struct mtk_thermal *mt, int sensno, s32 raw);
+ };
+@@ -770,6 +793,29 @@ static int raw_to_mcelsius_v3(struct mtk_thermal *mt, int sensno, s32 raw)
+ 	return mt->degc_cali * 500 - tmp;
+ }
+ 
++static int raw_to_mcelsius_v4(struct mtk_thermal *mt, int sensno, s32 raw)
++{
++	s32 g_oe, g_gain, x_roomt, x, f3, den;
++
++	raw &= 0xfff;
++	if (raw == 0)
++		return THERMAL_TEMP_INVALID;
++
++	g_oe = mt->adc_oe - 512;
++	g_gain = 10000 + ((mt->adc_ge - 512) * 10000) / 4096;
++	if (g_gain <= 0)
++		return THERMAL_TEMP_INVALID;
++
++	x_roomt = ((((mt->vts[sensno] + 3350 - g_oe) * 10000) / 4096) * 10000) / g_gain;
++	x = ((((raw - g_oe) * 10000) >> 12) * 10000) / g_gain;
++	f3 = ((x - x_roomt) * 15) / 18;
++	den = mt->o_slope_sign ? (1650 - 10 * mt->o_slope) : (1650 + 10 * mt->o_slope);
++	if (den <= 0)
++		return THERMAL_TEMP_INVALID;
++
++	return (((mt->degc_cali * 10) >> 1) - (f3 * 1000) / den) * 100;
++}
++
+ /**
+  * mtk_thermal_get_bank - get bank
+  * @bank:	The bank
+@@ -861,6 +907,9 @@ static int mtk_read_temp(struct thermal_zone_device *tz, int *temperature)
+ 		mtk_thermal_put_bank(bank);
+ 	}
+ 
++	if (tempmax == THERMAL_TEMP_INVALID || tempmax == INT_MIN)
++		return -EAGAIN;
++
+ 	*temperature = tempmax;
+ 
+ 	return 0;
+@@ -930,7 +979,8 @@ static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
+ 	writel(auxadc_phys_base + AUXADC_CON1_CLR_V,
+ 	       controller_base + TEMP_ADCMUXADDR);
+ 
+-	if (mt->conf->version == MTK_THERMAL_V1) {
++	if (mt->conf->version == MTK_THERMAL_V1 ||
++	    mt->conf->version == MTK_THERMAL_V4) {
+ 		/* AHB address for pnp sensor mux selection */
+ 		writel(apmixed_phys_base + APMIXED_SYS_TS_CON1,
+ 		       controller_base + TEMP_PNPMUXADDR);
+@@ -961,20 +1011,31 @@ static void mtk_thermal_init_bank(struct mtk_thermal *mt, int num,
+ 	/* no shift */
+ 	writel(0x0, controller_base + TEMP_ADCVOLTAGESHIFT);
+ 
+-	/* enable auxadc mux write transaction */
+-	writel(TEMP_ADCWRITECTRL_ADC_MUX_WRITE,
+-		controller_base + TEMP_ADCWRITECTRL);
+-
+-	for (i = 0; i < conf->bank_data[num].num_sensors; i++)
+-		writel(conf->sensor_mux_values[conf->bank_data[num].sensors[i]],
+-		       mt->thermal_base + conf->adcpnp[i]);
+-
+-	writel((1 << conf->bank_data[num].num_sensors) - 1,
+-	       controller_base + TEMP_MONCTL0);
+-
+-	writel(TEMP_ADCWRITECTRL_ADC_PNP_WRITE |
+-	       TEMP_ADCWRITECTRL_ADC_MUX_WRITE,
+-	       controller_base + TEMP_ADCWRITECTRL);
++	if (mt->conf->version == MTK_THERMAL_V4) {
++		for (i = 0; i < conf->bank_data[num].num_sensors; i++)
++			writel(conf->sensor_mux_values[conf->bank_data[num].sensors[i]],
++			       mt->thermal_base + conf->adcpnp[i]);
++
++		/* Arm AHB mux/pnp writes while sensing stays disabled */
++		writel(TEMP_ADCWRITECTRL_ADC_PNP_WRITE |
++		       TEMP_ADCWRITECTRL_ADC_MUX_WRITE,
++		       controller_base + TEMP_ADCWRITECTRL);
++	} else {
++		/* enable auxadc mux write transaction */
++		writel(TEMP_ADCWRITECTRL_ADC_MUX_WRITE,
++		       controller_base + TEMP_ADCWRITECTRL);
++
++		for (i = 0; i < conf->bank_data[num].num_sensors; i++)
++			writel(conf->sensor_mux_values[conf->bank_data[num].sensors[i]],
++			       mt->thermal_base + conf->adcpnp[i]);
++
++		writel((1 << conf->bank_data[num].num_sensors) - 1,
++		       controller_base + TEMP_MONCTL0);
++
++		writel(TEMP_ADCWRITECTRL_ADC_PNP_WRITE |
++		       TEMP_ADCWRITECTRL_ADC_MUX_WRITE,
++		       controller_base + TEMP_ADCWRITECTRL);
++	}
+ 
+ 	mtk_thermal_put_bank(bank);
+ }
+@@ -1070,6 +1131,46 @@ static int mtk_thermal_extract_efuse_v3(struct mtk_thermal *mt, u32 *buf)
+ 	return 0;
+ }
+ 
++static int mtk_thermal_extract_efuse_v4(struct mtk_thermal *mt, u32 *buf)
++{
++	int id, i;
++
++	if (!CALIB_BUF0_VALID_V4(buf[0]))
++		return -EINVAL;
++
++	mt->adc_oe = CALIB_BUF1_ADC_OE_V4(buf[1]);
++	mt->adc_ge = CALIB_BUF1_ADC_GE_V4(buf[1]);
++	mt->degc_cali = CALIB_BUF1_DEGC_CALI_V4(buf[1]);
++	mt->o_slope_sign = CALIB_BUF0_O_SLOPE_SIGN_V4(buf[0]);
++	id = CALIB_BUF0_ID_V4(buf[0]);
++	mt->o_slope = id ? CALIB_BUF1_O_SLOPE_V4(buf[1]) : 0;
++
++	mt->vts[0] = CALIB_BUF0_VTS_TS1_V4(buf[0]);
++	mt->vts[1] = CALIB_BUF0_VTS_TS2_V4(buf[0]);
++	mt->vts[2] = CALIB_BUF0_VTS_TS3_V4(buf[0]);
++	mt->vts[3] = CALIB_BUF2_VTS_TSABB_V4(buf[2]);
++
++	/* Apply stock MT6739 range checks, falling back per-field to defaults */
++	if (mt->adc_ge < 265 || mt->adc_ge > 758)
++		mt->adc_ge = 512;
++	if (mt->adc_oe < 265 || mt->adc_oe > 758)
++		mt->adc_oe = 512;
++	if (mt->degc_cali < 1 || mt->degc_cali > 63)
++		mt->degc_cali = 40;
++	for (i = 0; i < 4; i++) {
++		if (mt->vts[i] > 484)
++			mt->vts[i] = 260;
++	}
++
++	dev_info(mt->dev,
++		 "mt6739 thermal cali: valid=1 id=%d ge=%d oe=%d degc=%d slope=%d sign=%d vts=%d,%d,%d,%d\n",
++		 id, mt->adc_ge, mt->adc_oe, mt->degc_cali,
++		 mt->o_slope, mt->o_slope_sign,
++		 mt->vts[0], mt->vts[1], mt->vts[2], mt->vts[3]);
++
++	return 0;
++}
++
+ static int mtk_thermal_get_calibration_data(struct device *dev,
+ 					    struct mtk_thermal *mt)
+ {
+@@ -1116,6 +1217,9 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
+ 	case MTK_THERMAL_V3:
+ 		ret = mtk_thermal_extract_efuse_v3(mt, buf);
+ 		break;
++	case MTK_THERMAL_V4:
++		ret = mtk_thermal_extract_efuse_v4(mt, buf);
++		break;
+ 	default:
+ 		ret = -EINVAL;
+ 		break;
+@@ -1132,7 +1236,43 @@ static int mtk_thermal_get_calibration_data(struct device *dev,
+ 	return ret;
+ }
+ 
++/* MT6739 thermal sensor data */
++static const int mt6739_bank_data[] = { 0, 1, 2, 3 };
++static const int mt6739_msr[] = { TEMP_MSR0, TEMP_MSR1, TEMP_MSR2, TEMP_MSR3 };
++static const int mt6739_adcpnp[] = {
++	TEMP_ADCPNP0, TEMP_ADCPNP1, TEMP_ADCPNP2, TEMP_ADCPNP3
++};
++static const int mt6739_mux_values[] = { 0, 1, 2, 16 };
++static const int mt6739_tc_offset[] = { 0x0 };
++
++static const struct mtk_thermal_data mt6739_thermal_data = {
++	.auxadc_channel = 11,
++	.num_banks = 1,
++	.num_sensors = 4,
++	.cali_val = 165,
++	.num_controller = 1,
++	.controller_offset = mt6739_tc_offset,
++	.need_switch_bank = false,
++	.bank_data = {
++		{
++			.num_sensors = 4,
++			.sensors = mt6739_bank_data,
++		},
++	},
++	.msr = mt6739_msr,
++	.adcpnp = mt6739_adcpnp,
++	.sensor_mux_values = mt6739_mux_values,
++	.version = MTK_THERMAL_V4,
++	.apmixed_buffer_ctl_reg = APMIXED_SYS_TS_CON1,
++	.apmixed_buffer_ctl_mask = ~(u32)GENMASK(5, 4),
++	.apmixed_buffer_ctl_set = 0,
++};
++
+ static const struct of_device_id mtk_thermal_of_match[] = {
++	{
++		.compatible = "mediatek,mt6739-thermal",
++		.data = (void *)&mt6739_thermal_data,
++	},
+ 	{
+ 		.compatible = "mediatek,mt8173-thermal",
+ 		.data = (void *)&mt8173_thermal_data,
+@@ -1191,6 +1331,50 @@ static void mtk_thermal_release_periodic_ts(struct mtk_thermal *mt,
+ 	writel((tmp & (~0x10e)), mt->thermal_base + TEMP_MSRCTL1);
+ }
+ 
++static int mtk_thermal_v4_quiesce(struct mtk_thermal *mt)
++{
++	u32 val;
++	int ret;
++
++	/* Pause periodic sensing and wait for AHB master FSM to drain */
++	val = readl(mt->thermal_base + TEMP_MSRCTL1);
++	writel(val | TEMP_MSRCTL1_PAUSE_MASK, mt->thermal_base + TEMP_MSRCTL1);
++
++	ret = readl_poll_timeout(mt->thermal_base + TEMP_AHB_STATUS, val,
++				 (val >> TEMP_AHB_BUSY_SHIFT) == 0,
++				 1000, 100000);
++	if (ret) {
++		dev_err(mt->dev,
++			"thermal AHB controller busy (status=%#x)\n", val);
++		return -EBUSY;
++	}
++
++	/* Disable all sensing points and AHB write transactions while idle */
++	writel(0x0, mt->thermal_base + TEMP_MONCTL0);
++	writel(0x0, mt->thermal_base + TEMP_ADCWRITECTRL);
++
++	return 0;
++}
++
++static void mtk_thermal_v4_release_action(void *data)
++{
++	struct mtk_thermal *mt = data;
++
++	if (!mt->v4_retain_clks && mtk_thermal_v4_quiesce(mt))
++		mt->v4_retain_clks = true;
++
++	if (mt->v4_retain_clks) {
++		dev_warn(mt->dev,
++			 "thermal AHB controller not confirmed idle; retaining auxadc/therm clocks\n");
++		return;
++	}
++
++	clk_disable_unprepare(mt->clk_peri_therm);
++	clk_disable_unprepare(mt->clk_auxadc);
++	clk_put(mt->clk_peri_therm);
++	clk_put(mt->clk_auxadc);
++}
++
+ static int mtk_thermal_probe(struct platform_device *pdev)
+ {
+ 	int ret, i, ctrl_id;
+@@ -1204,6 +1388,7 @@ static int mtk_thermal_probe(struct platform_device *pdev)
+ 	if (!mt)
+ 		return -ENOMEM;
+ 
++	mt->dev = &pdev->dev;
+ 	mt->conf = of_device_get_match_data(&pdev->dev);
+ 
+ 	mt->thermal_base = devm_platform_get_and_ioremap_resource(pdev, 0, NULL);
+@@ -1216,8 +1401,6 @@ static int mtk_thermal_probe(struct platform_device *pdev)
+ 
+ 	mutex_init(&mt->lock);
+ 
+-	mt->dev = &pdev->dev;
+-
+ 	auxadc = of_parse_phandle(np, "mediatek,auxadc", 0);
+ 	if (!auxadc) {
+ 		dev_err(&pdev->dev, "missing auxadc node\n");
+@@ -1229,13 +1412,16 @@ static int mtk_thermal_probe(struct platform_device *pdev)
+ 
+ 	of_node_put(auxadc);
+ 
+-	if (auxadc_phys_base == OF_BAD_ADDR) {
+-		dev_err(&pdev->dev, "Can't get auxadc phys address\n");
++	if (!auxadc_base || auxadc_phys_base == OF_BAD_ADDR) {
++		if (auxadc_base)
++			iounmap(auxadc_base);
++		dev_err(&pdev->dev, "Can't map auxadc phys address\n");
+ 		return -EINVAL;
+ 	}
+ 
+ 	apmixedsys = of_parse_phandle(np, "mediatek,apmixedsys", 0);
+ 	if (!apmixedsys) {
++		iounmap(auxadc_base);
+ 		dev_err(&pdev->dev, "missing apmixedsys node\n");
+ 		return -ENODEV;
+ 	}
+@@ -1245,45 +1431,157 @@ static int mtk_thermal_probe(struct platform_device *pdev)
+ 
+ 	of_node_put(apmixedsys);
+ 
+-	if (apmixed_phys_base == OF_BAD_ADDR) {
+-		dev_err(&pdev->dev, "Can't get auxadc phys address\n");
++	if (!apmixed_base || apmixed_phys_base == OF_BAD_ADDR) {
++		if (apmixed_base)
++			iounmap(apmixed_base);
++		iounmap(auxadc_base);
++		dev_err(&pdev->dev, "Can't map apmixedsys phys address\n");
+ 		return -EINVAL;
+ 	}
+ 
+ 	ret = device_reset_optional(&pdev->dev);
+-	if (ret)
+-		return ret;
+-
+-	mt->clk_auxadc = devm_clk_get_enabled(&pdev->dev, "auxadc");
+-	if (IS_ERR(mt->clk_auxadc)) {
+-		ret = PTR_ERR(mt->clk_auxadc);
+-		dev_err(&pdev->dev, "Can't enable auxadc clk: %d\n", ret);
++	if (ret) {
++		iounmap(apmixed_base);
++		iounmap(auxadc_base);
+ 		return ret;
+ 	}
+ 
+-	mt->clk_peri_therm = devm_clk_get_enabled(&pdev->dev, "therm");
+-	if (IS_ERR(mt->clk_peri_therm)) {
+-		ret = PTR_ERR(mt->clk_peri_therm);
+-		dev_err(&pdev->dev, "Can't enable peri clk: %d\n", ret);
+-		return ret;
+-	}
++	if (mt->conf->version == MTK_THERMAL_V4) {
++		u32 ch_mask = BIT(mt->conf->auxadc_channel);
++		u32 con0;
++
++		mt->clk_auxadc = clk_get(&pdev->dev, "auxadc");
++		if (IS_ERR(mt->clk_auxadc)) {
++			ret = PTR_ERR(mt->clk_auxadc);
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			dev_err(&pdev->dev, "Can't get auxadc clk: %d\n", ret);
++			return ret;
++		}
+ 
+-	mtk_thermal_turn_on_buffer(mt, apmixed_base);
++		mt->clk_peri_therm = clk_get(&pdev->dev, "therm");
++		if (IS_ERR(mt->clk_peri_therm)) {
++			ret = PTR_ERR(mt->clk_peri_therm);
++			clk_put(mt->clk_auxadc);
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			dev_err(&pdev->dev, "Can't get peri clk: %d\n", ret);
++			return ret;
++		}
+ 
+-	if (mt->conf->version != MTK_THERMAL_V1)
+-		mtk_thermal_release_periodic_ts(mt, auxadc_base);
++		ret = clk_prepare_enable(mt->clk_auxadc);
++		if (ret) {
++			clk_put(mt->clk_peri_therm);
++			clk_put(mt->clk_auxadc);
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			dev_err(&pdev->dev, "Can't enable auxadc clk: %d\n", ret);
++			return ret;
++		}
+ 
+-	if (mt->conf->version == MTK_THERMAL_V1)
+-		mt->raw_to_mcelsius = raw_to_mcelsius_v1;
+-	else if (mt->conf->version == MTK_THERMAL_V2)
+-		mt->raw_to_mcelsius = raw_to_mcelsius_v2;
+-	else
+-		mt->raw_to_mcelsius = raw_to_mcelsius_v3;
++		ret = clk_prepare_enable(mt->clk_peri_therm);
++		if (ret) {
++			clk_disable_unprepare(mt->clk_auxadc);
++			clk_put(mt->clk_peri_therm);
++			clk_put(mt->clk_auxadc);
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			dev_err(&pdev->dev, "Can't enable peri clk: %d\n", ret);
++			return ret;
++		}
++
++		/*
++		 * Register cleanup immediately after both clocks are enabled.
++		 * Clocks are only disabled and put once mtk_thermal_v4_quiesce()
++		 * confirms AHB idle (thermal_base+0xf18[31:16] == 0); on any
++		 * timeout both clock votes are intentionally retained.
++		 */
++		ret = devm_add_action_or_reset(&pdev->dev,
++					       mtk_thermal_v4_release_action, mt);
++		if (ret) {
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			return ret;
++		}
+ 
+-	for (ctrl_id = 0; ctrl_id < mt->conf->num_controller ; ctrl_id++)
+-		for (i = 0; i < mt->conf->num_banks; i++)
+-			mtk_thermal_init_bank(mt, i, apmixed_phys_base,
+-					      auxadc_phys_base, ctrl_id);
++		dev_info(&pdev->dev,
++			 "mt6739 thermal handover: monctl0=%#x msrctl1=%#x ahb_status=%#x\n",
++			 readl(mt->thermal_base + TEMP_MONCTL0),
++			 readl(mt->thermal_base + TEMP_MSRCTL1),
++			 readl(mt->thermal_base + TEMP_AHB_STATUS));
++
++		/* Confirm inherited AHB controller is idle before touching regs */
++		ret = mtk_thermal_v4_quiesce(mt);
++		if (ret) {
++			mt->v4_retain_clks = true;
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			return ret;
++		}
++
++		mtk_thermal_turn_on_buffer(mt, apmixed_base);
++		iounmap(apmixed_base);
++
++		/* Match stock MT6739 pre-init AUXADC ch11 immediate-mode prep */
++		con0 = readl(auxadc_base + AUXADC_CON0_V);
++		writel(con0 & ~ch_mask, auxadc_base + AUXADC_CON0_V);
++		writel(ch_mask, auxadc_base + AUXADC_CON1_CLR_V);
++
++		mt->raw_to_mcelsius = raw_to_mcelsius_v4;
++
++		for (ctrl_id = 0; ctrl_id < mt->conf->num_controller; ctrl_id++)
++			for (i = 0; i < mt->conf->num_banks; i++)
++				mtk_thermal_init_bank(mt, i, apmixed_phys_base,
++						      auxadc_phys_base, ctrl_id);
++
++		/* Match stock MT6739 post-init order: CON1_SET -> MONCTL0 -> release pause */
++		writel(ch_mask, auxadc_base + AUXADC_CON1_SET_V);
++		iounmap(auxadc_base);
++
++		writel((1 << mt->conf->bank_data[0].num_sensors) - 1,
++		       mt->thermal_base + TEMP_MONCTL0);
++		writel(readl(mt->thermal_base + TEMP_MSRCTL1) &
++		       ~TEMP_MSRCTL1_PAUSE_MASK,
++		       mt->thermal_base + TEMP_MSRCTL1);
++	} else {
++		mt->clk_auxadc = devm_clk_get_enabled(&pdev->dev, "auxadc");
++		if (IS_ERR(mt->clk_auxadc)) {
++			ret = PTR_ERR(mt->clk_auxadc);
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			dev_err(&pdev->dev, "Can't enable auxadc clk: %d\n", ret);
++			return ret;
++		}
++
++		mt->clk_peri_therm = devm_clk_get_enabled(&pdev->dev, "therm");
++		if (IS_ERR(mt->clk_peri_therm)) {
++			ret = PTR_ERR(mt->clk_peri_therm);
++			iounmap(apmixed_base);
++			iounmap(auxadc_base);
++			dev_err(&pdev->dev, "Can't enable peri clk: %d\n", ret);
++			return ret;
++		}
++
++		mtk_thermal_turn_on_buffer(mt, apmixed_base);
++
++		if (mt->conf->version != MTK_THERMAL_V1)
++			mtk_thermal_release_periodic_ts(mt, auxadc_base);
++
++		iounmap(apmixed_base);
++		iounmap(auxadc_base);
++
++		if (mt->conf->version == MTK_THERMAL_V1)
++			mt->raw_to_mcelsius = raw_to_mcelsius_v1;
++		else if (mt->conf->version == MTK_THERMAL_V2)
++			mt->raw_to_mcelsius = raw_to_mcelsius_v2;
++		else
++			mt->raw_to_mcelsius = raw_to_mcelsius_v3;
++
++		for (ctrl_id = 0; ctrl_id < mt->conf->num_controller ; ctrl_id++)
++			for (i = 0; i < mt->conf->num_banks; i++)
++				mtk_thermal_init_bank(mt, i, apmixed_phys_base,
++						      auxadc_phys_base, ctrl_id);
++	}
+ 
+ 	tzdev = devm_thermal_of_zone_register(&pdev->dev, 0, mt,
+ 					      &mtk_thermal_ops);

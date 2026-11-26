@@ -33,3 +33,8 @@
 0033-power-supply-bq256xx-add-read-only-telemetry-mode-and-fix-missing-ba.patch
 0034-power-supply-generic-adc-battery-expose-OCV-capacity-supplier-status.patch
 0035-ARM-dts-mediatek-solis-lite-add-MT6357-AUXADC-read-only-BQ25601-and-.patch
+0036-regulator-mt6357-fix-VSRAM-vsel_mask-and-log-boot-CPU-rails.patch
+0037-clk-mediatek-mt6739-extend-read-only-boot-CPU-clock-telemetry.patch
+0038-thermal-drivers-mediatek-add-MT6739-SoC-die-thermal-sensor.patch
+0039-power-supply-generic-adc-battery-gate-FULL-100-clamp-near-design-max.patch
+0040-ARM-dts-mediatek-mt6739-enable-SoC-efuse-and-cpu-thermal-zone.patch

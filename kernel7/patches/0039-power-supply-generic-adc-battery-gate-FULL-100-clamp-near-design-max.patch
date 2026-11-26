@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 09:26:31 +0100
+Subject: [PATCH] power: supply: generic-adc-battery: gate FULL 100% clamp near
+ design max
+
+When a read-only autonomous charger (such as TI BQ25601 defaulting to
+4.208 V on a 4.352 V lithium-ion cell) reports status FULL well below
+voltage_max_design_uv, unconditionally clamping capacity to 100% causes
+a 100% <-> 90% jump on unplug/replug. Only clamp FULL to 100% when the
+measured battery voltage is within 80 mV of voltage_max_design_uv (or
+when no design maximum is configured); otherwise report OCV capacity.
+
+diff --git a/drivers/power/supply/generic-adc-battery.c b/drivers/power/supply/generic-adc-battery.c
+index ee544d0ef927af2f8c08496f0fac090b041e3a4d..cf55266d2dfa41ad469a23fb10a4e0ec08035e78 100644
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -137,16 +137,18 @@ static int gab_get_capacity(struct power_supply *psy, int *cap_out)
+ 	if (!info || !info->ocv_table[0])
+ 		return -ENODATA;
+ 
++	ret = gab_read_channel(psy, GAB_VOLTAGE, &voltage_uv);
++	if (ret < 0)
++		return ret;
++
+ 	status = gab_get_status(psy);
+-	if (status == POWER_SUPPLY_STATUS_FULL) {
++	if (status == POWER_SUPPLY_STATUS_FULL &&
++	    (!info->voltage_max_design_uv ||
++	     voltage_uv >= info->voltage_max_design_uv - 80000)) {
+ 		*cap_out = 100;
+ 		return 0;
+ 	}
+ 
+-	ret = gab_read_channel(psy, GAB_VOLTAGE, &voltage_uv);
+-	if (ret < 0)
+-		return ret;
+-
+ 	if (adc_bat->channel[GAB_TEMP] &&
+ 	    !gab_read_channel(psy, GAB_TEMP, &temp_dc))
+ 		temp_c = temp_dc / 10;

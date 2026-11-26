@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 09:26:30 +0100
+Subject: [PATCH] clk: mediatek: mt6739: extend read-only boot CPU clock
+ telemetry
+
+Extend the existing read-only boot CPU clock diagnostic in
+clk_mt6739_apmixed_probe() to also report APMIXEDSYS TS_CON1 (+0x604),
+FHCTL HP_EN (0x1000ce00), FHCTL ARMPLL_LL CFG (0x1000ce38), and
+TOPCKGEN+0x104 (0x10000104) before enabling cpufreq clock writes.
+
+diff --git a/drivers/clk/mediatek/clk-mt6739.c b/drivers/clk/mediatek/clk-mt6739.c
+index dce485ca24f0e3d483a9c0b9129eb3f634415c1d..79f7e61f2a6d7271875577897a3dce065272e24a 100644
+--- a/drivers/clk/mediatek/clk-mt6739.c
++++ b/drivers/clk/mediatek/clk-mt6739.c
+@@ -557,22 +557,33 @@ static int clk_mt6739_apmixed_probe(struct platform_device *pdev)
+ 	{
+ 		u32 con0 = readl(base + MT6739_ARMPLL_LL_CON0);
+ 		u32 con1 = readl(base + MT6739_ARMPLL_LL_CON1);
++		u32 ts_con1 = readl(base + 0x0604);
+ 		u32 posdiv = (con1 >> 24) & 0x7;
+ 		u32 dds = con1 & 0x3fffff;
+ 		u32 khz = posdiv <= 4 ?
+ 			(u32)(((u64)dds * 26000ULL) >> (14 + posdiv)) : 0;
+ 		void __iomem *mcucfg = ioremap(MT6739_MCUCFG_BASE,
+ 					       MT6739_MCUCFG_SIZE);
++		void __iomem *fhctl = ioremap(0x1000ce00, 0x100);
++		void __iomem *topck = ioremap(0x10000100, 0x10);
+ 		bool has_mcucfg = !!mcucfg;
+ 		u32 mux = has_mcucfg ? readl(mcucfg + MT6739_MCUCFG_MUX) : 0;
+ 		u32 ckdiv1 = has_mcucfg ? readl(mcucfg + MT6739_MCUCFG_CKDIV1) : 0;
++		u32 fh_hp_en = fhctl ? readl(fhctl + 0x00) : 0;
++		u32 fh_arm_cfg = fhctl ? readl(fhctl + 0x38) : 0;
++		u32 top_104 = topck ? readl(topck + 0x04) : 0;
+ 
+ 		if (mcucfg)
+ 			iounmap(mcucfg);
++		if (fhctl)
++			iounmap(fhctl);
++		if (topck)
++			iounmap(topck);
+ 		dev_info(&pdev->dev,
+-			 "boot CPU clock: armpll_ll con0=%#x con1=%#x (~%u kHz) mcucfg_mux=%#x ckdiv1=%#x%s\n",
++			 "boot CPU clock: armpll_ll con0=%#x con1=%#x (~%u kHz) mcucfg_mux=%#x ckdiv1=%#x%s fh_hp_en=%#x fh_arm_cfg=%#x top_104=%#x ts_con1=%#x\n",
+ 			 con0, con1, khz, mux, ckdiv1,
+-			 has_mcucfg ? "" : " (mcucfg unmapped)");
++			 has_mcucfg ? "" : " (mcucfg unmapped)",
++			 fh_hp_en, fh_arm_cfg, top_104, ts_con1);
+ 	}
+ 	writel(readl(base + MT6739_MAINPLL_CON0) | MT6739_MAINPLL_DIV_EN,
+ 	       base + MT6739_MAINPLL_CON0);

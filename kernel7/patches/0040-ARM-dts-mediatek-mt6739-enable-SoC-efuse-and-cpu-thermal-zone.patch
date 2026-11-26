@@ -1,0 +1,161 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 09:26:31 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739: enable SoC efuse and cpu-thermal
+ zone
+
+Describe the read-only MT6739 eFuse controller (0x11c00000 with thermal
+calibration cell at 0x188), SoC AUXADC (0x11001000, kept disabled for
+thermal controller reference only), and thermal controller (0x1100b000)
+in mt6739.dtsi. Enable efuse and thermal in stage 2 with a non-shutdown
+cpu-thermal zone (passive 85 degC, hot 105 degC), and enable NVMEM,
+NVMEM_MTK_EFUSE, MTK_THERMAL, and MTK_SOC_THERMAL in solis_defconfig
+(with NVMEM_SYSFS and MTK_SOCINFO disabled).
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index 0eb0224cf2a79e85e983e61bcdf68825c1589f5f..af5c4564c313890402d63343fb4a8a700d7f87d8 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -101,6 +101,27 @@ battery-hot {
+ 				};
+ 			};
+ 		};
++
++		cpu-thermal {
++			polling-delay-passive = <1000>;
++			polling-delay = <5000>;
++			thermal-sensors = <&thermal>;
++
++			trips {
++				/* Non-shutdown trips for bring-up; cooling wired with cpufreq */
++				cpu_passive: cpu-passive {
++					temperature = <85000>;
++					hysteresis = <2000>;
++					type = "passive";
++				};
++
++				cpu_hot: cpu-hot {
++					temperature = <105000>;
++					hysteresis = <2000>;
++					type = "hot";
++				};
++			};
++		};
+ 	};
+ 
+ 	battery {
+@@ -126,6 +147,14 @@ charger: charger@6b {
+ 	};
+ };
+ 
++&efuse {
++	status = "okay";
++};
++
++&thermal {
++	status = "okay";
++};
++
+ &mmc0 {
+ 	/*
+ 	 * mtk-sd requires both "default" and "state_uhs" pinctrl states even
+diff --git a/arch/arm/boot/dts/mediatek/mt6739.dtsi b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+index 999a582a289e9c29736d51a11b9233dc764b7a07..af5b5a4e61cfa5ecc4f8db6b636d1a4e565eb31b 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739.dtsi
++++ b/arch/arm/boot/dts/mediatek/mt6739.dtsi
+@@ -210,6 +210,22 @@ sysirq: interrupt-controller@10200620 {
+ 			#interrupt-cells = <3>;
+ 		};
+ 
++		/*
++		 * SoC AUXADC (referenced by the thermal controller, which maps
++		 * and drives channel 11 directly; kept disabled so no IIO driver
++		 * contends on CON0/CON1).  Labelled soc_auxadc because "auxadc"
++		 * belongs to the vendor ODM overlay sink.
++		 */
++		soc_auxadc: adc@11001000 {
++			compatible = "mediatek,mt6739-auxadc",
++				     "mediatek,mt8173-auxadc";
++			reg = <0 0x11001000 0 0x1000>;
++			clocks = <&infracfg CLK_INFRA_AUXADC>;
++			clock-names = "main";
++			#io-channel-cells = <1>;
++			status = "disabled";
++		};
++
+ 		uart0: serial@11002000 {
+ 			compatible = "mediatek,mt6739-uart",
+ 				     "mediatek,mt6577-uart";
+@@ -263,6 +279,21 @@ soc_i2c2: i2c@11009000 {
+ 			status = "disabled";
+ 		};
+ 
++		thermal: thermal@1100b000 {
++			compatible = "mediatek,mt6739-thermal";
++			reg = <0 0x1100b000 0 0x1000>;
++			interrupts = <GIC_SPI 78 IRQ_TYPE_LEVEL_LOW>;
++			clocks = <&infracfg CLK_INFRA_THERM>,
++				 <&infracfg CLK_INFRA_AUXADC>;
++			clock-names = "therm", "auxadc";
++			mediatek,auxadc = <&soc_auxadc>;
++			mediatek,apmixedsys = <&apmixedsys>;
++			nvmem-cells = <&thermal_calibration>;
++			nvmem-cell-names = "calibration-data";
++			#thermal-sensor-cells = <0>;
++			status = "disabled";
++		};
++
+ 		/*
+ 		 * BTIF, the UART-like link to the connectivity MCU, and its
+ 		 * two AP DMA channels (TX, RX).  The vendor driver reads reg
+@@ -308,6 +339,19 @@ mmc0: mmc@11230000 {
+ 			status = "disabled";
+ 		};
+ 
++		/* Read-only SoC eFuse window (thermal calibration at 0x188) */
++		efuse: efuse@11c00000 {
++			compatible = "mediatek,mt6739-efuse", "mediatek,efuse";
++			reg = <0 0x11c00000 0 0x1000>;
++			#address-cells = <1>;
++			#size-cells = <1>;
++			status = "disabled";
++
++			thermal_calibration: calib@188 {
++				reg = <0x188 0xc>;
++			};
++		};
++
+ 		/* T-PHY v1; the USB 2.0 port bank sits at +0x800 */
+ 		u2phy: t-phy@11cc0000 {
+ 			compatible = "mediatek,mt6739-tphy",
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index 5adcb44d2ed7b0be776dfddfa496c265eb13b031..03c1b4eaaa76d9fd6cc983b5b2a3cb78b3a2217d 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -176,6 +176,8 @@ CONFIG_GENERIC_ADC_BATTERY=y
+ CONFIG_CHARGER_BQ256XX=y
+ # CONFIG_HWMON is not set
+ CONFIG_THERMAL=y
++CONFIG_MTK_THERMAL=y
++CONFIG_MTK_SOC_THERMAL=y
+ CONFIG_GENERIC_ADC_THERMAL=y
+ CONFIG_WATCHDOG=y
+ CONFIG_WATCHDOG_OPEN_TIMEOUT=60
+@@ -240,6 +242,7 @@ CONFIG_RTC_DRV_MT6397=y
+ # CONFIG_IOMMU_SUPPORT is not set
+ CONFIG_MTK_PMIC_WRAP=y
+ # CONFIG_MTK_MMSYS is not set
++# CONFIG_MTK_SOCINFO is not set
+ # CONFIG_MTK_SCPSYS is not set
+ # CONFIG_MTK_SCPSYS_PM_DOMAINS is not set
+ # CONFIG_MTK_MFG_PM_DOMAIN is not set
+@@ -249,6 +252,9 @@ CONFIG_IIO_RESCALE=y
+ # CONFIG_MST_IRQ is not set
+ CONFIG_PHY_MTK_TPHY=y
+ # CONFIG_ARM_PMU is not set
++CONFIG_NVMEM=y
++# CONFIG_NVMEM_SYSFS is not set
++CONFIG_NVMEM_MTK_EFUSE=y
+ CONFIG_EXT4_FS=y
+ # CONFIG_EXT4_USE_FOR_EXT2 is not set
+ CONFIG_EXT4_FS_POSIX_ACL=y

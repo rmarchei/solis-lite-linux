@@ -44,14 +44,14 @@ got=$($G rev-parse 'HEAD^{tree}')
 while IFS= read -r p; do
 	$G am -q --3way "$P/$p"
 done < "$P/series"
-$G tag solis-base-r15
+$G tag solis-base-r16
 got=$($G rev-parse 'HEAD^{tree}')
 [ "$got" = "$want_base" ] || { echo "base tree mismatch: $got != $want_base" >&2; exit 1; }
 
 while IFS= read -r rel; do
 	$G am -q --3way "$P/$rel"
 done < "$P/wifi.series"
-$G tag solis-wifi-r15
+$G tag solis-wifi-r16
 got=$($G rev-parse 'HEAD^{tree}')
 [ "$got" = "$want_wifi" ] || { echo "wifi tree mismatch: $got != $want_wifi" >&2; exit 1; }
 

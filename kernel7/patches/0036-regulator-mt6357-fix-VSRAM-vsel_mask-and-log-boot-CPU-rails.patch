@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 09:26:30 +0100
+Subject: [PATCH] regulator: mt6357: fix VSRAM vsel_mask and log boot CPU rails
+
+Mainline uses mask 0x7f00 for MT6357_LDO_VSRAM_CON0 (0x19fa) and
+MT6357_LDO_VSRAM_CON1 (0x19fc), whereas the stock MT6357 register map
+places the VSRAM voltage request selector in bits [6:0] (0x7f), matching
+the buck ELR0 fields (while da_vsel_reg DBG0 readback uses bits [14:8]).
+
+Fix vsel_mask to 0x7f for ldo-vsram-proc and ldo-vsram-others, and add a
+read-only boot dev_info logging VPROC ELR0/DBG0, VSRAM_PROC CON0/DBG0,
+and hardware tracking register 0x0b8a via regmap_read (along with each
+regmap_read return code) so live silicon can confirm the selector layout
+before cpufreq enables rail writes.
+
+diff --git a/drivers/regulator/mt6357-regulator.c b/drivers/regulator/mt6357-regulator.c
+index 815ef7d3e5be70dbfb2e8cb72ec1f14666c0d85b..922693f554f3940597c37c6454df80c7f47d0342 100644
+--- a/drivers/regulator/mt6357-regulator.c
++++ b/drivers/regulator/mt6357-regulator.c
+@@ -386,10 +386,10 @@ static struct mt6357_regulator_info mt6357_regulators[] = {
+ 
+ 	MT6357_LDO1("ldo-vsram-proc", VSRAM_PROC, 518750, 1312500, 6250,
+ 		   buck_volt_range1, MT6357_LDO_VSRAM_PROC_CON0,
+-		   MT6357_LDO_VSRAM_CON0, 0x7f00),
++		   MT6357_LDO_VSRAM_CON0, 0x7f),
+ 	MT6357_LDO1("ldo-vsram-others", VSRAM_OTHERS, 518750, 1312500, 6250,
+ 		   buck_volt_range1, MT6357_LDO_VSRAM_OTHERS_CON0,
+-		   MT6357_LDO_VSRAM_CON1, 0x7f00),
++		   MT6357_LDO_VSRAM_CON1, 0x7f),
+ 
+ 	MT6357_REG_FIXED("ldo-vaud28", VAUD28, 2800000),
+ 	MT6357_REG_FIXED("ldo-vaux18", VAUX18, 1800000),
+@@ -412,6 +412,21 @@ static int mt6357_regulator_probe(struct platform_device *pdev)
+ 
+ 	device_set_of_node_from_dev(&pdev->dev, pdev->dev.parent);
+ 
++	{
++		unsigned int vproc_req = 0, vproc_dbg = 0;
++		unsigned int vsram_req = 0, vsram_dbg = 0, track = 0;
++		int r0, r1, r2, r3, r4;
++
++		r0 = regmap_read(mt6357->regmap, MT6357_BUCK_VPROC_ELR0, &vproc_req);
++		r1 = regmap_read(mt6357->regmap, MT6357_BUCK_VPROC_DBG0, &vproc_dbg);
++		r2 = regmap_read(mt6357->regmap, MT6357_LDO_VSRAM_CON0, &vsram_req);
++		r3 = regmap_read(mt6357->regmap, MT6357_LDO_VSRAM_PROC_DBG0, &vsram_dbg);
++		r4 = regmap_read(mt6357->regmap, 0x0b8a, &track);
++		dev_info(&pdev->dev,
++			 "boot CPU rails: vproc_elr0=%#x(rc=%d) vproc_dbg0=%#x(rc=%d) vsram_con0=%#x(rc=%d) vsram_dbg0=%#x(rc=%d) track_0b8a=%#x(rc=%d)\n",
++			 vproc_req, r0, vproc_dbg, r1, vsram_req, r2, vsram_dbg, r3, track, r4);
++	}
++
+ 	for (i = 0; i < MT6357_MAX_REGULATOR; i++) {
+ 		config.dev = &pdev->dev;
+ 		config.driver_data = &mt6357_regulators[i];

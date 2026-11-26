@@ -33,6 +33,11 @@ f65e9c54b161f2e5bbf1972a23ca9c645f0603f461c9dcd564049210034302bd  0031-ARM-dts-m
 4206cefdd11a9686e823eba22f9d1f988b30438a294f9a588f09323c349c3388  0033-power-supply-bq256xx-add-read-only-telemetry-mode-and-fix-missing-ba.patch
 37b13ef31340b7cf60b216f3973e71561cc9f3db3cbe33bf0967330460706248  0034-power-supply-generic-adc-battery-expose-OCV-capacity-supplier-status.patch
 e1168a65354d85ff6afd79fc2be4e155031ffe1f5010c889348d170a2921859a  0035-ARM-dts-mediatek-solis-lite-add-MT6357-AUXADC-read-only-BQ25601-and-.patch
-2c379dfd876520ab2671abc5cf37612bcd2f9409bf09061471bd6269f9c9be93  series
+1042325231a226f51e5d95f54787db20f563f02fc1982a4bda51df3573b07e9b  0036-regulator-mt6357-fix-VSRAM-vsel_mask-and-log-boot-CPU-rails.patch
+68e20d0b616829a34be2c2ab979e3462468f50d05448a3c984c946e4430bf524  0037-clk-mediatek-mt6739-extend-read-only-boot-CPU-clock-telemetry.patch
+75a901db5efecb32060d981f4e762cb42095f15ea3095c5fe5db51ee2c5ae0bf  0038-thermal-drivers-mediatek-add-MT6739-SoC-die-thermal-sensor.patch
+79474effd28afd92bae24ab20bab3e9eb2efb285a310e6a3c310b8beb7cb69d3  0039-power-supply-generic-adc-battery-gate-FULL-100-clamp-near-design-max.patch
+d6cd8b31f358ce42e4f12d27dd5958c892112c19cfa57f2cfcab117ac7dd4a80  0040-ARM-dts-mediatek-mt6739-enable-SoC-efuse-and-cpu-thermal-zone.patch
+fc497a430e3a05c7a74dd2b12a2d60226ef5c9d8ae3b40f529f1791f2172b4e9  series
 22fdedc92ed3d1e02011aa4b87100268361a52e7cc9991c35b7c8289d845e764  wifi.series
-ba7952ee53c1ffab75c460c700d10ba8334ab7ecee9ebf15b733c75d097e2251  TREE_SHA
+076e5902e7ded5c43a2aba588d3ac790be8d5c1dbc128bd0466ca96ee637a1c9  TREE_SHA
