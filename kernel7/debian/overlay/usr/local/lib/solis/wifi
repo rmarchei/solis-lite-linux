@@ -22,7 +22,8 @@ BAD='NOT confirmed|fault latched|deliberately leaked|still busy after|Maybe has 
 BAD_OFF='WMT turn off WIFI fail|CONN power-off NOT confirmed|fault latched|deliberately leaked|still busy after|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
 
 WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
-WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto WIFI_UNLOAD=no
+WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto
+WIFI_LOG_LEVEL=0x05:0x03 WIFI_UNLOAD=no
 [ -r "$CONF" ] && . "$CONF"
 case "$WIFI_SETTLE_SECS" in '' | *[!0-9]*) WIFI_SETTLE_SECS=30 ;; esac
 
@@ -398,6 +399,9 @@ up() {
 		case "$WIFI_POWER_SAVE" in
 		on | off) timeout 15 iw dev "$i" set power_save "$WIFI_POWER_SAVE" || say "note: iw power_save $WIFI_POWER_SAVE ignored" ;;
 		esac
+	fi
+	if [ -n "$WIFI_LOG_LEVEL" ] && [ "$WIFI_LOG_LEVEL" != keep ] && [ -w /proc/net/wlan/dbgLevel ]; then
+		printf '%s\n' "$WIFI_LOG_LEVEL" > /proc/net/wlan/dbgLevel 2>/dev/null || true
 	fi
 	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
 	sleep "$WIFI_SETTLE_SECS"

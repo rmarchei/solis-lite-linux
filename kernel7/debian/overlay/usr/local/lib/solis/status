@@ -1,15 +1,77 @@
 #!/bin/sh
-# LED status, same meaning as in the rescue system:
-#   state_bar0  blinking: kernel heartbeat (set up by the kernel itself)
-#   state_bar1  user space is up
-#   state_bar2  USB services ready: gadget bound, usb0 present, sshd running
-#   state_bar3  + data_white: a USB host has configured the gadget
-# (signal_red flashing every 2 s is the failsafe, see solis-failsafe.service.)
+# LED status daemon for the Skyroam Solis Lite:
+#   - data_white: on when a USB host has configured the gadget
+#   - state_bar0..7 + state_red:
+#       * when /sys/class/power_supply/battery is present: live 8-bar battery
+#         gauge (dim steady glow, top active bar blinks while charging, red
+#         blink at <=15% or solid red on overheat/cold/overvoltage). Yields
+#         while /run/solis-led-flash is held by solis-powerbtn.
+#       * otherwise (e.g. QEMU): legacy bring-up indicators (bar0 heartbeat,
+#         bar1 userspace, bar2 USB ready, bar3 host configured).
+# (wifi_white/wifi_red are owned by solis-wifi; signal_red by solis-failsafe.)
 . /usr/local/lib/solis/functions
 
-led state_bar1 20
+BAT=/sys/class/power_supply/battery
+
+led_set_steady() { # led_set_steady <name> <brightness>
+	led_trigger "$1" none
+	led "$1" "$2"
+}
+
+led_set_blink() { # led_set_blink <name> <brightness> <on_ms> <off_ms>
+	led_trigger "$1" none
+	led "$1" "$2"
+	led_trigger "$1" timer
+	[ -w "/sys/class/leds/$1/delay_on" ] && echo "$3" > "/sys/class/leds/$1/delay_on" 2>/dev/null || true
+	[ -w "/sys/class/leds/$1/delay_off" ] && echo "$4" > "/sys/class/leds/$1/delay_off" 2>/dev/null || true
+}
+
+apply_battery_ring() { # apply_battery_ring <status> <bars> <red_mode>
+	st=$1
+	bars=$2
+	red=$3
+	i=0
+	while [ "$i" -lt 8 ]; do
+		if [ "$st" = "Full" ]; then
+			if [ "$i" -lt "$bars" ]; then
+				led_set_steady "state_bar$i" 2
+			else
+				led_set_steady "state_bar$i" 0
+			fi
+		elif [ "$st" = "Charging" ]; then
+			if [ "$bars" -gt 0 ] && [ "$i" -eq $((bars - 1)) ]; then
+				led_set_blink "state_bar$i" 12 500 500
+			elif [ "$i" -lt "$bars" ]; then
+				led_set_steady "state_bar$i" 6
+			else
+				led_set_steady "state_bar$i" 0
+			fi
+		else
+			if [ "$i" -lt "$bars" ]; then
+				led_set_steady "state_bar$i" 6
+			else
+				led_set_steady "state_bar$i" 0
+			fi
+		fi
+		i=$((i + 1))
+	done
+
+	case "$red" in
+	fault) led_set_steady state_red 20 ;;
+	low)   led_set_blink state_red 20 250 750 ;;
+	*)     led_set_steady state_red 0 ;;
+	esac
+}
+
+has_bat=0
+[ -r "$BAT/capacity" ] && has_bat=1
+[ "$has_bat" = 0 ] && led state_bar1 20
+
 ready=-
 linked=-
+prev_bat=
+was_flashing=0
+
 while :; do
 	r=0
 	if [ -n "$(cat /sys/kernel/config/usb_gadget/solis/UDC 2>/dev/null)" ] &&
@@ -19,25 +81,74 @@ while :; do
 	if [ "$r" != "$ready" ]; then
 		ready=$r
 		if [ "$r" = 1 ]; then
-			led state_bar2 20
+			[ "$has_bat" = 0 ] && led state_bar2 20
 			log "status: USB services ready (ACM shell, usb0 $DEV_IP, sshd)"
 		else
-			led state_bar2 0
+			[ "$has_bat" = 0 ] && led state_bar2 0
 		fi
 	fi
+
 	l=0
-	[ "$(udc_state)" = configured ] && l=1
+	if [ "$(udc_state)" = configured ]; then
+		if [ -d /sys/class/power_supply/bq256xx-charger ]; then
+			chg_on=$(cat /sys/class/power_supply/bq256xx-charger/online 2>/dev/null || true)
+			[ "$chg_on" = 1 ] && l=1
+		else
+			l=1
+		fi
+	fi
 	if [ "$l" != "$linked" ]; then
 		if [ "$l" = 1 ]; then
-			led state_bar3 20
+			[ "$has_bat" = 0 ] && led state_bar3 20
 			led data_white 40
 			log "status: USB host configured the gadget"
 		else
-			led state_bar3 0
+			[ "$has_bat" = 0 ] && led state_bar3 0
 			led data_white 0
 			[ "$linked" = 1 ] && log "status: USB host gone (udc state: $(udc_state))"
 		fi
 		linked=$l
 	fi
+
+	if [ "$has_bat" = 0 ] && [ -r "$BAT/capacity" ]; then
+		has_bat=1
+	fi
+
+	if [ "$has_bat" = 1 ]; then
+		if [ -e /run/solis-led-flash ]; then
+			was_flashing=1
+		else
+			cap=$(cat "$BAT/capacity" 2>/dev/null || true)
+			st=$(cat "$BAT/status" 2>/dev/null || true)
+			hlth=$(cat "$BAT/health" 2>/dev/null || true)
+			case "$cap" in
+			''|*[!0-9]*) cap= ;;
+			esac
+			if [ -n "$cap" ]; then
+				if [ "$cap" -le 0 ]; then
+					bars=0
+				else
+					bars=$(((cap * 8 + 99) / 100))
+					[ "$bars" -gt 8 ] && bars=8
+				fi
+				red=off
+				case "$hlth" in
+				Overheat|Cold|Overvoltage) red=fault ;;
+				*)
+					if [ "$cap" -le 15 ] && [ "$st" != "Charging" ]; then
+						red=low
+					fi
+					;;
+				esac
+				key="$st:$bars:$red"
+				if [ "$key" != "$prev_bat" ] || [ "$was_flashing" = 1 ]; then
+					apply_battery_ring "$st" "$bars" "$red"
+					prev_bat=$key
+					was_flashing=0
+				fi
+			fi
+		fi
+	fi
+
 	sleep 2
 done

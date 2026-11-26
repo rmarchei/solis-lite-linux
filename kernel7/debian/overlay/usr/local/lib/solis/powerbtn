@@ -1,0 +1,415 @@
+#!/usr/bin/perl
+# Physical power button daemon for the Skyroam Solis Lite (mtk-pmic-keys).
+#   - Short press (< 3 s): animated battery gauge on state_bar0..7 (or 3 red
+#     blinks if battery capacity is unreadable) and kmsg summary.
+#   - Hold (>= 3 s): drains pending events first, verifies live kernel key
+#     state via evtest --query, latches reboot state and requests
+#     `systemctl --no-block reboot` BEFORE displaying the rapid red
+#     confirmation blink (so releasing on red never cancels reboot and a
+#     failed request restores LED control).
+#   - SYN_DROPPED resync: cancels any active deadline, discards events through
+#     the next SYN_REPORT, then queries live key state and starts a fresh full
+#     hold interval if the key is down.
+#   - Hardware ~8 s hold remains armed in MT6357 TOP_RST_MISC as emergency reset.
+use strict;
+use warnings;
+use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
+use POSIX qw(:sys_wait_h);
+
+my $BAT_DIR     = $ENV{SOLIS_POWERBTN_BAT}        // '/sys/class/power_supply/battery';
+my $LED_DIR     = $ENV{SOLIS_POWERBTN_LEDS}       // '/sys/class/leds';
+my $FLASH_LOCK  = $ENV{SOLIS_POWERBTN_FLASH_LOCK} // '/run/solis-led-flash';
+my $KMSG_PATH   = $ENV{SOLIS_POWERBTN_KMSG}       // '/dev/kmsg';
+my $UPTIME_PATH = $ENV{SOLIS_POWERBTN_UPTIME}     // '/proc/uptime';
+my $EVTEST      = $ENV{SOLIS_POWERBTN_EVTEST}     // 'evtest';
+my $SYSTEMCTL   = $ENV{SOLIS_POWERBTN_SYSTEMCTL}  // 'systemctl';
+my $HOLD_SECS   = defined $ENV{SOLIS_POWERBTN_HOLD_SECS} ? 0 + $ENV{SOLIS_POWERBTN_HOLD_SECS} : 3.0;
+
+sub log_msg {
+	my ($msg) = @_;
+	if (open my $fh, '>', $KMSG_PATH) {
+		print {$fh} "solis-debian: $msg\n";
+		close $fh;
+	}
+	print STDERR "solis-debian: $msg\n";
+}
+
+sub read_file_line {
+	my ($path) = @_;
+	open my $fh, '<', $path or return undef;
+	my $line = <$fh>;
+	close $fh;
+	return undef unless defined $line;
+	$line =~ s/[\r\n]+$//;
+	return $line;
+}
+
+sub write_file_str {
+	my ($path, $val) = @_;
+	open my $fh, '>', $path or return 0;
+	print {$fh} $val;
+	return close $fh ? 1 : 0;
+}
+
+# Strictly monotonic uptime in seconds; returns undef on failure (never mixes wall time).
+sub mono_now {
+	my $line = read_file_line($UPTIME_PATH);
+	if (defined $line && $line =~ /^(\d+(?:\.\d+)?)/) {
+		return 0 + $1;
+	}
+	return undef;
+}
+
+sub led_trigger {
+	my ($name, $trig) = @_;
+	write_file_str("$LED_DIR/$name/trigger", "$trig\n");
+}
+
+sub led_brightness {
+	my ($name, $val) = @_;
+	write_file_str("$LED_DIR/$name/brightness", "$val\n");
+}
+
+sub leds_all_off {
+	for my $i (0 .. 7) {
+		led_trigger("state_bar$i", 'none');
+		led_brightness("state_bar$i", 0);
+	}
+	led_trigger('state_red', 'none');
+	led_brightness('state_red', 0);
+}
+
+sub find_pwr_dev {
+	return $ENV{SOLIS_POWERBTN_DEV} if defined $ENV{SOLIS_POWERBTN_DEV} && length $ENV{SOLIS_POWERBTN_DEV};
+	for my $ev (sort glob('/sys/class/input/event*')) {
+		my $name = read_file_line("$ev/device/name");
+		next unless defined $name && $name eq 'mtk-pmic-keys';
+		(my $base = $ev) =~ s{^.*/}{};
+		my $dev = "/dev/input/$base";
+		return $dev if -c $dev;
+	}
+	return undef;
+}
+
+sub have_cmd {
+	my ($cmd) = @_;
+	return -x $cmd if $cmd =~ m{/};
+	for my $d (split /:/, ($ENV{PATH} // '/usr/sbin:/usr/bin:/sbin:/bin')) {
+		return 1 if -x "$d/$cmd";
+	}
+	return 0;
+}
+
+my $dev = find_pwr_dev();
+if (!defined $dev) {
+	log_msg('powerbtn: mtk-pmic-keys input device not present; exiting cleanly');
+	exit 0;
+}
+if (!have_cmd($EVTEST)) {
+	log_msg("powerbtn: $EVTEST not installed; exiting");
+	exit 0;
+}
+
+# Query live kernel key state via EVIOCGKEY (evtest --query returns 10 when held, 0 when up).
+sub query_power_key_held {
+	my $rc = system($EVTEST, '--query', $dev, 'EV_KEY', 'KEY_POWER');
+	return 0 if $rc == -1 || ($rc & 127);
+	return (($rc >> 8) == 10) ? 1 : 0;
+}
+
+my $ev_pid;
+my $rebooting = 0;
+my $flash_active = 0;
+my $stop = 0;
+
+sub cleanup {
+	if (defined $ev_pid) {
+		kill 'TERM', $ev_pid;
+		waitpid($ev_pid, WNOHANG);
+		$ev_pid = undef;
+	}
+	unlink $FLASH_LOCK if $flash_active && !$rebooting;
+}
+
+$SIG{INT}  = sub { $stop = 1; };
+$SIG{TERM} = sub { $stop = 1; };
+
+my @cmd = have_cmd('stdbuf') ? ('stdbuf', '-oL', $EVTEST, $dev) : ($EVTEST, $dev);
+$ev_pid = open(my $ev_fh, '-|', @cmd);
+if (!defined $ev_pid) {
+	log_msg("powerbtn: failed to spawn $EVTEST on $dev: $!");
+	exit 1;
+}
+
+my $flags = fcntl($ev_fh, F_GETFL, 0);
+fcntl($ev_fh, F_SETFL, $flags | O_NONBLOCK) if defined $flags;
+
+log_msg("powerbtn: listening on $dev (short press = battery gauge, ${HOLD_SECS}s hold = reboot)");
+
+my $pressed = 0;
+my $resyncing = 0;
+my $hold_deadline;
+my @anim_steps;
+my $anim_due;
+my $flash_seq = 0;
+my $clock_warned = 0;
+
+sub cancel_anim {
+	@anim_steps = ();
+	$anim_due = undef;
+}
+
+sub release_flash_lock {
+	if ($flash_active && !$rebooting) {
+		unlink $FLASH_LOCK;
+		$flash_active = 0;
+	}
+}
+
+sub disarm_timers {
+	$pressed = 0;
+	$hold_deadline = undef;
+	cancel_anim();
+	release_flash_lock();
+}
+
+sub start_short_press_anim {
+	my $now = mono_now();
+	if (!defined $now) {
+		log_msg('powerbtn: monotonic clock unavailable; skipping short-press animation');
+		disarm_timers();
+		return;
+	}
+
+	cancel_anim();
+	$flash_seq++;
+	write_file_str($FLASH_LOCK, "$flash_seq\n");
+	$flash_active = 1;
+
+	my $cap  = read_file_line("$BAT_DIR/capacity");
+	my $st   = read_file_line("$BAT_DIR/status")      // 'unknown';
+	my $uv   = read_file_line("$BAT_DIR/voltage_now") // 'n/a';
+	my $dc   = read_file_line("$BAT_DIR/temp")        // 'n/a';
+	my $hlth = read_file_line("$BAT_DIR/health")      // 'unknown';
+
+	leds_all_off();
+
+	if (!defined $cap || $cap !~ /^\d+$/ || $cap > 100) {
+		log_msg("powerbtn: short press -> battery $st cap=unknown ${uv}uV ${dc}dC health=$hlth (unknown blink)");
+		@anim_steps = (
+			[ 0.15, sub { led_brightness('state_red', 20); } ],
+			[ 0.20, sub { led_brightness('state_red', 0);  } ],
+			[ 0.20, sub { led_brightness('state_red', 20); } ],
+			[ 0.20, sub { led_brightness('state_red', 0);  } ],
+			[ 0.20, sub { led_brightness('state_red', 20); } ],
+			[ 0.20, sub { led_brightness('state_red', 0); release_flash_lock(); } ],
+		);
+		$anim_due = $now + $anim_steps[0][0];
+		return;
+	}
+
+	my $bars = ($cap <= 0) ? 0 : int(($cap * 8 + 99) / 100);
+	$bars = 8 if $bars > 8;
+	log_msg("powerbtn: short press -> battery $st ${cap}% ${uv}uV ${dc}dC health=$hlth (bars=$bars/8)");
+
+	my $show_red = ($hlth eq 'Overheat' || $hlth eq 'Cold' || $hlth eq 'Overvoltage' || $cap <= 15) ? 1 : 0;
+	my $delay = 0.15;
+	for my $i (0 .. $bars - 1) {
+		my $idx = $i;
+		push @anim_steps, [ $delay, sub { led_brightness("state_bar$idx", 20); } ];
+		$delay = 0.05;
+	}
+	if ($show_red) {
+		push @anim_steps, [ $bars ? 0.0 : $delay, sub { led_brightness('state_red', 20); } ];
+	}
+	push @anim_steps, [ 2.5, sub { release_flash_lock(); } ];
+	$anim_due = $now + $anim_steps[0][0];
+}
+
+sub trigger_hold_reboot {
+	$hold_deadline = undef;
+	if (!query_power_key_held()) {
+		$pressed = 0;
+		log_msg("powerbtn: ${HOLD_SECS}s deadline reached but KEY_POWER is no longer held; ignoring");
+		return;
+	}
+
+	# Latch reboot state and issue systemctl BEFORE displaying confirmation
+	# so releasing on the red blink can never cancel reboot or start a short tap.
+	cancel_anim();
+	$rebooting = 1;
+	$pressed = 0;
+	$resyncing = 0;
+	write_file_str($FLASH_LOCK, "hold\n");
+	$flash_active = 1;
+	log_msg("powerbtn: ${HOLD_SECS}s hold confirmed -> initiating clean reboot");
+
+	my $rc = system($SYSTEMCTL, '--no-block', 'reboot');
+	if ($rc != 0) {
+		log_msg("powerbtn: reboot request failed (rc=$rc); restoring LED control");
+		$rebooting = 0;
+		release_flash_lock();
+		return;
+	}
+
+	leds_all_off();
+	led_brightness('state_red', 20);
+	led_trigger('state_red', 'timer');
+	write_file_str("$LED_DIR/state_red/delay_on",  "100\n");
+	write_file_str("$LED_DIR/state_red/delay_off", "100\n");
+}
+
+my $buf = '';
+my $ev_fd = fileno($ev_fh);
+my $eof = 0;
+
+sub handle_event_line {
+	my ($line) = @_;
+	return if $rebooting;
+
+	if ($line =~ /\bSYN_DROPPED\b/) {
+		# Kernel event-loss contract: drop pre-overflow state/deadline and
+		# discard events through the next SYN_REPORT before querying EVIOCGKEY.
+		$pressed = 0;
+		$hold_deadline = undef;
+		if (!$resyncing) {
+			$resyncing = 1;
+			log_msg('powerbtn: SYN_DROPPED detected; waiting for SYN_REPORT to resync');
+		}
+		return;
+	}
+
+	if ($resyncing) {
+		if ($line =~ /\bSYN_REPORT\b/) {
+			$resyncing = 0;
+			if (query_power_key_held()) {
+				my $now = mono_now();
+				if (defined $now) {
+					$pressed = 1;
+					$hold_deadline = $now + $HOLD_SECS;
+					log_msg("powerbtn: SYN_DROPPED resync -> KEY_POWER held; starting fresh ${HOLD_SECS}s hold window");
+				} else {
+					disarm_timers();
+					log_msg('powerbtn: SYN_DROPPED resync -> monotonic clock unavailable; timers disarmed');
+				}
+			} else {
+				$pressed = 0;
+				$hold_deadline = undef;
+				log_msg('powerbtn: SYN_DROPPED resync -> KEY_POWER released');
+			}
+		}
+		return;
+	}
+
+	if ($line =~ /code 116 \(KEY_POWER\), value 1/) {
+		if (!$pressed) {
+			my $now = mono_now();
+			if (defined $now) {
+				$pressed = 1;
+				$hold_deadline = $now + $HOLD_SECS;
+			} else {
+				disarm_timers();
+				log_msg('powerbtn: monotonic clock unavailable on press; timer disarmed');
+			}
+		}
+	} elsif ($line =~ /code 116 \(KEY_POWER\), value 0/) {
+		if ($pressed) {
+			$pressed = 0;
+			$hold_deadline = undef;
+			start_short_press_anim();
+		}
+	}
+}
+
+# Drain all currently readable lines without blocking so pending SYN_DROPPED or
+# release events are always processed before acting on an expired deadline.
+sub drain_events {
+	return if $eof;
+	while (1) {
+		my $chunk = '';
+		my $got = sysread($ev_fh, $chunk, 4096);
+		if (!defined $got) {
+			return if $!{EAGAIN} || $!{EWOULDBLOCK};
+			next if $!{EINTR};
+			$eof = 1;
+			return;
+		}
+		if ($got == 0) {
+			$eof = 1;
+			return;
+		}
+		$buf .= $chunk;
+		while ($buf =~ s/^([^\n]*)\n//) {
+			handle_event_line($1);
+		}
+	}
+}
+
+while (!$stop) {
+	# Always process queued events/resyncs before checking any expired deadline.
+	drain_events();
+
+	# On reader EOF/error before rebooting, disarm any pending hold/animation
+	# immediately so systemd Restart=on-failure spawns a fresh reader instead
+	# of evaluating a stale deadline after event delivery stopped.
+	if ($eof && !$rebooting) {
+		disarm_timers();
+		$resyncing = 0;
+		last;
+	}
+
+	my $now = mono_now();
+	if (!defined $now) {
+		if (!$clock_warned) {
+			log_msg('powerbtn: monotonic clock read failed; disarming timers');
+			$clock_warned = 1;
+		}
+		disarm_timers();
+		last if $eof;
+		my $rin = '';
+		vec($rin, $ev_fd, 1) = 1;
+		select($rin, undef, undef, 0.1);
+		next;
+	}
+	$clock_warned = 0;
+
+	if (!$resyncing && !$rebooting && defined $hold_deadline && $now >= $hold_deadline) {
+		trigger_hold_reboot();
+		$now = mono_now();
+		if (!defined $now) {
+			disarm_timers();
+			next;
+		}
+	}
+
+	while (defined $anim_due && $now >= $anim_due) {
+		my $step = shift @anim_steps;
+		$step->[1]->() if defined $step;
+		if (@anim_steps) {
+			$anim_due = $now + $anim_steps[0][0];
+		} else {
+			$anim_due = undef;
+		}
+	}
+
+	last if $eof && !defined $hold_deadline && !defined $anim_due;
+
+	my $timeout;
+	for my $due ($hold_deadline, $anim_due) {
+		next unless defined $due;
+		my $dt = $due - $now;
+		$dt = 0 if $dt < 0;
+		$timeout = $dt if !defined $timeout || $dt < $timeout;
+	}
+
+	my $rin = '';
+	vec($rin, $ev_fd, 1) = 1 unless $eof;
+	my $n = select($rin, undef, undef, $timeout);
+	if ($n < 0) {
+		next if $!{EINTR};
+		last;
+	}
+}
+
+cleanup();
+exit(($eof && !$stop && !$rebooting) ? 1 : 0);

@@ -13,6 +13,7 @@ systemctl enable \
 	solis-rtc-clock.service \
 	solis-usb-gadget.service \
 	solis-status.service \
+	solis-powerbtn.service \
 	solis-failsafe.service \
 	solis-boot-report.timer \
 	solis-sshd-keygen.service \
@@ -100,6 +101,7 @@ systemd-analyze verify --man=no \
 	/etc/systemd/system/solis-rtc-clock.service \
 	/etc/systemd/system/solis-usb-gadget.service \
 	/etc/systemd/system/solis-status.service \
+	/etc/systemd/system/solis-powerbtn.service \
 	/etc/systemd/system/solis-failsafe.service \
 	/etc/systemd/system/solis-boot-report.service \
 	/etc/systemd/system/solis-boot-report.timer \

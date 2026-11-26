@@ -35,7 +35,13 @@ r usb "udc $(udc_state), usb0 $(ip -4 -o addr show dev usb0 2>/dev/null | awk '{
 r failsafe "$(systemctl is-active solis-failsafe 2>/dev/null); stay-up $([ -e /run/stay-up ] && echo yes || echo no), disabled $([ -e /etc/solis/disable-failsafe ] && echo yes || echo no)"
 r wifi "$(systemctl is-active solis-wifi.timer 2>/dev/null) timer; service $(systemctl is-active solis-wifi 2>/dev/null); modules for $(uname -r): $([ -d "/run/solis-modules/lib/modules/$(uname -r)" ] && echo yes || echo no); $(ls /var/lib/solis/wifi 2>/dev/null | tr '\n' ' ')"
 if [ -d /sys/class/power_supply/battery ]; then
-	r power "bat $(cat /sys/class/power_supply/battery/status 2>/dev/null) $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% $(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)uV $(cat /sys/class/power_supply/battery/temp 2>/dev/null)dC; chg online=$(cat /sys/class/power_supply/bq256xx-charger/online 2>/dev/null) $(cat /sys/class/power_supply/bq256xx-charger/status 2>/dev/null)"
+	soc_t=
+	for z in /sys/class/thermal/thermal_zone*; do
+		[ "$(cat "$z/type" 2>/dev/null)" = "cpu-thermal" ] || continue
+		soc_t="; soc $(cat "$z/temp" 2>/dev/null)mC"
+		break
+	done
+	r power "bat $(cat /sys/class/power_supply/battery/status 2>/dev/null) $(cat /sys/class/power_supply/battery/capacity 2>/dev/null)% $(cat /sys/class/power_supply/battery/voltage_now 2>/dev/null)uV $(cat /sys/class/power_supply/battery/temp 2>/dev/null)dC; chg online=$(cat /sys/class/power_supply/bq256xx-charger/online 2>/dev/null) $(cat /sys/class/power_supply/bq256xx-charger/status 2>/dev/null)${soc_t}"
 else
 	r power "not present"
 fi
