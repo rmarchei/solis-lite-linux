@@ -1,6 +1,6 @@
 # Solis Lite MT6739 CONSYS / MT6625LN Wi-Fi port - patch series
 
-Mainline Linux 7.3.6, 32-bit ARM, Skyroam Solis Lite. These 156 patches (0017-0172) are
+Mainline Linux 7.3.6, 32-bit ARM, Skyroam Solis Lite. These 157 patches (0017-0173) are
 `git format-patch solis-base-r7..wifi` of the integrated `wifi` branch.
 
 ## Applying
@@ -28,13 +28,13 @@ Build: `make solis_defconfig solis_wifi.config` (the fragment is added by the co
 | BTIF + WMT port | 0030-0065 | 36 |
 | Wi-Fi (gen2 driver + adaptor) | 0066-0105 | 40 |
 | Config fragment (arch/arm/configs/solis_wifi.config) | 0106 | 1 |
-| Audit fixes (after the config commit) | 0107-0172 | 66 |
+| Audit fixes (after the config commit) | 0107-0173 | 67 |
 
 Group boundaries are derived from the history (the group tips of the pre-rebase integration refs, located by subject); the config patch is the commit that adds `solis_wifi.config`; everything after it is an audit fix.
 
 ## Sizes
 
-Total: 9891560 bytes (9.4 MiB) in 156 patches. Largest patches (the imports):
+Total: 9894890 bytes (9.4 MiB) in 157 patches. Largest patches (the imports):
 
 - 0022-misc-mediatek-import-wlan-gen2-driver-alps-mp-o1.mp1.patch  5866672 bytes (5.59 MiB)
 - 0019-misc-mediatek-import-WMT-common-driver-alps-mp-o1.mp1.patch  1893223 bytes (1.81 MiB)

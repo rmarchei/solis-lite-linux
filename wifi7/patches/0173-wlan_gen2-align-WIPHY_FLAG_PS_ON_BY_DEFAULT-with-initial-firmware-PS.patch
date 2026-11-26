@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 00:04:47 +0100
+Subject: [PATCH] wlan_gen2: align WIPHY_FLAG_PS_ON_BY_DEFAULT with initial
+ firmware PS profile
+
+wiphy_new() sets WIPHY_FLAG_PS_ON_BY_DEFAULT when CONFIG_CFG80211_DEFAULT_PS=y,
+and wlanAdapterStart() initializes STA/P2P firmware to ENUM_PSP_FAST_SWITCH
+under CFG_SUPPORT_PWR_MGT. Assigning prWiphy->flags directly cleared
+WIPHY_FLAG_PS_ON_BY_DEFAULT, leaving cfg80211's wdev->ps=false out of sync
+with firmware so 'iw dev wlan0 set power_save off' returned 0 as a no-op.
+
+Keep WIPHY_FLAG_PS_ON_BY_DEFAULT set when CFG_SUPPORT_PWR_MGT enables PS
+by default (and clear it otherwise), so cfg80211 reflects actual firmware
+PS state and 'iw dev wlan0 set power_save off' works on the first call.
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index fcc138fa5a449ad72410f1b3b05a7e44b324f608..16ae7de5f9b6c1b2cd64c3bbbc464241bcd25154 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -1234,8 +1234,21 @@ static void createWirelessDevice(void)
+ 	prWiphy->signal_type = CFG80211_SIGNAL_TYPE_MBM;
+ 	prWiphy->cipher_suites = mtk_cipher_suites;
+ 	prWiphy->n_cipher_suites = ARRAY_SIZE(mtk_cipher_suites);
+-	prWiphy->flags = WIPHY_FLAG_SUPPORTS_FW_ROAM
++	/*
++	 * port: wiphy_new() sets WIPHY_FLAG_PS_ON_BY_DEFAULT when
++	 * CONFIG_CFG80211_DEFAULT_PS=y, and wlanAdapterStart() starts STA
++	 * firmware in CFG_INIT_POWER_SAVE_PROF (ENUM_PSP_FAST_SWITCH). Keep
++	 * cfg80211's initial wdev->ps aligned with firmware instead of
++	 * clobbering WIPHY_FLAG_PS_ON_BY_DEFAULT, so 'iw dev wlan0 get/set
++	 * power_save' reflects actual state and works on the first call.
++	 */
++	prWiphy->flags = (prWiphy->flags & ~WIPHY_FLAG_PS_ON_BY_DEFAULT)
++			| WIPHY_FLAG_SUPPORTS_FW_ROAM
+ 			| WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL;
++#if CFG_SUPPORT_PWR_MGT
++	if (CFG_INIT_POWER_SAVE_PROF != ENUM_PSP_CONTINUOUS_ACTIVE)
++		prWiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
++#endif
+ 	/* mainline: WIPHY_FLAG_SUPPORTS_SCHED_SCAN became max_sched_scan_reqs */
+ 	prWiphy->max_sched_scan_reqs = 1;
+ 	/*
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index b1b7e2f571d8d90d3a18a4c829b22d2e5fef1f7c..fc34995f9886a66d48976bd247a9c5b54b117b99 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -740,7 +740,12 @@ BOOLEAN glP2pCreateWirelessDevice(P_GLUE_INFO_T prGlueInfo)
+ 	prWiphy->max_remain_on_channel_duration = 500;
+ 	prWiphy->cipher_suites = mtk_cipher_suites;
+ 	prWiphy->n_cipher_suites = ARRAY_SIZE(mtk_cipher_suites);
+-	prWiphy->flags = WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL | WIPHY_FLAG_HAVE_AP_SME;
++	prWiphy->flags = (prWiphy->flags & ~WIPHY_FLAG_PS_ON_BY_DEFAULT)
++			| WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL
++			| WIPHY_FLAG_HAVE_AP_SME;
++#if CFG_SUPPORT_PWR_MGT
++	prWiphy->flags |= WIPHY_FLAG_PS_ON_BY_DEFAULT;
++#endif
+ #if (CFG_SUPPORT_TDLS == 1)
+ 	TDLSEX_WIPHY_FLAGS_INIT(prWiphy->flags);
+ #endif /* CFG_SUPPORT_TDLS */

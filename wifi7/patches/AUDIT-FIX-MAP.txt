@@ -69,3 +69,4 @@
 0170 00704484a2c32fa4e0f0b4a80d176ed10e69788e   clk/wdt: add MT6739 read-only boot telemetry for ARMPLL_LL/CKDIV1 and TOPRGU REQ_*
 0171 b830251e495d3111176c1168a77f763129e89200   wlan-gen2: drop unsupported 5 GHz/6 GHz channels and unwind partial per-interface procfs
 0172 59a6a9e2349154c1ce57ddb9468c8d3b9c0cdac8   wlan_gen2: stop dumping RegInfo/aucMacAddr in glLoadNvram
+0173 496964ec3553db2674b084354f7dd25260cdd212   wlan_gen2: align WIPHY_FLAG_PS_ON_BY_DEFAULT with initial firmware PS profile

@@ -178,6 +178,11 @@ assert "DBGLOG_MEM8_IE_ONE_LINE" not in fn_load_nvram and '"RegInfo"' not in fn_
     "glLoadNvram() must not dump RegInfo/aucMacAddr to dmesg"
 print("PASS WLAN-0c: glLoadNvram() does not dump RegInfo/aucMacAddr to dmesg")
 
+# Verify STA wiphy preserves WIPHY_FLAG_PS_ON_BY_DEFAULT aligned with CFG_INIT_POWER_SAVE_PROF
+assert "WIPHY_FLAG_PS_ON_BY_DEFAULT" in init_txt and "CFG_INIT_POWER_SAVE_PROF != ENUM_PSP_CONTINUOUS_ACTIVE" in init_txt, \
+    "gl_init.c must align WIPHY_FLAG_PS_ON_BY_DEFAULT with CFG_INIT_POWER_SAVE_PROF"
+print("PASS WLAN-0d: gl_init.c aligns WIPHY_FLAG_PS_ON_BY_DEFAULT with CFG_INIT_POWER_SAVE_PROF")
+
 fn_dump_ie = extract_func(DUMP_C, r"^VOID dumpMemory8IEOneLine\(IN PUINT_8 aucBSSID, IN PUINT_8 pucStartAddr, IN UINT_32 u4Length\)")
 fn_wmm_dump = extract_func(WMM_C, r"^UINT_32 wmmDumpActiveTspecs\(P_ADAPTER_T prAdapter, PUINT_8 pucBuffer, UINT_16 u2BufferLen\)")
 fn_thermo_power = extract_func(GL_PROC_C, r"^INT32 wlan_get_thermo_power\(void\)")
