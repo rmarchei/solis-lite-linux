@@ -265,31 +265,33 @@ sudo ./venv/bin/python mtkclient/mtk.py w seccfg dump/seccfg.img
 
 ---
 
-## 8. Mainline Linux `7.3.6` + Persistent Debian 13.8 `armhf` + Dual-Band Wi-Fi (Verified Live!)
+## 8. Mainline Linux `7.3.6` + Persistent Debian 13.8 `armhf` + Dual-Band Wi-Fi + Battery/Charger Telemetry (Verified Live!)
 
-In addition to rooting stock Android `4.4.95+`, we built and **live-verified a reproducible 32-bit ARM mainline Linux `7.3.6` port** with **persistent Debian 13.8 `armhf`** and **dual-band 2.4 + 5 GHz Wi-Fi (STA + AP)** via Option B (flashed to the `recovery` partition, leaving rooted stock Android untouched on `boot` and booting Debian from `/data/debian.img` under a hardware eMMC write-window guard):
+In addition to rooting stock Android `4.4.95+`, we built and **live-verified a reproducible 32-bit ARM mainline Linux `7.3.6` port** with **persistent Debian 13.8 `armhf`**, **dual-band 2.4 + 5 GHz Wi-Fi (STA + AP)**, and **read-only battery/charger/VBUS/NTC telemetry (`MT6357` AUXADC + `TI BQ25601` + `solis-battery`)** via Option B (flashed to the `recovery` partition, leaving rooted stock Android untouched on `boot` and booting Debian from `/data/debian.img` under a hardware eMMC write-window guard):
 
-| Deliverable | Status (Rev 14) | Artifact & Reproducible SHA-256 |
+| Deliverable | Status (Rev 15) | Artifact & Reproducible SHA-256 |
 | :--- | :--- | :--- |
-| **Stage 1 rescue** (`7.3.6-solis`) | Verified live (Trial #3); rebuilt Rev 14 | `kernel7/boot_mainline7.img` — `9243b22429a6e522fe95c04e14019d5dfb8af31ac1b4a47bbd8f8e538652cb62` |
-| **Stage 2 rescue** (`7.3.6-solis`) | Verified live (Trial #4); rebuilt Rev 14 | `kernel7/boot_mainline7_stage2.img` — `2f8feaaf48c28894ba9a8342d6fa24fb3ff062241647940b52c99760e12c2cf5` |
-| **Stage 3 Debian** (`7.3.6-solis`) | Verified live (Trial #5b); rebuilt Rev 14 | `kernel7/boot_mainline7_debian.img` — `71e77cf176f0ee27a2bc6976e26adfb3a85dbb887a8a3f68814a537b2866730e` |
-| **Stage 3 Debian + Wi-Fi** (`7.3.6-solis-wifi7`) | **Verified live (Rev 14: STA scan + AP `hostapd` + runtime firmware/MAC)** | `kernel7/boot_mainline7_debian_wifi.img` — `b674a9ae51b74e29b1d1a47d94af9bf2d84e13c89ab330d9a7d514d8bc36b064` |
-| **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 187 pkgs) | **Verified live (Rev 14)** + 73/73 QEMU `wifi` tests | `kernel7/out/debian/debian.img` — `851134be565c0e27162accb91647cb96dc67f7b660d1aec4edaf990db47c79ad` |
+| **Stage 1 rescue** (`7.3.6-solis`) | Verified live (Trial #3); rebuilt Rev 15 | `kernel7/boot_mainline7.img` — `dd435f46f220bb18dc21780ea9fdb4d1a9776b493af4c2a734fb35c9a198d51e` |
+| **Stage 2 rescue** (`7.3.6-solis`) | Verified live (Trial #4); rebuilt Rev 15 | `kernel7/boot_mainline7_stage2.img` — `396870a7433e0bd134160aec1aaa40dbb1a253b28c02f6510f324b5c2430fd48` |
+| **Stage 3 Debian** (`7.3.6-solis`) | Verified live (Trial #5b); rebuilt Rev 15 | `kernel7/boot_mainline7_debian.img` — `32c386ec35319b11837d1a6167d2ec036a4e56e4209db22bc179aaae1740023b` |
+| **Stage 3 Debian + Wi-Fi** (`7.3.6-solis-wifi7`) | **Verified live (Rev 15: battery/charger/VBUS/NTC + STA + `iw power_save` + LEDs)** | `kernel7/boot_mainline7_debian_wifi.img` — `389816219c1ab28f35f3ddbd1ae4b2cfb0a5995e706c1e7ac85b6f214f3fc8d6` |
+| **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 187 pkgs) | **Verified live (Rev 15)** + 98/98 QEMU `debian` + 73/73 QEMU `wifi` tests | `kernel7/out/debian/debian.img` — `2fda12ed72ba9eed6646c2ab68fa21a9c8394f6f393c083f4cb30aec5ab3d12b` |
 
-### Highlights (Rev 14)
-- **Unified, 100% reproducible patch stack & builds:**
-  - `kernel7/patches/` (`0001`–`0031`, including MT6739 I2C stock parity `0025` which eliminated the early-boot freeze across **12/12 consecutive boots**, read-only CPU/WDT telemetry `0026`, and CONN pmdomain/reset/DTS `0027`–`0031`) + `kernel7/patches/wifi.series` (`144` Wi-Fi patches from `wifi7/patches/`, including Patch `0172` MAC log redaction).
-  - `kernel7/tools/apply_patches.sh` reproduces the exact git trees (`TREE_SHA`) from pristine `linux-7.3.6.tar.xz`.
+### Highlights (Rev 15)
+- **Clean-clone bootstrap & 100% reproducible builds:**
+  - `kernel7/tools/bootstrap.sh` (`kernel7/SOURCES.{sha256,urls}`, `kernel7/tools/{apk.lock,fetch_apk.sh,make_alpine_root.sh,apply_patches.sh}`) reproduces the entire toolchain, Alpine initramfs, and patched Linux `7.3.6` tree (`TREE_SHA`: `base=4e7ebb2f…`, `wifi=5f52a05f…`) from scratch without root privileges, and `tools/verify-repro.sh` validates cross-umask/TZ byte-for-byte reproducibility.
+  - `kernel7/patches/` (`0001`–`0035`: MT6739 I2C stock parity `0025`, CPU/WDT telemetry `0026`, CONN pmdomain/reset/DTS `0027`–`0031`, and Rev 15 battery/charger telemetry `0032`–`0035`) + `kernel7/patches/wifi.series` (`145` Wi-Fi patches from `wifi7/patches/`, including Patch `0172` MAC redaction and Patch `0173` cfg80211 `WIPHY_FLAG_PS_ON_BY_DEFAULT` alignment).
   - All 4 boot images (`kernel7/build.sh`) and `debian.img` (`kernel7/debian/build.sh`) are **byte-identical across differing host umasks (`000`, `022`, `077`), `TZ`, and `LANG`** (`CONFIG_PAHOLE_VERSION=0`, `LOCALVERSION=`, `gen_initramfs.sh -u squash -g squash`, pinned `mke2fs.conf`, and `0` `/home/…` leaks).
-- **Blob-free, key-free, MAC-free packaging:**
+- **Read-only Battery, Charger, VBUS & Thermal Telemetry (Rev 15, live-verified):**
+  - `MT6357` PMIC AUXADC (`0032`) uses atomic hardware per-bit `_SET`/`_CLR` request aliases (`0x1110`/`0x1112`, `0x1116`/`0x1118`) with `no_reset = true`, fixed channel addresses (`BATADC`, `ISENSE`, `VCDT`, `BAT_TEMP`, `TSX_TEMP`), and fractional scaling.
+  - `TI BQ25601` charger at I2C1 `0x6b` (`0033`) runs under `skyroam,read-only` (regmap `.writeable_reg` rejects all writes; `REGCACHE_NONE`; all sysfs attributes `0444`; `REG0B=0x11` part verification; TI `0x0f` = `4.352 V` decoding) — leaving LK's autonomous charger state untouched (`0` I2C writes verified via before/after `i2cdump`).
+  - `generic-adc-battery` + `simple-battery` (`0034`–`0035`, stock `bat_gm30` 25-pt OCV curve, `3.350..4.352 V`, `4243 mAh`, charging IR-drop compensation, non-shutdown `45 °C` `hot` thermal trip on Murata NCP15XH103 NTC, `voltage-divider` VBUS on `VCDT`) + `solis-battery` CLI and `boot-report` power line.
+  - **Live Rev 15 silicon verification:** `7.3.6-solis-wifi7` booted cleanly (`tainted=0`, `0` warnings, `0` failed units, `0` `Could not stop the ADC` errors), reporting `Battery: Full, 100%, 4.240 V, 30.3 °C, Good (3.350..4.352 V, 4243 mAh)`, `Charger (bq25601): online=1, Full, vreg=4.208 V, ichg=2040 mA, iindpm=600 mA, vindpm=4.600 V`, `VBUS: 5.002 V`, `thermal_zone0` (`battery-thermal`) `30.3 °C` (`hot:45000`), and untouched BQ25601 registers (`05 1b a2 22 58 9f 67 4c 7c 80 80 11`).
+- **Blob-free, key-free, MAC-free Wi-Fi & Debian QoL:**
   - Kernel modules (`6` `.ko` files for `7.3.6-solis-wifi7`) travel in a concatenated initramfs cpio inside `boot_mainline7_debian_wifi.img` and hand over to `/run/solis-modules`, keeping `debian.img` kernel-independent.
-  - Zero MediaTek firmware blobs, zero personal SSH keys, and zero globally administered MAC addresses are embedded in `debian.img` or any boot image.
-  - At run time, `solis-wifi` reads the 4 pinned vendor firmware files + `libcustom_nvram.so` from the unit's own `vendor` partition (`mmcblk0p30`, read-only `debugfs`) and the unit's NVRAM/MAC from `nvram` (`mmcblk0p20`, NUL-terminated MTK BinRegion) into RAM (`/run/solis-wifi/firmware`, mode `0600`) without writing the MAC to disk or logging it (`0` MAC occurrences in `dmesg`/`journalctl`).
-- **Fail-safe Debian Wi-Fi lifecycle (`/etc/solis/wifi.conf`, `solis-wifi`):**
-  - Ships `WIFI_MODE=off` by default; `solis-wifi.timer` runs 90 s after boot and skips cleanly (`0` failed units).
-  - Supports off switches (`/etc/solis/wifi-disable`, Android `/data/.disable-debian-wifi`, kernel cmdline `solis.nowifi`), a persistent eMMC attempt stamp that auto-disables Wi-Fi after any crash/hang during bring-up or unconfirmed power-off, strict read-only `[CONSYS preflight]` validation, `regulatory.db-upstream` alternative (`sforshee`/`wens` keys), and `num_users == 0` + `conn off-` rail/domain confirmation.
-  - **Live Rev 14 silicon verification (physical Solis Lite):** booted Debian 13.8 cleanly (`running`, `0` failed units, `0` kernel warnings, `Not tainted`), verified `WIFI_MODE=off` timer skip at 90 s, live runtime `vendor`/`nvram` extraction (`mode 600`, global unicast MAC, `0` leaks), **STA mode (`WIFI_MODE=sta WIFI_COUNTRY=DE`)** with unit's real MAC and dual-band scan (**16 APs: 12 on 2.4 GHz, 4 on 5 GHz**), clean STA teardown (`CONN off-0`, all 4 VCN `num_users=0`), **AP mode (`WIFI_MODE=ap WIFI_COUNTRY=DE`, ch 6 / 2437 MHz)** with udev-triggered `solis-wifi-ap.service` (`hostapd` `AP-ENABLED`, `ap0` at `172.16.43.1/24` + DHCP server), clean AP teardown, and graceful reboot back to Stock Android 8.1 (`para` clean).
+  - Zero MediaTek firmware blobs, zero personal SSH keys, and zero globally administered MAC addresses are embedded in `debian.img` or any boot image. At run time, `solis-wifi` extracts the 4 pinned vendor blobs + unit NVRAM/MAC from `vendor` (`mmcblk0p30`, read-only `debugfs`) and `nvram` (`mmcblk0p20`) into RAM (`/run/solis-wifi/firmware`, mode `0600`) with `0` MAC leaks in `dmesg`/`journalctl`.
+  - Ships `WIFI_MODE=off` by default; supports off switches (`/etc/solis/wifi-disable`, `/data/.disable-debian-wifi`, `solis.nowifi`), crash-auto-disable attempt stamp, `WIFI_POWER_SAVE=auto|on|off` + `wifi_white`/`wifi_red` LED status hooks, unprivileged ICMP `ping` (`net.ipv4.ping_group_range`), and `/usr/local/sbin` + `/usr/sbin` in non-root login `$PATH`.
+  - **Live Rev 15 Wi-Fi & QoL verification:** `solis-wifi.service` connected STA cleanly (`wifi_white=64`, `wifi_red=0`), Patch `0173` aligned initial `iw dev wlan0 get power_save` to `Power save: on` and transitioned immediately to `CAM (0)` on the very first `iw dev wlan0 set power_save off` (and back to `FAST PS (2)` on `on`), and non-root `solis` ran `iw`, `solis-battery`, and `ping 1.1.1.1` without `sudo`.
 - **Default credentials & safety note:** Debian ships with default admin user `solis` (password `solis`, SSH password login restricted strictly to USB RNDIS `172.16.42.0/24`), passwordless root on USB CDC ACM `/dev/ttyACM0`, and a 600 s auto-reboot failsafe back to Android (`touch /run/stay-up` or `touch /etc/solis/disable-failsafe`). The rescue initramfs runs telnetd/httpd on USB `172.16.42.1`.
 - See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) and [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md) for complete technical notes, rebuild commands, and hardware trial logs.
 
@@ -300,10 +302,12 @@ In addition to rooting stock Android `4.4.95+`, we built and **live-verified a r
 | Path | Tracked in Git? | Description |
 | :--- | :--- | :--- |
 | `README.md` | Yes | This write-up, deliverable hashes, and command reference |
+| `LICENSE` | Yes | Repository license (MIT for tooling/scripts, GPL-2.0 for kernel patches) |
 | `patch_solis.py` | Yes | Reproducible binary patcher (`boot.img` + 3 ext4 blocks in `system.img`) |
 | `solis_adb.py` | Yes | Standalone zero-dependency Linux USBDEVFS ADB client (`shell`, `push`, `pull`) |
-| `kernel7/` | Sources/patches/notes only | Unified mainline Linux `7.3.6` port (`PORT_NOTES.md`, `patches/` `0001`–`0031` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/`, `build.sh`, `SHA256SUMS`) |
-| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi port (`WIFI_PORT_NOTES.md`, `patches/` `0017`–`0172`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST,RELEASE,SHA256SUMS}`) |
+| `tools/verify-repro.sh` | Yes | Cross-umask / cross-TZ end-to-end reproducibility checker for `kernel7` + `debian` |
+| `kernel7/` | Sources/patches/notes only | Unified mainline Linux `7.3.6` port (`PORT_NOTES.md`, `SOURCES.{sha256,urls}`, `patches/` `0001`–`0035` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/` incl. `bootstrap.sh`, `build.sh`, `SHA256SUMS`) |
+| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi port (`WIFI_PORT_NOTES.md`, `patches/` `0017`–`0173`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST,RELEASE,SHA256SUMS}`) |
 | `dump/` | **No (private)** | Untouched factory partition backups (`boot`, `lk`, `seccfg`, `proinfo`, `nvram`, `odmdtbo`, `vendor`, `system`, `recovery`, `para`, `tee1`, `tee2`, `SHA256SUMS`) |
 | `work/` & `ramdisk/` | **No (generated/vendor)** | Generated root-patch artifacts and unpacked vendor ramdisk |
 | `mtkclient/` & `venv/` | **No (external/venv)** | Local `bkerler/mtkclient` checkout (`a1e1b4d8c68e`) and Python dependencies |
