@@ -51,29 +51,298 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /usr/local/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn'
-t "solis-charge config parsing, persistence errors, and lock serialization" inroot sh -eu -c \
+	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /usr/local/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn && perl -c /usr/local/sbin/solis-rtc'
+t "solis-rtc and rtc-clock capability checks (native 1968/s32, base-only s32 cap, legacy/unknown/malformed refusal)" inroot sh -eu -c \
+	'd=$(mktemp -d /tmp/sr-test.XXXXXX)
+	 trap "rm -rf \"$d\"" EXIT
+	 # 1. Sysfs fallback read + usage error
+	 printf "1795765935\n" > "$d/since_epoch"
+	 mkdir -p "$d/of-native" "$d/of-baseonly" "$d/of-legacy" "$d/of-malformed" "$d/of-emptycompat" "$d/of-generic" "$d/bin"
+	 printf "mediatek,mt6357-rtc\0" > "$d/of-native/compatible"
+	 printf "\000\000\007\260" > "$d/of-native/mediatek,base-year"
+	 : > "$d/of-native/skyroam,stock-s32-limit"
+	 printf "mediatek,mt6357-rtc\0" > "$d/of-baseonly/compatible"
+	 printf "\000\000\007\260" > "$d/of-baseonly/mediatek,base-year"
+	 printf "mediatek,mt6357-rtc\0" > "$d/of-legacy/compatible"
+	 printf "mediatek,mt6357-rtc\0" > "$d/of-malformed/compatible"
+	 printf "\007\260" > "$d/of-malformed/mediatek,base-year"
+	 : > "$d/of-emptycompat/compatible"
+	 printf "mt6357-rtc\n" > "$d/mtk-name"
+	 printf "arm,pl031\0arm,primecell\0" > "$d/of-generic/compatible"
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-native" /usr/local/sbin/solis-rtc read)
+	 printf "%s\n" "$out" | grep -q "^Mode:   native-mtk-s32 (writable)$"
+	 printf "%s\n" "$out" | grep -q "^RTC:    2026-11-27 07:52:15 UTC (epoch 1795765935)$"
+	 rc=0; /usr/local/sbin/solis-rtc bogus >/dev/null 2>&1 || rc=$?
+	 [ "$rc" = 2 ]
+	 # 2. Legacy Rev 18, malformed base-year, empty-compat+mtk-name, and totally unknown RTCs MUST refuse writes/hctosys
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/sbin/solis-rtc read)
+	 printf "%s\n" "$out" | grep -q "^Mode:   legacy-mtk (read-only/legacy)$"
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/sbin/solis-rtc hctosys >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-malformed" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-emptycompat" SOLIS_RTC_NAME="$d/mtk-name" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/no-such-of" SOLIS_RTC_NAME="$d/no-such-name" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/no-such-of" SOLIS_RTC_NAME="$d/no-such-name" /usr/local/sbin/solis-rtc read)
+	 printf "%s\n" "$out" | grep -q "^Mode:   unknown (read-only/legacy)$"
+	 # 2b. Base-1968 without stock-s32-limit MUST still cap writes at S32_MAX (2147483647); explicit generic (arm,pl031) is writable
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-baseonly" /usr/local/sbin/solis-rtc read)
+	 printf "%s\n" "$out" | grep -q "^Mode:   native-mtk-1968-s32 (writable)$"
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-generic" SOLIS_RTC_NAME="$d/no-such-name" /usr/local/sbin/solis-rtc read)
+	 printf "%s\n" "$out" | grep -q "^Mode:   generic (writable)$"
+	 perl -e '\''
+	   $ENV{SOLIS_RTC_OF_NODE} = shift;
+	   open my $fh, "<", "/usr/local/sbin/solis-rtc" or die $!;
+	   local $/; my $src = <$fh>; close $fh;
+	   $src =~ s/my \(\$mode, \$writable, \$max_epoch\) = detect_rtc_mode\(\);.*//s;
+	   eval $src; die $@ if $@;
+	   my ($m, $w, $mx) = detect_rtc_mode();
+	   die "baseonly mode=$m w=$w mx=$mx" unless $m eq "native-mtk-1968-s32" && $w == 1 && $mx == 2147483647;
+	 '\'' "$d/of-baseonly"
+	 # 3. rtc-clock with intercepted date -u -s: native base-year=1968 AND malformed base-year reading 2086 MUST leave clock untouched; legacy MT6357 reading 2086 MUST shift to 2026
+	 cat > "$d/bin/date" <<EOF
+#!/bin/sh
+for a in "\$@"; do
+  if [ "\$a" = "-s" ]; then
+    printf "%s\n" "\$*" >> "$d/date-set.log"
+    exit 0
+  fi
+done
+exec /bin/date "\$@"
+EOF
+	 chmod 0755 "$d/bin/date"
+	 printf "3688905213\n" > "$d/epoch2086"
+	 PATH="$d/bin:$PATH" SOLIS_RTC_SYS_EPOCH="$d/epoch2086" SOLIS_RTC_OF_NODE="$d/of-native" /usr/local/lib/solis/rtc-clock
+	 [ ! -e "$d/date-set.log" ]
+	 PATH="$d/bin:$PATH" SOLIS_RTC_SYS_EPOCH="$d/epoch2086" SOLIS_RTC_OF_NODE="$d/of-malformed" /usr/local/lib/solis/rtc-clock
+	 [ ! -e "$d/date-set.log" ]
+	 PATH="$d/bin:$PATH" SOLIS_RTC_SYS_EPOCH="$d/epoch2086" SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/lib/solis/rtc-clock
+	 grep -q "2026-11-24 15:53:33" "$d/date-set.log"'
+t "solis-charge config parsing, managed/legacy/partial modes, session-only wall, and lock serialization" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sc-test.XXXXXX)
 	 cleanup() { umount "$d/etc/charge.conf" 2>/dev/null || true; umount "$d/etc" 2>/dev/null || true; rm -rf "$d"; }
 	 trap cleanup EXIT
 	 mkdir -p "$d/etc" "$d/chg"
 	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/local/sbin/solis-charge > "$d/sc"
 	 chmod 0755 "$d/sc"
-	 # 1. Strict fail-closed config parser
+	 # 1. Strict fail-closed config parser (persistent currents strictly <= 480/500 mA)
 	 printf "CHARGE=on=off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
 	 printf "CHARGE=o n\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
 	 printf "CHARGE=on\nCHARGE=bogus\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
 	 printf "broken\nCHARGE=on\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
 	 printf "CHARGE=on\n\rCHARGE=off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
 	 printf "CHARGE=on\nCHARGE =off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
-	 printf "  CHARGE=on  # ok\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=on "
-	 # 2. Missing sysfs + normal sysfs
+	 printf "  CHARGE=on  # ok\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=on VREG=4208mV ICHG=480mA IINDPM=500mA "
+	 printf "CHARGE=on\nCHARGE_VREG_MV=4400\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off VREG=4208mV "
+	 printf "CHARGE=on\nCHARGE_ICHG_MA=500\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off VREG=4208mV "
+	 printf "CHARGE=on\nCHARGE_IINDPM_MA=2000\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off VREG=4208mV "
+	 printf "CHARGE=on\nCHARGE_VREG_MV=4352\nCHARGE_ICHG_MA=480\nCHARGE_IINDPM_MA=500\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=on VREG=4352mV ICHG=480mA IINDPM=500mA "
+	 # 2. Missing sysfs + partial sysfs (must fail closed) + legacy 0444 (must work without writing limits) + managed 0644 + profiles + session-only wall
 	 "$d/sc" disable >/dev/null && grep -qx "CHARGE=off" "$d/etc/charge.conf"
 	 "$d/sc" enable >/dev/null && grep -qx "CHARGE=on" "$d/etc/charge.conf"
 	 "$d/sc" apply >/dev/null
-	 : > "$d/chg/charge_behaviour"
+	 printf "inhibit-charge\n" > "$d/chg/charge_behaviour"
+	 # Partial: only charge_behaviour exists without limit files -> MUST fail closed and NOT write auto!
+	 if "$d/sc" on >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 # Legacy Rev 18 (0444 limits): apply MUST fail closed (inhibit-charge); manual on works without writing 0444 files
+	 : > "$d/chg/constant_charge_voltage"
+	 : > "$d/chg/constant_charge_current"
+	 : > "$d/chg/input_current_limit"
+	 chmod 0444 "$d/chg/constant_charge_voltage" "$d/chg/constant_charge_current" "$d/chg/input_current_limit"
+	 printf "auto\n" > "$d/chg/charge_behaviour"
+	 "$d/sc" apply >/dev/null 2>&1 && grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 "$d/sc" on >/dev/null 2>&1 && grep -qx "auto" "$d/chg/charge_behaviour"
+	 if "$d/sc" wall >/dev/null 2>&1; then exit 1; fi
+	 # Managed Rev 19 (0644 limits + generation-bound wall control)
+	 chmod 0644 "$d/chg/constant_charge_voltage" "$d/chg/constant_charge_current" "$d/chg/input_current_limit"
+	 printf "0\n" > "$d/chg/charge_source_gen"
+	 : > "$d/chg/charge_wall_gen"
+	 printf "standby\n" > "$d/chg/charge_guard"
+	 # wall MUST refuse when guard != ok or source_gen == 0
+	 if "$d/sc" wall >/dev/null 2>&1; then exit 1; fi
+	 printf "ok\n" > "$d/chg/charge_guard"
+	 if "$d/sc" wall >/dev/null 2>&1; then exit 1; fi
+	 printf "7\n" > "$d/chg/charge_source_gen"
+	 "$d/sc" profile longevity >/dev/null && grep -qx "4208000" "$d/chg/constant_charge_voltage" && grep -qx "480000" "$d/chg/constant_charge_current" && grep -qx "500000" "$d/chg/input_current_limit"
+	 "$d/sc" profile usb >/dev/null && grep -qx "4352000" "$d/chg/constant_charge_voltage" && grep -qx "480000" "$d/chg/constant_charge_current" && grep -qx "500000" "$d/chg/input_current_limit"
+	 # wall is atomic generation-bound & session-only: captures source_gen FIRST and writes it to charge_wall_gen WITHOUT modifying persistent charge.conf!
+	 "$d/sc" wall >/dev/null && grep -qx "7" "$d/chg/charge_wall_gen" && grep -qx "CHARGE_IINDPM_MA=500" "$d/etc/charge.conf" && grep -qx "CHARGE_ICHG_MA=480" "$d/etc/charge.conf"
+	 # caller-pinned token (e.g. solis-charge wall 3) submits exact pinned token
+	 "$d/sc" wall 3 >/dev/null && grep -qx "3" "$d/chg/charge_wall_gen"
+	 "$d/sc" profile wall 4 >/dev/null && grep -qx "4" "$d/chg/charge_wall_gen"
+	 # explicit empty, zero, leading-zero, or extra-arg pins MUST fail closed without touching charge_wall_gen
+	 : > "$d/chg/charge_wall_gen"
+	 if "$d/sc" wall "" >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" profile wall "" >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" wall 0 >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" wall 00 >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" wall 01 >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" profile wall 00 >/dev/null 2>&1; then exit 1; fi
+	 [ ! -s "$d/chg/charge_wall_gen" ]
+	 if "$d/sc" profile bogus >/dev/null 2>&1; then exit 1; fi
 	 "$d/sc" disable >/dev/null && grep -qx "inhibit-charge" "$d/chg/charge_behaviour" && grep -qx "CHARGE=off" "$d/etc/charge.conf"
-	 "$d/sc" enable >/dev/null && grep -qx "auto" "$d/chg/charge_behaviour" && grep -qx "CHARGE=on" "$d/etc/charge.conf"
+	 "$d/sc" enable >/dev/null && grep -qx "auto" "$d/chg/charge_behaviour" && grep -qx "CHARGE=on" "$d/etc/charge.conf"'
+t "solis-status single-authority fault-red (mid-FIFO arrival, active WDT health, flash lock) and powerbtn red isolation" inroot sh -eu -c \
+	'd=$(mktemp -d /tmp/led-test.XXXXXX)
+	 spid=""
+	 cleanup_led() { [ -n "$spid" ] && kill "$spid" 2>/dev/null || true; rm -rf "$d"; }
+	 trap cleanup_led EXIT
+	 mkdir -p "$d/bat" "$d/chg" "$d/leds/state_red" "$d/leds/data_white"
+	 for i in 0 1 2 3 4 5 6 7; do mkdir -p "$d/leds/state_bar$i"; printf "0\n" > "$d/leds/state_bar$i/brightness"; printf "none\n" > "$d/leds/state_bar$i/trigger"; done
+	 printf "0\n" > "$d/leds/state_red/brightness"; printf "none\n" > "$d/leds/state_red/trigger"
+	 printf "0\n" > "$d/leds/data_white/brightness"
+	 printf "LED_BATTERY_IDLE=auto\n" > "$d/power.conf"
+	 # Build a test copy of status with redirected sysfs/tmpfs paths (real loop preserved!)
+	 sed -e "s|^BAT=.*|BAT=$d/bat|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^POWER_CONF=.*|POWER_CONF=$d/power.conf|" \
+	     -e "s|^TELEM_CHG=.*|TELEM_CHG=$d/telem-chg|" -e "s|^TELEM_BAT=.*|TELEM_BAT=$d/telem-bat|" \
+	     -e "s|/sys/class/leds/|$d/leds/|g" -e "s|/run/solis-led-flash|$d/flash-lock|g" \
+	     -e "s|sleep 1|sleep 0.1|g" -e "s|sleep 5|sleep 0.1|g" -e "s|sleep 2|sleep 0.1|g" \
+	     /usr/local/lib/solis/status > "$d/status-run"
+	 sed -e "s|/sys/class/leds/|$d/leds/|g" /usr/local/lib/solis/functions > "$d/functions"
+	 sed -i "s|\\. /usr/local/lib/solis/functions|. $d/functions|" "$d/status-run"
+	 chmod 0755 "$d/status-run"
+	 wait_eq() {
+	   f=$1; want=$2; n=0
+	   while [ "$n" -lt 40 ]; do
+	     [ "$(cat "$f" 2>/dev/null)" = "$want" ] && return 0
+	     sleep 0.05; n=$((n + 1))
+	   done
+	   echo "timeout waiting for $f == $want (got $(cat "$f" 2>/dev/null))" >&2
+	   return 1
+	 }
+	 # Start real status daemon with telemetry collector
+	 printf "0\n" > "$d/chg/online"; printf "adc-error\n" > "$d/chg/charge_guard"; printf "Unspecified failure\n" > "$d/chg/health"
+	 printf "\n" > "$d/bat/capacity"; printf "Discharging\n" > "$d/bat/status"; printf "Unknown\n" > "$d/bat/health"
+	 "$d/status-run" &
+	 spid=$!
+	 # 1. Shared VBAT ADC failure: empty capacity + charge_guard=adc-error -> state_red=20!
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 # 1b. Exact kernel health strings ("Unspecified failure", "Over voltage") with guard=ok -> state_red=20!
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "80\n" > "$d/bat/capacity"; printf "Good\n" > "$d/chg/health"; printf "Good\n" > "$d/bat/health"
+	 wait_eq "$d/leds/state_red/brightness" "0"
+	 printf "Unspecified failure\n" > "$d/chg/health"
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 printf "Good\n" > "$d/chg/health"; printf "Over voltage\n" > "$d/bat/health"
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 # 1c. Active-session WDT policy: guard=ok + "Watchdog timer expire" -> red=20; guard=off + "Watchdog timer expire" -> red=0!
+	 printf "Good\n" > "$d/bat/health"; printf "Watchdog timer expire\n" > "$d/chg/health"
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 printf "off\n" > "$d/chg/charge_guard"
+	 wait_eq "$d/leds/state_red/brightness" "0"
+	 # 2. Fault under flash lock (verify-error + cap=80) -> state_red=20!
+	 printf "Good\n" > "$d/chg/health"; : > "$d/flash-lock"; printf "verify-error\n" > "$d/chg/charge_guard"
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 rm -f "$d/flash-lock"
+	 # 3. Low battery (12%, discharging, healthy) under LED_BATTERY_IDLE=auto -> red blinks AND white bar0 lit!
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "12\n" > "$d/bat/capacity"; printf "Discharging\n" > "$d/bat/status"
+	 wait_eq "$d/leds/state_red/trigger" "timer"
+	 wait_eq "$d/leds/state_bar0/brightness" "6"
+	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 # 4. Faults arriving DURING a blocked capacity FIFO read!
+	 #    4a. Sampled charger health ("Watchdog timer expire" with guard=ok) MUST publish BEFORE battery FIFO blocks -> state_red=20 while FIFO is STILL blocked!
+	 printf "0\n" > "$d/leds/state_red/brightness"; printf "none\n" > "$d/leds/state_red/trigger"
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "Watchdog timer expire\n" > "$d/chg/health"; printf "Good\n" > "$d/bat/health"
+	 rm -f "$d/bat/capacity"; mkfifo "$d/bat/capacity"
+	 "$d/status-run" &
+	 spid=$!
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 #    4b. Healthy start + blocked FIFO -> THEN switch guard=deadline WHILE FIFO is STILL blocked -> state_red=20!
+	 printf "0\n" > "$d/leds/state_red/brightness"; printf "none\n" > "$d/leds/state_red/trigger"
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "Good\n" > "$d/chg/health"; printf "Good\n" > "$d/bat/health"
+	 "$d/status-run" &
+	 spid=$!
+	 sleep 0.3
+	 grep -qx "0" "$d/leds/state_red/brightness"
+	 printf "deadline\n" > "$d/chg/charge_guard"
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 rm -f "$d/bat/capacity"; printf "80\n" > "$d/bat/capacity"
+	 #    4c. Single recoverable mv failure on TELEM_CHG MUST NOT cache tc_prev: next tick retries and lights state_red=20!
+	 printf "0\n" > "$d/leds/state_red/brightness"; printf "none\n" > "$d/leds/state_red/trigger"
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "Watchdog timer expire\n" > "$d/chg/health"; printf "Good\n" > "$d/bat/health"
+	 mkdir -p "$d/bin"
+	 cat > "$d/bin/mv" <<MVEOF
+#!/bin/sh
+if [ "\$3" = "$d/telem-chg" ] && [ ! -e "$d/mv-failed-once" ]; then
+  : > "$d/mv-failed-once"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+MVEOF
+	 chmod 0755 "$d/bin/mv"
+	 PATH="$d/bin:$PATH" "$d/status-run" &
+	 spid=$!
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 [ -e "$d/mv-failed-once" ]
+	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 rm -rf "$d/bin" "$d/mv-failed-once"
+	 #    4d. Combined failure (Codex R6): first TELEM_CHG mv fails WHILE $BAT/capacity is a blocked FIFO -> independent charger collector MUST still retry and assert state_red=20 while FIFO remains blocked!
+	 printf "0\n" > "$d/leds/state_red/brightness"; printf "none\n" > "$d/leds/state_red/trigger"
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "Watchdog timer expire\n" > "$d/chg/health"; printf "Good\n" > "$d/bat/health"
+	 rm -f "$d/bat/capacity"; mkfifo "$d/bat/capacity"
+	 mkdir -p "$d/bin"
+	 cat > "$d/bin/mv" <<MVEOF2
+#!/bin/sh
+if [ "\$3" = "$d/telem-chg" ] && [ ! -e "$d/mv-failed-once2" ]; then
+  : > "$d/mv-failed-once2"
+  exit 1
+fi
+exec /usr/bin/mv "\$@"
+MVEOF2
+	 chmod 0755 "$d/bin/mv"
+	 PATH="$d/bin:$PATH" "$d/status-run" &
+	 spid=$!
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 [ -e "$d/mv-failed-once2" ]
+	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 rm -rf "$d/bin" "$d/mv-failed-once2"; rm -f "$d/bat/capacity"; printf "80\n" > "$d/bat/capacity"
+	 # 5. powerbtn strict single-authority isolation: short-press animations (both known AND unknown capacity) MUST NEVER write state_red!
+	 printf "20\n" > "$d/leds/state_red/brightness"
+	 chmod 0444 "$d/leds/state_red/brightness" "$d/leds/state_red/trigger"
+	 printf "100.0 0.0\n" > "$d/uptime"
+	 perl -e '\''
+	   $ENV{SOLIS_POWERBTN_BAT}        = shift;
+	   $ENV{SOLIS_POWERBTN_CHG}        = shift;
+	   $ENV{SOLIS_POWERBTN_LEDS}       = shift;
+	   $ENV{SOLIS_POWERBTN_FLASH_LOCK} = shift;
+	   $ENV{SOLIS_POWERBTN_UPTIME}     = shift;
+	   $ENV{SOLIS_POWERBTN_KMSG}       = "/dev/null";
+	   our ($pressed, $hold_deadline, $rebooting, $flash_active, @anim_steps, $anim_due, $flash_seq);
+	   my $src2 = do { open my $f2, "<", "/usr/local/lib/solis/powerbtn" or die $!; local $/; <$f2> };
+	   $src2 =~ s/my \$dev = find_pwr_dev\(\);.*?sub cancel_anim/(\$pressed, \$hold_deadline, \$rebooting, \$flash_active, \@anim_steps, \$anim_due, \$flash_seq) = (0, undef, 0, 0, (), undef, 0);\nsub cancel_anim/s;
+	   $src2 =~ s/sub trigger_hold_reboot.*//s;
+	   eval $src2; die $@ if $@;
+	   # Intercept write_file_str to fail hard if powerbtn EVER attempts to touch state_red during short press!
+	   no warnings "redefine";
+	   my $orig_w = \&write_file_str;
+	   *write_file_str = sub {
+	     my ($p, $v) = @_;
+	     die "powerbtn illegally wrote state_red ($p = $v) during short-press animation!" if $p =~ /state_red/;
+	     return $orig_w->($p, $v);
+	   };
+	   # Unknown capacity short press (flashes outer white bars, never touches state_red)
+	   $orig_w->("$ENV{SOLIS_POWERBTN_BAT}/capacity", "\n");
+	   start_short_press_anim();
+	   die "expected 6 white flash steps" unless scalar(@anim_steps) == 6;
+	   for my $step (@anim_steps) { $step->[1]->(); }
+	   # Known capacity short press (lights white bars, never touches state_red)
+	   $orig_w->("$ENV{SOLIS_POWERBTN_BAT}/capacity", "50\n");
+	   start_short_press_anim();
+	   for my $step (@anim_steps) { $step->[1]->(); }
+	 '\'' "$d/bat" "$d/chg" "$d/leds" "$d/flash-lock" "$d/uptime"
+	 chmod 0644 "$d/leds/state_red/brightness" "$d/leds/state_red/trigger"
+	 grep -qx "20" "$d/leds/state_red/brightness"'
+t "solis-charge persistence errors and lock serialization" inroot sh -eu -c \
+	'd=$(mktemp -d /tmp/sc-test2.XXXXXX)
+	 cleanup() { umount "$d/etc/charge.conf" 2>/dev/null || true; umount "$d/etc" 2>/dev/null || true; rm -rf "$d"; }
+	 trap cleanup EXIT
+	 mkdir -p "$d/etc" "$d/chg"
+	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/local/sbin/solis-charge > "$d/sc"
+	 chmod 0755 "$d/sc"
+	 : > "$d/chg/constant_charge_voltage"
+	 : > "$d/chg/constant_charge_current"
+	 : > "$d/chg/input_current_limit"
 	 # 3. Live write errors (/dev/full)
 	 ln -sf /dev/full "$d/chg/charge_behaviour"
 	 if "$d/sc" disable >/dev/null 2>&1; then exit 1; fi
@@ -206,8 +475,8 @@ c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
 c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
 	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
-c "charging opt-in off by default (CHARGE=off)" \
-	"grep -qx 'CHARGE=off' etc/solis/charge.conf && [ -x usr/local/sbin/solis-charge ]"
+c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED policy, and solis-rtc" \
+	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && [ -x usr/local/sbin/solis-charge ] && [ -x usr/local/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
 c "modprobe.d blacklists the five vendor modules" \

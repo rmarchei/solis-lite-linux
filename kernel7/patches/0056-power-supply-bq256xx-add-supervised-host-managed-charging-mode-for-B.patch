@@ -1,0 +1,1905 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 09:17:57 +0100
+Subject: [PATCH] power: supply: bq256xx: add supervised host-managed charging
+ mode for BQ2560x
+
+Extend the Rev 17A CE-GPIO guard in bq256xx_charger.c with opt-in
+skyroam,managed-charging for BQ25600/BQ25600D/BQ25601 (mutually
+exclusive with skyroam,read-only, preserving read-only behavior intact):
+- Use REGCACHE_NONE and restrict regmap writes strictly to REG00..REG06
+  (REG07 BATFET/ship-mode and REG0B chip reset are never writeable, and
+  unbind/failure never issues BQ256XX_REG_RST).
+- Verify BQ25601 part identity (REG0B) at probe and on every 10 s cycle;
+  skip upstream bq256xx_hw_init() and keep CE physically high with zero
+  I2C writes at probe until userspace opts in via charge_behaviour=auto.
+- Enforce compiled-in safety ceilings regardless of DT or sysfs input:
+  VREG <= 4.352 V (explicit BQ25601 code 0x0f special mapping, rounding
+  down below 4.352 V), ICHG <= 1.98 A (<= 480 mA below 10 C),
+  IINDPM <= 2.0 A (default 500 mA, EN_HIZ always 0), VINDPM = 4.6 V,
+  IPRECHG/ITERM = 180/180 mA, 40 s watchdog + 10 h safety timer armed
+  (never disabled), and OTG boost forced 0.
+- Supervise battery temperature (0..45 C stop / 6..43 C resume; tightened
+  to 43/41 C above 1 A ICHG), VBAT (> 4.42 V 2-sample latch), and REG09
+  BAT_FAULT. Keep CE high with zero I2C writes while unplugged (standby)
+  so USB replugs never experience a 2.4 A PSEL charging spike before
+  IINDPM is programmed.
+- Program REG00..REG06, read back and verify all fields plus PG_STAT,
+  part ID, OTG=0, and VREG <= 0x0f, and kick REG01.WD_RST=1 LAST before
+  driving CE low. Expose validated sysfs targets for VREG, ICHG, and
+  IINDPM while keeping all other charger registers non-writeable.
+
+diff --git a/Documentation/devicetree/bindings/power/supply/bq256xx.yaml b/Documentation/devicetree/bindings/power/supply/bq256xx.yaml
+index 0a2f081cd3cb770c09c5c5bcd2435c2d50f6872c..3a2cf7e40a306d3f8c5869ada1838faa49f56526 100644
+--- a/Documentation/devicetree/bindings/power/supply/bq256xx.yaml
++++ b/Documentation/devicetree/bindings/power/supply/bq256xx.yaml
+@@ -76,12 +76,24 @@ properties:
+       Bind the charger strictly read-only on I2C (zero register writes),
+       exposing telemetry and optional CE-GPIO opt-in charging supervision.
+ 
++  skyroam,managed-charging:
++    type: boolean
++    description: |
++      Bind a BQ25600/BQ25601 charger in supervised host-managed mode with
++      REGCACHE_NONE, register writes restricted to REG00..REG06, mandatory
++      atomic-capable CE-GPIO thermal/overvoltage/deadline supervision, 40 s
++      charger watchdog kicks after readback verification, automatic reset to
++      safe 500 mA / 480 mA USB limits on VBUS disconnect/edge, and compiled-in
++      safety ceilings (VREG <= 4.352 V, ICHG <= 1.98 A, IINDPM <= 2.0 A,
++      VINDPM = 4.6 V, boost disabled). Mutually exclusive with
++      skyroam,read-only.
++
+   ce-gpios:
+     maxItems: 1
+     description: |
+       Optional active-low charge-enable (CE) GPIO used with skyroam,read-only
+-      to inhibit charging at boot and gate opt-in charging under the thermal
+-      and battery-voltage safety guard.
++      or skyroam,managed-charging to inhibit charging at boot and gate opt-in
++      charging under the thermal and battery-voltage safety guard.
+ 
+   io-channels:
+     maxItems: 2
+diff --git a/drivers/power/supply/bq256xx_charger.c b/drivers/power/supply/bq256xx_charger.c
+index 60f237275f8457fd88de96f6882011b28c3e6864..31a024ff8d9700131ae565fd1c1030c1530e8919 100644
+--- a/drivers/power/supply/bq256xx_charger.c
++++ b/drivers/power/supply/bq256xx_charger.c
+@@ -2,17 +2,22 @@
+ // BQ256XX Battery Charger Driver
+ // Copyright (C) 2020 Texas Instruments Incorporated - http://www.ti.com/
+ 
++#include <linux/atomic.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/gpio/consumer.h>
++#include <linux/hrtimer.h>
+ #include <linux/i2c.h>
+ #include <linux/iio/consumer.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
++#include <linux/ktime.h>
+ #include <linux/module.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/spinlock.h>
+ #include <linux/sysfs.h>
+ #include <linux/types.h>
+ #include <linux/usb/phy.h>
+@@ -77,18 +82,44 @@
+ #define BQ25611D_VBATREG_THRESH_uV	4290000
+ #define BQ25618_VBATREG_THRESH_uV	4300000
+ 
++#define BQ256XX_EN_HIZ			BIT(7)
+ #define BQ256XX_CHG_CONFIG_MASK		BIT(4)
+ #define BQ256XX_CHG_CONFIG_BIT_SHIFT	4
+ #define BQ256XX_OTG_CONFIG		BIT(5)
++#define BQ256XX_WD_RST			BIT(6)
+ #define BQ25601_VBATREG_SAFE_CODE_MAX	0x0f	/* 4.352 V ceiling */
++#define BQ25601_VBATREG_SPECIAL_uV	4352000
++
++#define BQ25601_MANAGED_VREG_MIN_uV	3856000
++#define BQ25601_MANAGED_VREG_DEF_uV	4208000
++#define BQ25601_MANAGED_VREG_MAX_uV	4352000
++#define BQ25601_MANAGED_ICHG_MIN_uA	60000
++#define BQ25601_MANAGED_ICHG_DEF_uA	480000
++#define BQ25601_MANAGED_ICHG_COLD_uA	480000
++#define BQ25601_MANAGED_ICHG_MAX_uA	1980000
++#define BQ25601_MANAGED_IINDPM_MIN_uA	100000
++#define BQ25601_MANAGED_IINDPM_DEF_uA	500000
++#define BQ25601_MANAGED_IINDPM_COLD_uA	500000
++#define BQ25601_MANAGED_IINDPM_MAX_uA	2000000
++#define BQ25601_MANAGED_VINDPM_CODE	0x07	/* 4.6 V (3.9 V + 7 * 0.1 V) */
++#define BQ25601_MANAGED_REG03_VAL	0x22	/* 180 mA precharge / 180 mA term */
++#define BQ25601_MANAGED_REG05_MASK	(BIT(7) | BQ256XX_WATCHDOG_MASK | BIT(3) | BIT(2))
++#define BQ25601_MANAGED_REG05_VAL	(BIT(7) | (1 << BQ256XX_WDT_BIT_SHIFT) | BIT(3) | BIT(2))
+ 
+ #define BQ_GUARD_COLD_mC		0	/* inhibit below 0.0 C */
+ #define BQ_GUARD_COLD_RESUME_mC		6000	/* start/resume at >= 6.0 C */
++#define BQ_GUARD_COLD_DERATE_mC		10000	/* cap ICHG <= 480 mA, IINDPM <= 500 mA below 10.0 C */
+ #define BQ_GUARD_HOT_mC			45000	/* inhibit at >= 45.0 C */
+ #define BQ_GUARD_HOT_RESUME_mC		43000	/* start/resume at <= 43.0 C */
++#define BQ_GUARD_HOT_HI_ICHG_uA		1000000	/* > 1.0 A uses tighter thermal limits */
++#define BQ_GUARD_HOT_HI_mC		43000
++#define BQ_GUARD_HOT_HI_RESUME_mC	41000
+ #define BQ_GUARD_VBAT_MAX_mV		4420
+ #define BQ_GUARD_PERIOD			(10 * HZ)
++#define BQ_GUARD_DEADLINE_NS		(30ULL * NSEC_PER_SEC)	/* force CE high 10 s before 40 s BQ WDT */
+ #define BQ_GUARD_STOP_RETRIES		3
++#define BQ_GUARD_STOP_SYNC_PASSES	6
++#define BQ_GUARD_STOP_SYNC_BUDGET_NS	(12ULL * NSEC_PER_SEC)	/* 6x MT6739 2 s I2C timeout; < half of 30 s RebootWatchdogSec */
+ 
+ #define BQ256XX_ITERM_MASK		GENMASK(3, 0)
+ #define BQ256XX_ITERM_STEP_uA		60000
+@@ -222,6 +253,7 @@ enum bq256xx_id {
+ enum bq256xx_guard {
+ 	BQ_GUARD_OFF = 0,
+ 	BQ_GUARD_OK,
++	BQ_GUARD_STANDBY,
+ 	BQ_GUARD_COLD,
+ 	BQ_GUARD_HOT,
+ 	BQ_GUARD_NTC,
+@@ -232,11 +264,14 @@ enum bq256xx_guard {
+ 	BQ_GUARD_BOOST,
+ 	BQ_GUARD_VREG,
+ 	BQ_GUARD_GPIO,
++	BQ_GUARD_VERIFY,
++	BQ_GUARD_DEADLINE,
+ };
+ 
+ static const char * const bq256xx_guard_names[] = {
+ 	[BQ_GUARD_OFF]		= "off",
+ 	[BQ_GUARD_OK]		= "ok",
++	[BQ_GUARD_STANDBY]	= "standby",
+ 	[BQ_GUARD_COLD]		= "cold",
+ 	[BQ_GUARD_HOT]		= "hot",
+ 	[BQ_GUARD_NTC]		= "ntc-error",
+@@ -247,6 +282,8 @@ static const char * const bq256xx_guard_names[] = {
+ 	[BQ_GUARD_BOOST]	= "boost",
+ 	[BQ_GUARD_VREG]		= "vreg",
+ 	[BQ_GUARD_GPIO]		= "gpio-error",
++	[BQ_GUARD_VERIFY]	= "verify-error",
++	[BQ_GUARD_DEADLINE]	= "deadline",
+ };
+ 
+ /**
+@@ -292,22 +329,48 @@ struct bq256xx_device {
+ 	struct bq256xx_state state;
+ 	int watchdog_timer;
+ 	bool read_only;
++	bool managed;
+ 
+ 	struct gpio_desc *ce_gpio;
+ 	struct iio_channel *temp_chan;
+ 	struct iio_channel *vbat_chan;
++	struct workqueue_struct *guard_wq;
+ 	struct delayed_work guard_work;
++	struct hrtimer deadline_timer;
+ 	struct mutex guard_lock;
++	spinlock_t ce_lock;
++	ktime_t active_deadline;
++	u32 source_gen;
++	u32 vbus_edge_seq;
++	u32 handled_edge_seq;
++	bool ce_enabled;
++	bool async_ce_error;
+ 	bool charge_requested;
+ 	bool inhibit_pending;
++	bool stop_inhibit_pending;
+ 	bool clear_latch_pending;
+ 	bool ov_latched;
+ 	bool guard_dead;
+ 	enum bq256xx_guard guard;
+ 	enum bq256xx_guard test_reason;
+ 	unsigned int ov_count;
++
++	int vreg_target_uv;
++	int ichg_target_ua;
++	int iindpm_target_ua;
++	int last_temp_mc;
++	bool managed_wrote_regs;
++	bool last_iindpm_valid;
++	unsigned int last_iindpm_code;
++	atomic_t deadline_tripped;
++	atomic_t pending_bat_fault;
+ };
+ 
++static inline struct workqueue_struct *bq256xx_guard_wq(struct bq256xx_device *bq)
++{
++	return bq->guard_wq ? bq->guard_wq : system_wq;
++}
++
+ static int bq256xx_verify_part_id(struct bq256xx_device *bq, unsigned int *part_out);
+ 
+ /**
+@@ -507,6 +570,9 @@ static int bq256xx_get_state(struct bq256xx_device *bq,
+ 	state->chrg_fault = charger_status_1 & BQ256XX_CHRG_FAULT_MASK;
+ 	state->ntc_fault = charger_status_1 & BQ256XX_NTC_FAULT_MASK;
+ 
++	if (bq->managed && state->bat_fault)
++		atomic_set(&bq->pending_bat_fault, 1);
++
+ 	return 0;
+ }
+ 
+@@ -728,6 +794,24 @@ static int bq25611d_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
+ 						BQ256XX_VBATREG_BIT_SHIFT);
+ }
+ 
++/*
++ * TI BQ25600/BQ25601 REG04[7:3] VBATREG mapping (SLUSCK5A Table 8-12):
++ * 0x00..0x0e = 3856..4304 mV (32 mV steps), 0x0f = 4352 mV (special code).
++ * Never rounds up above the requested voltage and never exceeds 0x0f.
++ */
++static unsigned int bq2560x_managed_vbatreg_code(int vbatreg_uv)
++{
++	unsigned int code;
++
++	if (vbatreg_uv >= BQ25601_VBATREG_SPECIAL_uV)
++		return BQ25601_VBATREG_SAFE_CODE_MAX;
++	if (vbatreg_uv <= BQ25601_MANAGED_VREG_MIN_uV)
++		return 0;
++
++	code = (vbatreg_uv - BQ2560X_VBATREG_OFFSET_uV) / BQ2560X_VBATREG_STEP_uV;
++	return min_t(unsigned int, code, BQ25601_VBATREG_SAFE_CODE_MAX - 1);
++}
++
+ static int bq2560x_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
+ {
+ 	unsigned int vbatreg_reg_code;
+@@ -735,7 +819,15 @@ static int bq2560x_set_chrg_volt(struct bq256xx_device *bq, int vbatreg)
+ 
+ 	vbatreg = clamp(vbatreg, BQ2560X_VBATREG_MIN_uV, vbatreg_max);
+ 
+-	vbatreg_reg_code = (vbatreg - BQ2560X_VBATREG_OFFSET_uV) /
++	if (vbatreg == BQ25601_VBATREG_SPECIAL_uV)
++		vbatreg_reg_code = BQ25601_VBATREG_SAFE_CODE_MAX;
++	else if (vbatreg < BQ25601_VBATREG_SPECIAL_uV)
++		vbatreg_reg_code = min_t(unsigned int,
++					 (vbatreg - BQ2560X_VBATREG_OFFSET_uV) /
++					 BQ2560X_VBATREG_STEP_uV,
++					 BQ25601_VBATREG_SAFE_CODE_MAX - 1);
++	else
++		vbatreg_reg_code = (vbatreg - BQ2560X_VBATREG_OFFSET_uV) /
+ 						BQ2560X_VBATREG_STEP_uV;
+ 
+ 	return regmap_update_bits(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT,
+@@ -948,31 +1040,130 @@ static int bq256xx_set_input_curr_lim(struct bq256xx_device *bq, int iindpm)
+ 					BQ256XX_IINDPM_MASK, iindpm_reg_code);
+ }
+ 
++static void bq256xx_managed_reset_usb_targets_locked(struct bq256xx_device *bq,
++						     const char *why)
++{
++	bool dropped = false;
++
++	if (!bq->managed)
++		return;
++	if (bq->iindpm_target_ua > BQ25601_MANAGED_IINDPM_DEF_uA) {
++		bq->iindpm_target_ua = BQ25601_MANAGED_IINDPM_DEF_uA;
++		dropped = true;
++	}
++	if (bq->ichg_target_ua > BQ25601_MANAGED_ICHG_DEF_uA) {
++		bq->ichg_target_ua = BQ25601_MANAGED_ICHG_DEF_uA;
++		dropped = true;
++	}
++	if (dropped)
++		dev_info(bq->dev,
++			 "charge guard: %s; reset targets to USB defaults (%dmA/%dmA)\n",
++			 why, bq->ichg_target_ua / 1000,
++			 bq->iindpm_target_ua / 1000);
++}
++
++static inline void bq256xx_bump_source_gen_locked(struct bq256xx_device *bq)
++{
++	if (++bq->source_gen == 0)
++		bq->source_gen = 1;
++}
++
++static enum hrtimer_restart bq256xx_deadline_timer_fn(struct hrtimer *t)
++{
++	struct bq256xx_device *bq = container_of(t, struct bq256xx_device,
++						 deadline_timer);
++	unsigned long flags;
++	int ret;
++
++	/*
++	 * High-resolution monotonic cutoff (zero timer-wheel bucket slack),
++	 * serialized only by ce_lock (never guard_lock or I2C) so a stalled
++	 * guard worker can never leave CE low past the 40 s BQ25601 WDT.
++	 */
++	spin_lock_irqsave(&bq->ce_lock, flags);
++	if (!bq->ce_enabled || bq->guard_dead ||
++	    ktime_compare(ktime_get(), bq->active_deadline) < 0) {
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++		return HRTIMER_NORESTART;
++	}
++	atomic_set(&bq->deadline_tripped, 1);
++	ret = gpiod_set_value(bq->ce_gpio, 0);
++	bq->ce_enabled = false;
++	bq256xx_bump_source_gen_locked(bq);
++	if (ret)
++		bq->async_ce_error = true;
++	mod_delayed_work(bq256xx_guard_wq(bq), &bq->guard_work, 0);
++	spin_unlock_irqrestore(&bq->ce_lock, flags);
++
++	if (ret)
++		dev_crit(bq->dev,
++			 "charge guard: missed 30 s supervision deadline; CE inhibit GPIO FAILED (%d)\n",
++			 ret);
++	else
++		dev_crit(bq->dev,
++			 "charge guard: missed 30 s supervision deadline; CE forced high before BQ25601 WDT expiry\n");
++	return HRTIMER_NORESTART;
++}
++
++static void bq256xx_guard_schedule_locked(struct bq256xx_device *bq)
++{
++	bool urgent = false;
++
++	if (bq->managed) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&bq->ce_lock, flags);
++		if (!bq->guard_dead &&
++		    (bq->vbus_edge_seq != bq->handled_edge_seq ||
++		     bq->async_ce_error))
++			urgent = true;
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++	}
++	if (urgent)
++		mod_delayed_work(bq256xx_guard_wq(bq), &bq->guard_work, 0);
++	else
++		queue_delayed_work(bq256xx_guard_wq(bq), &bq->guard_work,
++				   BQ_GUARD_PERIOD);
++}
++
+ static enum bq256xx_guard bq256xx_guard_eval_locked(struct bq256xx_device *bq)
+ {
+-	unsigned int r1, r4, r8, part;
++	unsigned int r1, r4, r8, r9, part;
+ 	bool paused = bq->guard != BQ_GUARD_OK;
++	int hot_stop = BQ_GUARD_HOT_mC;
++	int hot_resume = BQ_GUARD_HOT_RESUME_mC;
+ 	int t, mv;
+ 
+ 	if (bq->guard_dead)
+ 		return BQ_GUARD_OFF;
++	if (bq->inhibit_pending)
++		return BQ_GUARD_GPIO;
+ 	if (!bq->charge_requested) {
+ 		if (bq->ov_latched && !bq->clear_latch_pending)
+ 			return BQ_GUARD_LATCHED;
++		if (bq->managed && atomic_read(&bq->deadline_tripped) &&
++		    !bq->clear_latch_pending)
++			return BQ_GUARD_DEADLINE;
+ 		return BQ_GUARD_OFF;
+ 	}
+ 	if (bq->ov_latched)
+ 		return BQ_GUARD_LATCHED;
+-	if (bq->inhibit_pending)
+-		return BQ_GUARD_GPIO;
++	if (bq->managed && atomic_read(&bq->deadline_tripped))
++		return BQ_GUARD_DEADLINE;
+ 	if (bq->test_reason)
+ 		return bq->test_reason;
+ 
++	if (bq->managed && bq->ichg_target_ua > BQ_GUARD_HOT_HI_ICHG_uA) {
++		hot_stop = BQ_GUARD_HOT_HI_mC;
++		hot_resume = BQ_GUARD_HOT_HI_RESUME_mC;
++	}
++
+ 	if (iio_read_channel_processed(bq->temp_chan, &t) < 0)
+ 		return BQ_GUARD_NTC;
++	bq->last_temp_mc = t;
+ 	if (t < BQ_GUARD_COLD_mC || (paused && t < BQ_GUARD_COLD_RESUME_mC))
+ 		return BQ_GUARD_COLD;
+-	if (t >= BQ_GUARD_HOT_mC || (paused && t > BQ_GUARD_HOT_RESUME_mC))
++	if (t >= hot_stop || (paused && t > hot_resume))
+ 		return BQ_GUARD_HOT;
+ 
+ 	if (iio_read_channel_processed(bq->vbat_chan, &mv) < 0 || mv <= 0)
+@@ -994,10 +1185,436 @@ static enum bq256xx_guard bq256xx_guard_eval_locked(struct bq256xx_device *bq)
+ 	if ((r1 & BQ256XX_OTG_CONFIG) ||
+ 	    (r8 & BQ256XX_VBUS_STAT_MASK) == BQ256XX_VBUS_STAT_USB_OTG)
+ 		return BQ_GUARD_BOOST;
++
++	if (bq->managed) {
++		if (regmap_read(bq->regmap, BQ256XX_CHARGER_STATUS_1, &r9))
++			return BQ_GUARD_I2C;
++		if (atomic_xchg(&bq->pending_bat_fault, 0) ||
++		    (r9 & BQ256XX_BAT_FAULT_MASK))
++			return BQ_GUARD_VBAT;
++		if (!(r8 & BQ256XX_PG_STAT_MASK)) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&bq->ce_lock, flags);
++			bq256xx_bump_source_gen_locked(bq);
++			spin_unlock_irqrestore(&bq->ce_lock, flags);
++			bq256xx_managed_reset_usb_targets_locked(bq, "VBUS disconnected");
++			bq->last_iindpm_valid = false;
++			return BQ_GUARD_STANDBY;
++		}
++		return BQ_GUARD_OK;
++	}
++
++	if (((r4 & BQ256XX_VBATREG_MASK) >> BQ256XX_VBATREG_BIT_SHIFT) >
++	    BQ25601_VBATREG_SAFE_CODE_MAX)
++		return BQ_GUARD_VREG;
++
++	return BQ_GUARD_OK;
++}
++
++static int bq256xx_managed_reg_write(struct bq256xx_device *bq,
++				     unsigned int reg, unsigned int val)
++{
++	/*
++	 * Record managed register programming BEFORE issuing the I2C write so
++	 * an early return on a later register error or an uncertain bus write
++	 * never loses track of managed state before driver stop.
++	 */
++	bq->managed_wrote_regs = true;
++	return regmap_write(bq->regmap, reg, val);
++}
++
++static int bq256xx_managed_inhibit_reg_verify(struct bq256xx_device *bq,
++					      bool kick_wdt)
++{
++	unsigned int r1, want;
++
++	if (!bq->managed)
++		return 0;
++	if (regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1))
++		return -EIO;
++	want = r1 & ~(BQ256XX_WD_RST | BQ256XX_OTG_CONFIG | BQ256XX_CHG_CONFIG_MASK);
++	if (kick_wdt)
++		want |= BQ256XX_WD_RST;
++	if (r1 != want || kick_wdt) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_CHARGER_CONTROL_0, want))
++			return -EIO;
++	}
++	if (regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1))
++		return -EIO;
++	if (r1 & (BQ256XX_OTG_CONFIG | BQ256XX_CHG_CONFIG_MASK))
++		return -EIO;
++	return 0;
++}
++
++static int bq256xx_managed_inhibit_permanent_verify(struct bq256xx_device *bq,
++						    ktime_t sync_deadline)
++{
++	unsigned int r0, r1, r2, r5, want_r1, want_r2, want_r5;
++	unsigned int def_iindpm_code = (BQ25601_MANAGED_IINDPM_DEF_uA -
++					BQ256XX_IINDPM_OFFSET_uA) /
++				       BQ256XX_IINDPM_STEP_uA;
++	bool reg01_inhibited = false;
++	bool reg02_zeroed = false;
++	bool wdt_disabled = false;
++	bool post_r1 = false;
++	bool post_r2 = false;
++	int attempt;
++
++	if (!bq->managed)
++		return 0;
++
++	/* Best-effort clamp REG00 IINDPM back to USB-safe 500 mA if elevated. */
++	if (!regmap_read(bq->regmap, BQ256XX_INPUT_CURRENT_LIMIT, &r0) &&
++	    (r0 & BQ256XX_IINDPM_MASK) > def_iindpm_code)
++		bq256xx_managed_reg_write(bq, BQ256XX_INPUT_CURRENT_LIMIT,
++					  (r0 & ~BQ256XX_IINDPM_MASK) |
++					  def_iindpm_code);
++
++	/*
++	 * Phase 1: Attempt independent charge-disable controls (REG01
++	 * CHG_CONFIG=0/OTG_CONFIG=0 and REG02 ICHG=0) with retries; never
++	 * short-circuit one behind the other. When clearing REG01, also set
++	 * WD_RST so a running 40 s WDT cannot expire before Phase 2.
++	 */
++	for (attempt = 0; attempt < BQ_GUARD_STOP_RETRIES; attempt++) {
++		if (attempt) {
++			if (sync_deadline &&
++			    ktime_compare(ktime_get(), sync_deadline) >= 0)
++				break;
++			msleep(10);
++		}
++		if (!reg01_inhibited &&
++		    !regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1)) {
++			if (!(r1 & (BQ256XX_OTG_CONFIG | BQ256XX_CHG_CONFIG_MASK))) {
++				reg01_inhibited = true;
++			} else {
++				want_r1 = (r1 & ~(BQ256XX_OTG_CONFIG |
++						  BQ256XX_CHG_CONFIG_MASK)) |
++					  BQ256XX_WD_RST;
++				if (!bq256xx_managed_reg_write(bq,
++							       BQ256XX_CHARGER_CONTROL_0,
++							       want_r1) &&
++				    !regmap_read(bq->regmap,
++						 BQ256XX_CHARGER_CONTROL_0,
++						 &r1) &&
++				    !(r1 & (BQ256XX_OTG_CONFIG |
++					    BQ256XX_CHG_CONFIG_MASK)))
++					reg01_inhibited = true;
++			}
++		}
++		if (!reg02_zeroed &&
++		    !regmap_read(bq->regmap, BQ256XX_CHARGE_CURRENT_LIMIT, &r2)) {
++			want_r2 = r2 & ~BQ256XX_ICHG_MASK;
++			if (r2 == want_r2 ||
++			    !bq256xx_managed_reg_write(bq,
++						       BQ256XX_CHARGE_CURRENT_LIMIT,
++						       want_r2)) {
++				if (!regmap_read(bq->regmap,
++						 BQ256XX_CHARGE_CURRENT_LIMIT,
++						 &r2) &&
++				    !(r2 & BQ256XX_ICHG_MASK))
++					reg02_zeroed = true;
++			}
++		}
++		if (reg01_inhibited && reg02_zeroed)
++			break;
++	}
++
++	/*
++	 * Do not disable the hardware WDT unless at least one independent
++	 * charge-disable control (CHG_CONFIG=0 or ICHG=0 mA) is verified.
++	 */
++	if (!reg01_inhibited && !reg02_zeroed)
++		return -EIO;
++
++	/*
++	 * Phase 2: Disable the BQ25601 hardware WDT (REG05[5:4]=00) and verify
++	 * readback so WDT expiry cannot later restore CHG_CONFIG=1 / ICHG=2.04A.
++	 * If disabling WDT fails, refresh WD_RST=1 alongside CHG_CONFIG=0 so
++	 * the 40 s WDT cannot expire before the next retry pass/tick runs.
++	 */
++	for (attempt = 0; attempt < BQ_GUARD_STOP_RETRIES; attempt++) {
++		if (attempt) {
++			if (sync_deadline &&
++			    ktime_compare(ktime_get(), sync_deadline) >= 0)
++				break;
++			msleep(10);
++		}
++		if (regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_1, &r5))
++			continue;
++		want_r5 = r5 & ~BQ256XX_WATCHDOG_MASK;
++		if (r5 != want_r5 &&
++		    bq256xx_managed_reg_write(bq, BQ256XX_CHARGER_CONTROL_1,
++					      want_r5))
++			continue;
++		if (regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_1, &r5) ||
++		    (r5 & BQ256XX_WATCHDOG_MASK))
++			continue;
++		wdt_disabled = true;
++		break;
++	}
++	if (!wdt_disabled) {
++		if (!sync_deadline ||
++		    ktime_compare(ktime_get(), sync_deadline) < 0)
++			bq256xx_managed_inhibit_reg_verify(bq, true);
++		return -EIO;
++	}
++
++	/*
++	 * Phase 3: With WDT verified disabled, independently verify and (if WDT
++	 * raced between Phases 1 and 2, or if a Phase 1 error recovered) repair
++	 * BOTH REG01 (CHG_CONFIG=0/OTG_CONFIG=0) and REG02 (ICHG=0) without
++	 * ever skipping one behind a failure of the other. NEVER re-arm WDT
++	 * here: WDT expiry always re-enables CHG_CONFIG=1 / ICHG=2.04A, so
++	 * preserving WDT=00 and retrying verification is strictly safer across
++	 * transient read/write faults.
++	 */
++	for (attempt = 0; attempt < BQ_GUARD_STOP_RETRIES; attempt++) {
++		if (attempt) {
++			if (sync_deadline &&
++			    ktime_compare(ktime_get(), sync_deadline) >= 0)
++				break;
++			msleep(10);
++		}
++		if (!post_r1 &&
++		    !regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1)) {
++			if (!(r1 & (BQ256XX_OTG_CONFIG | BQ256XX_CHG_CONFIG_MASK))) {
++				post_r1 = true;
++			} else {
++				want_r1 = r1 & ~(BQ256XX_WD_RST |
++						 BQ256XX_OTG_CONFIG |
++						 BQ256XX_CHG_CONFIG_MASK);
++				if (!bq256xx_managed_reg_write(bq,
++							       BQ256XX_CHARGER_CONTROL_0,
++							       want_r1) &&
++				    !regmap_read(bq->regmap,
++						 BQ256XX_CHARGER_CONTROL_0,
++						 &r1) &&
++				    !(r1 & (BQ256XX_OTG_CONFIG |
++					    BQ256XX_CHG_CONFIG_MASK)))
++					post_r1 = true;
++			}
++		}
++		if (!post_r2 &&
++		    !regmap_read(bq->regmap, BQ256XX_CHARGE_CURRENT_LIMIT, &r2)) {
++			if (!(r2 & BQ256XX_ICHG_MASK)) {
++				post_r2 = true;
++			} else {
++				want_r2 = r2 & ~BQ256XX_ICHG_MASK;
++				if (!bq256xx_managed_reg_write(bq,
++							       BQ256XX_CHARGE_CURRENT_LIMIT,
++							       want_r2) &&
++				    !regmap_read(bq->regmap,
++						 BQ256XX_CHARGE_CURRENT_LIMIT,
++						 &r2) &&
++				    !(r2 & BQ256XX_ICHG_MASK))
++					post_r2 = true;
++			}
++		}
++		if (post_r1 && post_r2)
++			return 0;
++	}
++
++	dev_warn(bq->dev,
++		 "charge guard: stop inhibit preserved WDT=00 pending fresh verify (REG01=%s, REG02=%s)\n",
++		 post_r1 ? "inhibited" : "unverified",
++		 post_r2 ? "0mA" : "unverified");
++	return -EIO;
++}
++
++static enum bq256xx_guard bq256xx_managed_program_and_kick_locked(struct bq256xx_device *bq,
++								  ktime_t *kick_time_out)
++{
++	unsigned int r0, r1, r2, r3, r4, r5, r6, r8, part;
++	unsigned int want_r0, want_r1, want_r2, want_r3, want_r4, want_r5, want_r6;
++	unsigned int iindpm_code, ichg_code, vreg_code;
++	int eff_ichg_ua, eff_iindpm_ua;
++	bool wrote = false;
++	bool need_wdt_clear;
++
++	if (regmap_read(bq->regmap, BQ256XX_INPUT_CURRENT_LIMIT, &r0) ||
++	    regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1) ||
++	    regmap_read(bq->regmap, BQ256XX_CHARGE_CURRENT_LIMIT, &r2) ||
++	    regmap_read(bq->regmap, BQ256XX_PRECHG_AND_TERM_CURR_LIM, &r3) ||
++	    regmap_read(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT, &r4) ||
++	    regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_1, &r5) ||
++	    regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_2, &r6))
++		return BQ_GUARD_I2C;
++
++	/*
++	 * Detect a short VBUS disconnect/reconnect between polls where BQ25601
++	 * PSEL overwrote REG00.IINDPM: immediately inhibit CE and revert any
++	 * high-current wall override back to safe 500 mA / 480 mA USB defaults.
++	 */
++	if (bq->last_iindpm_valid &&
++	    (r0 & BQ256XX_IINDPM_MASK) != bq->last_iindpm_code) {
++		unsigned long flags;
++		int inh_ret;
++
++		spin_lock_irqsave(&bq->ce_lock, flags);
++		inh_ret = gpiod_set_value(bq->ce_gpio, 0);
++		bq->ce_enabled = false;
++		bq256xx_bump_source_gen_locked(bq);
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++		hrtimer_cancel(&bq->deadline_timer);
++		bq->last_iindpm_valid = false;
++		bq256xx_managed_reset_usb_targets_locked(bq, "REG00 IINDPM changed (VBUS replug/PSEL)");
++		if (inh_ret) {
++			bq->inhibit_pending = true;
++			return BQ_GUARD_GPIO;
++		}
++	}
++
++	eff_ichg_ua = clamp(bq->ichg_target_ua,
++			    BQ25601_MANAGED_ICHG_MIN_uA,
++			    BQ25601_MANAGED_ICHG_MAX_uA);
++	eff_iindpm_ua = clamp(bq->iindpm_target_ua,
++			      BQ25601_MANAGED_IINDPM_MIN_uA,
++			      BQ25601_MANAGED_IINDPM_MAX_uA);
++	if (bq->last_temp_mc < BQ_GUARD_COLD_DERATE_mC) {
++		eff_ichg_ua = min(eff_ichg_ua, BQ25601_MANAGED_ICHG_COLD_uA);
++		eff_iindpm_ua = min(eff_iindpm_ua, BQ25601_MANAGED_IINDPM_COLD_uA);
++	}
++
++	iindpm_code = (eff_iindpm_ua - BQ256XX_IINDPM_OFFSET_uA) /
++		      BQ256XX_IINDPM_STEP_uA;
++	ichg_code = eff_ichg_ua / BQ256XX_ICHG_STEP_uA;
++	vreg_code = bq2560x_managed_vbatreg_code(bq->vreg_target_uv);
++	if (vreg_code > BQ25601_VBATREG_SAFE_CODE_MAX)
++		return BQ_GUARD_VREG;
++
++	want_r0 = (r0 & ~(BQ256XX_EN_HIZ | BQ256XX_IINDPM_MASK)) | iindpm_code;
++	want_r1 = (r1 & ~(BQ256XX_WD_RST | BQ256XX_OTG_CONFIG)) |
++		  BQ256XX_CHG_CONFIG_MASK;
++	want_r2 = (r2 & ~BQ256XX_ICHG_MASK) | ichg_code;
++	want_r3 = BQ25601_MANAGED_REG03_VAL;
++	want_r4 = (r4 & ~BQ256XX_VBATREG_MASK) |
++		  (vreg_code << BQ256XX_VBATREG_BIT_SHIFT);
++	want_r5 = (r5 & ~BQ25601_MANAGED_REG05_MASK) | BQ25601_MANAGED_REG05_VAL;
++	want_r6 = (r6 & ~BQ256XX_VINDPM_MASK) | BQ25601_MANAGED_VINDPM_CODE;
++
++	if (r0 != want_r0) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_INPUT_CURRENT_LIMIT, want_r0))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++	if (r2 != want_r2) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_CHARGE_CURRENT_LIMIT, want_r2))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++	if (r3 != want_r3) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_PRECHG_AND_TERM_CURR_LIM, want_r3))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++	if (r4 != want_r4) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_BATTERY_VOLTAGE_LIMIT, want_r4))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++	if (r5 != want_r5) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_CHARGER_CONTROL_1, want_r5))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++	if (r6 != want_r6) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_CHARGER_CONTROL_2, want_r6))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++	if (r1 != want_r1) {
++		if (bq256xx_managed_reg_write(bq, BQ256XX_CHARGER_CONTROL_0, want_r1))
++			return BQ_GUARD_I2C;
++		wrote = true;
++	}
++
++	/* Read back and verify all programmed fields before kicking WDT or enabling CE. */
++	if (wrote) {
++		if (regmap_read(bq->regmap, BQ256XX_INPUT_CURRENT_LIMIT, &r0) ||
++		    regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1) ||
++		    regmap_read(bq->regmap, BQ256XX_CHARGE_CURRENT_LIMIT, &r2) ||
++		    regmap_read(bq->regmap, BQ256XX_PRECHG_AND_TERM_CURR_LIM, &r3) ||
++		    regmap_read(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT, &r4) ||
++		    regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_1, &r5) ||
++		    regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_2, &r6))
++			return BQ_GUARD_I2C;
++	}
++	if (regmap_read(bq->regmap, BQ256XX_CHARGER_STATUS_0, &r8) ||
++	    bq256xx_verify_part_id(bq, &part))
++		return BQ_GUARD_I2C;
++
++	if ((r1 & BQ256XX_OTG_CONFIG) ||
++	    (r8 & BQ256XX_VBUS_STAT_MASK) == BQ256XX_VBUS_STAT_USB_OTG)
++		return BQ_GUARD_BOOST;
++	if (!(r8 & BQ256XX_PG_STAT_MASK)) {
++		unsigned long flags;
++
++		spin_lock_irqsave(&bq->ce_lock, flags);
++		bq256xx_bump_source_gen_locked(bq);
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++		bq256xx_managed_reset_usb_targets_locked(bq, "VBUS lost during program");
++		bq->last_iindpm_valid = false;
++		return BQ_GUARD_STANDBY;
++	}
+ 	if (((r4 & BQ256XX_VBATREG_MASK) >> BQ256XX_VBATREG_BIT_SHIFT) >
+ 	    BQ25601_VBATREG_SAFE_CODE_MAX)
+ 		return BQ_GUARD_VREG;
+ 
++	if ((r0 & (BQ256XX_EN_HIZ | BQ256XX_IINDPM_MASK)) != iindpm_code ||
++	    (r1 & (BQ256XX_OTG_CONFIG | BQ256XX_CHG_CONFIG_MASK)) != BQ256XX_CHG_CONFIG_MASK ||
++	    (r2 & BQ256XX_ICHG_MASK) != ichg_code ||
++	    r3 != BQ25601_MANAGED_REG03_VAL ||
++	    ((r4 & BQ256XX_VBATREG_MASK) >> BQ256XX_VBATREG_BIT_SHIFT) != vreg_code ||
++	    (r5 & BQ25601_MANAGED_REG05_MASK) != BQ25601_MANAGED_REG05_VAL ||
++	    (r6 & BQ256XX_VINDPM_MASK) != BQ25601_MANAGED_VINDPM_CODE) {
++		dev_warn(bq->dev,
++			 "charge guard: readback mismatch (r0=%02x r1=%02x r2=%02x r3=%02x r4=%02x r5=%02x r6=%02x)\n",
++			 r0, r1, r2, r3, r4, r5, r6);
++		return BQ_GUARD_VERIFY;
++	}
++
++	/*
++	 * Anchor the software 30 s high-resolution cutoff immediately BEFORE
++	 * the hardware WD_RST I2C transaction so any bus/scheduling delay
++	 * during or after the kick only tightens (never extends) the deadline.
++	 */
++	*kick_time_out = ktime_get();
++	want_r1 = (r1 & ~(BQ256XX_WD_RST | BQ256XX_OTG_CONFIG)) |
++		  BQ256XX_WD_RST | BQ256XX_CHG_CONFIG_MASK;
++	if (bq256xx_managed_reg_write(bq, BQ256XX_CHARGER_CONTROL_0, want_r1))
++		return BQ_GUARD_I2C;
++
++	/*
++	 * On transition into active charging, clear any stale pre-kick
++	 * WDT_FAULT latch and verify with a second read that the live fault
++	 * register shows WDT_FAULT=0 and BAT_FAULT=0.
++	 */
++	need_wdt_clear = bq->guard != BQ_GUARD_OK;
++	if (need_wdt_clear) {
++		unsigned int r9 = 0;
++
++		if (regmap_read(bq->regmap, BQ256XX_CHARGER_STATUS_1, &r9))
++			return BQ_GUARD_I2C;
++		if (r9 & BQ256XX_BAT_FAULT_MASK)
++			return BQ_GUARD_VBAT;
++		if (r9 & BQ256XX_WDT_FAULT_MASK) {
++			if (regmap_read(bq->regmap, BQ256XX_CHARGER_STATUS_1, &r9))
++				return BQ_GUARD_I2C;
++			if (r9 & BQ256XX_BAT_FAULT_MASK)
++				return BQ_GUARD_VBAT;
++			if (r9 & BQ256XX_WDT_FAULT_MASK) {
++				dev_warn(bq->dev,
++					 "charge guard: WDT_FAULT remained set after WD_RST kick (r9=%02x)\n",
++					 r9);
++				return BQ_GUARD_VERIFY;
++			}
++		}
++	}
++
++	bq->last_iindpm_code = iindpm_code;
++	bq->last_iindpm_valid = true;
+ 	return BQ_GUARD_OK;
+ }
+ 
+@@ -1006,20 +1623,156 @@ static int bq256xx_guard_apply_locked(struct bq256xx_device *bq,
+ 				      bool *changed_out)
+ {
+ 	bool was_pending = bq->inhibit_pending;
+-	int ret;
++	ktime_t kick_time = 0;
++	u32 edge_seq = 0;
++	int ret = 0;
++
++	if (bq->managed) {
++		unsigned long flags;
++		bool async_err;
++
++		spin_lock_irqsave(&bq->ce_lock, flags);
++		edge_seq = bq->vbus_edge_seq;
++		async_err = bq->async_ce_error;
++		bq->async_ce_error = false;
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++
++		if (async_err) {
++			bq->inhibit_pending = true;
++			was_pending = true;
++		}
++		if (edge_seq != bq->handled_edge_seq) {
++			int inh_ret;
++
++			spin_lock_irqsave(&bq->ce_lock, flags);
++			inh_ret = gpiod_set_value(bq->ce_gpio, 0);
++			bq->ce_enabled = false;
++			spin_unlock_irqrestore(&bq->ce_lock, flags);
++			hrtimer_cancel(&bq->deadline_timer);
++			bq->last_iindpm_valid = false;
++			bq->handled_edge_seq = edge_seq;
++			bq256xx_managed_reset_usb_targets_locked(bq, "VBUS edge");
++			if (inh_ret) {
++				bq->inhibit_pending = true;
++				was_pending = true;
++			}
++			reason = bq256xx_guard_eval_locked(bq);
++		}
++	}
+ 
+ 	/* Never enable CE while a prior inhibit has not yet succeeded. */
+ 	if (was_pending && reason == BQ_GUARD_OK)
+ 		reason = BQ_GUARD_GPIO;
+ 
++	if (reason == BQ_GUARD_OK && bq->managed)
++		reason = bq256xx_managed_program_and_kick_locked(bq, &kick_time);
++
+ 	if (reason == BQ_GUARD_OK) {
+-		ret = gpiod_set_value_cansleep(bq->ce_gpio, 1);
+-		if (ret) {
+-			int inh_ret;
++		if (bq->managed) {
++			unsigned long flags;
++			ktime_t deadline = ktime_add_ns(kick_time, BQ_GUARD_DEADLINE_NS);
++			ktime_t now;
++			bool edge_raced = false;
++			bool deadline_raced = false;
++			bool dead_raced = false;
++			int inh_ret = 0;
++
++			spin_lock_irqsave(&bq->ce_lock, flags);
++			now = ktime_get();
++			if (bq->guard_dead) {
++				dead_raced = true;
++			} else if (atomic_read(&bq->deadline_tripped) ||
++				   (bq->ce_enabled &&
++				    ktime_compare(now, bq->active_deadline) >= 0) ||
++				   ktime_compare(now, deadline) >= 0) {
++				atomic_set(&bq->deadline_tripped, 1);
++				inh_ret = gpiod_set_value(bq->ce_gpio, 0);
++				bq->ce_enabled = false;
++				bq256xx_bump_source_gen_locked(bq);
++				deadline_raced = true;
++			} else if (bq->vbus_edge_seq != edge_seq) {
++				inh_ret = gpiod_set_value(bq->ce_gpio, 0);
++				bq->ce_enabled = false;
++				edge_raced = true;
++			} else {
++				/*
++				 * Non-sleeping MMIO CE enable serialized under
++				 * ce_lock with the high-res 30 s deadline timer
++				 * and IRQ 54. On refresh hrtimer_start() moves
++				 * the active timer in place with zero gap.
++				 */
++				ret = gpiod_set_value(bq->ce_gpio, 1);
++				if (!ret) {
++					bq->active_deadline = deadline;
++					hrtimer_start(&bq->deadline_timer,
++						      deadline,
++						      HRTIMER_MODE_ABS);
++					bq->ce_enabled = true;
++				} else {
++					bq->ce_enabled = false;
++					bq256xx_bump_source_gen_locked(bq);
++				}
++			}
++			spin_unlock_irqrestore(&bq->ce_lock, flags);
+ 
+-			dev_err(bq->dev, "charge guard: failed to enable CE: %d\n",
+-				ret);
+-			inh_ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++			if (dead_raced) {
++				reason = BQ_GUARD_OFF;
++				goto inhibit_path;
++			}
++			if (deadline_raced) {
++				if (inh_ret)
++					bq->inhibit_pending = true;
++				reason = BQ_GUARD_DEADLINE;
++				goto inhibit_path;
++			}
++			if (edge_raced) {
++				hrtimer_cancel(&bq->deadline_timer);
++				bq->last_iindpm_valid = false;
++				bq256xx_managed_reset_usb_targets_locked(bq, "VBUS edge during apply");
++				if (inh_ret) {
++					bq->inhibit_pending = true;
++					bq256xx_managed_inhibit_reg_verify(bq, true);
++					if (bq->guard != BQ_GUARD_GPIO) {
++						WRITE_ONCE(bq->guard, BQ_GUARD_GPIO);
++						*changed_out = true;
++					}
++					mod_delayed_work(bq256xx_guard_wq(bq),
++							 &bq->guard_work, 0);
++					return inh_ret;
++				}
++				mod_delayed_work(bq256xx_guard_wq(bq),
++						 &bq->guard_work, 0);
++				if (bq->guard != BQ_GUARD_STANDBY) {
++					WRITE_ONCE(bq->guard, BQ_GUARD_STANDBY);
++					*changed_out = true;
++				}
++				return 0;
++			}
++		} else {
++			ret = gpiod_set_value_cansleep(bq->ce_gpio, 1);
++		}
++		if (ret) {
++			int inh_ret, reg_ret;
++
++			if (bq->managed) {
++				unsigned long flags;
++
++				/* Revoke elevated wall targets on CE enable error. */
++				bq256xx_managed_reset_usb_targets_locked(bq, "CE enable error");
++				hrtimer_cancel(&bq->deadline_timer);
++				bq->last_iindpm_valid = false;
++				dev_err(bq->dev, "charge guard: failed to enable CE: %d\n",
++					ret);
++				spin_lock_irqsave(&bq->ce_lock, flags);
++				inh_ret = gpiod_set_value(bq->ce_gpio, 0);
++				bq->ce_enabled = false;
++				bq256xx_bump_source_gen_locked(bq);
++				spin_unlock_irqrestore(&bq->ce_lock, flags);
++			} else {
++				dev_err(bq->dev, "charge guard: failed to enable CE: %d\n",
++					ret);
++				inh_ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++			}
+ 			if (inh_ret) {
+ 				dev_err(bq->dev,
+ 					"charge guard: failed to inhibit CE after enable error: %d\n",
+@@ -1028,36 +1781,92 @@ static int bq256xx_guard_apply_locked(struct bq256xx_device *bq,
+ 			} else {
+ 				bq->inhibit_pending = false;
+ 			}
++			reg_ret = bq256xx_managed_inhibit_reg_verify(bq, inh_ret != 0);
++			if (bq->managed && reg_ret)
++				dev_err(bq->dev,
++					"charge guard: REG01 backup inhibit failed: %d\n",
++					reg_ret);
+ 			if (bq->guard != BQ_GUARD_GPIO) {
+-				bq->guard = BQ_GUARD_GPIO;
++				WRITE_ONCE(bq->guard, BQ_GUARD_GPIO);
+ 				*changed_out = true;
+ 			}
+ 			return ret;
+ 		}
+ 		if (bq->guard != BQ_GUARD_OK) {
+-			bq->guard = BQ_GUARD_OK;
++			WRITE_ONCE(bq->guard, BQ_GUARD_OK);
+ 			*changed_out = true;
+-			dev_info(bq->dev, "charge guard: %s (CE enabled)\n",
+-				 bq256xx_guard_names[BQ_GUARD_OK]);
++			if (bq->managed)
++				dev_info(bq->dev,
++					 "charge guard: %s (CE enabled, target %dmV/%dmA/%dmA)\n",
++					 bq256xx_guard_names[BQ_GUARD_OK],
++					 bq->vreg_target_uv / 1000,
++					 bq->ichg_target_ua / 1000,
++					 bq->iindpm_target_ua / 1000);
++			else
++				dev_info(bq->dev, "charge guard: %s (CE enabled)\n",
++					 bq256xx_guard_names[BQ_GUARD_OK]);
+ 		}
+ 		return 0;
+ 	}
+ 
+-	ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++inhibit_path:
++	if (bq->managed) {
++		unsigned long flags;
++
++		/* Any inhibit/off/fault revokes session-only wall overrides. */
++		bq256xx_managed_reset_usb_targets_locked(bq, bq256xx_guard_names[reason]);
++		spin_lock_irqsave(&bq->ce_lock, flags);
++		ret = gpiod_set_value(bq->ce_gpio, 0);
++		bq->ce_enabled = false;
++		bq256xx_bump_source_gen_locked(bq);
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++		hrtimer_cancel(&bq->deadline_timer);
++		bq->last_iindpm_valid = false;
++		if (ret) {
++			/*
++			 * Persistent CE GPIO failure: keep kicking WD_RST=1
++			 * alongside CHG_CONFIG=0 on every retry so the 40 s
++			 * hardware WDT never expires and restores CHG_CONFIG=1.
++			 */
++			int reg_ret = bq256xx_managed_inhibit_reg_verify(bq, true);
++
++			dev_err(bq->dev,
++				"charge guard: failed to inhibit CE (%s): %d (REG01 backup inhibit %s)\n",
++				bq256xx_guard_names[reason], ret,
++				reg_ret ? "FAILED" : "verified");
++		} else if (reason != BQ_GUARD_OFF &&
++			   reason != BQ_GUARD_STANDBY &&
++			   reason != BQ_GUARD_I2C) {
++			bq256xx_managed_inhibit_reg_verify(bq, false);
++		}
++	} else {
++		ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++		if (ret)
++			dev_err(bq->dev, "charge guard: failed to inhibit CE (%s): %d\n",
++				bq256xx_guard_names[reason], ret);
++	}
++
+ 	if (ret) {
+-		dev_err(bq->dev, "charge guard: failed to inhibit CE (%s): %d\n",
+-			bq256xx_guard_names[reason], ret);
+ 		bq->inhibit_pending = true;
+ 		if (bq->guard != BQ_GUARD_GPIO) {
+-			bq->guard = BQ_GUARD_GPIO;
++			WRITE_ONCE(bq->guard, BQ_GUARD_GPIO);
+ 			*changed_out = true;
+ 		}
+ 		return ret;
+ 	}
+ 
+ 	bq->inhibit_pending = false;
++	if (was_pending && !bq->charge_requested) {
++		if (bq->ov_latched && !bq->clear_latch_pending)
++			reason = BQ_GUARD_LATCHED;
++		else if (bq->managed && atomic_read(&bq->deadline_tripped) &&
++			 !bq->clear_latch_pending)
++			reason = BQ_GUARD_DEADLINE;
++		else
++			reason = BQ_GUARD_OFF;
++	}
+ 	if (bq->guard != reason) {
+-		bq->guard = reason;
++		WRITE_ONCE(bq->guard, reason);
+ 		*changed_out = true;
+ 		dev_info(bq->dev, "charge guard: %s (CE inhibited)\n",
+ 			 bq256xx_guard_names[reason]);
+@@ -1079,16 +1888,45 @@ static void bq256xx_guard_work(struct work_struct *work)
+ 	int ret;
+ 
+ 	mutex_lock(&bq->guard_lock);
++	if (bq->stop_inhibit_pending) {
++		int gpio_ret = 0, perm_ret;
++
++		if (bq->inhibit_pending && bq->ce_gpio) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&bq->ce_lock, flags);
++			gpio_ret = gpiod_set_value(bq->ce_gpio, 0);
++			bq->ce_enabled = false;
++			spin_unlock_irqrestore(&bq->ce_lock, flags);
++			if (!gpio_ret) {
++				bq->inhibit_pending = false;
++				WRITE_ONCE(bq->guard, BQ_GUARD_OFF);
++			}
++		}
++		perm_ret = bq256xx_managed_inhibit_permanent_verify(bq, 0);
++		if (!perm_ret) {
++			bq->stop_inhibit_pending = false;
++			dev_info(bq->dev,
++				 "charge guard: deferred permanent stop inhibit verified (WDT=00, CHG_CONFIG=0, ICHG=0)\n");
++		} else {
++			mod_delayed_work(bq256xx_guard_wq(bq), &bq->guard_work,
++					 BQ_GUARD_PERIOD);
++		}
++		mutex_unlock(&bq->guard_lock);
++		return;
++	}
+ 	if (!bq->guard_dead && (bq->charge_requested || bq->inhibit_pending)) {
+ 		reason = bq256xx_guard_eval_locked(bq);
+ 		ret = bq256xx_guard_apply_locked(bq, reason, &changed);
+ 		if (!ret && bq->clear_latch_pending && !bq->charge_requested) {
+ 			bq->ov_count = 0;
+ 			bq->ov_latched = false;
++			atomic_set(&bq->deadline_tripped, 0);
++			atomic_set(&bq->pending_bat_fault, 0);
+ 			bq->clear_latch_pending = false;
+ 		}
+ 		if (bq->charge_requested || bq->inhibit_pending)
+-			mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++			bq256xx_guard_schedule_locked(bq);
+ 		psy = READ_ONCE(bq->charger);
+ 		if (changed && psy)
+ 			power_supply_changed(psy);
+@@ -1103,10 +1941,11 @@ static ssize_t charge_guard_show(struct device *dev,
+ 	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
+ 	enum bq256xx_guard reason;
+ 
+-	mutex_lock(&bq->guard_lock);
+-	reason = bq->guard;
+-	mutex_unlock(&bq->guard_lock);
++	/* Lockless: remains readable even if guard_work is wedged on I2C/ADC. */
++	if (bq->managed && atomic_read(&bq->deadline_tripped))
++		return sysfs_emit(buf, "%s\n", bq256xx_guard_names[BQ_GUARD_DEADLINE]);
+ 
++	reason = READ_ONCE(bq->guard);
+ 	return sysfs_emit(buf, "%s\n", bq256xx_guard_names[reason]);
+ }
+ 
+@@ -1141,7 +1980,7 @@ static ssize_t charge_guard_test_store(struct device *dev,
+ 		enum bq256xx_guard next = bq256xx_guard_eval_locked(bq);
+ 
+ 		ret = bq256xx_guard_apply_locked(bq, next, &changed);
+-		mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++		bq256xx_guard_schedule_locked(bq);
+ 	}
+ 	if (changed)
+ 		power_supply_changed(psy);
+@@ -1153,18 +1992,130 @@ static ssize_t charge_guard_test_store(struct device *dev,
+ 	return count;
+ }
+ 
++static ssize_t charge_source_gen_show(struct device *dev,
++				      struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
++	unsigned long flags;
++	u32 gen = 0;
++
++	if (!bq->managed)
++		return sysfs_emit(buf, "0\n");
++
++	spin_lock_irqsave(&bq->ce_lock, flags);
++	if (READ_ONCE(bq->charge_requested) &&
++	    READ_ONCE(bq->guard) == BQ_GUARD_OK &&
++	    !bq->guard_dead &&
++	    !atomic_read(&bq->deadline_tripped) &&
++	    bq->ce_enabled)
++		gen = bq->source_gen;
++	spin_unlock_irqrestore(&bq->ce_lock, flags);
++
++	return sysfs_emit(buf, "%u\n", gen);
++}
++
++static ssize_t charge_wall_gen_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
++	enum bq256xx_guard reason;
++	unsigned long flags;
++	bool changed = false;
++	u32 want_gen;
++	int ret;
++
++	if (!bq->managed)
++		return -EPERM;
++	if (kstrtou32(buf, 10, &want_gen))
++		return -EINVAL;
++
++	mutex_lock(&bq->guard_lock);
++	if (bq->guard_dead) {
++		mutex_unlock(&bq->guard_lock);
++		return -ENODEV;
++	}
++
++	if (want_gen == 0) {
++		bq256xx_managed_reset_usb_targets_locked(bq, "wall revoked");
++		if (bq->charge_requested) {
++			reason = bq256xx_guard_eval_locked(bq);
++			ret = bq256xx_guard_apply_locked(bq, reason, &changed);
++			bq256xx_guard_schedule_locked(bq);
++		} else {
++			ret = 0;
++		}
++		if (changed)
++			power_supply_changed(psy);
++		mutex_unlock(&bq->guard_lock);
++		if (ret)
++			return ret;
++		return count;
++	}
++
++	spin_lock_irqsave(&bq->ce_lock, flags);
++	if (!bq->charge_requested || bq->guard != BQ_GUARD_OK ||
++	    !bq->ce_enabled || atomic_read(&bq->deadline_tripped) ||
++	    bq->vbus_edge_seq != bq->handled_edge_seq ||
++	    bq->source_gen != want_gen) {
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++		mutex_unlock(&bq->guard_lock);
++		return -ESTALE;
++	}
++	spin_unlock_irqrestore(&bq->ce_lock, flags);
++
++	bq->iindpm_target_ua = BQ25601_MANAGED_IINDPM_MAX_uA;
++	bq->ichg_target_ua = BQ25601_MANAGED_ICHG_MAX_uA;
++	reason = bq256xx_guard_eval_locked(bq);
++	ret = bq256xx_guard_apply_locked(bq, reason, &changed);
++	if (ret || bq->guard != BQ_GUARD_OK) {
++		bq256xx_managed_reset_usb_targets_locked(bq, "wall apply aborted");
++		if (bq->charge_requested || bq->inhibit_pending)
++			bq256xx_guard_schedule_locked(bq);
++		if (changed)
++			power_supply_changed(psy);
++		mutex_unlock(&bq->guard_lock);
++		return ret ? ret : -ESTALE;
++	}
++
++	spin_lock_irqsave(&bq->ce_lock, flags);
++	if (bq->source_gen != want_gen) {
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++		bq256xx_managed_reset_usb_targets_locked(bq, "wall source changed");
++		bq256xx_guard_schedule_locked(bq);
++		if (changed)
++			power_supply_changed(psy);
++		mutex_unlock(&bq->guard_lock);
++		return -ESTALE;
++	}
++	spin_unlock_irqrestore(&bq->ce_lock, flags);
++
++	bq256xx_guard_schedule_locked(bq);
++	if (changed)
++		power_supply_changed(psy);
++	mutex_unlock(&bq->guard_lock);
++	return count;
++}
++
+ static DEVICE_ATTR_RO(charge_guard);
+ static DEVICE_ATTR_WO(charge_guard_test);
++static DEVICE_ATTR_RO(charge_source_gen);
++static DEVICE_ATTR_WO(charge_wall_gen);
+ 
+ static struct attribute *bq256xx_guard_attrs[] = {
+ 	&dev_attr_charge_guard.attr,
+ 	&dev_attr_charge_guard_test.attr,
++	&dev_attr_charge_source_gen.attr,
++	&dev_attr_charge_wall_gen.attr,
+ 	NULL
+ };
+ ATTRIBUTE_GROUPS(bq256xx_guard);
+ 
+-static void bq256xx_guard_stop(struct bq256xx_device *bq)
++static void bq256xx_guard_stop(struct bq256xx_device *bq, bool final_teardown)
+ {
++	bool keep_supervision = false;
+ 	int attempt;
+ 	int ret = 0;
+ 
+@@ -1172,20 +2123,39 @@ static void bq256xx_guard_stop(struct bq256xx_device *bq)
+ 		return;
+ 
+ 	mutex_lock(&bq->guard_lock);
+-	if (!bq->guard_dead || bq->inhibit_pending) {
++	if (!bq->guard_dead || bq->inhibit_pending || bq->stop_inhibit_pending) {
+ 		enum bq256xx_guard prev = bq->guard;
+ 
+-		bq->guard_dead = true;
+-		bq->charge_requested = false;
++		if (bq->managed) {
++			unsigned long flags;
++
++			spin_lock_irqsave(&bq->ce_lock, flags);
++			WRITE_ONCE(bq->guard_dead, true);
++			WRITE_ONCE(bq->charge_requested, false);
++			bq->ce_enabled = false;
++			bq->async_ce_error = false;
++			bq256xx_bump_source_gen_locked(bq);
++			atomic_set(&bq->deadline_tripped, 0);
++			spin_unlock_irqrestore(&bq->ce_lock, flags);
++			hrtimer_cancel(&bq->deadline_timer);
++			bq256xx_managed_reset_usb_targets_locked(bq, "shutdown");
++		} else {
++			WRITE_ONCE(bq->guard_dead, true);
++			WRITE_ONCE(bq->charge_requested, false);
++		}
+ 		bq->clear_latch_pending = false;
+ 		bq->ov_count = 0;
+ 		bq->ov_latched = false;
++		bq->last_iindpm_valid = false;
++		atomic_set(&bq->pending_bat_fault, 0);
+ 		cancel_delayed_work(&bq->guard_work);
+ 
+ 		for (attempt = 0; attempt < BQ_GUARD_STOP_RETRIES; attempt++) {
+ 			if (attempt)
+ 				msleep(10);
+-			ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++			ret = bq->managed ?
++				gpiod_set_value(bq->ce_gpio, 0) :
++				gpiod_set_value_cansleep(bq->ce_gpio, 0);
+ 			if (!ret)
+ 				break;
+ 		}
+@@ -1194,19 +2164,101 @@ static void bq256xx_guard_stop(struct bq256xx_device *bq)
+ 
+ 		if (ret) {
+ 			bq->inhibit_pending = true;
+-			bq->guard = BQ_GUARD_GPIO;
++			WRITE_ONCE(bq->guard, BQ_GUARD_GPIO);
+ 			dev_err(bq->dev,
+ 				"charge guard: failed to inhibit CE on stop: %d\n",
+ 				ret);
+ 		} else {
+ 			bq->inhibit_pending = false;
+-			bq->guard = BQ_GUARD_OFF;
++			WRITE_ONCE(bq->guard, BQ_GUARD_OFF);
+ 			if (prev != BQ_GUARD_OFF)
+ 				dev_info(bq->dev, "charge guard: stopped (CE inhibited)\n");
+ 		}
++		if (bq->managed &&
++		    (bq->managed_wrote_regs || ret || bq->stop_inhibit_pending)) {
++			ktime_t sync_deadline = ktime_add_ns(ktime_get(),
++							     BQ_GUARD_STOP_SYNC_BUDGET_NS);
++			int perm_ret = -EIO;
++			int pass;
++
++			/*
++			 * Synchronously retry permanent hardware inhibition
++			 * before shutdown/teardown exits (while I2C and task
++			 * context remain guaranteed live) so transient bus or
++			 * inter-phase WDT glitches establish a freshly verified
++			 * inhibit BEFORE handoff without relying on a delayed
++			 * post-shutdown worker.
++			 */
++			for (pass = 0; pass < BQ_GUARD_STOP_SYNC_PASSES; pass++) {
++				if (pass) {
++					if (ktime_compare(ktime_get(), sync_deadline) >= 0)
++						break;
++					msleep(20);
++					if (ret) {
++						ret = gpiod_set_value(bq->ce_gpio, 0);
++						if (!ret) {
++							bq->inhibit_pending = false;
++							WRITE_ONCE(bq->guard, BQ_GUARD_OFF);
++						}
++					}
++				}
++				perm_ret = bq256xx_managed_inhibit_permanent_verify(bq, sync_deadline);
++				if (!perm_ret)
++					break;
++			}
++
++			if (!perm_ret) {
++				bq->stop_inhibit_pending = false;
++				if (ret)
++					dev_err(bq->dev,
++						"charge guard: permanent stop REG01/02/05 inhibit verified (WDT disabled, CHG_CONFIG=0, ICHG=0)\n");
++			} else {
++				bool iindpm_100ma_ok = false;
++				unsigned int r0;
++
++				/*
++				 * Last-ditch defense if permanent stop verify
++				 * still failed after bounded synchronous retries:
++				 * clamp REG00.IINDPM to 100 mA minimum (which
++				 * survives BQ25601 hardware WDT expiry) and
++				 * verify by readback before reporting it established.
++				 */
++				if (ktime_compare(ktime_get(), sync_deadline) < 0 &&
++				    !regmap_read(bq->regmap,
++						 BQ256XX_INPUT_CURRENT_LIMIT, &r0)) {
++					if ((r0 & BQ256XX_IINDPM_MASK) == 0 ||
++					    !bq256xx_managed_reg_write(bq,
++								       BQ256XX_INPUT_CURRENT_LIMIT,
++								       r0 & ~BQ256XX_IINDPM_MASK)) {
++						if (!regmap_read(bq->regmap,
++								 BQ256XX_INPUT_CURRENT_LIMIT, &r0) &&
++						    (r0 & BQ256XX_IINDPM_MASK) == 0)
++							iindpm_100ma_ok = true;
++					}
++				}
++				if (!final_teardown) {
++					bq->stop_inhibit_pending = true;
++					mod_delayed_work(bq256xx_guard_wq(bq),
++							 &bq->guard_work,
++							 BQ_GUARD_PERIOD);
++					dev_err(bq->dev,
++						"charge guard: permanent stop inhibit incomplete (%d); IINDPM=100mA %s, retaining 10 s retry supervision\n",
++						perm_ret,
++						iindpm_100ma_ok ? "verified" : "unverified");
++				} else {
++					bq->stop_inhibit_pending = false;
++					dev_err(bq->dev,
++						"charge guard: permanent stop REG01/02/05 inhibit incomplete (%d) at final teardown (IINDPM=100mA %s)\n",
++						perm_ret,
++						iindpm_100ma_ok ? "verified" : "unverified");
++				}
++			}
++		}
+ 	}
++	keep_supervision = !final_teardown && bq->stop_inhibit_pending;
+ 	mutex_unlock(&bq->guard_lock);
+-	cancel_delayed_work_sync(&bq->guard_work);
++	if (!keep_supervision)
++		cancel_delayed_work_sync(&bq->guard_work);
+ }
+ 
+ static void bq256xx_shutdown(struct i2c_client *client)
+@@ -1214,16 +2266,20 @@ static void bq256xx_shutdown(struct i2c_client *client)
+ 	struct bq256xx_device *bq = i2c_get_clientdata(client);
+ 
+ 	if (bq)
+-		bq256xx_guard_stop(bq);
++		bq256xx_guard_stop(bq, false);
+ }
+ 
+ static void bq256xx_charger_reset(void *data)
+ {
+ 	struct bq256xx_device *bq = data;
+ 
+-	bq256xx_guard_stop(bq);
++	bq256xx_guard_stop(bq, true);
++	if (bq->guard_wq) {
++		destroy_workqueue(bq->guard_wq);
++		bq->guard_wq = NULL;
++	}
+ 
+-	if (!bq->read_only)
++	if (!bq->read_only && !bq->managed)
+ 		regmap_update_bits(bq->regmap, BQ256XX_PART_INFORMATION,
+ 				   BQ256XX_REG_RST, BQ256XX_REG_RST);
+ 
+@@ -1259,28 +2315,31 @@ static int bq256xx_set_charge_behaviour(struct power_supply *psy,
+ 
+ 	if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) {
+ 		bq->clear_latch_pending = false;
+-		bq->charge_requested = true;
++		WRITE_ONCE(bq->charge_requested, true);
+ 		reason = bq256xx_guard_eval_locked(bq);
+ 		ret = bq256xx_guard_apply_locked(bq, reason, &changed);
+ 		if (ret) {
+ 			/* Fail closed: do not later auto-enable after a write error */
+-			bq->charge_requested = false;
++			WRITE_ONCE(bq->charge_requested, false);
+ 			if (bq->inhibit_pending)
+-				mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++				bq256xx_guard_schedule_locked(bq);
+ 			else
+ 				cancel_delayed_work(&bq->guard_work);
+ 		} else {
+-			mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++			bq256xx_guard_schedule_locked(bq);
+ 		}
+ 	} else {
+-		bq->charge_requested = false;
++		WRITE_ONCE(bq->charge_requested, false);
++		bq256xx_managed_reset_usb_targets_locked(bq, "charging disabled");
+ 		bq->clear_latch_pending = true;
+ 		ret = bq256xx_guard_apply_locked(bq, BQ_GUARD_OFF, &changed);
+ 		if (ret) {
+-			mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++			bq256xx_guard_schedule_locked(bq);
+ 		} else {
+ 			bq->ov_count = 0;
+ 			bq->ov_latched = false;
++			atomic_set(&bq->deadline_tripped, 0);
++			atomic_set(&bq->pending_bat_fault, 0);
+ 			bq->clear_latch_pending = false;
+ 			cancel_delayed_work(&bq->guard_work);
+ 		}
+@@ -1292,6 +2351,81 @@ static int bq256xx_set_charge_behaviour(struct power_supply *psy,
+ 	return ret;
+ }
+ 
++static int bq256xx_set_managed_limit(struct power_supply *psy,
++				     struct bq256xx_device *bq,
++				     enum power_supply_property prop,
++				     int intval)
++{
++	bool changed = false;
++	int ret = 0;
++
++	/*
++	 * Direct property writes are strictly bounded to USB-safe current
++	 * ceilings (<= 480 mA / <= 500 mA). High-current session-only wall
++	 * charging requires atomic generation-bound authorization via
++	 * charge_wall_gen matching charge_source_gen.
++	 */
++	switch (prop) {
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		if (intval < BQ25601_MANAGED_VREG_MIN_uV ||
++		    intval > BQ25601_MANAGED_VREG_MAX_uV)
++			return -EINVAL;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		if (intval < BQ25601_MANAGED_ICHG_MIN_uA ||
++		    intval > BQ25601_MANAGED_ICHG_DEF_uA)
++			return -EINVAL;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		if (intval < BQ25601_MANAGED_IINDPM_MIN_uA ||
++		    intval > BQ25601_MANAGED_IINDPM_DEF_uA)
++			return -EINVAL;
++		break;
++	default:
++		return -EPERM;
++	}
++
++	mutex_lock(&bq->guard_lock);
++	if (bq->guard_dead) {
++		mutex_unlock(&bq->guard_lock);
++		return -ENODEV;
++	}
++
++	switch (prop) {
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		bq->vreg_target_uv = intval;
++		break;
++	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++		bq->ichg_target_ua = intval;
++		break;
++	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		bq->iindpm_target_ua = intval;
++		break;
++	default:
++		break;
++	}
++
++	if (bq->charge_requested) {
++		enum bq256xx_guard reason = bq256xx_guard_eval_locked(bq);
++
++		ret = bq256xx_guard_apply_locked(bq, reason, &changed);
++		if (ret) {
++			WRITE_ONCE(bq->charge_requested, false);
++			if (bq->inhibit_pending)
++				bq256xx_guard_schedule_locked(bq);
++			else
++				cancel_delayed_work(&bq->guard_work);
++		} else {
++			bq256xx_guard_schedule_locked(bq);
++		}
++	}
++	if (changed)
++		power_supply_changed(psy);
++	mutex_unlock(&bq->guard_lock);
++
++	return ret;
++}
++
+ static int bq256xx_set_charger_property(struct power_supply *psy,
+ 		enum power_supply_property prop,
+ 		const union power_supply_propval *val)
+@@ -1305,6 +2439,9 @@ static int bq256xx_set_charger_property(struct power_supply *psy,
+ 	if (bq->read_only)
+ 		return -EPERM;
+ 
++	if (bq->managed)
++		return bq256xx_set_managed_limit(psy, bq, prop, val->intval);
++
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 		ret = bq->chip_info->bq256xx_set_iindpm(bq, val->intval);
+@@ -1391,19 +2528,20 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
+ 
+ 	if (bq->ce_gpio) {
+ 		if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) {
+-			mutex_lock(&bq->guard_lock);
+-			val->intval = bq->charge_requested ?
++			val->intval = READ_ONCE(bq->charge_requested) ?
+ 				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
+ 				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
+-			mutex_unlock(&bq->guard_lock);
+ 			return 0;
+ 		}
+ 		if (psp == POWER_SUPPLY_PROP_HEALTH) {
+ 			enum bq256xx_guard guard;
+ 
+-			mutex_lock(&bq->guard_lock);
+-			guard = bq->guard;
+-			mutex_unlock(&bq->guard_lock);
++			/* Lockless so fault health never blocks on a wedged worker. */
++			if (bq->managed && atomic_read(&bq->deadline_tripped)) {
++				val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
++				return 0;
++			}
++			guard = READ_ONCE(bq->guard);
+ 
+ 			switch (guard) {
+ 			case BQ_GUARD_COLD:
+@@ -1422,10 +2560,13 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
+ 			case BQ_GUARD_BOOST:
+ 			case BQ_GUARD_VREG:
+ 			case BQ_GUARD_GPIO:
++			case BQ_GUARD_VERIFY:
++			case BQ_GUARD_DEADLINE:
+ 				val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
+ 				return 0;
+ 			case BQ_GUARD_OFF:
+ 			case BQ_GUARD_OK:
++			case BQ_GUARD_STANDBY:
+ 				break;
+ 			}
+ 		}
+@@ -1627,6 +2768,47 @@ static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
+ 	struct bq256xx_state state;
+ 	int ret;
+ 
++	if (bq->managed) {
++		unsigned long flags;
++		bool queue_now = false;
++		bool req;
++
++		/*
++		 * Serialize VBUS-edge generation bump and CE inhibit under
++		 * ce_lock so no concurrent worker enable can race past the
++		 * edge or retain a prior source's wall current limits.
++		 */
++		spin_lock_irqsave(&bq->ce_lock, flags);
++		if (bq->guard_dead) {
++			spin_unlock_irqrestore(&bq->ce_lock, flags);
++			return IRQ_HANDLED;
++		}
++		bq->vbus_edge_seq++;
++		bq256xx_bump_source_gen_locked(bq);
++		req = READ_ONCE(bq->charge_requested);
++		if (bq->ce_enabled || req) {
++			int inh_ret = gpiod_set_value(bq->ce_gpio, 0);
++
++			bq->ce_enabled = false;
++			if (inh_ret)
++				bq->async_ce_error = true;
++			if (req) {
++				mod_delayed_work(bq256xx_guard_wq(bq),
++						 &bq->guard_work, 0);
++				queue_now = true;
++			}
++		}
++		spin_unlock_irqrestore(&bq->ce_lock, flags);
++
++		if (!queue_now) {
++			struct power_supply *psy = READ_ONCE(bq->charger);
++
++			if (psy)
++				power_supply_changed(psy);
++		}
++		return IRQ_HANDLED;
++	}
++
+ 	ret = bq256xx_get_state(bq, &state);
+ 	if (ret < 0)
+ 		goto irq_out;
+@@ -1693,6 +2875,17 @@ static int bq256xx_property_is_writeable(struct power_supply *psy,
+ 	if (bq->read_only)
+ 		return 0;
+ 
++	if (bq->managed) {
++		switch (prop) {
++		case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
++		case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
++		case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
++			return 1;
++		default:
++			return 0;
++		}
++	}
++
+ 	switch (prop) {
+ 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+@@ -1755,6 +2948,12 @@ static bool bq256xx_never_writeable(struct device *dev, unsigned int reg)
+ 	return false;
+ }
+ 
++static bool bq256xx_managed_writeable(struct device *dev, unsigned int reg)
++{
++	/* Never allow writes to REG07 (BATFET/ship mode), status, or REG0B (reset). */
++	return reg <= BQ256XX_CHARGER_CONTROL_2;
++}
++
+ static bool bq256xx_is_volatile_reg(struct device *dev, unsigned int reg)
+ {
+ 	switch (reg) {
+@@ -2039,7 +3238,7 @@ static int bq256xx_power_supply_init(struct bq256xx_device *bq,
+ 	}
+ 	WRITE_ONCE(bq->charger, charger);
+ 
+-	if (bq->read_only)
++	if (bq->read_only || bq->managed)
+ 		return 0;
+ 
+ 	bq->battery = devm_power_supply_register(bq->dev,
+@@ -2235,6 +3434,10 @@ static int bq256xx_probe(struct i2c_client *client)
+ 	bq->dev = dev;
+ 	bq->chip_info = i2c_get_match_data(client);
+ 	bq->read_only = device_property_read_bool(dev, "skyroam,read-only");
++	bq->managed = device_property_read_bool(dev, "skyroam,managed-charging");
++	if (bq->read_only && bq->managed)
++		return dev_err_probe(dev, -EINVAL,
++				     "skyroam,read-only and skyroam,managed-charging are mutually exclusive\n");
+ 
+ 	/*
+ 	 * Drive CE high (logical 0 on active-low GPIO) before any regmap or
+@@ -2243,19 +3446,31 @@ static int bq256xx_probe(struct i2c_client *client)
+ 	bq->ce_gpio = devm_gpiod_get_optional(dev, "ce", GPIOD_OUT_LOW);
+ 	if (IS_ERR(bq->ce_gpio))
+ 		return dev_err_probe(dev, PTR_ERR(bq->ce_gpio), "CE GPIO\n");
++	if (bq->managed && !bq->ce_gpio)
++		return dev_err_probe(dev, -EINVAL,
++				     "skyroam,managed-charging requires ce-gpios\n");
++	if (bq->managed && gpiod_cansleep(bq->ce_gpio))
++		return dev_err_probe(dev, -EINVAL,
++				     "skyroam,managed-charging requires atomic-capable CE GPIO\n");
++	if (bq->managed && !client->irq)
++		return dev_err_probe(dev, -EINVAL,
++				     "skyroam,managed-charging requires a VBUS-edge interrupt\n");
+ 	if (bq->ce_gpio) {
+-		if (!bq->read_only)
++		if (!bq->read_only && !bq->managed)
+ 			return dev_err_probe(dev, -EINVAL,
+-					     "ce-gpios requires skyroam,read-only in this revision\n");
++					     "ce-gpios requires skyroam,read-only or skyroam,managed-charging\n");
+ 		switch (bq->chip_info->model_id) {
+ 		case BQ25600:
+ 		case BQ25600D:
+ 		case BQ25601:
+-		case BQ25601D:
+ 			break;
++		case BQ25601D:
++			if (!bq->managed)
++				break;
++			fallthrough;
+ 		default:
+ 			return dev_err_probe(dev, -EINVAL,
+-					     "ce-gpios guard only supported on BQ2560x\n");
++					     "unsupported model for CE guard / managed charging\n");
+ 		}
+ 	}
+ 
+@@ -2264,18 +3479,19 @@ static int bq256xx_probe(struct i2c_client *client)
+ 	strscpy(bq->model_name, id->name, sizeof(bq->model_name));
+ 
+ 	rmap_cfg = bq->chip_info->bq256xx_regmap_config;
+-	if (bq->read_only) {
+-		struct regmap_config *ro_cfg;
++	if (bq->read_only || bq->managed) {
++		struct regmap_config *safe_cfg;
+ 
+-		ro_cfg = devm_kmemdup(dev, rmap_cfg, sizeof(*ro_cfg), GFP_KERNEL);
+-		if (!ro_cfg)
++		safe_cfg = devm_kmemdup(dev, rmap_cfg, sizeof(*safe_cfg), GFP_KERNEL);
++		if (!safe_cfg)
+ 			return -ENOMEM;
+-		ro_cfg->cache_type = REGCACHE_NONE;
+-		ro_cfg->reg_defaults = NULL;
+-		ro_cfg->num_reg_defaults = 0;
+-		ro_cfg->volatile_reg = NULL;
+-		ro_cfg->writeable_reg = bq256xx_never_writeable;
+-		rmap_cfg = ro_cfg;
++		safe_cfg->cache_type = REGCACHE_NONE;
++		safe_cfg->reg_defaults = NULL;
++		safe_cfg->num_reg_defaults = 0;
++		safe_cfg->volatile_reg = NULL;
++		safe_cfg->writeable_reg = bq->read_only ?
++			bq256xx_never_writeable : bq256xx_managed_writeable;
++		rmap_cfg = safe_cfg;
+ 	}
+ 
+ 	bq->regmap = devm_regmap_init_i2c(client, rmap_cfg);
+@@ -2285,7 +3501,7 @@ static int bq256xx_probe(struct i2c_client *client)
+ 		return PTR_ERR(bq->regmap);
+ 	}
+ 
+-	if (bq->read_only) {
++	if (bq->read_only || bq->managed) {
+ 		ret = bq256xx_verify_part_id(bq, &part_info);
+ 		if (ret)
+ 			return dev_err_probe(dev, ret,
+@@ -2312,8 +3528,29 @@ static int bq256xx_probe(struct i2c_client *client)
+ 					     "battery-voltage IIO channel\n");
+ 
+ 		mutex_init(&bq->guard_lock);
++		spin_lock_init(&bq->ce_lock);
+ 		INIT_DELAYED_WORK(&bq->guard_work, bq256xx_guard_work);
+ 		bq->guard = BQ_GUARD_OFF;
++		if (bq->managed) {
++			u32 dt_iindpm = BQ25601_MANAGED_IINDPM_DEF_uA;
++
++			bq->guard_wq = alloc_ordered_workqueue("bq256xx-guard",
++							       WQ_HIGHPRI | WQ_MEM_RECLAIM);
++			if (!bq->guard_wq)
++				return -ENOMEM;
++			hrtimer_setup(&bq->deadline_timer,
++				      bq256xx_deadline_timer_fn,
++				      CLOCK_MONOTONIC, HRTIMER_MODE_ABS);
++			bq->source_gen = 1;
++			device_property_read_u32(dev,
++						 "input-current-limit-microamp",
++						 &dt_iindpm);
++			bq->iindpm_target_ua = clamp_t(u32, dt_iindpm,
++						       BQ25601_MANAGED_IINDPM_MIN_uA,
++						       BQ25601_MANAGED_IINDPM_DEF_uA);
++			bq->ichg_target_ua = BQ25601_MANAGED_ICHG_DEF_uA;
++			bq->vreg_target_uv = BQ25601_MANAGED_VREG_DEF_uV;
++		}
+ 		psy_cfg.attr_grp = bq256xx_guard_groups;
+ 	}
+ 
+@@ -2326,6 +3563,10 @@ static int bq256xx_probe(struct i2c_client *client)
+ 
+ 	ret = bq256xx_power_supply_init(bq, &psy_cfg, dev);
+ 	if (ret) {
++		if (bq->guard_wq) {
++			destroy_workqueue(bq->guard_wq);
++			bq->guard_wq = NULL;
++		}
+ 		dev_err(dev, "Failed to register power supply\n");
+ 		return ret;
+ 	}
+@@ -2342,15 +3583,27 @@ static int bq256xx_probe(struct i2c_client *client)
+ 		usb_register_notifier(bq->usb3_phy, &bq->usb_nb);
+ 
+ 	if (client->irq) {
++		unsigned long irq_flags = bq->managed ?
++			(IRQF_ONESHOT | IRQF_TRIGGER_HIGH) :
++			(IRQF_TRIGGER_FALLING | IRQF_ONESHOT);
++
+ 		ret = devm_request_threaded_irq(dev, client->irq, NULL,
+ 						bq256xx_irq_handler_thread,
+-						IRQF_TRIGGER_FALLING |
+-						IRQF_ONESHOT,
++						irq_flags,
+ 						dev_name(&client->dev), bq);
+ 		if (ret < 0)
+ 			return ret;
+ 	}
+ 
++	if (bq->managed) {
++		dev_info(dev,
++			 "BQ256xx supervised managed charging mode (REG0B=0x%02x, vbus_irq=%d, charging inhibited, defaults %dmV/%dmA/%dmA)\n",
++			 part_info, client->irq, bq->vreg_target_uv / 1000,
++			 bq->ichg_target_ua / 1000,
++			 bq->iindpm_target_ua / 1000);
++		return 0;
++	}
++
+ 	if (bq->read_only) {
+ 		if (bq->ce_gpio)
+ 			dev_info(dev,
+@@ -2412,6 +3665,7 @@ static struct i2c_driver bq256xx_driver = {
+ 		.name = "bq256xx-charger",
+ 		.of_match_table = bq256xx_of_match,
+ 		.acpi_match_table = bq256xx_acpi_match,
++		.suppress_bind_attrs = true,
+ 	},
+ 	.probe = bq256xx_probe,
+ 	.shutdown = bq256xx_shutdown,

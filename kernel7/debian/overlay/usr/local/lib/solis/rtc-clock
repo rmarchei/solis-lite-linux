@@ -1,32 +1,69 @@
 #!/bin/sh
-# Set the system clock from the PMIC's RTC without ever writing the RTC.
+# System clock check against the PMIC RTC.
 #
-# The stock firmware stores the year as (year - 1968).  The mainline mt6397
-# driver reads that field as (year - 1900) and, for values before 1968, adds
-# the length of its 1900..2027 range.  The result is the right day and time in
-# a year 60 too high (2026 reads as 2086), and anything written back from here
-# would send Android 68 years into the future - which is why the kernel is
-# built without RTC_SYSTOHC and why nothing here calls hwclock.
+# Since Rev 19, rtc-mt6397 decodes mediatek,base-year = <1968> natively so
+# kernel CONFIG_RTC_HCTOSYS already sets the exact UTC wall-clock time at
+# boot and CONFIG_RTC_SYSTOHC keeps hardware RTC synchronized.
 #
-# Undo the driver's arithmetic: subtract its range (1900-01-01 .. 2028-01-01 =
-# 46751 days) to get the date as it is stored, then add the 68 years.
+# Explicitly inspect the RTC device's Device Tree capability rather than
+# guessing from the apparent year:
+#  - native MediaTek base-year = <1968> (0x000007b0): leave kernel clock intact
+#  - legacy MediaTek mt63xx RTC without base-year: apply -46751d + 68y fallback
+#  - non-MediaTek RTC (e.g. QEMU pl031): leave kernel clock intact
 . /usr/local/lib/solis/functions
 
 RANGE=4039286400
-e=$(cat /sys/class/rtc/rtc0/since_epoch 2>/dev/null) || exit 0
+EPOCH_FILE=${SOLIS_RTC_SYS_EPOCH:-/sys/class/rtc/rtc0/since_epoch}
+OF_NODE=${SOLIS_RTC_OF_NODE:-/sys/class/rtc/rtc0/device/of_node}
+NAME_FILE=${SOLIS_RTC_NAME:-/sys/class/rtc/rtc0/name}
+
+e=$(cat "$EPOCH_FILE" 2>/dev/null) || exit 0
 case "$e" in
 '' | *[!0-9]*) exit 0 ;;
 esac
+
+if [ -e "$OF_NODE/mediatek,base-year" ]; then
+	by_hex=$(od -An -tx1 "$OF_NODE/mediatek,base-year" 2>/dev/null | tr -d ' \t\r\n')
+	if [ "$by_hex" = "000007b0" ]; then
+		log "rtc-clock: native MT6357 base-year=1968 kernel ($(date -u -d "@$e" '+%F %T' 2>/dev/null) UTC); leaving kernel hctosys clock intact"
+	else
+		log "rtc-clock: unexpected mediatek,base-year property (hex='${by_hex:-unreadable}'); leaving kernel clock intact"
+	fi
+	exit 0
+fi
+
+is_mtk_legacy=0
+compat_nonempty=0
+if [ -r "$OF_NODE/compatible" ]; then
+	compat_lines=$(tr '\0' '\n' < "$OF_NODE/compatible" 2>/dev/null | grep -v '^$' || true)
+	if [ -n "$compat_lines" ]; then
+		compat_nonempty=1
+		if printf '%s\n' "$compat_lines" | grep -q '^mediatek,mt63[0-9]*-rtc$'; then
+			is_mtk_legacy=1
+		fi
+	fi
+fi
+if [ "$is_mtk_legacy" = 0 ] && [ "$compat_nonempty" = 0 ] && [ -r "$NAME_FILE" ]; then
+	if grep -qi 'mt63[0-9]' "$NAME_FILE" 2>/dev/null; then
+		is_mtk_legacy=1
+	fi
+fi
+
+if [ "$is_mtk_legacy" = 0 ]; then
+	log "rtc-clock: non-legacy RTC ($(date -u -d "@$e" '+%F %T' 2>/dev/null) UTC); leaving kernel hctosys clock intact"
+	exit 0
+fi
+
 stored=$(date -u -d "@$((e - RANGE))" '+%Y %m-%d %H:%M:%S' 2>/dev/null) || exit 0
 y=${stored%% *}
-# stored years 52..67 are 2020..2035; anything else is not this situation
+# legacy pre-Rev-19 kernel: stored years 52..67 (1952..1967) map to 2020..2035
 if [ "$y" -lt 1952 ] || [ "$y" -gt 1967 ]; then
-	log "rtc-clock: RTC reads $(date -u -d "@$e" '+%F %T'), not the stock firmware's encoding; clock left alone"
+	log "rtc-clock: legacy MT6357 RTC reads $(date -u -d "@$e" '+%F %T'), outside 1952..1967 stored range; clock left alone"
 	exit 0
 fi
 real="$((y + 68))-${stored#* }"
 if date -u -s "$real" > /dev/null 2>&1; then
-	log "rtc-clock: system clock set to $real UTC (RTC read-only; driver said $(date -u -d "@$e" '+%F'))"
+	log "rtc-clock: legacy offset fallback set system clock to $real UTC (driver said $(date -u -d "@$e" '+%F'))"
 else
 	log "rtc-clock: could not set the clock to $real"
 fi

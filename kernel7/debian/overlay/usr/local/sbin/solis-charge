@@ -1,12 +1,21 @@
 #!/bin/sh
-# Opt-in charging control for the Skyroam Solis Lite BQ25601 CE guard.
+# Supervised charging control for the Skyroam Solis Lite BQ25601 charger.
 set -eu
 
 CONF=/etc/solis/charge.conf
 CHG=/sys/class/power_supply/bq256xx-charger
 BEH="$CHG/charge_behaviour"
 GUARD="$CHG/charge_guard"
+VREG_F="$CHG/constant_charge_voltage"
+ICHG_F="$CHG/constant_charge_current"
+IINDPM_F="$CHG/input_current_limit"
+SRC_GEN_F="$CHG/charge_source_gen"
+WALL_GEN_F="$CHG/charge_wall_gen"
 LOCK=/run/solis-charge.lock
+
+DEF_VREG_MV=4208
+DEF_ICHG_MA=480
+DEF_IINDPM_MA=500
 
 rd() { [ -f "$1" ] && [ -r "$1" ] && cat "$1" 2>/dev/null || true; }
 
@@ -22,26 +31,86 @@ with_lock() {
 	flock -x 9
 }
 
-read_conf() {
-	val=off
+# Distinguish Rev 19 managed charger (all 3 limit files exist with owner-write bit,
+# e.g. 0644) from legacy Rev 18 read-only charger (0444, where root [ -w ] would
+# falsely succeed even though kernfs rejects writes with EACCES), or partial/broken.
+charger_limit_mode() {
+	rw=0
+	ro=0
+	miss=0
+	for f in "$IINDPM_F" "$ICHG_F" "$VREG_F"; do
+		if [ ! -e "$f" ]; then
+			miss=$((miss + 1))
+			continue
+		fi
+		m=$(stat -c '%a' "$f" 2>/dev/null || echo "")
+		case "$m" in
+		[2367]??) rw=$((rw + 1)) ;;
+		[0145]??) ro=$((ro + 1)) ;;
+		*)        miss=$((miss + 1)) ;;
+		esac
+	done
+	if [ "$rw" = 3 ]; then
+		echo "managed"
+	elif [ "$ro" = 3 ]; then
+		echo "legacy"
+	else
+		echo "partial"
+	fi
+}
+
+# Strict fail-closed parser: prints "<on|off> <vreg_mv> <ichg_ma> <iindpm_ma>".
+# Persistent config is strictly capped to USB-safe current limits (<= 480/500 mA);
+# wall fast-charging is session-only ('solis-charge wall') and never persisted.
+read_conf_all() {
+	out="off $DEF_VREG_MV $DEF_ICHG_MA $DEF_IINDPM_MA"
 	if [ -f "$CONF" ] && [ -r "$CONF" ]; then
-		line=$(awk '
+		parsed=$(awk -v dv="$DEF_VREG_MV" -v dc="$DEF_ICHG_MA" -v di="$DEF_IINDPM_MA" '
+			BEGIN { chg = "off"; vreg = dv; ichg = dc; iindpm = di; bad = 0 }
 			{
 				sub(/#.*/, "")
 				sub(/^[ \t\r\f\v]+/, "")
 				sub(/[ \t\r\f\v]+$/, "")
 			}
 			$0 == "" { next }
-			$0 == "CHARGE=on" { v = "on"; next }
-			$0 == "CHARGE=off" { v = "off"; next }
+			$0 == "CHARGE=on"  { chg = "on";  next }
+			$0 == "CHARGE=off" { chg = "off"; next }
+			$0 ~ /^CHARGE_VREG_MV=[0-9]+$/ {
+				n = substr($0, 16) + 0
+				if (n >= 3856 && n <= 4352) { vreg = n; next }
+				bad = 1; next
+			}
+			$0 ~ /^CHARGE_ICHG_MA=[0-9]+$/ {
+				n = substr($0, 16) + 0
+				if (n >= 60 && n <= 480) { ichg = n; next }
+				bad = 1; next
+			}
+			$0 ~ /^CHARGE_IINDPM_MA=[0-9]+$/ {
+				n = substr($0, 18) + 0
+				if (n >= 100 && n <= 500) { iindpm = n; next }
+				bad = 1; next
+			}
 			{ bad = 1 }
-			END { print (!bad && v == "on" ? "on" : "off") }
+			END {
+				if (bad)
+					printf "off %d %d %d\n", dv, dc, di
+				else
+					printf "%s %d %d %d\n", chg, vreg, ichg, iindpm
+			}
 		' "$CONF" 2>/dev/null || true)
-		case "$line" in
-		on|off) val=$line ;;
+		case "$parsed" in
+		"on "*|"off "*) out=$parsed ;;
 		esac
 	fi
-	printf '%s\n' "$val"
+	printf '%s\n' "$out"
+}
+
+load_conf() {
+	set -- $(read_conf_all)
+	CFG_CHARGE=$1
+	CFG_VREG_MV=$2
+	CFG_ICHG_MA=$3
+	CFG_IINDPM_MA=$4
 }
 
 prepare_conf() {
@@ -50,10 +119,16 @@ prepare_conf() {
 	if ! (
 		umask 022
 		cat > "$tmp" <<EOF
-# Solis Lite BQ25601 charging control (Rev 17A CE guard)
-# off = charging stays inhibited after boot until 'solis-charge on'
-# on  = opt in once Debian reaches multi-user.target (supervised by kernel guard)
+# Solis Lite BQ25601 charging control (Rev 19 supervised managed mode)
+# CHARGE=on          enable supervised charging at multi-user.target (kernel thermal/OV/WDT/deadline guard)
+# CHARGE=off         keep charging inhibited after boot until 'solis-charge on'
+# CHARGE_VREG_MV     3856..4352 (4352 = stock 100%, 4208 = longevity ~90%)
+# CHARGE_ICHG_MA     60..480    (persistent USB-safe ceiling; use 'solis-charge wall' for session-only 1980 mA)
+# CHARGE_IINDPM_MA   100..500   (persistent USB-safe ceiling; use 'solis-charge wall' for session-only 2000 mA)
 CHARGE=$1
+CHARGE_VREG_MV=$2
+CHARGE_ICHG_MA=$3
+CHARGE_IINDPM_MA=$4
 EOF
 	); then
 		rm -f "$tmp" 2>/dev/null || true
@@ -76,12 +151,42 @@ commit_conf() {
 }
 
 write_conf() {
-	prepare_conf "$1" && commit_conf
+	prepare_conf "$1" "$2" "$3" "$4" && commit_conf
+}
+
+write_sysfs_req() {
+	path=$1
+	val=$2
+	if ! ( printf '%s\n' "$val" > "$path" ); then
+		echo "solis-charge: failed to write '$val' to $path" >&2
+		return 1
+	fi
+	return 0
+}
+
+apply_limits() {
+	need_root
+	mode=$(charger_limit_mode)
+	if [ "$mode" = "legacy" ]; then
+		echo "solis-charge: note: legacy read-only charger kernel (0444 limits); hardware limits not programmable" >&2
+		return 0
+	fi
+	if [ "$mode" != "managed" ]; then
+		echo "solis-charge: error: incomplete charger limit sysfs interface ($mode); refusing to proceed" >&2
+		return 1
+	fi
+	vreg_uv=$(( $1 * 1000 ))
+	ichg_ua=$(( $2 * 1000 ))
+	iindpm_ua=$(( $3 * 1000 ))
+	write_sysfs_req "$IINDPM_F" "$iindpm_ua" || return 1
+	write_sysfs_req "$ICHG_F" "$ichg_ua" || return 1
+	write_sysfs_req "$VREG_F" "$vreg_uv" || return 1
+	return 0
 }
 
 set_beh() {
 	need_root
-	if [ ! -w "$BEH" ]; then
+	if [ ! -e "$BEH" ]; then
 		echo "solis-charge: $BEH not available (kernel without CE guard?)" >&2
 		return 1
 	fi
@@ -92,16 +197,69 @@ set_beh() {
 	return 0
 }
 
+fmt_mv() {
+	case "${1:-}" in
+	''|*[!0-9-]*) echo "n/a" ;;
+	*) awk -v v="$1" 'BEGIN { printf "%.3f V", v / 1000000 }' ;;
+	esac
+}
+
+fmt_ma() {
+	case "${1:-}" in
+	''|*[!0-9-]*) echo "n/a" ;;
+	*) awk -v v="$1" 'BEGIN { printf "%d mA", v / 1000 }' ;;
+	esac
+}
+
 show_status() {
-	cfg=$(read_conf)
-	echo "Config:    CHARGE=$cfg ($CONF)"
+	load_conf
+	echo "Config:    CHARGE=$CFG_CHARGE VREG=${CFG_VREG_MV}mV ICHG=${CFG_ICHG_MA}mA IINDPM=${CFG_IINDPM_MA}mA ($CONF)"
 	if [ -d "$CHG" ]; then
+		echo "Mode:      $(charger_limit_mode)"
 		echo "Behaviour: $(rd "$BEH")"
 		echo "Guard:     $(rd "$GUARD")"
+		[ -r "$SRC_GEN_F" ] && echo "SourceGen: $(rd "$SRC_GEN_F")"
 		echo "Charger:   online=$(rd "$CHG/online") status=$(rd "$CHG/status") health=$(rd "$CHG/health")"
+		echo "Limits:    vreg=$(fmt_mv "$(rd "$VREG_F")") ichg=$(fmt_ma "$(rd "$ICHG_F")") iindpm=$(fmt_ma "$(rd "$IINDPM_F")")"
 	else
 		echo "Charger:   not present"
 	fi
+}
+
+do_wall_session() {
+	mode=$1
+	want_gen=${2:-}
+	with_lock
+	load_conf
+	if [ "$(charger_limit_mode)" != "managed" ] || [ ! -r "$SRC_GEN_F" ] || [ ! -e "$WALL_GEN_F" ]; then
+		echo "solis-charge: error: 'wall' requires Rev 19 managed charger kernel with generation-bound wall control" >&2
+		exit 1
+	fi
+	# Capture source_gen as the VERY FIRST source-dependent eligibility read
+	# (or use strictly validated caller-pinned token) and submit that exact token
+	# to charge_wall_gen so a cable swap after the first check can never grant
+	# wall limits to a new source, and an empty/zero/leading-zero pin fails closed.
+	if [ "$mode" = "pinned" ]; then
+		src_gen=$want_gen
+	else
+		src_gen=$(rd "$SRC_GEN_F")
+	fi
+	case "$src_gen" in
+	''|0*|*[!0-9]*)
+		echo "solis-charge: error: 'wall' requires active plugged-in charging and a canonical nonzero source_gen (got '${src_gen}'); run 'solis-charge on' while plugged into a 2 A wall adapter first" >&2
+		exit 1
+		;;
+	esac
+	# Atomic generation-bound session-only grant: kernel verifies source_gen
+	# matches the exact active VBUS session (returns -ESTALE on any cable swap)
+	# and never persists to charge.conf.
+	if ! write_sysfs_req "$WALL_GEN_F" "$src_gen"; then
+		echo "solis-charge: error: wall fast-charge rejected for source_gen=$src_gen (VBUS source changed or guard not ok); USB limits remain active" >&2
+		show_status
+		exit 1
+	fi
+	echo "solis-charge: session-only wall fast-charge active for source_gen=$src_gen (1980 mA / 2000 mA); auto-reverts to 480 mA / 500 mA on unplug, pause, or reboot"
+	show_status
 }
 
 cmd=${1:-status}
@@ -111,6 +269,8 @@ status)
 	;;
 on)
 	with_lock
+	load_conf
+	apply_limits "$CFG_VREG_MV" "$CFG_ICHG_MA" "$CFG_IINDPM_MA"
 	set_beh auto
 	show_status
 	;;
@@ -119,16 +279,27 @@ off)
 	set_beh inhibit-charge
 	show_status
 	;;
+wall)
+	if [ "$#" -gt 2 ]; then
+		echo "Usage: solis-charge wall [source_gen]" >&2
+		exit 2
+	elif [ "$#" -eq 2 ]; then
+		do_wall_session pinned "$2"
+	else
+		do_wall_session auto
+	fi
+	;;
 enable)
 	with_lock
-	if [ -d "$CONF" ] || ! prepare_conf on; then
+	load_conf
+	if [ -d "$CONF" ] || ! prepare_conf on "$CFG_VREG_MV" "$CFG_ICHG_MA" "$CFG_IINDPM_MA"; then
 		echo "solis-charge: error: cannot persist CHARGE=on to $CONF" >&2
 		show_status
 		exit 1
 	fi
 	live_enabled=0
 	if [ -e "$BEH" ]; then
-		if ! set_beh auto; then
+		if ! apply_limits "$CFG_VREG_MV" "$CFG_ICHG_MA" "$CFG_IINDPM_MA" || ! set_beh auto; then
 			rm -f "${CONF}.tmp.$$" 2>/dev/null || true
 			show_status
 			exit 1
@@ -151,9 +322,10 @@ enable)
 	;;
 disable)
 	with_lock
+	load_conf
 	save_rc=0
 	live_rc=0
-	if ! write_conf off; then
+	if ! write_conf off "$CFG_VREG_MV" "$CFG_ICHG_MA" "$CFG_IINDPM_MA"; then
 		save_rc=1
 	fi
 	if [ -e "$BEH" ]; then
@@ -163,7 +335,8 @@ disable)
 		fi
 	fi
 	if [ "$save_rc" != 0 ]; then
-		if [ "$(read_conf)" = on ]; then
+		load_conf
+		if [ "$CFG_CHARGE" = on ]; then
 			echo "solis-charge: warning: could not save CHARGE=off to $CONF; saved CHARGE=on may take effect at next boot" >&2
 		else
 			echo "solis-charge: warning: could not update $CONF" >&2
@@ -172,21 +345,80 @@ disable)
 	show_status
 	[ "$save_rc" = 0 ] && [ "$live_rc" = 0 ]
 	;;
+profile)
+	prof=${2:-}
+	case "$prof" in
+	usb)       pv=4352; pc=480; pi=500 ;;
+	longevity) pv=4208; pc=480; pi=500 ;;
+	wall)
+		if [ "$#" -gt 3 ]; then
+			echo "Usage: solis-charge profile wall [source_gen]" >&2
+			exit 2
+		elif [ "$#" -eq 3 ]; then
+			do_wall_session pinned "$3"
+		else
+			do_wall_session auto
+		fi
+		exit 0
+		;;
+	*)
+		echo "Usage: solis-charge profile <usb|longevity|wall>" >&2
+		exit 2
+		;;
+	esac
+	with_lock
+	load_conf
+	old_v=$CFG_VREG_MV; old_c=$CFG_ICHG_MA; old_i=$CFG_IINDPM_MA
+	if [ -d "$CONF" ] || ! prepare_conf "$CFG_CHARGE" "$pv" "$pc" "$pi"; then
+		echo "solis-charge: error: cannot persist profile '$prof' to $CONF" >&2
+		show_status
+		exit 1
+	fi
+	if [ -e "$BEH" ]; then
+		if ! apply_limits "$pv" "$pc" "$pi"; then
+			rm -f "${CONF}.tmp.$$" 2>/dev/null || true
+			if ! apply_limits "$old_v" "$old_c" "$old_i"; then
+				echo "solis-charge: error: failed to restore previous limits (${old_v}mV/${old_c}mA/${old_i}mA)" >&2
+			fi
+			show_status
+			exit 1
+		fi
+	fi
+	if ! commit_conf; then
+		echo "solis-charge: error: failed to commit profile '$prof' to $CONF" >&2
+		if [ -e "$BEH" ] && ! apply_limits "$old_v" "$old_c" "$old_i"; then
+			echo "solis-charge: error: failed to restore previous limits (${old_v}mV/${old_c}mA/${old_i}mA)" >&2
+		fi
+		show_status
+		exit 1
+	fi
+	show_status
+	;;
 apply)
 	with_lock
-	cfg=$(read_conf)
+	load_conf
 	if [ ! -e "$BEH" ]; then
 		exit 0
 	fi
-	if [ "$cfg" = on ]; then
-		set_beh auto
+	if [ "$CFG_CHARGE" = on ]; then
+		mode=$(charger_limit_mode)
+		if [ "$mode" = "managed" ]; then
+			apply_limits "$CFG_VREG_MV" "$CFG_ICHG_MA" "$CFG_IINDPM_MA"
+			set_beh auto
+		else
+			# Fail closed on mixed Rev 19 overlay + pre-Rev-19 legacy kernel:
+			# automatic boot-time CHARGE=on is only authorized with supervised
+			# managed charging (writable limits + 30 s deadline + IRQ 54).
+			set_beh inhibit-charge
+			echo "solis-charge: warning: $mode charger kernel; refusing automatic boot enable of CHARGE=on (kept inhibit-charge)" >&2
+		fi
 	else
 		set_beh inhibit-charge
 	fi
-	logger -t solis-charge "applied CHARGE=$cfg -> behaviour='$(rd "$BEH")' guard='$(rd "$GUARD")'" 2>/dev/null || true
+	logger -t solis-charge "applied CHARGE=$CFG_CHARGE (${CFG_VREG_MV}mV/${CFG_ICHG_MA}mA/${CFG_IINDPM_MA}mA) -> behaviour='$(rd "$BEH")' guard='$(rd "$GUARD")'" 2>/dev/null || true
 	;;
 *)
-	echo "Usage: solis-charge [status|on|off|enable|disable|apply]" >&2
+	echo "Usage: solis-charge [status|on|off|enable|disable|wall|profile <usb|longevity|wall>|apply]" >&2
 	exit 2
 	;;
 esac

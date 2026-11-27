@@ -1,0 +1,210 @@
+#!/usr/bin/perl
+# Read or synchronize the hardware RTC (/dev/rtc0) using Linux RTC_RD_TIME /
+# RTC_SET_TIME ioctls. Requires no util-linux-extra / hwclock package.
+use strict;
+use warnings;
+use Fcntl qw(O_RDONLY O_RDWR);
+use POSIX qw(strftime);
+use Time::Local qw(timegm_modern);
+
+# Linux UAPI <linux/rtc.h> + <asm-generic/ioctl.h> (32-bit int struct rtc_time = 36 bytes)
+use constant {
+	RTC_RD_TIME    => 0x80247009,
+	RTC_SET_TIME   => 0x4024700a,
+	MIN_EPOCH      => 1577836800,  # 2020-01-01 00:00:00 UTC
+	MAX_EPOCH_S32  => 2147483647,  # 2038-01-19 03:14:07 UTC (stock Android 32-bit signed limit)
+	MAX_EPOCH_2095 => 3976214399,  # 2095-12-31 23:59:59 UTC (MT6357 7-bit year limit)
+};
+
+my $DEV       = $ENV{SOLIS_RTC_DEV}       // '/dev/rtc0';
+my $SYS_EPOCH = $ENV{SOLIS_RTC_SYS_EPOCH} // '/sys/class/rtc/rtc0/since_epoch';
+my $OF_NODE   = $ENV{SOLIS_RTC_OF_NODE}   // '/sys/class/rtc/rtc0/device/of_node';
+my $RTC_NAME  = $ENV{SOLIS_RTC_NAME}      // '/sys/class/rtc/rtc0/name';
+
+sub need_root {
+	if ($> != 0) {
+		print STDERR "solis-rtc: must be run as root (try sudo)\n";
+		exit 1;
+	}
+}
+
+sub read_raw {
+	my ($path) = @_;
+	open(my $fh, '<:raw', $path) or return undef;
+	local $/ = undef;
+	my $data = <$fh>;
+	close($fh);
+	return $data;
+}
+
+# Detect active kernel RTC capability so mixed-version writes (e.g. Rev 19 tool
+# on a pre-Rev-19 kernel without mediatek,base-year = <1968>) and unrecognized
+# RTCs fail closed (diagnostic read/status only).
+sub detect_rtc_mode {
+	my $compat_raw = read_raw("$OF_NODE/compatible");
+	my @compats = defined $compat_raw ? grep { length $_ } split(/\0/, $compat_raw) : ();
+	my $name = read_raw($RTC_NAME);
+	if (defined $name) {
+		$name =~ s/^\s+|\s+$//g;
+	}
+
+	my $is_mtk = 0;
+	for my $c (@compats) {
+		if ($c =~ /^mediatek,mt63\d+-rtc$/) {
+			$is_mtk = 1;
+			last;
+		}
+	}
+	if (!$is_mtk && defined $name && $name =~ /mt63\d+/i) {
+		$is_mtk = 1;
+	}
+
+	if ($is_mtk) {
+		my $by_path = "$OF_NODE/mediatek,base-year";
+		if (-e $by_path) {
+			my $by_raw = read_raw($by_path);
+			if (defined $by_raw && length($by_raw) == 4 && unpack('N', $by_raw) == 1968) {
+				if (-e "$OF_NODE/skyroam,stock-s32-limit") {
+					return ('native-mtk-s32', 1, MAX_EPOCH_S32);
+				}
+				# Even on a base-1968-only kernel without stock-s32-limit,
+				# keep writes within stock Android's signed 32-bit epoch limit.
+				return ('native-mtk-1968-s32', 1, MAX_EPOCH_S32);
+			}
+			return ('malformed-mtk', 0, 0);
+		}
+		return ('legacy-mtk', 0, 0);
+	}
+
+	# Require affirmative vendor,model DT identification for writable generic RTCs
+	# (e.g. QEMU arm,pl031); missing or malformed metadata stays diagnostic-only.
+	if (@compats) {
+		for my $c (@compats) {
+			if ($c =~ /^[a-z0-9][a-z0-9._-]*,[a-z0-9][a-z0-9._-]*$/i) {
+				return ('generic', 1, MAX_EPOCH_2095);
+			}
+		}
+	}
+
+	return ('unknown', 0, 0);
+}
+
+sub read_rtc_ioctl {
+	my ($dev) = @_;
+	sysopen(my $fh, $dev, O_RDONLY) or return;
+	my $buf = "\0" x 36;
+	my $ok = ioctl($fh, RTC_RD_TIME, $buf);
+	close($fh);
+	return unless defined $ok;
+	my ($sec, $min, $hour, $mday, $mon, $year, $wday, $yday, $isdst) = unpack('i9', $buf);
+	my $epoch = eval { timegm_modern($sec, $min, $hour, $mday, $mon, $year + 1900) };
+	return unless defined $epoch;
+	return ($epoch, $sec, $min, $hour, $mday, $mon + 1, $year + 1900);
+}
+
+sub read_rtc_sysfs {
+	open(my $fh, '<', $SYS_EPOCH) or return;
+	my $line = <$fh>;
+	close($fh);
+	return unless defined $line && $line =~ /^(\d+)\s*$/;
+	my $epoch = 0 + $1;
+	my ($sec, $min, $hour, $mday, $mon, $year) = gmtime($epoch);
+	return ($epoch, $sec, $min, $hour, $mday, $mon + 1, $year + 1900);
+}
+
+sub fmt_utc {
+	my ($epoch) = @_;
+	return strftime('%Y-%m-%d %H:%M:%S UTC', gmtime($epoch));
+}
+
+my ($mode, $writable, $max_epoch) = detect_rtc_mode();
+my $cmd = $ARGV[0] // 'read';
+
+if ($cmd eq 'read' || $cmd eq 'status') {
+	my @r = read_rtc_ioctl($DEV);
+	@r = read_rtc_sysfs() unless @r;
+	if (!@r) {
+		print STDERR "solis-rtc: cannot read $DEV or $SYS_EPOCH\n";
+		exit 1;
+	}
+	my ($rtc_ep) = @r;
+	my $sys_ep = time();
+	my $diff = $rtc_ep - $sys_ep;
+	printf "Mode:   %s (%s)\n", $mode, $writable ? 'writable' : 'read-only/legacy';
+	printf "RTC:    %s (epoch %d)\n", fmt_utc($rtc_ep), $rtc_ep;
+	printf "System: %s (epoch %d)\n", fmt_utc($sys_ep), $sys_ep;
+	printf "Offset: %+d s\n", $diff;
+	exit 0;
+}
+
+if ($cmd eq 'sync' || $cmd eq 'systohc') {
+	need_root();
+	if (!$writable) {
+		print STDERR "solis-rtc: refusing write on $mode kernel (missing mediatek,base-year = <1968>; would corrupt firmware clock)\n";
+		exit 1;
+	}
+	my $now = time();
+	if ($now < MIN_EPOCH || $now > $max_epoch) {
+		printf STDERR "solis-rtc: refusing to write out-of-range system time %s (allowed %s .. %s)\n",
+			fmt_utc($now), fmt_utc(MIN_EPOCH), fmt_utc($max_epoch);
+		exit 1;
+	}
+	my ($sec, $min, $hour, $mday, $mon, $year, $wday, $yday) = gmtime($now);
+	sysopen(my $fh, $DEV, O_RDWR) or do {
+		print STDERR "solis-rtc: cannot open $DEV: $!\n";
+		exit 1;
+	};
+	my $buf = pack('i9', $sec, $min, $hour, $mday, $mon, $year, $wday, $yday, 0);
+	ioctl($fh, RTC_SET_TIME, $buf) or do {
+		my $err = $!;
+		close($fh);
+		print STDERR "solis-rtc: RTC_SET_TIME failed on $DEV: $err\n";
+		exit 1;
+	};
+	my $rb = "\0" x 36;
+	ioctl($fh, RTC_RD_TIME, $rb) or do {
+		my $err = $!;
+		close($fh);
+		print STDERR "solis-rtc: RTC_RD_TIME readback failed on $DEV: $err\n";
+		exit 1;
+	};
+	close($fh);
+	my ($rsec, $rmin, $rhour, $rmday, $rmon, $ryear) = unpack('i6', $rb);
+	my $rb_ep = eval { timegm_modern($rsec, $rmin, $rhour, $rmday, $rmon, $ryear + 1900) };
+	if (!defined $rb_ep || abs($rb_ep - $now) > 2) {
+		printf STDERR "solis-rtc: readback mismatch (wrote %s, read %04d-%02d-%02d %02d:%02d:%02d UTC)\n",
+			fmt_utc($now), $ryear + 1900, $rmon + 1, $rmday, $rhour, $rmin, $rsec;
+		exit 1;
+	}
+	printf "RTC synced to %s (verified readback %s, mode %s)\n", fmt_utc($now), fmt_utc($rb_ep), $mode;
+	exit 0;
+}
+
+if ($cmd eq 'hctosys') {
+	need_root();
+	if (!$writable) {
+		print STDERR "solis-rtc: refusing hctosys on $mode kernel (raw RTC uses legacy offset encoding)\n";
+		exit 1;
+	}
+	my @r = read_rtc_ioctl($DEV);
+	if (!@r) {
+		print STDERR "solis-rtc: cannot read $DEV via ioctl\n";
+		exit 1;
+	}
+	my ($rtc_ep, $sec, $min, $hour, $mday, $mon, $year) = @r;
+	if ($rtc_ep < MIN_EPOCH || $rtc_ep > MAX_EPOCH_2095) {
+		printf STDERR "solis-rtc: refusing to set system clock to out-of-range RTC time %s\n", fmt_utc($rtc_ep);
+		exit 1;
+	}
+	my $ts = sprintf('%04d-%02d-%02d %02d:%02d:%02d', $year, $mon, $mday, $hour, $min, $sec);
+	my $rc = system('date', '-u', '-s', $ts);
+	if ($rc != 0) {
+		print STDERR "solis-rtc: date -u -s failed\n";
+		exit 1;
+	}
+	printf "System clock set from RTC to %s UTC\n", $ts;
+	exit 0;
+}
+
+print STDERR "Usage: solis-rtc [read|status|sync|hctosys]\n";
+exit 2;

@@ -101,6 +101,7 @@ CONFIG_XZ_DEC_ARM=y
 CONFIG_XZ_DEC_ARMTHUMB=y
 CONFIG_FW_LOADER=y
 CONFIG_RTC_HCTOSYS=y
+CONFIG_RTC_SYSTOHC=y
 CONFIG_RTC_INTF_SYSFS=y
 CONFIG_RTC_INTF_PROC=y
 CONFIG_RTC_INTF_DEV=y
@@ -387,10 +388,8 @@ CONFIG_FS_ENCRYPTION=y
 CONFIG_QUOTA=y
 CONFIG_QFMT_V2=y
 CONFIG_F2FS_FS_SECURITY=y
-# CONFIG_RTC_SYSTOHC stays off (it is in config/solis.defaults-off): the stock
-# firmware stores the year as an offset from 1968, mainline's mt6397 driver as
-# an offset from 1900, so a kernel that wrote the RTC would move Android's
-# clock by 68 years.
+# CONFIG_RTC_SYSTOHC is enabled above now that mt6357-rtc uses mediatek,base-year = <1968>,
+# matching Preloader/LK/Stock Android's 1968..2095 RTC year encoding.
 
 # --- bring-up conveniences
 # No /dev/mem: the bring-up image offers a passwordless root shell over USB.

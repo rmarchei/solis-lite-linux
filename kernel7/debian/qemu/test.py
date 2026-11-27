@@ -589,7 +589,7 @@ echo guarded: zeroout_rc=$z discard_rc=$d blocks=$b0/$b1/$b2 unwritten=$u nonzer
         rc, o = sh("date -u -d @$((3688905213 - 4039286400)) '+%F %T'; grep -c RANGE=4039286400 /usr/local/lib/solis/rtc-clock; journalctl -b -o cat -u solis-rtc-clock | tail -n1")
         check("RTC arithmetic: trial 4's reading 3688905213 is stored as 1958-11-24 15:53:33 (= 2026)",
               o.splitlines()[0] == "1958-11-24 15:53:33" and o.splitlines()[1] == "1", o)
-        check("an RTC that is not in the stock encoding leaves the clock alone", "clock left alone" in o or "not the stock" in m.all, o)
+        check("an RTC in native calendar range leaves the kernel hctosys clock intact", "leaving kernel hctosys clock intact" in o or "clock left alone" in o or "hctosys" in m.all, o)
         rc, o = sh("ls -d /var/log/journal 2>&1 | tail -n1; journalctl --header | grep -c 'File path: /run/log/journal'; journalctl --header | grep -c 'File path: /var'")
         check("journal is volatile (only in /run)", "No such file" in o and o.splitlines()[1] != "0" and o.splitlines()[2] == "0", o)
         rc, o = sh("for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer systemd-pstore.service systemd-networkd-wait-online.service; do systemctl is-enabled $u; done | sort -u | tr '\\n' ' '")
@@ -597,8 +597,9 @@ echo guarded: zeroout_rc=$z discard_rc=$d blocks=$b0/$b1/$b2 unwritten=$u nonzer
         rc, o = sh("systemctl get-default; cat /etc/machine-id | wc -c; ls /etc/ssh/ssh_host_*_key | wc -l; sshd -t && echo sshd-config-ok")
         check("multi-user default, machine-id and SSH host keys generated on first boot, sshd config valid",
               o.split() == ["multi-user.target", "33", "3", "sshd-config-ok"], o)
-        rc, o = sh("ls /usr/sbin/hwclock /sbin/hwclock 2>&1 | grep -c 'No such'; zcat /proc/config.gz | grep -c '^CONFIG_RTC_SYSTOHC=y'")
-        check("no hwclock binary, kernel without RTC_SYSTOHC", o.split() == ["2", "0"], o)
+        rc, o = sh("zcat /proc/config.gz | grep -c '^CONFIG_RTC_SYSTOHC=y'; solis-rtc read; solis-rtc sync; mkdir -p /run/of-leg && printf 'mediatek,mt6357-rtc\\0' > /run/of-leg/compatible && (SOLIS_RTC_OF_NODE=/run/of-leg solis-rtc sync >/dev/null 2>&1 && echo LEG_ALLOW || echo LEG_REFUSED); rm -rf /run/of-leg")
+        check("kernel has CONFIG_RTC_SYSTOHC=y, solis-rtc read/sync works on /dev/rtc0, and legacy MT6357 sync is refused",
+              o.splitlines()[0] == "1" and "RTC:" in o and "RTC synced to" in o and "LEG_REFUSED" in o, o)
 
         # --- USB gadget, network, ssh: the emulated machine's own host
         # controller (dummy_hcd) is plugged into its own gadget
@@ -656,9 +657,9 @@ echo accepted=$(journalctl -b -o cat -u ssh | grep -c 'Accepted publickey for ro
               v.get("login") == "IN-0-solis" and v.get("accepted", "0") != "0", o)
         check("SSH: no personal keys or certificates embedded by default",
               v.get("shipped_certs") == "0" and v.get("shipped_keys") == "0", o)
-        rc, o = sh("su - solis -c 'echo IW=$(command -v iw); echo BAT=$(command -v solis-battery); echo CHG=$(command -v solis-charge); solis-battery | head -n1; solis-charge status | head -n1; ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && echo PING=ok || echo PING=fail'")
-        check("non-root 'solis' login shell has /usr/sbin/iw, solis-battery, solis-charge in PATH and unprivileged ping works",
-              "IW=/usr/sbin/iw" in o and "BAT=/usr/local/sbin/solis-battery" in o and "CHG=/usr/local/sbin/solis-charge" in o and "Battery: not present" in o and "Config:    CHARGE=off" in o and "PING=ok" in o, o)
+        rc, o = sh("su - solis -c 'echo IW=$(command -v iw); echo BAT=$(command -v solis-battery); echo CHG=$(command -v solis-charge); echo RTC=$(command -v solis-rtc); solis-battery | head -n1; solis-charge status | head -n1; ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && echo PING=ok || echo PING=fail'")
+        check("non-root 'solis' login shell has /usr/sbin/iw, solis-battery, solis-charge, solis-rtc in PATH and unprivileged ping works",
+              "IW=/usr/sbin/iw" in o and "BAT=/usr/local/sbin/solis-battery" in o and "CHG=/usr/local/sbin/solis-charge" in o and "RTC=/usr/local/sbin/solis-rtc" in o and "Battery: not present" in o and "Config:    CHARGE=on VREG=4352mV ICHG=480mA IINDPM=500mA" in o and "PING=ok" in o, o)
 
         # --- failsafe
         rc, o = sh("journalctl -b -o cat -k | grep -c 'failsafe: ARMED'; touch /run/stay-up; sleep 6; systemctl is-active solis-failsafe; journalctl -b -o cat -k | grep -c 'failsafe: cancelled'")

@@ -51,3 +51,8 @@
 0051-watchdog-mtk_wdt-register-MT6739-power-off-restart-fallback-ahead-of.patch
 0052-power-reset-add-MediaTek-MT6357-PMIC-power-off-driver-and-MFD-cell.patch
 0053-ARM-dts-mediatek-mt6739-wire-MT6357-power-off-controller.patch
+0054-rtc-mt6397-support-mediatek-base-year-1968-and-harden-time-alarm-wri.patch
+0055-ARM-dts-configs-mt6739-set-MT6357-RTC-base-year-1968-and-enable-RTC_.patch
+0056-power-supply-bq256xx-add-supervised-host-managed-charging-mode-for-B.patch
+0057-ARM-dts-mediatek-mt6739-enable-supervised-managed-BQ25601-charging-o.patch
+0058-mfd-mt6358-irq-only-update-enable-cache-after-regmap_update_bits-suc.patch

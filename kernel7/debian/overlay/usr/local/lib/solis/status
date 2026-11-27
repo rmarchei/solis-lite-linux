@@ -1,17 +1,61 @@
 #!/bin/sh
-# LED status daemon for the Skyroam Solis Lite:
-#   - data_white: on when a USB host has configured the gadget
-#   - state_bar0..7 + state_red:
-#       * when /sys/class/power_supply/battery is present: live 8-bar battery
-#         gauge (dim steady glow, top active bar blinks while charging, red
-#         blink at <=15% or solid red on overheat/cold/overvoltage). Yields
-#         while /run/solis-led-flash is held by solis-powerbtn.
-#       * otherwise (e.g. QEMU): legacy bring-up indicators (bar0 heartbeat,
-#         bar1 userspace, bar2 USB ready, bar3 host configured).
-# (wifi_white/wifi_red are owned by solis-wifi; signal_red by solis-failsafe.)
+# Keep the LEDs in step with the system state, without touching them unless
+# something changed:
+#   - 8 white bar LEDs show battery state when /sys/class/power_supply/battery
+#     is present (steady on USB/Full/low/fault, chasing tip when charging;
+#     darkened on healthy battery idle by default via /etc/solis/power.conf to
+#     save idle power, while short-pressing power lights the animated gauge).
+#   - state_red has a SINGLE AUTHORITY (this main loop; powerbtn short-press
+#     animations never write state_red). Potentially-blocking I2C/ADC telemetry
+#     reads run in a separate collector subshell publishing charger health and
+#     battery telemetry to independent atomic tmpfs snapshots so a blocked
+#     gauge read can NEVER delay lockless charge_guard OR charger health faults.
+#     The foreground loop polls lockless charge_guard every 1 s even on idle.
+#   - data_white: USB host connected (UDC configured + charger online).
+# Runs under systemd (solis-status.service).  Uses shell built-ins for sysfs
+# reads to minimize idle CPU wakeups.
 . /usr/local/lib/solis/functions
 
 BAT=/sys/class/power_supply/battery
+CHG=/sys/class/power_supply/bq256xx-charger
+POWER_CONF=/etc/solis/power.conf
+TELEM_CHG=/run/solis-status-chg
+TELEM_BAT=/run/solis-status-bat
+
+rd1() {
+	_v=
+	[ -r "$1" ] && IFS= read -r _v < "$1" 2>/dev/null || _v=
+}
+
+udc_state_nofork() {
+	_udc=none
+	for _f in /sys/class/udc/*/state; do
+		if [ -r "$_f" ]; then
+			IFS= read -r _udc < "$_f" 2>/dev/null || _udc=none
+			return 0
+		fi
+	done
+}
+
+read_led_idle_policy() {
+	_led_idle=auto
+	[ -f "$POWER_CONF" ] && [ -r "$POWER_CONF" ] || return 0
+	while IFS= read -r _line || [ -n "$_line" ]; do
+		_line=${_line%%#*}
+		while :; do
+			case "$_line" in
+			' '*|'	'*) _line=${_line#?} ;;
+			*' '|*'	') _line=${_line%?} ;;
+			*) break ;;
+			esac
+		done
+		case "$_line" in
+		LED_BATTERY_IDLE=auto)   _led_idle=auto ;;
+		LED_BATTERY_IDLE=dim)    _led_idle=dim ;;
+		LED_BATTERY_IDLE=always) _led_idle=always ;;
+		esac
+	done < "$POWER_CONF" 2>/dev/null || true
+}
 
 led_set_steady() { # led_set_steady <name> <brightness>
 	led_trigger "$1" none
@@ -19,26 +63,29 @@ led_set_steady() { # led_set_steady <name> <brightness>
 }
 
 led_set_blink() { # led_set_blink <name> <brightness> <on_ms> <off_ms>
-	led_trigger "$1" none
-	led "$1" "$2"
 	led_trigger "$1" timer
-	[ -w "/sys/class/leds/$1/delay_on" ] && echo "$3" > "/sys/class/leds/$1/delay_on" 2>/dev/null || true
+	led "$1" "$2"
+	[ -w "/sys/class/leds/$1/delay_on" ]  && echo "$3" > "/sys/class/leds/$1/delay_on"  2>/dev/null || true
 	[ -w "/sys/class/leds/$1/delay_off" ] && echo "$4" > "/sys/class/leds/$1/delay_off" 2>/dev/null || true
 }
 
-apply_battery_ring() { # apply_battery_ring <status> <bars> <red_mode>
-	st=$1
+apply_white_bars() { # apply_white_bars <mode> <bars>
+	mode=$1
 	bars=$2
-	red=$3
 	i=0
 	while [ "$i" -lt 8 ]; do
-		if [ "$st" = "Full" ]; then
+		case "$mode" in
+		dark)
+			led_set_steady "state_bar$i" 0
+			;;
+		full|dim)
 			if [ "$i" -lt "$bars" ]; then
 				led_set_steady "state_bar$i" 2
 			else
 				led_set_steady "state_bar$i" 0
 			fi
-		elif [ "$st" = "Charging" ]; then
+			;;
+		charging)
 			if [ "$bars" -gt 0 ] && [ "$i" -eq $((bars - 1)) ]; then
 				led_set_blink "state_bar$i" 12 500 500
 			elif [ "$i" -lt "$bars" ]; then
@@ -46,109 +93,273 @@ apply_battery_ring() { # apply_battery_ring <status> <bars> <red_mode>
 			else
 				led_set_steady "state_bar$i" 0
 			fi
-		else
+			;;
+		*)
 			if [ "$i" -lt "$bars" ]; then
 				led_set_steady "state_bar$i" 6
 			else
 				led_set_steady "state_bar$i" 0
 			fi
-		fi
+			;;
+		esac
 		i=$((i + 1))
 	done
+}
 
-	case "$red" in
+apply_red_led() { # apply_red_led <fault|low|off>
+	case "$1" in
 	fault) led_set_steady state_red 20 ;;
-	low)   led_set_blink state_red 20 250 750 ;;
+	low)   led_set_blink state_red 10 200 1800 ;;
 	*)     led_set_steady state_red 0 ;;
 	esac
 }
 
-has_bat=0
-[ -r "$BAT/capacity" ] && has_bat=1
-[ "$has_bat" = 0 ] && led state_bar1 20
+is_health_fault() {
+	case "$1" in
+	Overheat|Cold|Hot|Dead|"Over voltage"|"Under voltage"|"Safety timer expire"|"Unspecified failure"|"Over current"|"No battery"|"Blown fuse"|"Cell imbalance")
+		return 0 ;;
+	esac
+	return 1
+}
 
-ready=-
-linked=-
-prev_bat=
-was_flashing=0
-
-while :; do
-	r=0
-	if [ -n "$(cat /sys/kernel/config/usb_gadget/solis/UDC 2>/dev/null)" ] &&
-		[ -d /sys/class/net/usb0 ] && [ -e /run/sshd.pid ]; then
-		r=1
-	fi
-	if [ "$r" != "$ready" ]; then
-		ready=$r
-		if [ "$r" = 1 ]; then
-			[ "$has_bat" = 0 ] && led state_bar2 20
-			log "status: USB services ready (ACM shell, usb0 $DEV_IP, sshd)"
-		else
-			[ "$has_bat" = 0 ] && led state_bar2 0
+# Two independent telemetry collectors:
+#   - chg_telemetry_loop publishes USB/charger health to TELEM_CHG and NEVER
+#     touches battery ADC files, so a blocked battery read can never prevent
+#     retrying a failed charger rename or sampling subsequent charger faults.
+#   - bat_telemetry_loop publishes battery capacity/status/health to TELEM_BAT.
+# Each remembers its last line ONLY after atomic write+rename succeeds.
+chg_telemetry_loop() {
+	tc_prev=""
+	while :; do
+		t_r=0
+		rd1 /sys/kernel/config/usb_gadget/solis/UDC
+		if [ -n "$_v" ] && [ -d /sys/class/net/usb0 ] && [ -e /run/sshd.pid ]; then
+			t_r=1
 		fi
-	fi
 
-	l=0
-	if [ "$(udc_state)" = configured ]; then
-		if [ -d /sys/class/power_supply/bq256xx-charger ]; then
-			chg_on=$(cat /sys/class/power_supply/bq256xx-charger/online 2>/dev/null || true)
-			[ "$chg_on" = 1 ] && l=1
-		else
-			l=1
+		t_chg_on=0
+		t_chg_hlth=""
+		if [ -d "$CHG" ]; then
+			rd1 "$CHG/online"
+			[ "$_v" = 1 ] && t_chg_on=1
+			rd1 "$CHG/health"
+			t_chg_hlth=$_v
 		fi
-	fi
-	if [ "$l" != "$linked" ]; then
-		if [ "$l" = 1 ]; then
-			[ "$has_bat" = 0 ] && led state_bar3 20
-			led data_white 40
-			log "status: USB host configured the gadget"
-		else
-			[ "$has_bat" = 0 ] && led state_bar3 0
-			led data_white 0
-			[ "$linked" = 1 ] && log "status: USB host gone (udc state: $(udc_state))"
-		fi
-		linked=$l
-	fi
 
-	if [ "$has_bat" = 0 ] && [ -r "$BAT/capacity" ]; then
-		has_bat=1
-	fi
+		udc_state_nofork
+		t_udc=$_udc
 
-	if [ "$has_bat" = 1 ]; then
-		if [ -e /run/solis-led-flash ]; then
-			was_flashing=1
-		else
-			cap=$(cat "$BAT/capacity" 2>/dev/null || true)
-			st=$(cat "$BAT/status" 2>/dev/null || true)
-			hlth=$(cat "$BAT/health" 2>/dev/null || true)
-			case "$cap" in
-			''|*[!0-9]*) cap= ;;
-			esac
-			if [ -n "$cap" ]; then
-				if [ "$cap" -le 0 ]; then
-					bars=0
-				else
-					bars=$(((cap * 8 + 99) / 100))
-					[ "$bars" -gt 8 ] && bars=8
-				fi
-				red=off
-				case "$hlth" in
-				Overheat|Cold|Overvoltage) red=fault ;;
-				*)
-					if [ "$cap" -le 15 ] && [ "$st" != "Charging" ]; then
-						red=low
-					fi
-					;;
-				esac
-				key="$st:$bars:$red"
-				if [ "$key" != "$prev_bat" ] || [ "$was_flashing" = 1 ]; then
-					apply_battery_ring "$st" "$bars" "$red"
-					prev_bat=$key
-					was_flashing=0
-				fi
+		tc_line="${t_r}|${t_chg_on}|${t_udc}|${t_chg_hlth}"
+		if [ "$tc_line" != "$tc_prev" ]; then
+			if printf '%s\n' "$tc_line" > "${TELEM_CHG}.tmp" 2>/dev/null && \
+			   mv -f "${TELEM_CHG}.tmp" "$TELEM_CHG" 2>/dev/null; then
+				tc_prev=$tc_line
 			fi
 		fi
+
+		if [ "$t_chg_on" = 0 ] && [ "$t_udc" != configured ]; then
+			sleep 5
+		else
+			sleep 2
+		fi
+	done
+}
+
+bat_telemetry_loop() {
+	tb_prev=""
+	while :; do
+		t_has_bat=0
+		t_cap=""
+		t_st=""
+		t_bat_hlth=""
+		if [ -d "$BAT" ]; then
+			t_has_bat=1
+			rd1 "$BAT/capacity"; t_cap=$_v
+			rd1 "$BAT/status";   t_st=$_v
+			rd1 "$BAT/health";   t_bat_hlth=$_v
+			case "$t_cap" in
+			''|*[!0-9]*) t_cap="" ;;
+			esac
+		fi
+
+		tb_line="${t_has_bat}|${t_cap}|${t_st}|${t_bat_hlth}"
+		if [ "$tb_line" != "$tb_prev" ]; then
+			if printf '%s\n' "$tb_line" > "${TELEM_BAT}.tmp" 2>/dev/null && \
+			   mv -f "${TELEM_BAT}.tmp" "$TELEM_BAT" 2>/dev/null; then
+				tb_prev=$tb_line
+			fi
+		fi
+
+		if [ "$t_st" = "Charging" ]; then
+			sleep 2
+		else
+			sleep 5
+		fi
+	done
+}
+
+rm -f "$TELEM_CHG" "${TELEM_CHG}.tmp" "$TELEM_BAT" "${TELEM_BAT}.tmp" 2>/dev/null || true
+chg_telemetry_loop >/dev/null 2>&1 &
+CHG_PID=$!
+bat_telemetry_loop >/dev/null 2>&1 &
+BAT_PID=$!
+cleanup_exit() {
+	kill -TERM "$CHG_PID" "$BAT_PID" 2>/dev/null || true
+	kill -KILL "$CHG_PID" "$BAT_PID" 2>/dev/null || true
+	rm -f "$TELEM_CHG" "${TELEM_CHG}.tmp" "$TELEM_BAT" "${TELEM_BAT}.tmp" 2>/dev/null || true
+}
+cleanup_sig() {
+	cleanup_exit
+	exit 0
+}
+trap cleanup_exit EXIT
+trap cleanup_sig INT TERM
+
+has_bat=0
+if [ -d "$BAT" ]; then
+	has_bat=1
+else
+	led state_bar0 8
+	led state_bar2 0
+	led state_bar3 0
+fi
+
+ready=-1
+linked=-1
+prev_bars=""
+prev_red=""
+was_flashing=0
+
+r=0
+chg_on=0
+udc=none
+cap=""
+st=""
+chg_hlth=""
+bat_hlth=""
+
+while :; do
+	# 1. Lockless charge_guard read FIRST (never blocks on I2C/ADC/guard_lock).
+	guard=""
+	red=off
+	if [ -d "$CHG" ]; then
+		rd1 "$CHG/charge_guard"; guard=$_v
+		case "$guard" in
+		cold|hot|ntc-error|adc-error|i2c-error|overvoltage|latched|boost|vreg|gpio-error|verify-error|deadline)
+			red=fault ;;
+		esac
 	fi
 
-	sleep 2
+	# 2. Read independent non-blocking charger and battery tmpfs snapshots.
+	chg_ready=0
+	if [ -r "$TELEM_CHG" ]; then
+		IFS='|' read -r r chg_on udc chg_hlth < "$TELEM_CHG" 2>/dev/null && chg_ready=1 || true
+	fi
+	bat_ready=0
+	if [ -r "$TELEM_BAT" ]; then
+		IFS='|' read -r t_has_bat cap st bat_hlth < "$TELEM_BAT" 2>/dev/null && bat_ready=1 || true
+		[ "${t_has_bat:-0}" = 1 ] && has_bat=1
+	fi
+
+	# 3. Secondary health checks (exact POWER_SUPPLY_HEALTH_TEXT strings).
+	#    Charger health is evaluated as soon as chg_ready=1 even if bat_ready=0.
+	#    Active-session hardware WDT expiry (guard=ok + "Watchdog timer expire")
+	#    is a fault; unhosted idle (guard=off/standby) is expected normal state.
+	if [ "$red" = off ] && [ "$chg_ready" = 1 ]; then
+		if [ "$guard" = ok ] && [ "$chg_hlth" = "Watchdog timer expire" ]; then
+			red=fault
+		elif is_health_fault "$chg_hlth"; then
+			red=fault
+		fi
+	fi
+	if [ "$red" = off ] && [ "$bat_ready" = 1 ]; then
+		if is_health_fault "$bat_hlth"; then
+			red=fault
+		elif [ -n "$cap" ] && [ "$cap" -le 15 ] && [ "$st" != "Charging" ]; then
+			red=low
+		fi
+	fi
+
+	# 4. Strict single authority for state_red: apply immediately regardless of
+	#    /run/solis-led-flash or battery telemetry readiness.
+	if [ "$red" != "$prev_red" ]; then
+		apply_red_led "$red"
+		prev_red=$red
+	fi
+
+	if [ "$chg_ready" = 1 ]; then
+		if [ "$r" != "$ready" ]; then
+			[ "$has_bat" = 0 ] && led state_bar2 $((r * 8))
+			[ "$r" = 1 ] && log "status: USB services ready (usb0 + sshd)"
+			ready=$r
+		fi
+
+		l=0
+		if [ "$udc" = configured ]; then
+			if [ -d "$CHG" ]; then
+				[ "$chg_on" = 1 ] && l=1
+			else
+				l=1
+			fi
+		fi
+		if [ "$l" != "$linked" ]; then
+			if [ "$l" = 1 ]; then
+				[ "$has_bat" = 0 ] && led state_bar3 8
+				led data_white 8
+				log "status: USB host connected"
+			else
+				[ "$has_bat" = 0 ] && led state_bar3 0
+				led data_white 0
+				[ "$linked" = 1 ] && log "status: USB host gone (udc state: $udc)"
+			fi
+			linked=$l
+		fi
+	fi
+
+	flashing=0
+	if [ -e /run/solis-led-flash ]; then
+		flashing=1
+		was_flashing=1
+	fi
+
+	if [ "$bat_ready" = 1 ] && [ "$has_bat" = 1 ] && [ "$flashing" = 0 ]; then
+		if [ -n "$cap" ]; then
+			if [ "$cap" -le 0 ]; then
+				bars=0
+			else
+				bars=$(( (cap * 8 + 99) / 100 ))
+				[ "$bars" -gt 8 ] && bars=8
+			fi
+
+			read_led_idle_policy
+			if [ "$st" = "Full" ]; then
+				mode=full
+			elif [ "$st" = "Charging" ]; then
+				mode=charging
+			elif [ "$chg_on" = 1 ] || [ "$red" != off ]; then
+				mode=steady
+			else
+				case "$_led_idle" in
+				always) mode=steady ;;
+				dim)    mode=dim ;;
+				*)      mode=dark ;;
+				esac
+			fi
+
+			bkey="$mode:$bars"
+			if [ "$bkey" != "$prev_bars" ] || [ "$was_flashing" = 1 ]; then
+				apply_white_bars "$mode" "$bars"
+				prev_bars=$bkey
+			fi
+			was_flashing=0
+		else
+			was_flashing=0
+		fi
+	elif [ "$flashing" = 0 ]; then
+		was_flashing=0
+	fi
+
+	# Foreground loop does pure lockless charge_guard + tmpfs reads (zero I2C/ADC
+	# access), keeping guard fault response around ~1 s even from healthy battery idle.
+	sleep 1
 done

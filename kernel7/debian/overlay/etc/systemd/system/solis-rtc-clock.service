@@ -1,5 +1,5 @@
 [Unit]
-Description=Solis: system clock from the PMIC RTC (stock firmware's year encoding, RTC never written)
+Description=Solis: verify PMIC RTC clock (legacy fallback for pre-Rev-19 kernels)
 Documentation=file:/usr/local/lib/solis/rtc-clock
 DefaultDependencies=no
 After=systemd-remount-fs.service

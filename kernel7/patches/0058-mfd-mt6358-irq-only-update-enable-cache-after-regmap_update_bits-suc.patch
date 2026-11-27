@@ -1,0 +1,36 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 14:10:08 +0100
+Subject: [PATCH] mfd: mt6358-irq: only update enable cache after
+ regmap_update_bits succeeds
+
+
+diff --git a/drivers/mfd/mt6358-irq.c b/drivers/mfd/mt6358-irq.c
+index 74cf20843044092a1a957962c2ca33a00f2fd0e0..e349a22e721a1a1bd15aaa53e27320c8169b79f5 100644
+--- a/drivers/mfd/mt6358-irq.c
++++ b/drivers/mfd/mt6358-irq.c
+@@ -102,6 +102,7 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
+ 	unsigned int i, top_gp, gp_offset, en_reg, int_regs, shift;
+ 	struct mt6397_chip *chip = irq_data_get_irq_chip_data(data);
+ 	struct pmic_irq_data *irqd = chip->irq_data;
++	int ret;
+ 
+ 	for (i = 0; i < irqd->num_pmic_irqs; i++) {
+ 		if (irqd->enable_hwirq[i] == irqd->cache_hwirq[i])
+@@ -120,8 +121,14 @@ static void pmic_irq_sync_unlock(struct irq_data *data)
+ 		en_reg = irqd->pmic_ints[top_gp].en_reg +
+ 			 (irqd->pmic_ints[top_gp].en_reg_shift * int_regs);
+ 
+-		regmap_update_bits(chip->regmap, en_reg, BIT(shift),
+-				   irqd->enable_hwirq[i] << shift);
++		ret = regmap_update_bits(chip->regmap, en_reg, BIT(shift),
++					 irqd->enable_hwirq[i] << shift);
++		if (ret) {
++			dev_err(chip->dev,
++				"Failed to update IRQ enable reg 0x%x: %d\n",
++				en_reg, ret);
++			continue;
++		}
+ 
+ 		irqd->cache_hwirq[i] = irqd->enable_hwirq[i];
+ 	}

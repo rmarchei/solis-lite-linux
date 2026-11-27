@@ -1646,3 +1646,33 @@ fallback on the real device.
      Android 8.1 again mounted `/data` rw cleanly, validating `fastboot` F2FS
      crash resilience in practice; investigating the intermittent CPU hard
      lockup remains an open board-bringup item.
+
+---
+
+## 15. Revision 19 — Native 1968 RTC, Supervised BQ25601 Charging, and Idle Power (LIVE VERIFIED)
+
+Built on top of Revision 18 (`2a50e94`, real `MT6357` `RG_PWRHOLD` hardware power-off + off-state `K_EOSC32` RTC retention).
+
+### 15.1 Kernel Changes (Patches `0054`–`0058`, `TREE_SHA` base=`fe63a0d9…`, wifi=`5fd5b562…`)
+
+- **`0054` (`rtc-mt6397.c`) & `0055` (DTS + `solis.fragment`):** Added `mediatek,base-year = <1968>` and `skyroam,stock-s32-limit` (clamping RTC writes to `1970-01-01..2038-01-19 03:14:07 UTC` for Stock Android 32-bit compatibility), hardened RTC time/alarm writes with `mtk_rtc_write_trigger()` verification, and enabled `CONFIG_RTC_SYSTOHC=y` so `rtc_hctosys` and NTP sync keep the hardware RTC accurate natively without a `+68 yr` offset.
+- **`0056` (`bq256xx_charger.c`), `0057` (DTS), & `0058` (`mt6358-irq.c`):** Added `skyroam,managed-charging` supervised host-managed charging for the TI BQ25601 (`1-006b`) with:
+  - Write filter blocking `REG07` (BATFET/ship mode) and `REG0B` (chip reset); zero I²C writes on probe or never-enabled stop.
+  - Non-sleeping MMIO `/CE` (`GPIO26`) serialized under `spinlock_t ce_lock` with a `30 s` `CLOCK_MONOTONIC` `hrtimer` cutoff (`10 s` before the `40 s` BQ25601 hardware watchdog) and PMIC `MT6357_IRQ_CHRDET_EDGE` (hwirq 54) VBUS-edge immediate inhibit.
+  - Strict USB-safe direct sysfs ceiling (`<= 500 mA IINDPM` / `<= 480 mA ICHG` / `<= 4.352 V VREG`), cold `< 10 °C` dual derating (`<= 480 mA / 500 mA`), tighter `> 1 A` thermal window (`43/41 °C`), 2-sample OV latch, and atomic generation-bound session-only wall grant (`charge_source_gen` / `charge_wall_gen`, `-ESTALE` on any source change).
+  - Multi-phase permanent hardware inhibit on driver stop (`REG00 <= 500 mA`, independent `REG01 CHG_CONFIG=0` and `REG02 ICHG=0`, `REG05 WATCHDOG=00`, post-disable re-verification, `12 s` bounded synchronous retries with verified `100 mA` fallback and retained `10 s` shutdown supervision) plus `.suppress_bind_attrs = true`.
+  - `mt6358-irq.c` (`0058`): only updates the cached enable mask after `regmap_update_bits()` succeeds.
+
+### 15.2 Debian Userspace & Idle Power (`kernel7/debian/overlay/`)
+
+- **RTC (`solis-rtc`, `rtc-clock`):** Added ioctl-based `solis-rtc` (`status`/`sync`/`set`) with affirmative DT capability gating (refuses writes on legacy/unknown/malformed kernels); `rtc-clock` leaves the kernel `hctosys` clock intact when native `1968` mode is active.
+- **Charging (`charge.conf`, `solis-charge`, `solis-battery`):** Default `CHARGE=on` (`4352 mV / 480 mA / 500 mA`) at `multi-user.target`, fail-closed on legacy pre-Rev-19 kernels; `solis-charge profile <usb|longevity|wall>` and `solis-charge wall [source_gen]` with canonical nonzero generation validation; Wi-Fi PS status shown in `solis-battery`.
+- **Single-authority LEDs & Idle Power (`power.conf`, `status`, `powerbtn`):** Added `/etc/solis/power.conf` (`LED_BATTERY_IDLE=auto`, darkening white bars on healthy battery idle while short-press lights the animated gauge); split `status` into independent charger (`chg_telemetry_loop`) and battery (`bat_telemetry_loop`) collectors so a blocked battery ADC read or failed rename cannot mask charger/guard faults (`~1 s` foreground lockless `charge_guard` cadence); `powerbtn` short-press animations never write `state_red`. CPU idle remains plain WFI (no PSCI cpuidle/MCDI).
+
+### 15.3 Verification & Live Hardware Results
+
+- **Offline:** `30/30` BQ25601 + `13/13` RTC host C unit/fault tests (`-Wall -Wextra -Werror`), clean-tree `apply_patches.sh` replay (`TREE_SHA` exact), 2× clean reproducible `./build.sh` (`boot_mainline7_debian_wifi.img` `11,538,432` B SHA-256 `b6b839c377ab147ea164393524cde05e485f77fbd7d25528007201d0c4971713`, `/sys/kernel/notes` SHA-256 `e07f92b8fc4ed888e12f696111c1b39be8614ae4055c4fbf98288f6497205055`, `debian.img` SHA-256 `aafaa88081c14fa3efa192fc4bba5134e65385b445170491e029d83af665586f`), built-in `[Y]` + modular `[M]` `-Werror` + `modpost -e`, `verify.sh` ALL CHECKS PASSED, QEMU `99/99` (`debian`) + `73/73` (`wifi`).
+- **Live on Solis Lite (`mmcblk0p2` Option B, verified readback + `/sys/kernel/notes` attestation, clean `para` BCB, `tainted=0`):**
+  - Boot at `0.071 s`: `mt6397-rtc: using hardware RTC base year 1968 (write range 1970..2038-01-19)` -> `rtc_hctosys` set exact `2026-11-27 UTC`; `bq256xx-charger 1-006b` probed in supervised managed mode (`REG0B=0x11, vbus_irq=232`, `mt6358-irq 54 Edge` registered with 0 spurious IRQs).
+  - Live BQ25601 registers verified at `T=0 s` and `T=50 s` (`> 40 s` WDT): `0x00=0x04 0x01=0x1b 0x02=0x88 0x03=0x22 0x04=0x78 0x05=0x9f 0x06=0x67 0x08=0x74 0x09=0x00 0x0b=0x11` (`WDT_FAULT=0` held continuously); direct sysfs overrides and invalid/stale wall tokens rejected; `longevity` (`0x58` / `4.208 V`) and `usb` (`0x78` / `4.352 V`) verified; `charge_guard_test hot` asserted solid `state_red=20` in `0.8 s` and recovered in `0.9 s`; `solis-charge off` held `Not charging` with `state_red=0` past `50 s` WDT expiry and recovered cleanly on `solis-charge on` (`guard=ok, r9=0x00`).
+  - Live `solis-rtc sync` verified `0 s` offset (`native-mtk-s32`), followed by `sudo systemctl reboot` into Stock Android 8.1: Android booted with exact UTC (`2026-11-27 20:21:14 UTC` vs host `20:21:15 UTC`, `rtc_invalid 0`, zero `+68 yr` jump), `BAT_STATUS=Charging` (`USB_ONLINE=1`, `bq25601:charging_enable`), and clean all-zero `para` BCB sector 0.

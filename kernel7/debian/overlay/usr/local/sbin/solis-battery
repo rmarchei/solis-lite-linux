@@ -1,5 +1,5 @@
 #!/bin/sh
-# Read-only battery and charger telemetry summary for the Skyroam Solis Lite.
+# Read-only battery, charger, thermal, CPU, and Wi-Fi power summary for the Skyroam Solis Lite.
 set -eu
 BAT=/sys/class/power_supply/battery
 CHG=/sys/class/power_supply/bq256xx-charger
@@ -86,4 +86,11 @@ if [ -d "$CPU" ]; then
 	''|*[!0-9]*) ;;
 	*) echo "CPU freq:   $((khz / 1000)) MHz (${gov:-unknown})" ;;
 	esac
+fi
+
+if [ -d /sys/class/net/wlan0 ] && command -v iw >/dev/null 2>&1; then
+	ps=$(iw dev wlan0 get power_save 2>/dev/null | awk '/Power save:/ { print $3 }' || true)
+	if [ -n "$ps" ]; then
+		echo "Wi-Fi PS:   $ps"
+	fi
 fi

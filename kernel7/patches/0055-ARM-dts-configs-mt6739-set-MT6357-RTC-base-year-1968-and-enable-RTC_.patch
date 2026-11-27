@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 09:13:05 +0100
+Subject: [PATCH] ARM: dts/configs: mt6739: set MT6357 RTC base year 1968 and
+ enable RTC_SYSTOHC
+
+Configure mediatek,base-year = <1968> on the Solis Lite stage-2 MT6357
+RTC node (inherited by -wifi.dts) and enable CONFIG_RTC_SYSTOHC=y in
+solis_defconfig so Linux reads and maintains accurate wall-clock time
+natively across reboots and power-offs while staying 100% compatible
+with MediaTek Preloader/LK/Stock Android.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index b34f2d572592e59992a65c6886ae96f4bdfb0d05..a2d34a52d751fae635f2bdd3ee3a6f9064ffeac3 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -217,6 +217,8 @@ key-power {
+ 
+ 		rtc {
+ 			compatible = "mediatek,mt6357-rtc";
++			mediatek,base-year = <1968>;
++			skyroam,stock-s32-limit;
+ 		};
+ 
+ 		pmic_adc: adc {
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index 26056c554f617b5e5234413d7d973ab32efee9ca..95091d72e88d5474f16db964e013ecf5c2ae694b 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -232,7 +232,6 @@ CONFIG_LEDS_TRIGGER_NETDEV=y
+ CONFIG_LEDS_TRIGGER_PATTERN=y
+ CONFIG_RTC_CLASS=y
+ # CONFIG_RTC_HCTOSYS_TIME32_LIMIT is not set
+-# CONFIG_RTC_SYSTOHC is not set
+ # CONFIG_RTC_NVMEM is not set
+ CONFIG_RTC_DRV_MT6397=y
+ # CONFIG_VIRTIO_MENU is not set

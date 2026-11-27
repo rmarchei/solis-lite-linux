@@ -1,7 +1,9 @@
 #!/usr/bin/perl
 # Physical power button daemon for the Skyroam Solis Lite (mtk-pmic-keys).
-#   - Short press (< 3 s): animated battery gauge on state_bar0..7 (or 3 red
-#     blinks if battery capacity is unreadable) and kmsg summary.
+#   - Short press (< 3 s): animated battery gauge on state_bar0..7 (or 3 white
+#     edge flashes on state_bar0+state_bar7 if battery capacity is unreadable)
+#     and kmsg summary. NEVER writes to state_red (solis-status is the strict
+#     single authority for fault/low-battery red so animations cannot clear it).
 #   - Hold (>= 3 s): drains pending events first, verifies live kernel key
 #     state via evtest --query, latches reboot state and requests
 #     `systemctl --no-block reboot` BEFORE displaying the rapid red
@@ -17,6 +19,7 @@ use Fcntl qw(F_GETFL F_SETFL O_NONBLOCK);
 use POSIX qw(:sys_wait_h);
 
 my $BAT_DIR     = $ENV{SOLIS_POWERBTN_BAT}        // '/sys/class/power_supply/battery';
+my $CHG_DIR     = $ENV{SOLIS_POWERBTN_CHG}        // '/sys/class/power_supply/bq256xx-charger';
 my $LED_DIR     = $ENV{SOLIS_POWERBTN_LEDS}       // '/sys/class/leds';
 my $FLASH_LOCK  = $ENV{SOLIS_POWERBTN_FLASH_LOCK} // '/run/solis-led-flash';
 my $KMSG_PATH   = $ENV{SOLIS_POWERBTN_KMSG}       // '/dev/kmsg';
@@ -70,13 +73,13 @@ sub led_brightness {
 	write_file_str("$LED_DIR/$name/brightness", "$val\n");
 }
 
-sub leds_all_off {
+# Clear only the 8 white bar LEDs; NEVER touch state_red (owned exclusively
+# by solis-status during normal operation so animations can never clear a fault).
+sub white_bars_off {
 	for my $i (0 .. 7) {
 		led_trigger("state_bar$i", 'none');
 		led_brightness("state_bar$i", 0);
 	}
-	led_trigger('state_red', 'none');
-	led_brightness('state_red', 0);
 }
 
 sub find_pwr_dev {
@@ -186,23 +189,24 @@ sub start_short_press_anim {
 	write_file_str($FLASH_LOCK, "$flash_seq\n");
 	$flash_active = 1;
 
-	my $cap  = read_file_line("$BAT_DIR/capacity");
-	my $st   = read_file_line("$BAT_DIR/status")      // 'unknown';
-	my $uv   = read_file_line("$BAT_DIR/voltage_now") // 'n/a';
-	my $dc   = read_file_line("$BAT_DIR/temp")        // 'n/a';
-	my $hlth = read_file_line("$BAT_DIR/health")      // 'unknown';
+	my $cap   = read_file_line("$BAT_DIR/capacity");
+	my $st    = read_file_line("$BAT_DIR/status")      // 'unknown';
+	my $uv    = read_file_line("$BAT_DIR/voltage_now") // 'n/a';
+	my $dc    = read_file_line("$BAT_DIR/temp")        // 'n/a';
+	my $hlth  = read_file_line("$BAT_DIR/health")      // 'unknown';
 
-	leds_all_off();
+	white_bars_off();
 
 	if (!defined $cap || $cap !~ /^\d+$/ || $cap > 100) {
-		log_msg("powerbtn: short press -> battery $st cap=unknown ${uv}uV ${dc}dC health=$hlth (unknown blink)");
+		log_msg("powerbtn: short press -> battery $st cap=unknown ${uv}uV ${dc}dC health=$hlth");
+		# Flash outer white bars (never touch state_red, owned by solis-status).
 		@anim_steps = (
-			[ 0.15, sub { led_brightness('state_red', 20); } ],
-			[ 0.20, sub { led_brightness('state_red', 0);  } ],
-			[ 0.20, sub { led_brightness('state_red', 20); } ],
-			[ 0.20, sub { led_brightness('state_red', 0);  } ],
-			[ 0.20, sub { led_brightness('state_red', 20); } ],
-			[ 0.20, sub { led_brightness('state_red', 0); release_flash_lock(); } ],
+			[ 0.15, sub { led_brightness('state_bar0', 20); led_brightness('state_bar7', 20); } ],
+			[ 0.20, sub { led_brightness('state_bar0', 0);  led_brightness('state_bar7', 0);  } ],
+			[ 0.20, sub { led_brightness('state_bar0', 20); led_brightness('state_bar7', 20); } ],
+			[ 0.20, sub { led_brightness('state_bar0', 0);  led_brightness('state_bar7', 0);  } ],
+			[ 0.20, sub { led_brightness('state_bar0', 20); led_brightness('state_bar7', 20); } ],
+			[ 0.20, sub { led_brightness('state_bar0', 0);  led_brightness('state_bar7', 0); release_flash_lock(); } ],
 		);
 		$anim_due = $now + $anim_steps[0][0];
 		return;
@@ -212,15 +216,11 @@ sub start_short_press_anim {
 	$bars = 8 if $bars > 8;
 	log_msg("powerbtn: short press -> battery $st ${cap}% ${uv}uV ${dc}dC health=$hlth (bars=$bars/8)");
 
-	my $show_red = ($hlth eq 'Overheat' || $hlth eq 'Cold' || $hlth eq 'Overvoltage' || $cap <= 15) ? 1 : 0;
 	my $delay = 0.15;
 	for my $i (0 .. $bars - 1) {
 		my $idx = $i;
 		push @anim_steps, [ $delay, sub { led_brightness("state_bar$idx", 20); } ];
 		$delay = 0.05;
-	}
-	if ($show_red) {
-		push @anim_steps, [ $bars ? 0.0 : $delay, sub { led_brightness('state_red', 20); } ];
 	}
 	push @anim_steps, [ 2.5, sub { release_flash_lock(); } ];
 	$anim_due = $now + $anim_steps[0][0];
@@ -252,7 +252,7 @@ sub trigger_hold_reboot {
 		return;
 	}
 
-	leds_all_off();
+	white_bars_off();
 	led_brightness('state_red', 20);
 	led_trigger('state_red', 'timer');
 	write_file_str("$LED_DIR/state_red/delay_on",  "100\n");

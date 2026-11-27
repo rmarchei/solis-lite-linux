@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 09:18:39 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739: enable supervised managed BQ25601
+ charging on Solis Lite
+
+Switch the stage-2 (and inherited Wi-Fi) TI BQ25601 charger node from
+skyroam,read-only to skyroam,managed-charging with 500 mA default input
+current limit and 4.6 V VINDPM, keeping active-low CE GPIO26, the early
+pinctrl inhibit hog, and the battery-temp / battery-voltage IIO channels.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index a2d34a52d751fae635f2bdd3ee3a6f9064ffeac3..ab74cb48bb4ecb3d95c78b8bd4808fe0f381966f 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -19,10 +19,10 @@
+  *    button to hard-reset" work.  Do not change them unless you have another
+  *    way to reset the device.
+  *
+- * Still not touched: MT6357 regulators (driver not built here), charger
+- * I2C writes (BQ25601 at 0x6b stays read-only on I2C; pinctrl-mt6739 drives
+- * active-low CE on GPIO26 high at arch_initcall before bq256xx probes and
+- * takes over under the thermal/voltage guard).
++ * Still not touched: MT6357 regulators (driver not built here).  The BQ25601
++ * charger at 0x6b binds in supervised managed mode with active-low CE on
++ * GPIO26 driven high at arch_initcall and zero I2C writes until userspace
++ * opts in under the kernel thermistor / voltage / watchdog / VREG guard.
+  */
+ 
+ #include "mt6739-skyroam-solis-lite.dts"
+@@ -139,18 +139,26 @@ battery {
+ &soc_i2c1 {
+ 	/*
+ 	 * TI BQ25601 charger (stock overrides DT 0x6a to 0x6b; REG0B=0x11).
+-	 * Bound strictly read-only on I2C (zero writes), with active-low CE
+-	 * on GPIO26 inhibiting charging at boot until userspace opts in under
+-	 * the kernel thermistor / voltage / boost / VREG safety guard.
++	 * Bound in supervised host-managed mode: active-low CE on GPIO26 keeps
++	 * charging inhibited at boot with zero I2C writes until userspace opts
++	 * in, after which the kernel worker programs REG00..REG06 (default
++	 * 500 mA input / 480 mA charge / 4.208..4.352 V / 4.6 V VINDPM / 40 s
++	 * watchdog), verifies readback, kicks WDT, and enforces thermal/OV/OTG
++	 * safety guards.
+ 	 */
+ 	charger: charger@6b {
+ 		compatible = "ti,bq25601";
+ 		reg = <0x6b>;
++		/* MT6357_IRQ_CHRDET_EDGE (54): fires on every VBUS plug/unplug edge */
++		interrupt-parent = <&pmic>;
++		interrupts = <54 IRQ_TYPE_LEVEL_HIGH>;
+ 		monitored-battery = <&bat>;
+-		skyroam,read-only;
++		skyroam,managed-charging;
+ 		ce-gpios = <&pinctrl 26 GPIO_ACTIVE_LOW>;
+ 		io-channels = <&battery_ntc 0>, <&pmic_adc MT6357_AUXADC_BATADC>;
+ 		io-channel-names = "battery-temp", "battery-voltage";
++		input-current-limit-microamp = <500000>;
++		input-voltage-limit-microvolt = <4600000>;
+ 	};
+ };
+ 
+@@ -197,7 +205,7 @@ pins-ce {
+ &pwrap {
+ 	status = "okay";
+ 
+-	pmic {
++	pmic: pmic {
+ 		compatible = "mediatek,mt6357";
+ 		/* EINT 182 is an internal line, it has no pad */
+ 		interrupts-extended = <&pinctrl 182 IRQ_TYPE_LEVEL_HIGH>;
