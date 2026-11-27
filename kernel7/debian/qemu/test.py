@@ -796,9 +796,10 @@ echo accepted=$(journalctl -b -o cat -u ssh | grep -c 'Accepted publickey for ro
             rc, o = m.sh("sha256sum /root/blob | cut -c1-16; ls -la /root/blob2 | wc -l; systemctl is-system-running --wait", 300)
             check("fourth boot: files intact, system running", o.split() == [blob, "1", "running"], o)
             m.send("dmesg -n 7; systemctl poweroff\n")
-            check("poweroff is turned into a reboot", m.expect(r"no power-off support on this board: rebooting instead", 300) is not None)
-            check("machine resets", m.wait_exit(90))
-            check("take-down was clean", "NOT CLEAN" not in m.all and "mmcblk0p33 unmounted cleanly" in m.all)
+            check("exitrd initiates real poweroff", m.expect(r"solis-shutdown: powering off", 300) is not None)
+            check("machine powers off", m.wait_exit(90))
+            check("kernel reached Power down", "Power down" in m.all)
+            check("take-down was clean", "NOT CLEAN" not in m.all and "mmcblk0p33 unmounted cleanly" in m.all and "mmcblk0 force_ro=1" in m.all)
     finally:
         m.kill()
     check("at the end: nothing outside userdata changed on the card", outside_userdata(img) == pristine)

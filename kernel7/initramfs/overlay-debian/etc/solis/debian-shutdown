@@ -134,7 +134,12 @@ fi
 #    read-write (the driver would then refuse its remaining writes)
 if [ "$clean" = 1 ]; then
 	echo 1 > "/sys/block/$DEB_DISK/force_ro" 2>/dev/null
-	say "$DEB_DISK force_ro=$($bb cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)"
+	ro_now=$($bb cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
+	say "$DEB_DISK force_ro=$ro_now"
+	if [ "$ro_now" != 1 ]; then
+		say "NOT CLEAN: $DEB_DISK force_ro readback is '$ro_now', expected 1"
+		clean=0
+	fi
 else
 	# whatever is still mounted gets what it has in memory written out; f2fs
 	# is then at a checkpoint without the umount flag, and stage 3 will not
@@ -145,10 +150,32 @@ else
 fi
 
 case "$1" in
-poweroff | halt)
-	# No power-off handler exists for this PMIC in the mainline kernel yet; a
-	# halted machine would just sit there until the watchdog resets it.
-	say "no power-off support on this board: rebooting instead"
+poweroff)
+	pwrc_ready=0
+	if [ ! -r /proc/device-tree/compatible ]; then
+		pwrc_ready=0
+	elif $bb grep -q 'mediatek,mt6739' /proc/device-tree/compatible 2>/dev/null; then
+		for d in /sys/bus/platform/drivers/mt6357-pwrc/*; do
+			[ -e "$d/driver" ] && pwrc_ready=1 && break
+		done
+	else
+		pwrc_ready=1
+	fi
+	if [ "$clean" != 1 ]; then
+		say "take-down incomplete: rebooting instead of powering off"
+	elif [ "$pwrc_ready" != 1 ]; then
+		say "mt6357-pwrc not bound: rebooting instead"
+	else
+		say "powering off"
+		$bb poweroff -f
+		$bb sleep 5
+		say "poweroff returned: rebooting instead"
+	fi
+	;;
+halt)
+	# A halted machine with no console would just sit there until the
+	# watchdog resets it.
+	say "halt is not useful on this headless board: rebooting instead"
 	;;
 esac
 # the watchdog helper stops with everything else; should the reboot itself

@@ -47,6 +47,10 @@ a782f1ef7a2fcef586297999327e03fb361fa9d58dc1ea7950bad725fbc3e5f5  0043-cpufreq-m
 809416d34553ad5e67ac6d416f180e6a05cd6dafab6ebc1b103971301796250b  0047-ARM-dts-mediatek-mt6739-full-299-1495-MHz-OPP-table-speed-bin-eFuse-.patch
 87306bac6b8d12afe4ed787625644e93421d04f13eb0f80ae337f6290b9a5c5c  0048-power-supply-bq256xx-add-read-only-CE-GPIO-opt-in-charging-guard.patch
 838791f2a64508a14a268911226817330a2e55a6b1c68c705052535113ed68b2  0049-ARM-dts-mediatek-mt6739-wire-BQ25601-CE-GPIO26-early-pinctrl-inhibit.patch
-5ac7aa46ff3c9cb94524459c157ae3ebce0c79a9732a600e2c3bd4c59c80f8a4  series
+d3dac26f146f3fc653cdca5f5194f27a5705df0266a4fd97796fa318a7e2dc5d  0050-rtc-mt6397-share-RTC-mutex-via-MFD-chip-and-quiesce-alarm-IRQ-on-shu.patch
+35873f9acd1992e9a45e02815fcedf69df67e8156f50ba973426d1aa2c7734b9  0051-watchdog-mtk_wdt-register-MT6739-power-off-restart-fallback-ahead-of.patch
+694e1d2bae9d39798e16fc35e42be9c3c7a2ad3783c7d4fecf0a229af3f014f4  0052-power-reset-add-MediaTek-MT6357-PMIC-power-off-driver-and-MFD-cell.patch
+7ad1731e4cbdbf9e13d1c3fe8f4fdf9d48ce8379678ec65eb7d3813675dcfc24  0053-ARM-dts-mediatek-mt6739-wire-MT6357-power-off-controller.patch
+5f960959617a4cc7f1ca55e89e3b9743e8b1df64d3766ab8b18f023b57aed324  series
 8909edf7ab50f414018868e14302977c547cdb8cb87bb95f4577e012dd7ec0b9  wifi.series
-3bf44edc9f2701f8fbe09466556488338cb42c197e69e8604cb1a0f789ab5da7  TREE_SHA
+3ddd5665c99744ea3f6000af9cc784a6d0608fbae1f46436e731af2139684c6f  TREE_SHA

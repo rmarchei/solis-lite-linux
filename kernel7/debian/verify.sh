@@ -129,9 +129,11 @@ t "solis-charge config parsing, persistence errors, and lock serialization" inro
 	 mount --bind "$d/etc" "$d/etc"
 	 mount -o remount,bind,ro "$d/etc"
 	 rc=0; timeout 3 "$d/sc" disable >/dev/null 2>&1 || rc=$?
-	 [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]
+	 [ "$rc" -ne 0 ] || exit 1
+	 [ "$rc" -ne 124 ] || exit 1
 	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
-	 timeout 3 "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 out=$(timeout 3 "$d/sc" status)
+	 printf "%s\n" "$out" | grep -q "^Config:    CHARGE=off "
 	 umount "$d/etc"
 	 rm -f "$d/etc/charge.conf"
 	 # 5. Serialization via flock: apply/disable/enable wait for exclusive lock before reading/writing

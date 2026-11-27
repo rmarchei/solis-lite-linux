@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 06:18:04 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739: wire MT6357 power-off controller
+
+Add the mediatek,mt6357-pwrc subnode under the MT6357 PMIC in stage 2 (inherited by the Wi-Fi DTS) and enable CONFIG_POWER_RESET_MT6357=y in solis_defconfig.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index 799f6a97a5af49da7265282823d84987446b590f..b34f2d572592e59992a65c6886ae96f4bdfb0d05 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -223,5 +223,9 @@ pmic_adc: adc {
+ 			compatible = "mediatek,mt6357-auxadc";
+ 			#io-channel-cells = <1>;
+ 		};
++
++		pwrc {
++			compatible = "mediatek,mt6357-pwrc";
++		};
+ 	};
+ };
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index 4ebf2a18d8c58de3275fc045f3297f1fc872b3ff..26056c554f617b5e5234413d7d973ab32efee9ca 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -177,6 +177,7 @@ CONFIG_I2C_MT65XX=y
+ CONFIG_GPIO_SYSFS=y
+ # CONFIG_GPIO_SYSFS_LEGACY is not set
+ CONFIG_POWER_RESET=y
++CONFIG_POWER_RESET_MT6357=y
+ CONFIG_POWER_SUPPLY=y
+ CONFIG_GENERIC_ADC_BATTERY=y
+ CONFIG_CHARGER_BQ256XX=y

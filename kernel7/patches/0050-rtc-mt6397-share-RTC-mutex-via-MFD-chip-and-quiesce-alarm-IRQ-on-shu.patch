@@ -1,0 +1,183 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 06:15:57 +0100
+Subject: [PATCH] rtc: mt6397: share RTC mutex via MFD chip and quiesce alarm
+ IRQ on shutdown
+
+Move the MT6397/MT6357 RTC transaction mutex onto struct mt6397_chip so sibling PMIC sub-devices (such as the MT6357 power-off controller) serialize their staged RTC register writes, WRTGR trigger, and CBUSY/CLR polls with mt6397-rtc. Also add a platform shutdown callback on mtk_rtc_driver calling disable_irq() to mask and synchronously drain any running threaded alarm IRQ before SYS_OFF_MODE_POWER_OFF_PREPARE takes ownership of the RTC block.
+
+diff --git a/drivers/mfd/mt6397-core.c b/drivers/mfd/mt6397-core.c
+index 9ec951996588740079c99476936edb552c33243d..b7d2f6220cf4cad24d09dc82a563510bac74d86d 100644
+--- a/drivers/mfd/mt6397-core.c
++++ b/drivers/mfd/mt6397-core.c
+@@ -361,6 +361,7 @@ static int mt6397_probe(struct platform_device *pdev)
+ 		return -ENOMEM;
+ 
+ 	pmic->dev = &pdev->dev;
++	mutex_init(&pmic->rtc_lock);
+ 
+ 	/*
+ 	 * mt6397 MFD is child device of soc pmic wrapper.
+diff --git a/drivers/rtc/rtc-mt6397.c b/drivers/rtc/rtc-mt6397.c
+index 3d857681f760842d38703b298d4760e5887a3384..0fb8ee4468bbbd8ae629473be5ef92d430852096 100644
+--- a/drivers/rtc/rtc-mt6397.c
++++ b/drivers/rtc/rtc-mt6397.c
+@@ -46,11 +46,11 @@ static irqreturn_t mtk_rtc_irq_handler_thread(int irq, void *data)
+ 	if ((ret >= 0) && (irqsta & RTC_IRQ_STA_AL)) {
+ 		rtc_update_irq(rtc->rtc_dev, 1, RTC_IRQF | RTC_AF);
+ 		irqen = irqsta & ~RTC_IRQ_EN_AL;
+-		mutex_lock(&rtc->lock);
++		mutex_lock(rtc->lock);
+ 		if (regmap_write(rtc->regmap, rtc->addr_base + RTC_IRQ_EN,
+ 				 irqen) == 0)
+ 			mtk_rtc_write_trigger(rtc);
+-		mutex_unlock(&rtc->lock);
++		mutex_unlock(rtc->lock);
+ 
+ 		return IRQ_HANDLED;
+ 	}
+@@ -64,7 +64,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
+ 	int ret;
+ 	u16 data[RTC_OFFSET_COUNT];
+ 
+-	mutex_lock(&rtc->lock);
++	mutex_lock(rtc->lock);
+ 	ret = regmap_bulk_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC,
+ 			       data, RTC_OFFSET_COUNT);
+ 	if (ret < 0)
+@@ -80,7 +80,7 @@ static int __mtk_rtc_read_time(struct mt6397_rtc *rtc,
+ 
+ 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_TC_SEC, sec);
+ exit:
+-	mutex_unlock(&rtc->lock);
++	mutex_unlock(rtc->lock);
+ 	return ret;
+ }
+ 
+@@ -120,7 +120,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ 	data[RTC_OFFSET_MTH] = tm->tm_mon;
+ 	data[RTC_OFFSET_YEAR] = tm->tm_year;
+ 
+-	mutex_lock(&rtc->lock);
++	mutex_lock(rtc->lock);
+ 	ret = regmap_bulk_write(rtc->regmap, rtc->addr_base + RTC_TC_SEC,
+ 				data, RTC_OFFSET_COUNT);
+ 	if (ret < 0)
+@@ -130,7 +130,7 @@ static int mtk_rtc_set_time(struct device *dev, struct rtc_time *tm)
+ 	ret = mtk_rtc_write_trigger(rtc);
+ 
+ exit:
+-	mutex_unlock(&rtc->lock);
++	mutex_unlock(rtc->lock);
+ 	return ret;
+ }
+ 
+@@ -142,7 +142,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 	int ret;
+ 	u16 data[RTC_OFFSET_COUNT];
+ 
+-	mutex_lock(&rtc->lock);
++	mutex_lock(rtc->lock);
+ 	ret = regmap_read(rtc->regmap, rtc->addr_base + RTC_IRQ_EN, &irqen);
+ 	if (ret < 0)
+ 		goto err_exit;
+@@ -157,7 +157,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 
+ 	alm->enabled = !!(irqen & RTC_IRQ_EN_AL);
+ 	alm->pending = !!(pdn2 & RTC_PDN2_PWRON_ALARM);
+-	mutex_unlock(&rtc->lock);
++	mutex_unlock(rtc->lock);
+ 
+ 	tm->tm_sec = data[RTC_OFFSET_SEC] & RTC_AL_SEC_MASK;
+ 	tm->tm_min = data[RTC_OFFSET_MIN] & RTC_AL_MIN_MASK;
+@@ -170,7 +170,7 @@ static int mtk_rtc_read_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 
+ 	return 0;
+ err_exit:
+-	mutex_unlock(&rtc->lock);
++	mutex_unlock(rtc->lock);
+ 	return ret;
+ }
+ 
+@@ -183,7 +183,7 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 
+ 	tm->tm_mon++;
+ 
+-	mutex_lock(&rtc->lock);
++	mutex_lock(rtc->lock);
+ 	ret = regmap_bulk_read(rtc->regmap, rtc->addr_base + RTC_AL_SEC,
+ 			       data, RTC_OFFSET_COUNT);
+ 	if (ret < 0)
+@@ -232,7 +232,7 @@ static int mtk_rtc_set_alarm(struct device *dev, struct rtc_wkalrm *alm)
+ 	 */
+ 	ret = mtk_rtc_write_trigger(rtc);
+ exit:
+-	mutex_unlock(&rtc->lock);
++	mutex_unlock(rtc->lock);
+ 	return ret;
+ }
+ 
+@@ -266,7 +266,7 @@ static int mtk_rtc_probe(struct platform_device *pdev)
+ 		return rtc->irq;
+ 
+ 	rtc->regmap = mt6397_chip->regmap;
+-	mutex_init(&rtc->lock);
++	rtc->lock = &mt6397_chip->rtc_lock;
+ 
+ 	platform_set_drvdata(pdev, rtc);
+ 
+@@ -338,13 +338,26 @@ static const struct of_device_id mt6397_rtc_of_match[] = {
+ };
+ MODULE_DEVICE_TABLE(of, mt6397_rtc_of_match);
+ 
++static void mtk_rtc_shutdown(struct platform_device *pdev)
++{
++	struct mt6397_rtc *rtc = platform_get_drvdata(pdev);
++
++	/*
++	 * Mask and synchronously drain any running alarm IRQ thread before
++	 * SYS_OFF_MODE_POWER_OFF_PREPARE takes ownership of the RTC block.
++	 */
++	if (rtc && rtc->irq > 0)
++		disable_irq(rtc->irq);
++}
++
+ static struct platform_driver mtk_rtc_driver = {
+ 	.driver = {
+ 		.name = "mt6397-rtc",
+ 		.of_match_table = mt6397_rtc_of_match,
+ 		.pm = &mt6397_pm_ops,
+ 	},
+-	.probe	= mtk_rtc_probe,
++	.probe		= mtk_rtc_probe,
++	.shutdown	= mtk_rtc_shutdown,
+ };
+ 
+ module_platform_driver(mtk_rtc_driver);
+diff --git a/include/linux/mfd/mt6397/core.h b/include/linux/mfd/mt6397/core.h
+index 340fc72e22aa647ce7010744a6e7ff2582bf3fb3..09141b25a073cf4ec067d591cee85e0567a88c2d 100644
+--- a/include/linux/mfd/mt6397/core.h
++++ b/include/linux/mfd/mt6397/core.h
+@@ -66,6 +66,7 @@ struct mt6397_chip {
+ 	int irq;
+ 	struct irq_domain *irq_domain;
+ 	struct mutex irqlock;
++	struct mutex rtc_lock;
+ 	u16 wake_mask[3];
+ 	u16 irq_masks_cur[3];
+ 	u16 irq_masks_cache[3];
+diff --git a/include/linux/mfd/mt6397/rtc.h b/include/linux/mfd/mt6397/rtc.h
+index 27883af44f8752acf7e3d37e47a4783ae4cf96a0..eef68a23c302a624958681e62f95873fd19936f0 100644
+--- a/include/linux/mfd/mt6397/rtc.h
++++ b/include/linux/mfd/mt6397/rtc.h
+@@ -70,8 +70,8 @@ struct mtk_rtc_data {
+ struct mt6397_rtc {
+ 	struct rtc_device       *rtc_dev;
+ 
+-	/* Protect register access from multiple tasks */
+-	struct mutex            lock;
++	/* Shared MFD RTC mutex protecting staged register writes and WRTGR */
++	struct mutex            *lock;
+ 	struct regmap           *regmap;
+ 	int                     irq;
+ 	u32                     addr_base;

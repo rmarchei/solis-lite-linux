@@ -47,3 +47,7 @@
 0047-ARM-dts-mediatek-mt6739-full-299-1495-MHz-OPP-table-speed-bin-eFuse-.patch
 0048-power-supply-bq256xx-add-read-only-CE-GPIO-opt-in-charging-guard.patch
 0049-ARM-dts-mediatek-mt6739-wire-BQ25601-CE-GPIO26-early-pinctrl-inhibit.patch
+0050-rtc-mt6397-share-RTC-mutex-via-MFD-chip-and-quiesce-alarm-IRQ-on-shu.patch
+0051-watchdog-mtk_wdt-register-MT6739-power-off-restart-fallback-ahead-of.patch
+0052-power-reset-add-MediaTek-MT6357-PMIC-power-off-driver-and-MFD-cell.patch
+0053-ARM-dts-mediatek-mt6739-wire-MT6357-power-off-controller.patch

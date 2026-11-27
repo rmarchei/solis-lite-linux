@@ -1,6 +1,6 @@
 #!/bin/sh
-# Export the canonical kernel7 base patch stack (0001-0049, v7.3.6-pristine..solis-base-r17a)
-# plus wifi.series (148 Wi-Fi patches from ../wifi7/patches/ on top of solis-base-r17a)
+# Export the canonical kernel7 base patch stack (0001-0053, v7.3.6-pristine..solis-base-r18)
+# plus wifi.series (148 Wi-Fi patches from ../wifi7/patches/ on top of solis-base-r18)
 # and SHA256SUMS + TREE_SHA deterministically.
 set -eu
 K7=$(cd "$(dirname "$0")/.." && pwd)
@@ -10,8 +10,8 @@ P="$K7/patches"
 W7P="$K7/../wifi7/patches"
 G="git -C $KSRC"
 
-BASE_REF=${1:-solis-base-r17a}
-WIFI_REF=${2:-solis-wifi-r17a}
+BASE_REF=${1:-solis-base-r18}
+WIFI_REF=${2:-solis-wifi-r18}
 
 $G rev-parse --verify -q v7.3.6-pristine >/dev/null || { echo "missing tag v7.3.6-pristine in $KSRC" >&2; exit 1; }
 $G rev-parse --verify -q "$BASE_REF" >/dev/null || { echo "missing ref $BASE_REF in $KSRC" >&2; exit 1; }
