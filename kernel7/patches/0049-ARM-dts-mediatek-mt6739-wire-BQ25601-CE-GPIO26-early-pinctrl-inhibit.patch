@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 20:48:37 +0000
+Subject: [PATCH] ARM: dts: mediatek: mt6739: wire BQ25601 CE GPIO26, early
+ pinctrl inhibit, and IIO guard channels
+
+Wire active-low CE on GPIO26 plus battery-temp (battery_ntc) and
+battery-voltage (pmic_adc BATADC) IIO channels on the read-only BQ25601
+node in stage 2 (inherited by Wi-Fi).  Also add a default pinctrl hog on
+&pinctrl driving GPIO26 physically high (PIN_CONFIG_LEVEL=1) when
+pinctrl-mt6739 probes at arch_initcall, so charging stays inhibited across
+any fw_devlink deferral or charger probe failure before bq256xx claims
+GPIO26 via non-strict pinctrl-paris.
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index af5c4564c313890402d63343fb4a8a700d7f87d8..799f6a97a5af49da7265282823d84987446b590f 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -20,11 +20,14 @@
+  *    way to reset the device.
+  *
+  * Still not touched: MT6357 regulators (driver not built here), charger
+- * configuration writes (BQ25601 at 0x6b is bound read-only for telemetry),
+- * GPIO direction/levels.
++ * I2C writes (BQ25601 at 0x6b stays read-only on I2C; pinctrl-mt6739 drives
++ * active-low CE on GPIO26 high at arch_initcall before bq256xx probes and
++ * takes over under the thermal/voltage guard).
+  */
+ 
+ #include "mt6739-skyroam-solis-lite.dts"
++#include "mt6739-pinfunc.h"
++#include <dt-bindings/gpio/gpio.h>
+ #include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
+ #include <dt-bindings/input/input.h>
+ 
+@@ -136,14 +139,18 @@ battery {
+ &soc_i2c1 {
+ 	/*
+ 	 * TI BQ25601 charger (stock overrides DT 0x6a to 0x6b; REG0B=0x11).
+-	 * Bound strictly read-only: zero I2C writes on probe, sysfs, or unbind,
+-	 * preserving the chip's autonomous default protection mode.
++	 * Bound strictly read-only on I2C (zero writes), with active-low CE
++	 * on GPIO26 inhibiting charging at boot until userspace opts in under
++	 * the kernel thermistor / voltage / boost / VREG safety guard.
+ 	 */
+ 	charger: charger@6b {
+ 		compatible = "ti,bq25601";
+ 		reg = <0x6b>;
+ 		monitored-battery = <&bat>;
+ 		skyroam,read-only;
++		ce-gpios = <&pinctrl 26 GPIO_ACTIVE_LOW>;
++		io-channels = <&battery_ntc 0>, <&pmic_adc MT6357_AUXADC_BATADC>;
++		io-channel-names = "battery-temp", "battery-voltage";
+ 	};
+ };
+ 
+@@ -168,7 +175,23 @@ &mmc0 {
+ };
+ 
+ &pinctrl {
++	pinctrl-names = "default";
++	pinctrl-0 = <&charger_ce_inhibit>;
+ 	status = "okay";
++
++	/*
++	 * Drive active-low BQ25601 CE (GPIO26) physically high as soon as
++	 * pinctrl-mt6739 probes (arch_initcall), so charging stays inhibited
++	 * even if bq256xx is deferred by fw_devlink waiting on IIO suppliers
++	 * or fails probe.  pinctrl-paris is non-strict, so bq256xx cleanly
++	 * claims GPIO26 via devm_gpiod_get_optional(..., GPIOD_OUT_LOW).
++	 */
++	charger_ce_inhibit: charger-ce-inhibit-pins {
++		pins-ce {
++			pinmux = <PINMUX_GPIO26__FUNC_GPIO26>;
++			output-high;
++		};
++	};
+ };
+ 
+ &pwrap {

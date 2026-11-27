@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply Solis Lite BQ25601 charging preference
+ConditionPathExists=/sys/class/power_supply/bq256xx-charger/charge_behaviour
+After=local-fs.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/solis-charge apply
+
+[Install]
+WantedBy=multi-user.target

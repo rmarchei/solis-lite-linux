@@ -1,0 +1,744 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Thu, 26 Nov 2026 20:48:00 +0000
+Subject: [PATCH] power: supply: bq256xx: add read-only CE GPIO opt-in charging
+ guard
+
+Add opt-in hardware CE-GPIO charge gating to bq256xx_charger.c while
+keeping skyroam,read-only strictly zero-write on I2C:
+- Request optional active-low ce-gpios with GPIOD_OUT_LOW so CE stays
+  physically high (charging inhibited) across probe and errors.
+- Expose standard POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR (auto /
+  inhibit-charge) plus charge_guard (RO) and charge_guard_test (WO).
+- Supervise opt-in charging every 10 s against battery NTC temperature
+  (0..45 C stop, 6..43 C resume), VBAT (> 4.42 V 2-sample latch), I2C
+  part identity, OTG boost, and REG04 VBATREG ceiling (<= 0x0f).
+- Handle GPIO setter errors fail-closed (BQ_GUARD_GPIO, inhibit_pending
+  taking precedence over enable until a subsequent inhibit succeeds,
+  ov_latched cleared only on acknowledged explicit inhibit-charge).
+- Serialize power_supply_changed() inside guard_lock so unbind cannot
+  leave notifications in flight, and share bq256xx_guard_stop() (with
+  bounded retries, gpiod_direction_output fallback, and retry across
+  repeated stop calls) between i2c_driver.shutdown and devm reset.
+- Import IIO_CONSUMER namespace for modular builds and document the new
+  DT properties in Documentation/devicetree/bindings/power/supply/bq256xx.yaml.
+
+diff --git a/Documentation/devicetree/bindings/power/supply/bq256xx.yaml b/Documentation/devicetree/bindings/power/supply/bq256xx.yaml
+index 8cee37b9879e2a7db9aa5514e9f065eb9a6a6ead..0a2f081cd3cb770c09c5c5bcd2435c2d50f6872c 100644
+--- a/Documentation/devicetree/bindings/power/supply/bq256xx.yaml
++++ b/Documentation/devicetree/bindings/power/supply/bq256xx.yaml
+@@ -70,6 +70,30 @@ properties:
+     type: boolean
+     description: Indicates that no thermistor is connected to the TS pin
+ 
++  skyroam,read-only:
++    type: boolean
++    description: |
++      Bind the charger strictly read-only on I2C (zero register writes),
++      exposing telemetry and optional CE-GPIO opt-in charging supervision.
++
++  ce-gpios:
++    maxItems: 1
++    description: |
++      Optional active-low charge-enable (CE) GPIO used with skyroam,read-only
++      to inhibit charging at boot and gate opt-in charging under the thermal
++      and battery-voltage safety guard.
++
++  io-channels:
++    maxItems: 2
++    description: |
++      Battery temperature and voltage IIO channels sampled by the CE safety
++      guard when ce-gpios is present.
++
++  io-channel-names:
++    items:
++      - const: battery-temp
++      - const: battery-voltage
++
+ required:
+   - compatible
+   - reg
+diff --git a/drivers/power/supply/Kconfig b/drivers/power/supply/Kconfig
+index b89ef40df7f82a41a40eba230999e49094047608..65d972440efe51550f99e6fce5207e58a826c633 100644
+--- a/drivers/power/supply/Kconfig
++++ b/drivers/power/supply/Kconfig
+@@ -850,6 +850,7 @@ config CHARGER_BQ256XX
+ 	tristate "TI BQ256XX battery charger driver"
+ 	depends on I2C
+ 	depends on GPIOLIB || COMPILE_TEST
++	depends on IIO
+ 	select REGMAP_I2C
+ 	help
+ 	  Say Y to enable support for the TI BQ256XX battery chargers. The
+diff --git a/drivers/power/supply/bq256xx_charger.c b/drivers/power/supply/bq256xx_charger.c
+index 787f91bdace38499c2d66ae345a40abfe92f5f36..60f237275f8457fd88de96f6882011b28c3e6864 100644
+--- a/drivers/power/supply/bq256xx_charger.c
++++ b/drivers/power/supply/bq256xx_charger.c
+@@ -2,16 +2,21 @@
+ // BQ256XX Battery Charger Driver
+ // Copyright (C) 2020 Texas Instruments Incorporated - http://www.ti.com/
+ 
++#include <linux/delay.h>
+ #include <linux/err.h>
++#include <linux/gpio/consumer.h>
+ #include <linux/i2c.h>
++#include <linux/iio/consumer.h>
+ #include <linux/init.h>
+ #include <linux/interrupt.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/power_supply.h>
+ #include <linux/regmap.h>
++#include <linux/sysfs.h>
+ #include <linux/types.h>
+ #include <linux/usb/phy.h>
++#include <linux/workqueue.h>
+ #include <linux/device.h>
+ #include <linux/moduleparam.h>
+ #include <linux/slab.h>
+@@ -74,6 +79,16 @@
+ 
+ #define BQ256XX_CHG_CONFIG_MASK		BIT(4)
+ #define BQ256XX_CHG_CONFIG_BIT_SHIFT	4
++#define BQ256XX_OTG_CONFIG		BIT(5)
++#define BQ25601_VBATREG_SAFE_CODE_MAX	0x0f	/* 4.352 V ceiling */
++
++#define BQ_GUARD_COLD_mC		0	/* inhibit below 0.0 C */
++#define BQ_GUARD_COLD_RESUME_mC		6000	/* start/resume at >= 6.0 C */
++#define BQ_GUARD_HOT_mC			45000	/* inhibit at >= 45.0 C */
++#define BQ_GUARD_HOT_RESUME_mC		43000	/* start/resume at <= 43.0 C */
++#define BQ_GUARD_VBAT_MAX_mV		4420
++#define BQ_GUARD_PERIOD			(10 * HZ)
++#define BQ_GUARD_STOP_RETRIES		3
+ 
+ #define BQ256XX_ITERM_MASK		GENMASK(3, 0)
+ #define BQ256XX_ITERM_STEP_uA		60000
+@@ -204,6 +219,36 @@ enum bq256xx_id {
+ 	BQ25611D,
+ };
+ 
++enum bq256xx_guard {
++	BQ_GUARD_OFF = 0,
++	BQ_GUARD_OK,
++	BQ_GUARD_COLD,
++	BQ_GUARD_HOT,
++	BQ_GUARD_NTC,
++	BQ_GUARD_ADC,
++	BQ_GUARD_I2C,
++	BQ_GUARD_VBAT,
++	BQ_GUARD_LATCHED,
++	BQ_GUARD_BOOST,
++	BQ_GUARD_VREG,
++	BQ_GUARD_GPIO,
++};
++
++static const char * const bq256xx_guard_names[] = {
++	[BQ_GUARD_OFF]		= "off",
++	[BQ_GUARD_OK]		= "ok",
++	[BQ_GUARD_COLD]		= "cold",
++	[BQ_GUARD_HOT]		= "hot",
++	[BQ_GUARD_NTC]		= "ntc-error",
++	[BQ_GUARD_ADC]		= "adc-error",
++	[BQ_GUARD_I2C]		= "i2c-error",
++	[BQ_GUARD_VBAT]		= "overvoltage",
++	[BQ_GUARD_LATCHED]	= "latched",
++	[BQ_GUARD_BOOST]	= "boost",
++	[BQ_GUARD_VREG]		= "vreg",
++	[BQ_GUARD_GPIO]		= "gpio-error",
++};
++
+ /**
+  * struct bq256xx_device -
+  * @client: i2c client structure
+@@ -247,8 +292,24 @@ struct bq256xx_device {
+ 	struct bq256xx_state state;
+ 	int watchdog_timer;
+ 	bool read_only;
++
++	struct gpio_desc *ce_gpio;
++	struct iio_channel *temp_chan;
++	struct iio_channel *vbat_chan;
++	struct delayed_work guard_work;
++	struct mutex guard_lock;
++	bool charge_requested;
++	bool inhibit_pending;
++	bool clear_latch_pending;
++	bool ov_latched;
++	bool guard_dead;
++	enum bq256xx_guard guard;
++	enum bq256xx_guard test_reason;
++	unsigned int ov_count;
+ };
+ 
++static int bq256xx_verify_part_id(struct bq256xx_device *bq, unsigned int *part_out);
++
+ /**
+  * struct bq256xx_chip_info -
+  * @model_id: device instance
+@@ -887,10 +948,281 @@ static int bq256xx_set_input_curr_lim(struct bq256xx_device *bq, int iindpm)
+ 					BQ256XX_IINDPM_MASK, iindpm_reg_code);
+ }
+ 
++static enum bq256xx_guard bq256xx_guard_eval_locked(struct bq256xx_device *bq)
++{
++	unsigned int r1, r4, r8, part;
++	bool paused = bq->guard != BQ_GUARD_OK;
++	int t, mv;
++
++	if (bq->guard_dead)
++		return BQ_GUARD_OFF;
++	if (!bq->charge_requested) {
++		if (bq->ov_latched && !bq->clear_latch_pending)
++			return BQ_GUARD_LATCHED;
++		return BQ_GUARD_OFF;
++	}
++	if (bq->ov_latched)
++		return BQ_GUARD_LATCHED;
++	if (bq->inhibit_pending)
++		return BQ_GUARD_GPIO;
++	if (bq->test_reason)
++		return bq->test_reason;
++
++	if (iio_read_channel_processed(bq->temp_chan, &t) < 0)
++		return BQ_GUARD_NTC;
++	if (t < BQ_GUARD_COLD_mC || (paused && t < BQ_GUARD_COLD_RESUME_mC))
++		return BQ_GUARD_COLD;
++	if (t >= BQ_GUARD_HOT_mC || (paused && t > BQ_GUARD_HOT_RESUME_mC))
++		return BQ_GUARD_HOT;
++
++	if (iio_read_channel_processed(bq->vbat_chan, &mv) < 0 || mv <= 0)
++		return BQ_GUARD_ADC;
++	if (mv > BQ_GUARD_VBAT_MAX_mV) {
++		if (++bq->ov_count >= 2) {
++			bq->ov_latched = true;
++			return BQ_GUARD_LATCHED;
++		}
++		return BQ_GUARD_VBAT;
++	}
++	bq->ov_count = 0;
++
++	if (regmap_read(bq->regmap, BQ256XX_CHARGER_CONTROL_0, &r1) ||
++	    regmap_read(bq->regmap, BQ256XX_BATTERY_VOLTAGE_LIMIT, &r4) ||
++	    regmap_read(bq->regmap, BQ256XX_CHARGER_STATUS_0, &r8) ||
++	    bq256xx_verify_part_id(bq, &part))
++		return BQ_GUARD_I2C;
++	if ((r1 & BQ256XX_OTG_CONFIG) ||
++	    (r8 & BQ256XX_VBUS_STAT_MASK) == BQ256XX_VBUS_STAT_USB_OTG)
++		return BQ_GUARD_BOOST;
++	if (((r4 & BQ256XX_VBATREG_MASK) >> BQ256XX_VBATREG_BIT_SHIFT) >
++	    BQ25601_VBATREG_SAFE_CODE_MAX)
++		return BQ_GUARD_VREG;
++
++	return BQ_GUARD_OK;
++}
++
++static int bq256xx_guard_apply_locked(struct bq256xx_device *bq,
++				      enum bq256xx_guard reason,
++				      bool *changed_out)
++{
++	bool was_pending = bq->inhibit_pending;
++	int ret;
++
++	/* Never enable CE while a prior inhibit has not yet succeeded. */
++	if (was_pending && reason == BQ_GUARD_OK)
++		reason = BQ_GUARD_GPIO;
++
++	if (reason == BQ_GUARD_OK) {
++		ret = gpiod_set_value_cansleep(bq->ce_gpio, 1);
++		if (ret) {
++			int inh_ret;
++
++			dev_err(bq->dev, "charge guard: failed to enable CE: %d\n",
++				ret);
++			inh_ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++			if (inh_ret) {
++				dev_err(bq->dev,
++					"charge guard: failed to inhibit CE after enable error: %d\n",
++					inh_ret);
++				bq->inhibit_pending = true;
++			} else {
++				bq->inhibit_pending = false;
++			}
++			if (bq->guard != BQ_GUARD_GPIO) {
++				bq->guard = BQ_GUARD_GPIO;
++				*changed_out = true;
++			}
++			return ret;
++		}
++		if (bq->guard != BQ_GUARD_OK) {
++			bq->guard = BQ_GUARD_OK;
++			*changed_out = true;
++			dev_info(bq->dev, "charge guard: %s (CE enabled)\n",
++				 bq256xx_guard_names[BQ_GUARD_OK]);
++		}
++		return 0;
++	}
++
++	ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++	if (ret) {
++		dev_err(bq->dev, "charge guard: failed to inhibit CE (%s): %d\n",
++			bq256xx_guard_names[reason], ret);
++		bq->inhibit_pending = true;
++		if (bq->guard != BQ_GUARD_GPIO) {
++			bq->guard = BQ_GUARD_GPIO;
++			*changed_out = true;
++		}
++		return ret;
++	}
++
++	bq->inhibit_pending = false;
++	if (bq->guard != reason) {
++		bq->guard = reason;
++		*changed_out = true;
++		dev_info(bq->dev, "charge guard: %s (CE inhibited)\n",
++			 bq256xx_guard_names[reason]);
++	} else if (was_pending) {
++		dev_info(bq->dev, "charge guard: %s (CE inhibit recovered)\n",
++			 bq256xx_guard_names[reason]);
++	}
++	return 0;
++}
++
++static void bq256xx_guard_work(struct work_struct *work)
++{
++	struct bq256xx_device *bq = container_of(to_delayed_work(work),
++						 struct bq256xx_device,
++						 guard_work);
++	struct power_supply *psy;
++	enum bq256xx_guard reason;
++	bool changed = false;
++	int ret;
++
++	mutex_lock(&bq->guard_lock);
++	if (!bq->guard_dead && (bq->charge_requested || bq->inhibit_pending)) {
++		reason = bq256xx_guard_eval_locked(bq);
++		ret = bq256xx_guard_apply_locked(bq, reason, &changed);
++		if (!ret && bq->clear_latch_pending && !bq->charge_requested) {
++			bq->ov_count = 0;
++			bq->ov_latched = false;
++			bq->clear_latch_pending = false;
++		}
++		if (bq->charge_requested || bq->inhibit_pending)
++			mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++		psy = READ_ONCE(bq->charger);
++		if (changed && psy)
++			power_supply_changed(psy);
++	}
++	mutex_unlock(&bq->guard_lock);
++}
++
++static ssize_t charge_guard_show(struct device *dev,
++				 struct device_attribute *attr, char *buf)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
++	enum bq256xx_guard reason;
++
++	mutex_lock(&bq->guard_lock);
++	reason = bq->guard;
++	mutex_unlock(&bq->guard_lock);
++
++	return sysfs_emit(buf, "%s\n", bq256xx_guard_names[reason]);
++}
++
++static ssize_t charge_guard_test_store(struct device *dev,
++				       struct device_attribute *attr,
++				       const char *buf, size_t count)
++{
++	struct power_supply *psy = to_power_supply(dev);
++	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
++	enum bq256xx_guard reason;
++	bool changed = false;
++	int ret = 0;
++
++	if (sysfs_streq(buf, "none"))
++		reason = BQ_GUARD_OFF;
++	else if (sysfs_streq(buf, "hot"))
++		reason = BQ_GUARD_HOT;
++	else if (sysfs_streq(buf, "cold"))
++		reason = BQ_GUARD_COLD;
++	else if (sysfs_streq(buf, "ntc"))
++		reason = BQ_GUARD_NTC;
++	else
++		return -EINVAL;
++
++	mutex_lock(&bq->guard_lock);
++	if (bq->guard_dead) {
++		mutex_unlock(&bq->guard_lock);
++		return -ENODEV;
++	}
++	bq->test_reason = reason;
++	if (bq->charge_requested) {
++		enum bq256xx_guard next = bq256xx_guard_eval_locked(bq);
++
++		ret = bq256xx_guard_apply_locked(bq, next, &changed);
++		mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++	}
++	if (changed)
++		power_supply_changed(psy);
++	mutex_unlock(&bq->guard_lock);
++
++	if (ret)
++		return ret;
++
++	return count;
++}
++
++static DEVICE_ATTR_RO(charge_guard);
++static DEVICE_ATTR_WO(charge_guard_test);
++
++static struct attribute *bq256xx_guard_attrs[] = {
++	&dev_attr_charge_guard.attr,
++	&dev_attr_charge_guard_test.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(bq256xx_guard);
++
++static void bq256xx_guard_stop(struct bq256xx_device *bq)
++{
++	int attempt;
++	int ret = 0;
++
++	if (!bq->ce_gpio)
++		return;
++
++	mutex_lock(&bq->guard_lock);
++	if (!bq->guard_dead || bq->inhibit_pending) {
++		enum bq256xx_guard prev = bq->guard;
++
++		bq->guard_dead = true;
++		bq->charge_requested = false;
++		bq->clear_latch_pending = false;
++		bq->ov_count = 0;
++		bq->ov_latched = false;
++		cancel_delayed_work(&bq->guard_work);
++
++		for (attempt = 0; attempt < BQ_GUARD_STOP_RETRIES; attempt++) {
++			if (attempt)
++				msleep(10);
++			ret = gpiod_set_value_cansleep(bq->ce_gpio, 0);
++			if (!ret)
++				break;
++		}
++		if (ret)
++			ret = gpiod_direction_output(bq->ce_gpio, 0);
++
++		if (ret) {
++			bq->inhibit_pending = true;
++			bq->guard = BQ_GUARD_GPIO;
++			dev_err(bq->dev,
++				"charge guard: failed to inhibit CE on stop: %d\n",
++				ret);
++		} else {
++			bq->inhibit_pending = false;
++			bq->guard = BQ_GUARD_OFF;
++			if (prev != BQ_GUARD_OFF)
++				dev_info(bq->dev, "charge guard: stopped (CE inhibited)\n");
++		}
++	}
++	mutex_unlock(&bq->guard_lock);
++	cancel_delayed_work_sync(&bq->guard_work);
++}
++
++static void bq256xx_shutdown(struct i2c_client *client)
++{
++	struct bq256xx_device *bq = i2c_get_clientdata(client);
++
++	if (bq)
++		bq256xx_guard_stop(bq);
++}
++
+ static void bq256xx_charger_reset(void *data)
+ {
+ 	struct bq256xx_device *bq = data;
+ 
++	bq256xx_guard_stop(bq);
++
+ 	if (!bq->read_only)
+ 		regmap_update_bits(bq->regmap, BQ256XX_PART_INFORMATION,
+ 				   BQ256XX_REG_RST, BQ256XX_REG_RST);
+@@ -904,6 +1236,62 @@ static void bq256xx_charger_reset(void *data)
+ 	cancel_work_sync(&bq->usb_work);
+ }
+ 
++static int bq256xx_set_charge_behaviour(struct power_supply *psy,
++					struct bq256xx_device *bq,
++					int behaviour)
++{
++	enum bq256xx_guard reason;
++	bool changed = false;
++	int ret;
++
++	if (!bq->ce_gpio)
++		return -EINVAL;
++
++	if (behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
++	    behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
++		return -EINVAL;
++
++	mutex_lock(&bq->guard_lock);
++	if (bq->guard_dead) {
++		mutex_unlock(&bq->guard_lock);
++		return -ENODEV;
++	}
++
++	if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) {
++		bq->clear_latch_pending = false;
++		bq->charge_requested = true;
++		reason = bq256xx_guard_eval_locked(bq);
++		ret = bq256xx_guard_apply_locked(bq, reason, &changed);
++		if (ret) {
++			/* Fail closed: do not later auto-enable after a write error */
++			bq->charge_requested = false;
++			if (bq->inhibit_pending)
++				mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++			else
++				cancel_delayed_work(&bq->guard_work);
++		} else {
++			mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++		}
++	} else {
++		bq->charge_requested = false;
++		bq->clear_latch_pending = true;
++		ret = bq256xx_guard_apply_locked(bq, BQ_GUARD_OFF, &changed);
++		if (ret) {
++			mod_delayed_work(system_wq, &bq->guard_work, BQ_GUARD_PERIOD);
++		} else {
++			bq->ov_count = 0;
++			bq->ov_latched = false;
++			bq->clear_latch_pending = false;
++			cancel_delayed_work(&bq->guard_work);
++		}
++	}
++	if (changed)
++		power_supply_changed(psy);
++	mutex_unlock(&bq->guard_lock);
++
++	return ret;
++}
++
+ static int bq256xx_set_charger_property(struct power_supply *psy,
+ 		enum power_supply_property prop,
+ 		const union power_supply_propval *val)
+@@ -911,6 +1299,9 @@ static int bq256xx_set_charger_property(struct power_supply *psy,
+ 	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
+ 	int ret = -EINVAL;
+ 
++	if (prop == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
++		return bq256xx_set_charge_behaviour(psy, bq, val->intval);
++
+ 	if (bq->read_only)
+ 		return -EPERM;
+ 
+@@ -998,6 +1389,48 @@ static int bq256xx_get_charger_property(struct power_supply *psy,
+ 	struct bq256xx_state state;
+ 	int ret = 0;
+ 
++	if (bq->ce_gpio) {
++		if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR) {
++			mutex_lock(&bq->guard_lock);
++			val->intval = bq->charge_requested ?
++				POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO :
++				POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE;
++			mutex_unlock(&bq->guard_lock);
++			return 0;
++		}
++		if (psp == POWER_SUPPLY_PROP_HEALTH) {
++			enum bq256xx_guard guard;
++
++			mutex_lock(&bq->guard_lock);
++			guard = bq->guard;
++			mutex_unlock(&bq->guard_lock);
++
++			switch (guard) {
++			case BQ_GUARD_COLD:
++				val->intval = POWER_SUPPLY_HEALTH_COLD;
++				return 0;
++			case BQ_GUARD_HOT:
++				val->intval = POWER_SUPPLY_HEALTH_OVERHEAT;
++				return 0;
++			case BQ_GUARD_VBAT:
++			case BQ_GUARD_LATCHED:
++				val->intval = POWER_SUPPLY_HEALTH_OVERVOLTAGE;
++				return 0;
++			case BQ_GUARD_NTC:
++			case BQ_GUARD_ADC:
++			case BQ_GUARD_I2C:
++			case BQ_GUARD_BOOST:
++			case BQ_GUARD_VREG:
++			case BQ_GUARD_GPIO:
++				val->intval = POWER_SUPPLY_HEALTH_UNSPEC_FAILURE;
++				return 0;
++			case BQ_GUARD_OFF:
++			case BQ_GUARD_OK:
++				break;
++			}
++		}
++	}
++
+ 	mutex_lock(&bq->lock);
+ 	ret = bq256xx_get_state(bq, &state);
+ 	mutex_unlock(&bq->lock);
+@@ -1227,6 +1660,23 @@ static enum power_supply_property bq256xx_power_supply_props[] = {
+ 	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
+ };
+ 
++static enum power_supply_property bq256xx_power_supply_props_gated[] = {
++	POWER_SUPPLY_PROP_MANUFACTURER,
++	POWER_SUPPLY_PROP_MODEL_NAME,
++	POWER_SUPPLY_PROP_STATUS,
++	POWER_SUPPLY_PROP_ONLINE,
++	POWER_SUPPLY_PROP_HEALTH,
++	POWER_SUPPLY_PROP_INPUT_VOLTAGE_LIMIT,
++	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
++	POWER_SUPPLY_PROP_CHARGE_TYPE,
++	POWER_SUPPLY_PROP_USB_TYPE,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
++	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
++	POWER_SUPPLY_PROP_CHARGE_TERM_CURRENT,
++	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
++};
++
+ static enum power_supply_property bq256xx_battery_props[] = {
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
+@@ -1237,6 +1687,9 @@ static int bq256xx_property_is_writeable(struct power_supply *psy,
+ {
+ 	struct bq256xx_device *bq = power_supply_get_drvdata(psy);
+ 
++	if (prop == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
++		return bq->ce_gpio ? 1 : 0;
++
+ 	if (bq->read_only)
+ 		return 0;
+ 
+@@ -1270,6 +1723,23 @@ static const struct power_supply_desc bq256xx_power_supply_desc = {
+ 	.property_is_writeable = bq256xx_property_is_writeable,
+ };
+ 
++static const struct power_supply_desc bq256xx_power_supply_desc_gated = {
++	.name = "bq256xx-charger",
++	.type = POWER_SUPPLY_TYPE_USB,
++	.charge_behaviours = BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) |
++			     BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
++	.usb_types = BIT(POWER_SUPPLY_USB_TYPE_SDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_CDP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_DCP) |
++		     BIT(POWER_SUPPLY_USB_TYPE_ACA) |
++		     BIT(POWER_SUPPLY_USB_TYPE_UNKNOWN),
++	.properties = bq256xx_power_supply_props_gated,
++	.num_properties = ARRAY_SIZE(bq256xx_power_supply_props_gated),
++	.get_property = bq256xx_get_charger_property,
++	.set_property = bq256xx_set_charger_property,
++	.property_is_writeable = bq256xx_property_is_writeable,
++};
++
+ static struct power_supply_desc bq256xx_battery_desc = {
+ 	.name			= "bq256xx-battery",
+ 	.type			= POWER_SUPPLY_TYPE_BATTERY,
+@@ -1558,13 +2028,16 @@ static const struct bq256xx_chip_info bq256xx_chip_info_tbl[] = {
+ static int bq256xx_power_supply_init(struct bq256xx_device *bq,
+ 		struct power_supply_config *psy_cfg, struct device *dev)
+ {
+-	bq->charger = devm_power_supply_register(bq->dev,
+-						 &bq256xx_power_supply_desc,
+-						 psy_cfg);
+-	if (IS_ERR(bq->charger)) {
++	const struct power_supply_desc *desc = bq->ce_gpio ?
++		&bq256xx_power_supply_desc_gated : &bq256xx_power_supply_desc;
++	struct power_supply *charger;
++
++	charger = devm_power_supply_register(bq->dev, desc, psy_cfg);
++	if (IS_ERR(charger)) {
+ 		dev_err(dev, "power supply register charger failed\n");
+-		return PTR_ERR(bq->charger);
++		return PTR_ERR(charger);
+ 	}
++	WRITE_ONCE(bq->charger, charger);
+ 
+ 	if (bq->read_only)
+ 		return 0;
+@@ -1763,6 +2236,29 @@ static int bq256xx_probe(struct i2c_client *client)
+ 	bq->chip_info = i2c_get_match_data(client);
+ 	bq->read_only = device_property_read_bool(dev, "skyroam,read-only");
+ 
++	/*
++	 * Drive CE high (logical 0 on active-low GPIO) before any regmap or
++	 * IIO setup so charging stays inhibited across deferred probes/errors.
++	 */
++	bq->ce_gpio = devm_gpiod_get_optional(dev, "ce", GPIOD_OUT_LOW);
++	if (IS_ERR(bq->ce_gpio))
++		return dev_err_probe(dev, PTR_ERR(bq->ce_gpio), "CE GPIO\n");
++	if (bq->ce_gpio) {
++		if (!bq->read_only)
++			return dev_err_probe(dev, -EINVAL,
++					     "ce-gpios requires skyroam,read-only in this revision\n");
++		switch (bq->chip_info->model_id) {
++		case BQ25600:
++		case BQ25600D:
++		case BQ25601:
++		case BQ25601D:
++			break;
++		default:
++			return dev_err_probe(dev, -EINVAL,
++					     "ce-gpios guard only supported on BQ2560x\n");
++		}
++	}
++
+ 	mutex_init(&bq->lock);
+ 
+ 	strscpy(bq->model_name, id->name, sizeof(bq->model_name));
+@@ -1804,6 +2300,23 @@ static int bq256xx_probe(struct i2c_client *client)
+ 		return ret;
+ 	}
+ 
++	if (bq->ce_gpio) {
++		bq->temp_chan = devm_iio_channel_get(dev, "battery-temp");
++		if (IS_ERR(bq->temp_chan))
++			return dev_err_probe(dev, PTR_ERR(bq->temp_chan),
++					     "battery-temp IIO channel\n");
++
++		bq->vbat_chan = devm_iio_channel_get(dev, "battery-voltage");
++		if (IS_ERR(bq->vbat_chan))
++			return dev_err_probe(dev, PTR_ERR(bq->vbat_chan),
++					     "battery-voltage IIO channel\n");
++
++		mutex_init(&bq->guard_lock);
++		INIT_DELAYED_WORK(&bq->guard_work, bq256xx_guard_work);
++		bq->guard = BQ_GUARD_OFF;
++		psy_cfg.attr_grp = bq256xx_guard_groups;
++	}
++
+ 	INIT_WORK(&bq->usb_work, bq256xx_usb_work);
+ 	bq->usb_nb.notifier_call = bq256xx_usb_notifier;
+ 
+@@ -1839,8 +2352,13 @@ static int bq256xx_probe(struct i2c_client *client)
+ 	}
+ 
+ 	if (bq->read_only) {
+-		dev_info(dev, "BQ256xx read-only telemetry mode (REG0B=0x%02x)\n",
+-			 part_info);
++		if (bq->ce_gpio)
++			dev_info(dev,
++				 "BQ256xx read-only telemetry mode with CE guard (REG0B=0x%02x, charging inhibited)\n",
++				 part_info);
++		else
++			dev_info(dev, "BQ256xx read-only telemetry mode (REG0B=0x%02x)\n",
++				 part_info);
+ 		return 0;
+ 	}
+ 
+@@ -1896,6 +2414,7 @@ static struct i2c_driver bq256xx_driver = {
+ 		.acpi_match_table = bq256xx_acpi_match,
+ 	},
+ 	.probe = bq256xx_probe,
++	.shutdown = bq256xx_shutdown,
+ 	.id_table = bq256xx_i2c_ids,
+ };
+ module_i2c_driver(bq256xx_driver);
+@@ -1903,3 +2422,4 @@ module_i2c_driver(bq256xx_driver);
+ MODULE_AUTHOR("Ricardo Rivera-Matos <r-rivera-matos@ti.com>");
+ MODULE_DESCRIPTION("bq256xx charger driver");
+ MODULE_LICENSE("GPL v2");
++MODULE_IMPORT_NS("IIO_CONSUMER");

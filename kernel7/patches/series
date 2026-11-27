@@ -45,3 +45,5 @@
 0045-clk-mediatek-mt6739-support-CKDIV1-2-in-armpll_ll-and-cpu_mux.patch
 0046-cpufreq-mediatek-add-MT6739-speed-bin-gating-299-1495-MHz-rails-and-.patch
 0047-ARM-dts-mediatek-mt6739-full-299-1495-MHz-OPP-table-speed-bin-eFuse-.patch
+0048-power-supply-bq256xx-add-read-only-CE-GPIO-opt-in-charging-guard.patch
+0049-ARM-dts-mediatek-mt6739-wire-BQ25601-CE-GPIO26-early-pinctrl-inhibit.patch

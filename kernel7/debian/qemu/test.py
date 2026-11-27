@@ -656,9 +656,9 @@ echo accepted=$(journalctl -b -o cat -u ssh | grep -c 'Accepted publickey for ro
               v.get("login") == "IN-0-solis" and v.get("accepted", "0") != "0", o)
         check("SSH: no personal keys or certificates embedded by default",
               v.get("shipped_certs") == "0" and v.get("shipped_keys") == "0", o)
-        rc, o = sh("su - solis -c 'echo IW=$(command -v iw); echo BAT=$(command -v solis-battery); solis-battery | head -n1; ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && echo PING=ok || echo PING=fail'")
-        check("non-root 'solis' login shell has /usr/sbin/iw and solis-battery in PATH, solis-battery runs cleanly, and unprivileged ping works",
-              "IW=/usr/sbin/iw" in o and "BAT=/usr/local/sbin/solis-battery" in o and "Battery: not present" in o and "PING=ok" in o, o)
+        rc, o = sh("su - solis -c 'echo IW=$(command -v iw); echo BAT=$(command -v solis-battery); echo CHG=$(command -v solis-charge); solis-battery | head -n1; solis-charge status | head -n1; ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && echo PING=ok || echo PING=fail'")
+        check("non-root 'solis' login shell has /usr/sbin/iw, solis-battery, solis-charge in PATH and unprivileged ping works",
+              "IW=/usr/sbin/iw" in o and "BAT=/usr/local/sbin/solis-battery" in o and "CHG=/usr/local/sbin/solis-charge" in o and "Battery: not present" in o and "Config:    CHARGE=off" in o and "PING=ok" in o, o)
 
         # --- failsafe
         rc, o = sh("journalctl -b -o cat -k | grep -c 'failsafe: ARMED'; touch /run/stay-up; sleep 6; systemctl is-active solis-failsafe; journalctl -b -o cat -k | grep -c 'failsafe: cancelled'")

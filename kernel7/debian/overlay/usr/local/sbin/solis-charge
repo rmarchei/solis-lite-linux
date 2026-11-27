@@ -1,0 +1,192 @@
+#!/bin/sh
+# Opt-in charging control for the Skyroam Solis Lite BQ25601 CE guard.
+set -eu
+
+CONF=/etc/solis/charge.conf
+CHG=/sys/class/power_supply/bq256xx-charger
+BEH="$CHG/charge_behaviour"
+GUARD="$CHG/charge_guard"
+LOCK=/run/solis-charge.lock
+
+rd() { [ -f "$1" ] && [ -r "$1" ] && cat "$1" 2>/dev/null || true; }
+
+need_root() {
+	[ "$(id -u)" = 0 ] || { echo "solis-charge: must be run as root (try sudo)" >&2; exit 1; }
+}
+
+with_lock() {
+	need_root
+	lockdir=$(dirname "$LOCK")
+	[ -d "$lockdir" ] || mkdir -p "$lockdir"
+	exec 9>"$LOCK"
+	flock -x 9
+}
+
+read_conf() {
+	val=off
+	if [ -f "$CONF" ] && [ -r "$CONF" ]; then
+		line=$(awk '
+			{
+				sub(/#.*/, "")
+				sub(/^[ \t\r\f\v]+/, "")
+				sub(/[ \t\r\f\v]+$/, "")
+			}
+			$0 == "" { next }
+			$0 == "CHARGE=on" { v = "on"; next }
+			$0 == "CHARGE=off" { v = "off"; next }
+			{ bad = 1 }
+			END { print (!bad && v == "on" ? "on" : "off") }
+		' "$CONF" 2>/dev/null || true)
+		case "$line" in
+		on|off) val=$line ;;
+		esac
+	fi
+	printf '%s\n' "$val"
+}
+
+prepare_conf() {
+	need_root
+	tmp="${CONF}.tmp.$$"
+	if ! (
+		umask 022
+		cat > "$tmp" <<EOF
+# Solis Lite BQ25601 charging control (Rev 17A CE guard)
+# off = charging stays inhibited after boot until 'solis-charge on'
+# on  = opt in once Debian reaches multi-user.target (supervised by kernel guard)
+CHARGE=$1
+EOF
+	); then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	if ! chmod 0644 "$tmp"; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	return 0
+}
+
+commit_conf() {
+	tmp="${CONF}.tmp.$$"
+	if ! mv -T -- "$tmp" "$CONF"; then
+		rm -f "$tmp" 2>/dev/null || true
+		return 1
+	fi
+	return 0
+}
+
+write_conf() {
+	prepare_conf "$1" && commit_conf
+}
+
+set_beh() {
+	need_root
+	if [ ! -w "$BEH" ]; then
+		echo "solis-charge: $BEH not available (kernel without CE guard?)" >&2
+		return 1
+	fi
+	if ! ( printf '%s\n' "$1" > "$BEH" ); then
+		echo "solis-charge: failed to write '$1' to $BEH" >&2
+		return 1
+	fi
+	return 0
+}
+
+show_status() {
+	cfg=$(read_conf)
+	echo "Config:    CHARGE=$cfg ($CONF)"
+	if [ -d "$CHG" ]; then
+		echo "Behaviour: $(rd "$BEH")"
+		echo "Guard:     $(rd "$GUARD")"
+		echo "Charger:   online=$(rd "$CHG/online") status=$(rd "$CHG/status") health=$(rd "$CHG/health")"
+	else
+		echo "Charger:   not present"
+	fi
+}
+
+cmd=${1:-status}
+case "$cmd" in
+status)
+	show_status
+	;;
+on)
+	with_lock
+	set_beh auto
+	show_status
+	;;
+off)
+	with_lock
+	set_beh inhibit-charge
+	show_status
+	;;
+enable)
+	with_lock
+	if [ -d "$CONF" ] || ! prepare_conf on; then
+		echo "solis-charge: error: cannot persist CHARGE=on to $CONF" >&2
+		show_status
+		exit 1
+	fi
+	live_enabled=0
+	if [ -e "$BEH" ]; then
+		if ! set_beh auto; then
+			rm -f "${CONF}.tmp.$$" 2>/dev/null || true
+			show_status
+			exit 1
+		fi
+		live_enabled=1
+	fi
+	if ! commit_conf; then
+		echo "solis-charge: error: failed to commit CHARGE=on to $CONF" >&2
+		if [ "$live_enabled" = 1 ]; then
+			if [ ! -e "$BEH" ]; then
+				echo "solis-charge: error: $BEH disappeared before rollback; live inhibit unconfirmed" >&2
+			elif ! set_beh inhibit-charge; then
+				echo "solis-charge: error: failed to roll back live charging to inhibit-charge via $BEH" >&2
+			fi
+		fi
+		show_status
+		exit 1
+	fi
+	show_status
+	;;
+disable)
+	with_lock
+	save_rc=0
+	live_rc=0
+	if ! write_conf off; then
+		save_rc=1
+	fi
+	if [ -e "$BEH" ]; then
+		if ! set_beh inhibit-charge; then
+			live_rc=1
+			echo "solis-charge: error: failed to inhibit charging via $BEH" >&2
+		fi
+	fi
+	if [ "$save_rc" != 0 ]; then
+		if [ "$(read_conf)" = on ]; then
+			echo "solis-charge: warning: could not save CHARGE=off to $CONF; saved CHARGE=on may take effect at next boot" >&2
+		else
+			echo "solis-charge: warning: could not update $CONF" >&2
+		fi
+	fi
+	show_status
+	[ "$save_rc" = 0 ] && [ "$live_rc" = 0 ]
+	;;
+apply)
+	with_lock
+	cfg=$(read_conf)
+	if [ ! -e "$BEH" ]; then
+		exit 0
+	fi
+	if [ "$cfg" = on ]; then
+		set_beh auto
+	else
+		set_beh inhibit-charge
+	fi
+	logger -t solis-charge "applied CHARGE=$cfg -> behaviour='$(rd "$BEH")' guard='$(rd "$GUARD")'" 2>/dev/null || true
+	;;
+*)
+	echo "Usage: solis-charge [status|on|off|enable|disable|apply]" >&2
+	exit 2
+	;;
+esac

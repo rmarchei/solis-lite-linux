@@ -51,7 +51,123 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn'
+	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /usr/local/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn'
+t "solis-charge config parsing, persistence errors, and lock serialization" inroot sh -eu -c \
+	'd=$(mktemp -d /tmp/sc-test.XXXXXX)
+	 cleanup() { umount "$d/etc/charge.conf" 2>/dev/null || true; umount "$d/etc" 2>/dev/null || true; rm -rf "$d"; }
+	 trap cleanup EXIT
+	 mkdir -p "$d/etc" "$d/chg"
+	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/local/sbin/solis-charge > "$d/sc"
+	 chmod 0755 "$d/sc"
+	 # 1. Strict fail-closed config parser
+	 printf "CHARGE=on=off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 printf "CHARGE=o n\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 printf "CHARGE=on\nCHARGE=bogus\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 printf "broken\nCHARGE=on\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 printf "CHARGE=on\n\rCHARGE=off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 printf "CHARGE=on\nCHARGE =off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 printf "  CHARGE=on  # ok\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=on "
+	 # 2. Missing sysfs + normal sysfs
+	 "$d/sc" disable >/dev/null && grep -qx "CHARGE=off" "$d/etc/charge.conf"
+	 "$d/sc" enable >/dev/null && grep -qx "CHARGE=on" "$d/etc/charge.conf"
+	 "$d/sc" apply >/dev/null
+	 : > "$d/chg/charge_behaviour"
+	 "$d/sc" disable >/dev/null && grep -qx "inhibit-charge" "$d/chg/charge_behaviour" && grep -qx "CHARGE=off" "$d/etc/charge.conf"
+	 "$d/sc" enable >/dev/null && grep -qx "auto" "$d/chg/charge_behaviour" && grep -qx "CHARGE=on" "$d/etc/charge.conf"
+	 # 3. Live write errors (/dev/full)
+	 ln -sf /dev/full "$d/chg/charge_behaviour"
+	 if "$d/sc" disable >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "CHARGE=off" "$d/etc/charge.conf"
+	 if "$d/sc" enable >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "CHARGE=off" "$d/etc/charge.conf"
+	 if "$d/sc" apply >/dev/null 2>&1; then exit 1; fi
+	 printf "CHARGE=on\n" > "$d/etc/charge.conf"
+	 if "$d/sc" apply >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" on >/dev/null 2>&1; then exit 1; fi
+	 if "$d/sc" off >/dev/null 2>&1; then exit 1; fi
+	 # 4. Read-only config dir: disable still inhibits live + warns; enable refuses without enabling live
+	 rm -f "$d/chg/charge_behaviour"
+	 printf "auto\n" > "$d/chg/charge_behaviour"
+	 printf "CHARGE=on\n" > "$d/etc/charge.conf"
+	 mount --bind "$d/etc" "$d/etc"
+	 mount -o remount,bind,ro "$d/etc"
+	 err=$("$d/sc" disable 2>&1 >/dev/null) && exit 1 || true
+	 echo "$err" | grep -q "next boot"
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 grep -qx "CHARGE=on" "$d/etc/charge.conf"
+	 mount -o remount,bind,rw "$d/etc"
+	 printf "CHARGE=off\n" > "$d/etc/charge.conf"
+	 mount -o remount,bind,ro "$d/etc"
+	 if "$d/sc" enable >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 grep -qx "CHARGE=off" "$d/etc/charge.conf"
+	 umount "$d/etc"
+	 # 4b. Read-only single config file in writable dir: commit_conf fails after live enable -> rolls back to inhibit-charge
+	 printf "CHARGE=off\n" > "$d/etc/charge.conf"
+	 printf "inhibit-charge\n" > "$d/chg/charge_behaviour"
+	 mount --bind "$d/etc/charge.conf" "$d/etc/charge.conf"
+	 mount -o remount,bind,ro "$d/etc/charge.conf"
+	 if "$d/sc" enable >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 grep -qx "CHARGE=off" "$d/etc/charge.conf"
+	 umount "$d/etc/charge.conf"
+	 # 4c. Directory at charge.conf: enable must fail without enabling live or placing tmp inside dir; disable must still inhibit live and fail
+	 rm -f "$d/etc/charge.conf"
+	 mkdir "$d/etc/charge.conf"
+	 printf "inhibit-charge\n" > "$d/chg/charge_behaviour"
+	 if "$d/sc" enable >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 [ -z "$(ls -A "$d/etc/charge.conf")" ]
+	 printf "auto\n" > "$d/chg/charge_behaviour"
+	 if "$d/sc" disable >/dev/null 2>&1; then exit 1; fi
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 [ -z "$(ls -A "$d/etc/charge.conf")" ]
+	 rmdir "$d/etc/charge.conf"
+	 # 4d. FIFO at charge.conf in RO dir: disable must inhibit live without blocking on FIFO read
+	 mkfifo "$d/etc/charge.conf"
+	 printf "auto\n" > "$d/chg/charge_behaviour"
+	 mount --bind "$d/etc" "$d/etc"
+	 mount -o remount,bind,ro "$d/etc"
+	 rc=0; timeout 3 "$d/sc" disable >/dev/null 2>&1 || rc=$?
+	 [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 timeout 3 "$d/sc" status | grep -q "^Config:    CHARGE=off "
+	 umount "$d/etc"
+	 rm -f "$d/etc/charge.conf"
+	 # 5. Serialization via flock: apply/disable/enable wait for exclusive lock before reading/writing
+	 printf "CHARGE=on\n" > "$d/etc/charge.conf"
+	 printf "inhibit-charge\n" > "$d/chg/charge_behaviour"
+	 ( exec 9>"$d/lock"; flock -x 9
+	   "$d/sc" apply >/dev/null 2>&1 &
+	   pid=$!
+	   sleep 0.2
+	   kill -0 "$pid"
+	   grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	   printf "CHARGE=off\n" > "$d/etc/charge.conf"
+	   flock -u 9
+	   wait "$pid"
+	 )
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	 ( exec 9>"$d/lock"; flock -x 9
+	   "$d/sc" enable >/dev/null 2>&1 &
+	   pid=$!
+	   sleep 0.2
+	   kill -0 "$pid"
+	   grep -qx "inhibit-charge" "$d/chg/charge_behaviour"
+	   flock -u 9
+	   wait "$pid"
+	 )
+	 grep -qx "auto" "$d/chg/charge_behaviour" && grep -qx "CHARGE=on" "$d/etc/charge.conf"
+	 ( exec 9>"$d/lock"; flock -x 9
+	   "$d/sc" disable >/dev/null 2>&1 &
+	   pid=$!
+	   sleep 0.2
+	   kill -0 "$pid"
+	   grep -qx "auto" "$d/chg/charge_behaviour"
+	   flock -u 9
+	   wait "$pid"
+	 )
+	 grep -qx "inhibit-charge" "$d/chg/charge_behaviour" && grep -qx "CHARGE=off" "$d/etc/charge.conf"'
 t "dpkg: nothing half-installed" inroot sh -c '[ -z "$(dpkg --audit)" ]'
 t "apt can read its configuration and sources (deb.debian.org, no snapshot)" inroot sh -c \
 	'apt-get indextargets > /dev/null && grep -q "URIs: http://deb.debian.org/debian$" /etc/apt/sources.list.d/debian.sources && ! grep -rq snapshot /etc/apt'
@@ -59,7 +175,7 @@ t "apt can read its configuration and sources (deb.debian.org, no snapshot)" inr
 echo "== configuration"
 en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
 for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
-	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-failsafe.service solis-rtc-clock.service \
+	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-charge.service solis-failsafe.service solis-rtc-clock.service \
 	solis-boot-report.timer solis-sshd-keygen.service solis-wifi.timer; do
 	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
 done
@@ -88,6 +204,8 @@ c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
 c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
 	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+c "charging opt-in off by default (CHARGE=off)" \
+	"grep -qx 'CHARGE=off' etc/solis/charge.conf && [ -x usr/local/sbin/solis-charge ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
 c "modprobe.d blacklists the five vendor modules" \

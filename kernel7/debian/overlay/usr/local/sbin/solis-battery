@@ -43,7 +43,14 @@ if [ -d "$CHG" ]; then
 	echo "Charger ($(rd "$CHG/model_name")):"
 	echo "  online:   $(rd "$CHG/online")"
 	echo "  status:   $(rd "$CHG/status")"
-	echo "  health:   $(rd "$CHG/health")"
+	chg_health=$(rd "$CHG/health")
+	if [ "$chg_health" = "Watchdog timer expire" ] && [ -r "$CHG/charge_behaviour" ]; then
+		echo "  health:   $chg_health (autonomous default)"
+	else
+		echo "  health:   $chg_health"
+	fi
+	[ -r "$CHG/charge_behaviour" ] && echo "  charging: $(rd "$CHG/charge_behaviour")"
+	[ -r "$CHG/charge_guard" ] && echo "  guard:    $(rd "$CHG/charge_guard")"
 	echo "  vreg:     $(fmt_mv "$(rd "$CHG/constant_charge_voltage")")"
 	echo "  ichg:     $(fmt_ma "$(rd "$CHG/constant_charge_current")")"
 	echo "  iindpm:   $(fmt_ma "$(rd "$CHG/input_current_limit")")"

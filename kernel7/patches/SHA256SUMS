@@ -45,6 +45,8 @@ a782f1ef7a2fcef586297999327e03fb361fa9d58dc1ea7950bad725fbc3e5f5  0043-cpufreq-m
 38961b538dcf947a4361012c489539e1cf8fe0e9bf8985e9ef23b37c40af8595  0045-clk-mediatek-mt6739-support-CKDIV1-2-in-armpll_ll-and-cpu_mux.patch
 83cb493169c536f244539d2ac172471a4e81f45beb86d0c27ad8cadb72c52995  0046-cpufreq-mediatek-add-MT6739-speed-bin-gating-299-1495-MHz-rails-and-.patch
 809416d34553ad5e67ac6d416f180e6a05cd6dafab6ebc1b103971301796250b  0047-ARM-dts-mediatek-mt6739-full-299-1495-MHz-OPP-table-speed-bin-eFuse-.patch
-f0114a91718cafa72ec78ca0ade7ce824f6a914d7de4e5e093ef3fd15b8a49e5  series
+87306bac6b8d12afe4ed787625644e93421d04f13eb0f80ae337f6290b9a5c5c  0048-power-supply-bq256xx-add-read-only-CE-GPIO-opt-in-charging-guard.patch
+838791f2a64508a14a268911226817330a2e55a6b1c68c705052535113ed68b2  0049-ARM-dts-mediatek-mt6739-wire-BQ25601-CE-GPIO26-early-pinctrl-inhibit.patch
+5ac7aa46ff3c9cb94524459c157ae3ebce0c79a9732a600e2c3bd4c59c80f8a4  series
 8909edf7ab50f414018868e14302977c547cdb8cb87bb95f4577e012dd7ec0b9  wifi.series
-1fc7ae5c05dfe3cb0ba45853c3a9779af26580c1f81fbd2b4dd6db5545ba0fa9  TREE_SHA
+3bf44edc9f2701f8fbe09466556488338cb42c197e69e8604cb1a0f789ab5da7  TREE_SHA
