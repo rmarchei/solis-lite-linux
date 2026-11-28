@@ -1364,6 +1364,12 @@ def main():
         test_debian()
     if what in ("wifi", "all"):
         test_wifi()
+    if what in ("charger", "all"):
+        from test_rev21 import test_charger
+        test_charger(check)
+    if what in ("flash", "all"):
+        from test_rev21 import test_flash
+        test_flash(check)
     if what in ("slow", "all"):
         test_slow()
     if what == "failsafe":

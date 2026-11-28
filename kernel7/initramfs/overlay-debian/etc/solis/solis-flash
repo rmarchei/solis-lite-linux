@@ -1,0 +1,2015 @@
+#!/bin/sh
+# Skyroam Solis Lite - stage 3 initramfs: maintenance flasher (Rev 21, G9).
+#
+# The only tool that may write "recovery", "boot" or the BCB sector of "para".
+# Runs from the RAM-only rescue shell (never in charger mode, never while
+# Debian is running or any eMMC device is mounted).
+#
+#   solis-flash status [<sha256> <len>]
+#   solis-flash verify-img <path> <sha256> <len>
+#   solis-flash write-recovery [--dry-run] [--force] <path> <sha256> <len> <boot_sha256> <boot_len>
+#   solis-flash bcb-set [--dry-run] <rec_sha256> <rec_len> <boot_sha256> <boot_len>
+#   solis-flash bcb-clear [--dry-run] [--force-foreign] <boot_sha256> <boot_len>
+#   solis-flash promote-step [--dry-run] [--running-notes <sha256>] [--from-boot <sha256> <len>] <sha256> <len>
+#
+# Hardened guarantees (Rev 21):
+#   - Strictly refuses mutating commands in charger mode.
+#   - Serializes all maintenance operations with /run/solis-maint.lock (flock)
+#     and coordinates with rescue monitor via /run/solis-hold.lock + atomic
+#     pid+starttime-tagged /run/solis-debian.hold.
+#   - Positively verifies /sys/module/mmcblk/parameters/default_ro_main == Y/1,
+#     full 34-partition MT6739 Solis Lite GPT inventory, non-overlap, 512 B
+#     logical sector size, and hardware boot0/boot1 RO on real hardware.
+#   - Verifies active watchdog supervision (alive monitor + fresh heartbeat +
+#     >=120 s deadline margin or /run/stay-up) and /run tmpfs space headroom
+#     before staging or mutation.
+#   - Checks mount/swap/loop isolation by complete device major:minor inventory
+#     from /proc/self/mountinfo and /proc/swaps (fails closed if incomplete).
+#   - Uses strict O_DIRECT|O_SYNC|O_EXCL aligned I/O (solis-rawio), declares
+#     exact image-length write windows, settles partition + parent disk BEFORE
+#     unlock, brackets write+readback+relock with monotonic write_window_refused
+#     and disk-identity checks, and propagates any relock or hold-release error.
+#   - Requires pinned canonical destination AND return-slot boot-image validation
+#     (full FDT header + gzip stream integrity + SHA-1 + running kernel .notes
+#     binding in promote-step).
+#   - Classifies BCB into 5 states: clear | set | torn-set | torn-clear | foreign,
+#     preserving foreign commands while converging both torn directions.
+#
+# Exit status: 0 ok, 1 refused (nothing declared/written), 2 usage, 3 failed
+# after window declared or relock/cleanup failed.
+set -u
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+FL_CONF=${FLASH_CONF:-/etc/solis-debian.conf}
+# shellcheck disable=SC1090
+[ -r "$FL_CONF" ] && . "$FL_CONF"
+[ -r /etc/solis/config ] && . /etc/solis/config
+
+FL_DISK=${DEB_DISK:-mmcblk0}
+FL_EXPECTED_PARTS=34
+FL_BOOT_SECTORS=49152
+FL_PARA_SECTORS=1024
+FL_PART_BYTES=$((FL_BOOT_SECTORS * 512))
+# Canonical MT6739 Solis Lite GPT geometry (verified on live hardware & mkdisk.sh)
+FL_EXP_REC_START=2112
+FL_EXP_PARA_START=51264
+FL_EXP_BOOT_START=553216
+FL_EXP_UD_START=3948544
+FL_EXP_UD_SIZE=11288543
+
+FL_SYSB=/sys/block/$FL_DISK
+FL_MAINT_LOCK=/run/solis-maint.lock
+FL_HOLD_LOCK=/run/solis-hold.lock
+FL_HOLD=/run/solis-debian.hold
+FL_STATE=/run/solis-debian.state
+FL_LOG=/run/solis-flash.log
+FL_STEP_DIR=/run/solis-flash.step.d
+FL_MODE_FILE=/proc/device-tree/firmware/android/mode
+FL_COMPAT=/proc/device-tree/compatible
+FL_DRM_PARAM=/sys/module/mmcblk/parameters/default_ro_main
+FL_MIN_DEADLINE_SECS=120
+
+# bytes 0-31 of BCB: "boot-recovery\0..." (13 chars + 19 NUL) / 32 NULs
+FL_HEX_SET=626f6f742d7265636f7665727900000000000000000000000000000000000000
+FL_HEX_CLR=0000000000000000000000000000000000000000000000000000000000000000
+FL_HEX_LK=626f6f742d7265636f7665727900
+
+FL_T=
+FL_DRY=0
+FL_FORCE=0
+FL_FORCE_FOREIGN=0
+FL_RUNNING_NOTES=
+FL_FROM_BOOT_SHA=
+FL_FROM_BOOT_LEN=
+FL_LOCKED_MAINT=0
+FL_UNLOCKED=0
+FL_DECLARED=0
+FL_HELD=0
+FL_HOLD_TAG=
+FL_TGT=
+FL_REASON=
+FL_NEXT=none
+FL_V=
+FL_P=
+FL_P_START=
+FL_P_SIZE=
+FL_BCB=
+FL_BCB_HEX=
+FL_BCB_LK=0
+FL_FRO=
+FL_WW=
+FL_NB=
+FL_ENV_SHA=
+FL_PIC_SHA=
+FL_CAND_NOTES=
+FL_CLEANUP_RC=0
+FL_IMG_RO=0
+FL_IMG_RS=0
+
+# ---------------------------------------------------------------- output
+out() {
+	echo "$*"
+}
+
+note() {
+	echo "solis-flash: $*"
+	echo "solis-init: flash: $*" 2>/dev/null > /dev/kmsg
+	echo "[$(cut -d' ' -f1 /proc/uptime 2>/dev/null)] $*" 2>/dev/null >> "$FL_LOG"
+	return 0
+}
+
+no() {
+	FL_REASON=$*
+	note "REFUSED: $*"
+	return 1
+}
+
+bad() {
+	FL_REASON=$*
+	note "FAILED: $*"
+	return 3
+}
+
+usage() {
+	sed -n '8,13p' "$0" 2>/dev/null | sed 's/^# *//'
+	exit 2
+}
+
+# ---------------------------------------------------------------- helpers
+# Exact NUL-separated DT compatible check (rejects substrings like linux,dummy-virtualized-board).
+fl_is_virt() {
+	[ -r "$FL_COMPAT" ] || return 1
+	tr '\0' '\n' < "$FL_COMPAT" 2>/dev/null | grep -qx 'linux,dummy-virt'
+}
+
+fl_mode() {
+	[ -r "$FL_MODE_FILE" ] || return 0
+	tr -d '\0' < "$FL_MODE_FILE" 2>/dev/null
+}
+
+fl_hex() {	# <file> <offset> <count>
+	dd if="$1" bs=1 skip="$2" count="$3" 2>/dev/null | hexdump -v -e '1/1 "%02x"'
+}
+
+fl_le32() {	# <file> <offset> -> FL_V
+	FL_V=
+	# shellcheck disable=SC2046
+	set -- $(dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | hexdump -v -e '4/1 "%u " "\n"')
+	[ $# = 4 ] || return 1
+	FL_V=$(($1 + ($2 << 8) + ($3 << 16) + ($4 << 24)))
+}
+
+fl_be32() {	# <file> <offset> -> FL_V
+	FL_V=
+	# shellcheck disable=SC2046
+	set -- $(dd if="$1" bs=1 skip="$2" count=4 2>/dev/null | hexdump -v -e '4/1 "%u " "\n"')
+	[ $# = 4 ] || return 1
+	FL_V=$((($1 << 24) + ($2 << 16) + ($3 << 8) + $4))
+}
+
+fl_put_le32() {
+	# shellcheck disable=SC2059
+	printf "\\$(printf '%03o' $(($1 & 255)))\\$(printf '%03o' $(($1 >> 8 & 255)))\\$(printf '%03o' $(($1 >> 16 & 255)))\\$(printf '%03o' $(($1 >> 24 & 255)))"
+}
+
+fl_sha() {
+	sha256sum -- "$1" 2>/dev/null | cut -c1-64
+}
+
+fl_size() {
+	stat -c '%s' -- "$1" 2>/dev/null
+}
+
+fl_safe_path() {
+	case "$1" in
+	-*) printf './%s\n' "$1" ;;
+	*) printf '%s\n' "$1" ;;
+	esac
+}
+
+fl_hex64_ok() {
+	case "$1" in
+	'' | *[!0-9a-f]*) return 1 ;;
+	esac
+	[ "${#1}" = 64 ]
+}
+
+fl_args_ok() {	# <sha256> <len>
+	fl_hex64_ok "$1" || {
+		no "SHA-256 must be 64 lower-case hex digits"
+		return 1
+	}
+	case "$2" in
+	'' | 0* | *[!0-9]*)
+		no "length must be a plain decimal byte count"
+		return 1
+		;;
+	esac
+	if [ "${#2}" -gt 9 ] || [ "$2" -gt "$FL_PART_BYTES" ] || [ $(($2 % 512)) != 0 ]; then
+		no "length $2: must be a positive multiple of 512 and <= $FL_PART_BYTES"
+		return 1
+	fi
+	return 0
+}
+
+# Strict O_DIRECT aligned device read via solis-rawio (never falls back to page cache).
+fl_read_dev() {	# <partition> <offset_bytes> <len_bytes> <out_file>
+	rm -f "$4"
+	solis-rawio read "/dev/$1" "$2" "$3" "$4" 2> "$FL_T/io.err" || return 1
+	[ "$(fl_size "$4")" = "$3" ]
+}
+
+# Checked cache eviction: every step must succeed.
+fl_drop() {	# <partition>
+	sync || return 1
+	blockdev --flushbufs "/dev/$1" 2>> "$FL_LOG" || return 1
+	printf '3\n' > /proc/sys/vm/drop_caches 2>> "$FL_LOG" || return 1
+	return 0
+}
+
+# Monotonic driver refusal counter (Patch 0066: /sys/block/<disk>/write_window_refused).
+fl_refused_read() {
+	[ -r "$FL_SYSB/write_window_refused" ] || return 1
+	FL_V=$(cat "$FL_SYSB/write_window_refused" 2>/dev/null)
+	case "$FL_V" in
+	'' | *[!0-9]*) FL_V=; return 1 ;;
+	esac
+	return 0
+}
+
+# Registration-sensitive disk identity token (dev major:minor + sector count + kernel diskseq).
+fl_disk_id() {
+	fl_dd=$(cat "$FL_SYSB/dev" 2>/dev/null)
+	fl_ds=$(cat "$FL_SYSB/size" 2>/dev/null)
+	fl_dq=$(cat "$FL_SYSB/diskseq" 2>/dev/null)
+	case "$fl_dd" in
+	[0-9]*:[0-9]*)
+		case "${fl_dd%:*}${fl_dd#*:}" in
+		'' | *[!0-9]*) FL_V=; return 1 ;;
+		esac
+		;;
+	*) FL_V=; return 1 ;;
+	esac
+	case "$fl_ds:$fl_dq" in
+	[0-9]*:[0-9]*)
+		case "$fl_ds$fl_dq" in
+		*[!0-9]*) FL_V=; return 1 ;;
+		esac
+		;;
+	*) FL_V=; return 1 ;;
+	esac
+	FL_V="$fl_dd:$fl_ds:$fl_dq"
+	return 0
+}
+
+# Build unique process hold tag "pid=<PID>:start=<TICKS>" to defeat PID reuse (fail closed).
+fl_make_hold_tag() {
+	FL_HOLD_TAG=
+	fl_st=$(awk '{ sub(/^.*\)[[:space:]]+/, ""); print $20 }' "/proc/$$/stat" 2>/dev/null)
+	case "$fl_st" in
+	'' | *[!0-9]*)
+		no "cannot read process start time from /proc/$$/stat"
+		return 1
+		;;
+	esac
+	FL_HOLD_TAG="pid=$$:start=$fl_st"
+	return 0
+}
+
+# ---------------------------------------------------------------- watchdog & space (G9-11)
+# Requires readable active watchdog0, alive monitor PID matching heartbeat PID,
+# most recent pet_rc == 0, valid last_pet_ok_up with monotonic age 0..10 s, and
+# >=120 s deadline margin (or /run/stay-up).
+fl_wdt_ok() {
+	[ -r /sys/class/watchdog/watchdog0/state ] || {
+		no "/sys/class/watchdog/watchdog0/state absent or unreadable: watchdog not positively verified"
+		return 1
+	}
+	fl_ws=$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)
+	[ "$fl_ws" = active ] || {
+		no "watchdog0 state is '$fl_ws', expected 'active'"
+		return 1
+	}
+	[ -r /run/solis-monitor.pid ] || {
+		no "rescue monitor is not running (/run/solis-monitor.pid absent): watchdog not positively supervised"
+		return 1
+	}
+	fl_mpid=$(cat /run/solis-monitor.pid 2>/dev/null)
+	case "$fl_mpid" in
+	'' | *[!0-9]*)
+		no "invalid /run/solis-monitor.pid ('$fl_mpid')"
+		return 1
+		;;
+	esac
+	[ -d "/proc/$fl_mpid" ] || {
+		no "rescue monitor pid $fl_mpid is not alive"
+		return 1
+	}
+	[ -r /run/solis-monitor.hb ] || {
+		no "rescue monitor heartbeat (/run/solis-monitor.hb) absent"
+		return 1
+	}
+	fl_hb_n= fl_hb_now= fl_hb_pid= fl_hb_prc= fl_hb_ok=
+	read -r fl_hb_n fl_hb_now fl_hb_pid fl_hb_prc fl_hb_ok < /run/solis-monitor.hb 2>/dev/null
+	fl_up_s=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+	case "$fl_hb_pid:$fl_hb_prc:$fl_hb_ok:$fl_up_s" in
+	*[!0-9:]* | :* | *: | *::*)
+		no "invalid or incomplete monitor heartbeat (pid='$fl_hb_pid' pet_rc='$fl_hb_prc' last_ok='$fl_hb_ok' up='$fl_up_s')"
+		return 1
+		;;
+	esac
+	[ "$fl_hb_pid" = "$fl_mpid" ] || {
+		no "monitor heartbeat pid $fl_hb_pid != running monitor pid $fl_mpid"
+		return 1
+	}
+	[ "$fl_hb_prc" = 0 ] || {
+		no "last rescue monitor watchdog pet failed (pet_rc=$fl_hb_prc)"
+		return 1
+	}
+	fl_age=$((fl_up_s - fl_hb_ok))
+	if [ "$fl_age" -lt 0 ] || [ "$fl_age" -gt 10 ]; then
+		no "monitor successful watchdog pet age ${fl_age}s outside [0..10]s (last_ok=${fl_hb_ok}s up=${fl_up_s}s)"
+		return 1
+	fi
+	fl_hd=${HARD_DEADLINE_SECS:-600}
+	case "$fl_hd" in
+	'' | *[!0-9]*) fl_hd=600 ;;
+	esac
+	if [ "$fl_hd" -gt 0 ] && [ ! -e "${STAY_UP_FILE:-/run/stay-up}" ]; then
+		fl_rem=$((fl_hd - fl_up_s))
+		if [ "$fl_rem" -lt "$FL_MIN_DEADLINE_SECS" ]; then
+			no "only ${fl_rem}s left before ${fl_hd}s hard deadline (need >=${FL_MIN_DEADLINE_SECS}s or touch /run/stay-up)"
+			return 1
+		fi
+	fi
+	return 0
+}
+
+# Require >= (2 * bytes + 4 MiB) free in /run tmpfs for staged image + readback.
+fl_space_ok() {	# <image_bytes>
+	fl_need=$((($1 * 2) + 4194304))
+	fl_avail_kb=$(df -Pk /run 2>/dev/null | awk 'NR==2 { print $4 }')
+	case "$fl_avail_kb" in
+	'' | *[!0-9]*)
+		no "cannot query free space on /run"
+		return 1
+		;;
+	esac
+	fl_avail=$((fl_avail_kb * 1024))
+	if [ "$fl_avail" -lt "$fl_need" ]; then
+		no "insufficient /run tmpfs space: ${fl_avail} B free, need ${fl_need} B"
+		return 1
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- partitions & geometry
+fl_parts() {
+	for fl_p in "$FL_SYSB"/"$FL_DISK"p*; do
+		[ -e "$fl_p" ] && echo "${fl_p##*/}"
+	done
+}
+
+fl_ro() {
+	cat "/sys/class/block/$1/ro" 2>/dev/null
+}
+
+fl_find() {	# <GPT name> <expected sectors or "">
+	fl_n=0
+	FL_P=
+	for fl_p in $(fl_parts); do
+		if grep -qx "PARTNAME=$1" "/sys/class/block/$fl_p/uevent" 2>/dev/null; then
+			fl_n=$((fl_n + 1))
+			FL_P=$fl_p
+		fi
+	done
+	[ "$fl_n" = 1 ] || {
+		no "$fl_n partitions of $FL_DISK are named '$1' (need exactly one)"
+		return 1
+	}
+	FL_P_START=$(cat "/sys/class/block/$FL_P/start" 2>/dev/null)
+	FL_P_SIZE=$(cat "/sys/class/block/$FL_P/size" 2>/dev/null)
+	case "$FL_P_START:$FL_P_SIZE" in
+	*[!0-9:]* | : | :* | *:)
+		no "cannot read start and size of $FL_P"
+		return 1
+		;;
+	esac
+	if [ -n "$2" ] && [ "$FL_P_SIZE" != "$2" ]; then
+		no "'$1' ($FL_P) has $FL_P_SIZE sectors, expected $2"
+		return 1
+	fi
+	[ -b "/dev/$FL_P" ] || {
+		no "/dev/$FL_P is not a block device"
+		return 1
+	}
+	return 0
+}
+
+# Validate fixed Solis Lite 34-partition GPT inventory, non-overlap, 512 B
+# logical sector, required mmcblk.default_ro_main=Y, and hardware boot areas.
+fl_geo_check() {
+	fl_lbs=$(cat "$FL_SYSB/queue/logical_block_size" 2>/dev/null)
+	[ "$fl_lbs" = 512 ] || {
+		no "$FL_DISK logical_block_size is '$fl_lbs', expected 512"
+		return 1
+	}
+	[ -r "$FL_DRM_PARAM" ] || {
+		no "required guard parameter $FL_DRM_PARAM is absent or unreadable"
+		return 1
+	}
+	fl_drm=$(cat "$FL_DRM_PARAM" 2>/dev/null)
+	case "$fl_drm" in
+	Y | y | 1) ;;
+	*)
+		no "mmcblk.default_ro_main is '$fl_drm', expected Y/1"
+		return 1
+		;;
+	esac
+	if ! fl_is_virt; then
+		for fl_ba in "${FL_DISK}boot0" "${FL_DISK}boot1"; do
+			[ -e "/sys/class/block/$fl_ba/ro" ] || {
+				no "expected eMMC hardware boot area $fl_ba is absent"
+				return 1
+			}
+			[ "$(fl_ro "$fl_ba")" = 1 ] || {
+				no "hardware boot area $fl_ba ro=$(fl_ro "$fl_ba"), expected 1"
+				return 1
+			}
+		done
+	fi
+	# Require complete expected board partition inventory (p1..p34).
+	fl_pc=0
+	for fl_p in $(fl_parts); do
+		fl_pc=$((fl_pc + 1))
+	done
+	[ "$fl_pc" = "$FL_EXPECTED_PARTS" ] || {
+		no "$FL_DISK has $fl_pc partitions, expected complete board inventory of $FL_EXPECTED_PARTS"
+		return 1
+	}
+	fl_idx=1
+	while [ "$fl_idx" -le "$FL_EXPECTED_PARTS" ]; do
+		fl_pn="${FL_DISK}p$fl_idx"
+		if [ ! -b "/dev/$fl_pn" ] || [ ! -r "/sys/class/block/$fl_pn/ro" ] || [ ! -r "/sys/class/block/$fl_pn/dev" ]; then
+			no "expected partition $fl_pn missing or incomplete"
+			return 1
+		fi
+		fl_idx=$((fl_idx + 1))
+	done
+	# Verify non-overlapping ranges across all partitions of FL_DISK.
+	fl_ov=$({
+		for fl_p in $(fl_parts); do
+			s=$(cat "/sys/class/block/$fl_p/start" 2>/dev/null) || { echo "BAD:$fl_p"; exit 0; }
+			z=$(cat "/sys/class/block/$fl_p/size" 2>/dev/null) || { echo "BAD:$fl_p"; exit 0; }
+			echo "$s $z $fl_p"
+		done
+	} | sort -n | awk '
+		/^BAD:/ { print; exit 0 }
+		{
+			if ($2 <= 0) { print "ZERO:" $3; exit 0 }
+			if (NR > 1 && $1 < prev_end) { print "OVERLAP:" prev_p ":" $3; exit 0 }
+			prev_end = $1 + $2
+			prev_p = $3
+		}
+	')
+	[ -z "$fl_ov" ] || {
+		no "invalid or overlapping partition geometry ($fl_ov)"
+		return 1
+	}
+	# Pin expected starts & sizes for recovery, para, boot, userdata (prevents swapped labels).
+	fl_find recovery "$FL_BOOT_SECTORS" || return 1
+	[ "$FL_P_START" = "$FL_EXP_REC_START" ] || {
+		no "recovery ($FL_P) starts at sector $FL_P_START, expected $FL_EXP_REC_START"
+		return 1
+	}
+	fl_find para "$FL_PARA_SECTORS" || return 1
+	[ "$FL_P_START" = "$FL_EXP_PARA_START" ] || {
+		no "para ($FL_P) starts at sector $FL_P_START, expected $FL_EXP_PARA_START"
+		return 1
+	}
+	fl_find boot "$FL_BOOT_SECTORS" || return 1
+	[ "$FL_P_START" = "$FL_EXP_BOOT_START" ] || {
+		no "boot ($FL_P) starts at sector $FL_P_START, expected $FL_EXP_BOOT_START"
+		return 1
+	}
+	fl_find userdata "$FL_EXP_UD_SIZE" || return 1
+	[ "$FL_P_START" = "$FL_EXP_UD_START" ] || {
+		no "userdata ($FL_P) starts at sector $FL_P_START, expected $FL_EXP_UD_START"
+		return 1
+	}
+	return 0
+}
+
+# ---------------------------------------------------------------- lock & isolation
+fl_acquire_maint_lock() {
+	[ "$FL_LOCKED_MAINT" = 1 ] && return 0
+	exec 8>> "$FL_MAINT_LOCK" || {
+		no "cannot open maintenance lock $FL_MAINT_LOCK"
+		return 1
+	}
+	flock -n 8 || {
+		no "another maintenance tool holds $FL_MAINT_LOCK"
+		return 1
+	}
+	FL_LOCKED_MAINT=1
+	return 0
+}
+
+# Complete device-number mount/swap/loop check (fails closed if /proc/self/mountinfo,
+# /proc/swaps, or any FL_DISK* dev number is unreadable/incomplete).
+fl_mounts() {
+	[ -r /proc/self/mountinfo ] || {
+		no "/proc/self/mountinfo unreadable: cannot verify eMMC is unmounted"
+		return 1
+	}
+	[ -r /proc/swaps ] || {
+		no "/proc/swaps unreadable: cannot verify no eMMC swap is active"
+		return 1
+	}
+	[ -r "$FL_SYSB/dev" ] || {
+		no "$FL_SYSB/dev unreadable: cannot enumerate $FL_DISK device numbers"
+		return 1
+	}
+	fl_m=$(awk -v disk="$FL_DISK" -v minp="$FL_EXPECTED_PARTS" '
+		BEGIN {
+			cnt = 0
+			bad = 0
+			cmd = "for d in /sys/class/block/" disk "*; do [ -e \"$d\" ] || continue; if [ -r \"$d/dev\" ]; then cat \"$d/dev\"; else echo BAD_DEV; fi; done"
+			while ((cmd | getline mm) > 0) {
+				if (mm == "BAD_DEV") { bad = 1; continue }
+				if (mm ~ /^[0-9]+:[0-9]+$/) { devs[mm] = 1; cnt++ } else { bad = 1 }
+			}
+			close(cmd)
+		}
+		$3 in devs { printf "%s(%s) ", $5, $3 }
+		$3 ~ /^7:/ { printf "%s(loop:%s) ", $5, $3 }
+		END {
+			if (NR == 0) print "EMPTY_MOUNTINFO"
+			else if (bad || cnt <= minp) print "INCOMPLETE_DEVS(" cnt ")"
+		}
+	' /proc/self/mountinfo 2>/dev/null) || {
+		no "failed to parse /proc/self/mountinfo"
+		return 1
+	}
+	case "$fl_m" in
+	'') ;;
+	EMPTY_MOUNTINFO*)
+		no "/proc/self/mountinfo is empty: cannot verify eMMC is unmounted"
+		return 1
+		;;
+	INCOMPLETE_DEVS*)
+		no "incomplete device-number inventory for $FL_DISK ($fl_m)"
+		return 1
+		;;
+	*)
+		no "something on $FL_DISK or loop is mounted (by device number): $fl_m"
+		return 1
+		;;
+	esac
+	while read -r fl_sw _; do
+		case "$fl_sw" in
+		/dev/*)
+			fl_mm=$(stat -L -c '%t:%T' "$fl_sw" 2>/dev/null) || {
+				no "cannot stat swap device $fl_sw"
+				return 1
+			}
+			fl_maj=$((0x${fl_mm%:*}))
+			fl_min=$((0x${fl_mm#*:}))
+			for fl_bd in /sys/class/block/"$FL_DISK"*; do
+				[ -e "$fl_bd" ] || continue
+				fl_bdev=$(cat "$fl_bd/dev" 2>/dev/null) || {
+					no "cannot read $fl_bd/dev during swap check"
+					return 1
+				}
+				if [ "$fl_bdev" = "$fl_maj:$fl_min" ]; then
+					no "swap active on $FL_DISK ($fl_sw)"
+					return 1
+				fi
+			done
+			;;
+		esac
+	done < /proc/swaps
+	for fl_lb in /sys/class/block/loop*/loop/backing_file; do
+		[ -r "$fl_lb" ] || continue
+		if [ -n "$(cat "$fl_lb" 2>/dev/null)" ]; then
+			no "a loop device is attached (${fl_lb})"
+			return 1
+		fi
+	done
+	return 0
+}
+
+fl_pre() {
+	[ $((0x7fffffff + 1)) -gt 0 ] || {
+		no "shell arithmetic is not 64-bit"
+		return 1
+	}
+	if [ "$(fl_mode)" = charger ]; then
+		no "mutating flash operations are forbidden in charger mode"
+		return 1
+	fi
+	fl_acquire_maint_lock || return 1
+	fl_wdt_ok || return 1
+	[ -b "/dev/$FL_DISK" ] && [ -d "$FL_SYSB" ] || {
+		no "no $FL_DISK block device"
+		return 1
+	}
+	[ -e "$FL_SYSB/write_window" ] || {
+		no "kernel has no write_window for $FL_DISK"
+		return 1
+	}
+	fl_refused_read || {
+		no "kernel has no monotonic write_window_refused counter (Rev 21+ kernel required)"
+		return 1
+	}
+	fl_geo_check || return 1
+	fl_mounts || return 1
+	if [ -e "$FL_STATE" ] || [ -e "$FL_HOLD" ]; then
+		no "another attachment or stale hold exists ($FL_STATE / $FL_HOLD): clean up and restart"
+		return 1
+	fi
+	FL_FRO=$(cat "$FL_SYSB/force_ro" 2>/dev/null)
+	FL_WW=$(cat "$FL_SYSB/write_window" 2>/dev/null)
+	[ "$FL_FRO" = 1 ] || {
+		no "$FL_DISK force_ro is '$FL_FRO', expected 1"
+		return 1
+	}
+	return 0
+}
+
+fl_window_ok() {	# <"start count">
+	if [ "$FL_WW" = none ] || [ "$FL_WW" = "$1" ]; then
+		return 0
+	fi
+	no "write window '$FL_WW' already declared in this boot; need '$1' (restart first)"
+	return 1
+}
+
+fl_lock_check() {	# locked | unlocked <partition>
+	fl_bad=
+	fl_cnt=0
+	for fl_p in $(fl_parts); do
+		fl_cnt=$((fl_cnt + 1))
+		fl_r=$(fl_ro "$fl_p")
+		if [ "$1" = unlocked ] && [ "$fl_p" = "$2" ]; then
+			[ "$fl_r" = 0 ] || fl_bad="$fl_bad $fl_p(ro=$fl_r)"
+		else
+			[ "$fl_r" = 1 ] || fl_bad="$fl_bad $fl_p(ro=$fl_r)"
+		fi
+	done
+	[ "$fl_cnt" = "$FL_EXPECTED_PARTS" ] || fl_bad="$fl_bad parts=$fl_cnt"
+	for fl_p in "${FL_DISK}boot0" "${FL_DISK}boot1"; do
+		[ -e "/sys/class/block/$fl_p" ] || continue
+		[ "$(fl_ro "$fl_p")" = 1 ] || fl_bad="$fl_bad $fl_p(ro=$(fl_ro "$fl_p"))"
+	done
+	fl_f=$(cat "$FL_SYSB/force_ro" 2>/dev/null)
+	if [ "$1" = locked ]; then
+		[ "$fl_f" = 1 ] || fl_bad="$fl_bad force_ro=$fl_f"
+	else
+		[ "$fl_f" = 0 ] || fl_bad="$fl_bad force_ro=$fl_f"
+	fi
+	if [ -n "$fl_bad" ]; then
+		note "read-only state wrong ($1):$fl_bad"
+		return 1
+	fi
+	note "eMMC $1: force_ro=$fl_f, write_window='$(cat "$FL_SYSB/write_window" 2>/dev/null)'${2:+, $2 ro=0}, all others ro=1"
+	return 0
+}
+
+# Remove hold ONLY if it belongs to our PID+starttime; fail closed if lock or
+# removal fails (never clear FL_HELD while our hold survives, G9-8).
+fl_release_own_hold() {
+	[ "$FL_HELD" = 1 ] || return 0
+	if (
+		exec 9>> "$FL_HOLD_LOCK" || exit 1
+		flock 9 || exit 1
+		if [ -f "$FL_HOLD" ]; then
+			fl_hc=$(cat "$FL_HOLD" 2>/dev/null) || exit 1
+			case "$fl_hc" in
+			"$FL_HOLD_TAG "*)
+				rm -f "$FL_HOLD" || exit 1
+				[ ! -e "$FL_HOLD" ] || exit 1
+				;;
+			esac
+		fi
+		exit 0
+	) 2>> "$FL_LOG"; then
+		FL_HELD=0
+		return 0
+	fi
+	FL_CLEANUP_RC=3
+	note "CRITICAL: failed to release owned hold $FL_HOLD ($FL_HOLD_TAG)"
+	return 3
+}
+
+# fl_unlock <partition> <first_sector> <sectors> [verify_rtc_normal=0|1] [r_pre] [did_pre]
+# Rechecks watchdog supervision, settles partition + parent disk under RO, and
+# IMMEDIATELY verifies write_window_refused AND diskseq identity BEFORE
+# publishing the hold, declaring write_window, or writing (G9-5/6/7/8/11/13).
+FL_R0_POST_SETTLE=
+FL_DID_POST_SETTLE=
+fl_unlock() {
+	fl_u_rtc=${4:-0}
+	fl_u_rpre=${5:-}
+	fl_u_dpre=${6:-}
+	fl_wdt_ok || return 1
+	fl_mounts || return 1
+	# Pre-unlock F2 settling of BOTH partition (O_EXCL) and parent disk under RO.
+	solis-rawio settle "/dev/$1" "/dev/$FL_DISK" 2>> "$FL_LOG" || {
+		no "pre-unlock settle on /dev/$1 + /dev/$FL_DISK failed: not unlocking"
+		return 1
+	}
+	fl_refused_read || {
+		no "cannot read write_window_refused after settle"
+		return 1
+	}
+	FL_R0_POST_SETTLE=$FL_V
+	fl_disk_id || {
+		no "cannot read disk identity (diskseq) after settle"
+		return 1
+	}
+	FL_DID_POST_SETTLE=$FL_V
+	if [ -n "$fl_u_rpre" ] && [ "$FL_R0_POST_SETTLE" != "$fl_u_rpre" ]; then
+		no "write_window_refused changed during settle (before=$fl_u_rpre after=$FL_R0_POST_SETTLE): refusing unlock"
+		return 1
+	fi
+	if [ -n "$fl_u_dpre" ] && [ "$FL_DID_POST_SETTLE" != "$fl_u_dpre" ]; then
+		no "disk identity changed during settle (before=$fl_u_dpre after=$FL_DID_POST_SETTLE): refusing unlock"
+		return 1
+	fi
+
+	fl_make_hold_tag || return 1
+	FL_TGT=$1
+	FL_HELD=1
+	if ! (
+		exec 9>> "$FL_HOLD_LOCK" || exit 1
+		flock 9 || exit 1
+		printf '%s %s %s\n' "$FL_HOLD_TAG" "$FL_DISK" "$1" > "$FL_HOLD.$$" || exit 1
+		mv -f "$FL_HOLD.$$" "$FL_HOLD" || { rm -f "$FL_HOLD.$$"; exit 1; }
+		for fl_p in $(fl_parts); do
+			[ "$fl_p" = "$1" ] && continue
+			blockdev --setro "/dev/$fl_p" 2>> "$FL_LOG" || exit 2
+		done
+	); then
+		fl_release_own_hold
+		fl_rh=$?
+		if [ "$fl_rh" != 0 ]; then
+			bad "failed to publish hold/setro AND failed to release hold"
+			return 3
+		fi
+		no "failed to publish hold or mark sibling partitions read-only"
+		return 1
+	fi
+
+	# Re-verify RTC next_boot==normal immediately before declaring window (G9-13).
+	if [ "$fl_u_rtc" = 1 ]; then
+		if ! fl_next_boot_normal; then
+			fl_release_own_hold || return 3
+			return 1
+		fi
+	fi
+
+	# Final watchdog/deadline gate after settling, sibling RO, and RTC check,
+	# immediately before committing write_window (G9-11).
+	if ! fl_wdt_ok; then
+		fl_release_own_hold || return 3
+		return 1
+	fi
+
+	# Mark FL_DECLARED before writing write_window so an interrupt mid-write is never misclassified.
+	FL_DECLARED=1
+	if [ "$(cat "$FL_SYSB/write_window" 2>/dev/null)" != "$2 $3" ]; then
+		printf '%s %s\n' "$2" "$3" 2>> "$FL_LOG" > "$FL_SYSB/write_window"
+	fi
+	fl_w=$(cat "$FL_SYSB/write_window" 2>/dev/null)
+	if [ "$fl_w" != "$2 $3" ]; then
+		if [ "$fl_w" = none ]; then
+			FL_DECLARED=0
+			fl_release_own_hold || {
+				bad "write_window stayed 'none' but hold release failed"
+				return 3
+			}
+			no "write_window is 'none', wanted '$2 $3'"
+			return 1
+		fi
+		fl_release_own_hold
+		bad "write_window readback is '${fl_w:-UNREADABLE}' after declaration attempt (wanted '$2 $3')"
+		return 3
+	fi
+
+	FL_UNLOCKED=1
+	if ! (
+		exec 9>> "$FL_HOLD_LOCK" || exit 1
+		flock 9 || exit 1
+		blockdev --setrw "/dev/$1" 2>> "$FL_LOG" || exit 1
+		blockdev --setrw "/dev/$FL_DISK" 2>> "$FL_LOG" || exit 1
+		printf '0\n' 2>> "$FL_LOG" > "$FL_SYSB/force_ro" || exit 1
+	); then
+		bad "failed while lifting read-only guard for $1"
+		return 3
+	fi
+	fl_lock_check unlocked "$1" || {
+		bad "could not verify unlocked state on $1"
+		return 3
+	}
+	return 0
+}
+
+# Check EVERY command in relock (force_ro, every partition/disk setro, lock check,
+# and hold release) so a per-partition setro failure is never masked by global RO (G9-8).
+fl_relock() {
+	trap '' INT TERM HUP
+	fl_rc=0
+	if [ "$FL_UNLOCKED" = 1 ] || [ "$(cat "$FL_SYSB/force_ro" 2>/dev/null)" != 1 ]; then
+		fl_setro_ok=0
+		(
+			exec 9>> "$FL_HOLD_LOCK" || exit 1
+			flock 9 || exit 1
+			err=0
+			printf '1\n' 2>> "$FL_LOG" > "$FL_SYSB/force_ro" || err=1
+			for fl_p in $(fl_parts); do
+				blockdev --setro "/dev/$fl_p" 2>> "$FL_LOG" || err=1
+			done
+			blockdev --setro "/dev/$FL_DISK" 2>> "$FL_LOG" || err=1
+			exit "$err"
+		) && fl_setro_ok=1
+		if [ "$fl_setro_ok" = 1 ] && fl_lock_check locked; then
+			FL_UNLOCKED=0
+			if fl_release_own_hold; then
+				out "LOCKED=yes"
+			else
+				out "LOCKED=no"
+				fl_rc=3
+				FL_CLEANUP_RC=3
+			fi
+		else
+			out "LOCKED=no"
+			note "CRITICAL: eMMC NOT FULLY LOCKED (setro_ok=$fl_setro_ok): run 'echo 1 > $FL_SYSB/force_ro' or reboot"
+			fl_rc=3
+			FL_CLEANUP_RC=3
+		fi
+	else
+		fl_release_own_hold || {
+			fl_rc=3
+			FL_CLEANUP_RC=3
+		}
+	fi
+	return "$fl_rc"
+}
+
+fl_cleanup() {
+	fl_x=$?
+	trap '' INT TERM HUP EXIT
+	if [ "$FL_UNLOCKED" = 1 ] || [ "$FL_HELD" = 1 ]; then
+		[ "$FL_UNLOCKED" = 1 ] && note "leaving while $FL_TGT is still writable: relocking"
+		fl_relock || fl_x=3
+	fi
+	[ "$FL_CLEANUP_RC" != 0 ] && fl_x=$FL_CLEANUP_RC
+	[ -n "$FL_T" ] && rm -rf "$FL_T"
+	exit "$fl_x"
+}
+
+# ---------------------------------------------------------------- BCB (5-state, G9-12)
+# Classifies bytes 0..31 into:
+#   clear      : 32 zero bytes
+#   set        : "boot-recovery" + 19 zero bytes
+#   torn-set   : strict prefix (1..12 B) of "boot-recovery" + trailing zero bytes
+#   torn-clear : leading 1..12 zero bytes + surviving suffix of "boot-recovery" + 19 NULs
+#   foreign    : any other command (e.g. bootonce-bootloader, recovery args)
+fl_bcb_classify() {	# <64-char lowercase hex>
+	FL_BCB=
+	FL_BCB_LK=0
+	fl_hex64_ok "$1" || return 1
+	case "$1" in
+	"$FL_HEX_LK"*) FL_BCB_LK=1 ;;
+	esac
+	case "$1" in
+	"$FL_HEX_CLR") FL_BCB=clear; return 0 ;;
+	"$FL_HEX_SET") FL_BCB="set"; return 0 ;;
+	esac
+	# 1. torn-set: k in 1..12 bytes (2..24 hex chars) of "boot-recovery" + NULs.
+	fl_i=2
+	while [ "$fl_i" -le 24 ]; do
+		fl_pref=$(printf '%s' "$FL_HEX_SET" | cut -c1-"$fl_i")
+		fl_rest=$(printf '%s' "$1" | cut -c$((fl_i + 1))-64)
+		case "$1" in
+		"$fl_pref"*)
+			case "$fl_rest" in
+			*[!0]*) ;;
+			*) FL_BCB=torn-set; return 0 ;;
+			esac
+			;;
+		esac
+		fl_i=$((fl_i + 2))
+	done
+	# 2. torn-clear: k in 1..12 zero bytes (2..24 '0' chars) + exact suffix of FL_HEX_SET.
+	fl_i=2
+	while [ "$fl_i" -le 24 ]; do
+		fl_zeros=$(printf '%s' "$FL_HEX_CLR" | cut -c1-"$fl_i")
+		fl_suf=$(printf '%s' "$FL_HEX_SET" | cut -c$((fl_i + 1))-64)
+		if [ "$1" = "${fl_zeros}${fl_suf}" ]; then
+			FL_BCB=torn-clear
+			return 0
+		fi
+		fl_i=$((fl_i + 2))
+	done
+	FL_BCB=foreign
+	return 0
+}
+
+fl_bcb_load() {	# <para partition>
+	fl_drop "$1" || {
+		no "cache eviction failed before reading BCB from $1"
+		return 1
+	}
+	fl_read_dev "$1" 0 512 "$FL_T/bcb.cur" || {
+		no "O_DIRECT read of sector 0 of $1 failed"
+		return 1
+	}
+	FL_BCB_HEX=$(fl_hex "$FL_T/bcb.cur" 0 32)
+	fl_bcb_classify "$FL_BCB_HEX" || {
+		no "failed to decode 32-byte BCB command field (got ${#FL_BCB_HEX} hex chars)"
+		return 1
+	}
+	return 0
+}
+
+fl_regions() {	# <para partition> -> FL_ENV_SHA, FL_PIC_SHA, FL_V="env:pic"
+	FL_ENV_SHA=
+	FL_PIC_SHA=
+	FL_V=
+	fl_read_dev "$1" 131072 32768 "$FL_T/env.bin" || return 1
+	fl_read_dev "$1" 262144 512 "$FL_T/pic.blk" || return 1
+	dd if="$FL_T/pic.blk" of="$FL_T/pic.bin" bs=64 count=1 2>/dev/null || return 1
+	[ "$(fl_size "$FL_T/pic.bin")" = 64 ] || return 1
+	FL_ENV_SHA=$(fl_sha "$FL_T/env.bin")
+	FL_PIC_SHA=$(fl_sha "$FL_T/pic.bin")
+	rm -f "$FL_T/env.bin" "$FL_T/pic.blk" "$FL_T/pic.bin"
+	fl_hex64_ok "$FL_ENV_SHA" && fl_hex64_ok "$FL_PIC_SHA" || return 1
+	FL_V="$FL_ENV_SHA:$FL_PIC_SHA"
+	return 0
+}
+
+# Build verified 512-byte BCB sector with checked tail size, cmp, and 64-hex digests (G9-9).
+fl_bcb_build() {	# <set|clear> -> writes verified 512-byte $FL_T/bcb.new
+	[ "$(fl_size "$FL_T/bcb.cur")" = 512 ] || {
+		no "source BCB sector $FL_T/bcb.cur is not 512 bytes"
+		return 1
+	}
+	rm -f "$FL_T/bcb.new" "$FL_T/bcb.cur.tail" "$FL_T/bcb.new.tail"
+	dd if="$FL_T/bcb.cur" of="$FL_T/bcb.cur.tail" bs=1 skip=32 count=480 2>/dev/null || {
+		no "failed extracting source BCB 480-byte tail"
+		return 1
+	}
+	[ "$(fl_size "$FL_T/bcb.cur.tail")" = 480 ] || {
+		no "source BCB tail is not 480 bytes"
+		return 1
+	}
+	if [ "$1" = set ]; then
+		fl_want=$FL_HEX_SET
+		{
+			printf 'boot-recovery'
+			dd if=/dev/zero bs=1 count=19 2>/dev/null
+			cat "$FL_T/bcb.cur.tail"
+		} > "$FL_T/bcb.new" || { no "failed writing $FL_T/bcb.new"; return 1; }
+	else
+		fl_want=$FL_HEX_CLR
+		{
+			dd if=/dev/zero bs=1 count=32 2>/dev/null
+			cat "$FL_T/bcb.cur.tail"
+		} > "$FL_T/bcb.new" || { no "failed writing $FL_T/bcb.new"; return 1; }
+	fi
+	[ "$(fl_size "$FL_T/bcb.new")" = 512 ] || {
+		no "built BCB sector is not 512 bytes"
+		return 1
+	}
+	dd if="$FL_T/bcb.new" of="$FL_T/bcb.new.tail" bs=1 skip=32 count=480 2>/dev/null || {
+		no "failed extracting built BCB 480-byte tail"
+		return 1
+	}
+	[ "$(fl_size "$FL_T/bcb.new.tail")" = 480 ] || {
+		no "built BCB tail is not 480 bytes"
+		return 1
+	}
+	fl_a=$(fl_sha "$FL_T/bcb.cur.tail")
+	fl_b=$(fl_sha "$FL_T/bcb.new.tail")
+	fl_tail_ok=0
+	if fl_hex64_ok "$fl_a" && fl_hex64_ok "$fl_b" && [ "$fl_a" = "$fl_b" ] && cmp -s "$FL_T/bcb.cur.tail" "$FL_T/bcb.new.tail"; then
+		fl_tail_ok=1
+	fi
+	rm -f "$FL_T/bcb.cur.tail" "$FL_T/bcb.new.tail"
+	if [ "$fl_tail_ok" != 1 ] || [ "$(fl_hex "$FL_T/bcb.new" 0 32)" != "$fl_want" ]; then
+		no "failed to verify 512-byte BCB sector construction"
+		return 1
+	fi
+	return 0
+}
+
+fl_bcb_apply() {	# <set|clear> <para partition> <para start sector>
+	fl_bcb_build "$1" || return 1
+	fl_regions "$2" || {
+		no "cannot read LK regions (ENV_v1/PICACHU) of $2"
+		return 1
+	}
+	fl_reg0=$FL_V
+
+	if [ "$FL_DRY" = 1 ]; then
+		out "ENV_SHA256=$FL_ENV_SHA"
+		out "PICACHU_SHA256=$FL_PIC_SHA"
+		out "PRE_UNLOCK_SETTLE=deferred-dry-run"
+		note "dry run: read-only preconditions verified (BCB built, ENV_v1 & PICACHU hashed); would declare window '$3 1' and write sector 0"
+		return 0
+	fi
+
+	fl_disk_id || { no "cannot read disk identity before write"; return 1; }
+	fl_did0=$FL_V
+	fl_refused_read || { no "cannot read write_window_refused before settle"; return 1; }
+	fl_r_pre=$FL_V
+
+	fl_unlock "$2" "$3" 1 0 "$fl_r_pre" "$fl_did0"
+	fl_u=$?
+	if [ "$fl_u" != 0 ]; then
+		fl_relock
+		return "$fl_u"
+	fi
+	fl_r0=$FL_R0_POST_SETTLE
+	fl_did_post=$FL_DID_POST_SETTLE
+
+	solis-rawio write "$FL_T/bcb.new" "/dev/$2" 0 512 2> "$FL_T/wr.err"
+	fl_wr=$?
+	fl_drop "$2"
+	fl_dr=$?
+
+	fl_vfy=1
+	if [ "$fl_dr" = 0 ] && fl_read_dev "$2" 0 512 "$FL_T/bcb.rb" && cmp -s "$FL_T/bcb.new" "$FL_T/bcb.rb"; then
+		fl_vfy=0
+	fi
+	fl_reg1=
+	if [ "$fl_dr" = 0 ] && fl_regions "$2"; then
+		fl_reg1=$FL_V
+	fi
+
+	# Relock BEFORE sampling terminal refusal counter and disk identity (G9-5).
+	fl_relock
+	fl_lk=$?
+
+	fl_r1=
+	fl_refused_read && fl_r1=$FL_V
+	fl_did1=
+	fl_disk_id && fl_did1=$FL_V
+
+	if [ -z "$fl_did1" ] || [ "$fl_did1" != "$fl_did0" ] || [ "$fl_did1" != "$fl_did_post" ]; then
+		bad "disk identity changed during BCB write (before=$fl_did0 post_settle=$fl_did_post after=${fl_did1:-ERR})"
+		return 3
+	fi
+	if [ -z "$fl_r1" ] || [ "$fl_r_pre" != "$fl_r0" ] || [ "$fl_r1" != "$fl_r0" ]; then
+		bad "write_window_refused changed or unreadable (pre=$fl_r_pre post_settle=$fl_r0 final=${fl_r1:-ERR})"
+		return 3
+	fi
+	if [ "$fl_wr" != 0 ]; then
+		bad "O_DIRECT|O_SYNC BCB write failed (rc=$fl_wr: $(tail -n 1 "$FL_T/wr.err" 2>/dev/null))"
+		return 3
+	fi
+	[ "$fl_dr" = 0 ] || {
+		bad "post-write cache eviction failed on $2"
+		return 3
+	}
+	[ "$fl_vfy" = 0 ] || {
+		bad "O_DIRECT BCB readback differs from written 512-byte sector"
+		return 3
+	}
+	[ "$fl_reg0" = "$fl_reg1" ] || {
+		bad "LK regions of $2 changed during BCB write (before=$fl_reg0 after=${fl_reg1:-ERR})"
+		return 3
+	}
+	[ "$fl_lk" = 0 ] || {
+		bad "BCB written and verified, but eMMC relock failed"
+		return 3
+	}
+	out "ENV_SHA256=$FL_ENV_SHA"
+	out "PICACHU_SHA256=$FL_PIC_SHA"
+	note "BCB $1: 512 B O_DIRECT|O_SYNC readback matched, bytes 32-511 and ENV_v1/PICACHU unchanged, refused=0"
+	return 0
+}
+
+# ---------------------------------------------------------------- image checks
+FL_IMG_OK=1
+fl_rule() {
+	if [ "$1" = 0 ]; then
+		out "  ok   $2"
+	else
+		out "  FAIL $2"
+		FL_IMG_OK=0
+	fi
+}
+
+# Full Android v0 + MT6739 LK 32-bit + complete FDT header + gzip stream integrity + SHA-1 check.
+# Sets FL_IMG_RO and FL_IMG_RS on success for caller ramdisk inspection.
+# shellcheck disable=SC2319
+fl_img_check() {	# <file> <sha256 or "-"> <len>
+	FL_IMG_OK=1
+	FL_IMG_RO=0
+	FL_IMG_RS=0
+	if [ ! -f "$1" ] || [ -L "$1" ]; then
+		out "  FAIL $1 is not a regular file"
+		return 1
+	fi
+	ic_sz=$(fl_size "$1")
+	ic_h=$(fl_sha "$1")
+	out "$1: $ic_sz bytes, sha256 $ic_h"
+	[ "$ic_sz" = "$3" ]
+	fl_rule $? "length is $3 bytes"
+	if [ "$2" != - ]; then
+		[ "$ic_h" = "$2" ]
+		fl_rule $? "SHA-256 matches $2"
+	fi
+	[ "$(fl_hex "$1" 0 8)" = 414e44524f494421 ]
+	fl_rule $? "Android boot magic"
+	if [ "$ic_sz" -lt 4096 ]; then
+		out "  FAIL too short to hold header and kernel"
+		return 1
+	fi
+	ic_ks=0 ic_ka=0 ic_rs=0 ic_ra=0 ic_ss=0 ic_tags=0 ic_page=0 ic_hv=0 ic_zs=0 ic_ze=0 ic_d=0
+	fl_le32 "$1" 8 && ic_ks=$FL_V
+	fl_le32 "$1" 12 && ic_ka=$FL_V
+	fl_le32 "$1" 16 && ic_rs=$FL_V
+	fl_le32 "$1" 20 && ic_ra=$FL_V
+	fl_le32 "$1" 24 && ic_ss=$FL_V
+	fl_le32 "$1" 32 && ic_tags=$FL_V
+	fl_le32 "$1" 36 && ic_page=$FL_V
+	fl_le32 "$1" 40 && ic_hv=$FL_V
+	out "  header: kernel $ic_ks@$ic_ka ramdisk $ic_rs@$ic_ra second $ic_ss tags@$ic_tags page $ic_page hdr_ver $ic_hv"
+	[ "$ic_sz" -le "$FL_PART_BYTES" ]
+	fl_rule $? "fits 24 MiB boot/recovery partition"
+	[ "$ic_ka" = $((0x40008000)) ] && [ "$ic_ra" = $((0x45000000)) ] && [ "$ic_tags" = $((0x44000000)) ]
+	fl_rule $? "load addresses equal LK defaults"
+	[ "$ic_page" = 2048 ] && [ "$ic_hv" = 0 ] && [ "$ic_ss" = 0 ]
+	fl_rule $? "header v0, 2048 B pages, no second stage, no dt"
+	[ "$ic_page" = 2048 ] || return 1
+
+	ic_pk=$(((ic_ks + 2047) / 2048 * 2048))
+	ic_pr=$(((ic_rs + 2047) / 2048 * 2048))
+	ic_need=$((2048 + ic_pk + ic_pr))
+	[ "$ic_ks" -gt 0 ] && [ "$ic_rs" -gt 0 ] && [ "$ic_need" -le "$FL_PART_BYTES" ] && [ "$ic_need" -le "$ic_sz" ]
+	fl_rule $? "header + kernel + ramdisk lie inside image and partition"
+	[ "$ic_need" = "$ic_sz" ]
+	fl_rule $? "exact canonical padded length ($ic_need bytes)"
+	[ "$ic_need" -le "$ic_sz" ] || return 1
+
+	# LK bootopt scanner (0x46024ee0): scans start offsets 0..489, compares 2 chars at +18.
+	ic_cmd=$(dd if="$1" bs=1 skip=64 count=512 2>/dev/null | tr '\0' '\n' | head -n 1)
+	ic_i=-1
+	ic_f=
+	ic_f3=
+	case "$ic_cmd" in
+	*bootopt=*)
+		ic_pre=${ic_cmd%%bootopt=*}
+		ic_rest=${ic_cmd#*bootopt=}
+		ic_i=${#ic_pre}
+		if [ "${#ic_rest}" -ge 12 ]; then
+			ic_t=${ic_rest#??????????}
+			ic_f=${ic_t%"${ic_t#??}"}
+		fi
+		case "$ic_rest" in
+		*,*,*)
+			ic_t=${ic_rest#*,}
+			ic_t=${ic_t#*,}
+			ic_f3=${ic_t%"${ic_t#??}"}
+			;;
+		esac
+		;;
+	esac
+	[ "$ic_i" -ge 0 ] && [ "$ic_i" -le 489 ]
+	fl_rule $? "'bootopt=' present within LK scanned range (0..489)"
+	[ "$ic_f" = 32 ] && [ "$ic_f3" = 32 ]
+	fl_rule $? "bootopt third field is '32' (LK 32-bit kernel path)"
+
+	ic_ko=2048
+	ic_ro=$((2048 + ic_pk))
+	FL_IMG_RO=$ic_ro
+	FL_IMG_RS=$ic_rs
+	[ "$(fl_hex "$1" "$ic_ko" 4)" != 88168858 ] && [ "$(fl_hex "$1" "$ic_ro" 4)" != 88168858 ]
+	fl_rule $? "no MediaTek mkimage sub-headers on kernel or ramdisk"
+	[ "$(fl_hex "$1" $((ic_ko + 36)) 4)" = 18286f01 ]
+	fl_rule $? "ARM zImage magic at +0x24"
+	fl_le32 "$1" $((ic_ko + 40)) && ic_zs=$FL_V
+	fl_le32 "$1" $((ic_ko + 44)) && ic_ze=$FL_V
+	ic_z=$((ic_ze - ic_zs))
+	if [ "$ic_z" -gt 0 ] && [ "$ic_z" -lt "$ic_ks" ] && [ $((ic_z + 40)) -le "$ic_ks" ]; then
+		ic_do=$((ic_ko + ic_z))
+		[ "$(fl_hex "$1" "$ic_do" 4)" = d00dfeed ]
+		fl_rule $? "FDT magic at kernel+$ic_z"
+		ic_fdt_os=0 ic_fdt_ost=0 ic_fdt_rsv=0 ic_fdt_ver=0 ic_fdt_lcv=0 ic_fdt_sst=0 ic_fdt_ss=0
+		fl_be32 "$1" $((ic_do + 4)) && ic_d=$FL_V
+		fl_be32 "$1" $((ic_do + 8)) && ic_fdt_os=$FL_V
+		fl_be32 "$1" $((ic_do + 12)) && ic_fdt_ost=$FL_V
+		fl_be32 "$1" $((ic_do + 16)) && ic_fdt_rsv=$FL_V
+		fl_be32 "$1" $((ic_do + 20)) && ic_fdt_ver=$FL_V
+		fl_be32 "$1" $((ic_do + 24)) && ic_fdt_lcv=$FL_V
+		fl_be32 "$1" $((ic_do + 32)) && ic_fdt_sst=$FL_V
+		fl_be32 "$1" $((ic_do + 36)) && ic_fdt_ss=$FL_V
+		[ $((ic_z + ic_d)) = "$ic_ks" ]
+		fl_rule $? "appended DTB ($ic_d bytes) ends kernel blob"
+		# Complete FDT header bounds, alignment, full rsvmap walk to (0,0) terminator, and non-overlap (G9-10).
+		ic_fdt_ok=0
+		ic_rsv_end=0
+		if [ "$ic_d" -ge 40 ] && [ "$ic_d" -le 524288 ] &&
+		   [ "$ic_fdt_ver" -ge 16 ] && [ "$ic_fdt_lcv" -le 17 ] && [ "$ic_fdt_lcv" -le "$ic_fdt_ver" ] &&
+		   [ "$ic_fdt_rsv" -ge 40 ] && [ $((ic_fdt_rsv % 8)) = 0 ] && [ $((ic_fdt_rsv + 16)) -le "$ic_d" ] &&
+		   [ "$ic_fdt_os" -ge 40 ] && [ $((ic_fdt_os % 4)) = 0 ] &&
+		   [ "$ic_fdt_ss" -ge 8 ] && [ $((ic_fdt_ss % 4)) = 0 ] && [ $((ic_fdt_os + ic_fdt_ss)) -le "$ic_d" ] &&
+		   [ "$ic_fdt_ost" -ge 40 ] && [ $((ic_fdt_ost + ic_fdt_sst)) -le "$ic_d" ]; then
+			ic_rp=$ic_fdt_rsv
+			ic_ri=0
+			while [ "$ic_ri" -lt 64 ] && [ $((ic_rp + 16)) -le "$ic_d" ]; do
+				if [ "$(fl_hex "$1" $((ic_do + ic_rp)) 16)" = 00000000000000000000000000000000 ]; then
+					ic_rsv_end=$((ic_rp + 16))
+					break
+				fi
+				ic_rp=$((ic_rp + 16))
+				ic_ri=$((ic_ri + 1))
+			done
+			if [ "$ic_rsv_end" -gt "$ic_fdt_rsv" ] &&
+			   { [ $((ic_fdt_os + ic_fdt_ss)) -le "$ic_fdt_ost" ] || [ $((ic_fdt_ost + ic_fdt_sst)) -le "$ic_fdt_os" ]; } &&
+			   { [ "$ic_rsv_end" -le "$ic_fdt_os" ] || [ $((ic_fdt_os + ic_fdt_ss)) -le "$ic_fdt_rsv" ]; } &&
+			   { [ "$ic_rsv_end" -le "$ic_fdt_ost" ] || [ $((ic_fdt_ost + ic_fdt_sst)) -le "$ic_fdt_rsv" ]; }; then
+				ic_fdt_ok=1
+			fi
+		fi
+		[ "$ic_fdt_ok" = 1 ]
+		fl_rule $? "FDT header valid (v$ic_fdt_ver/lc$ic_fdt_lcv, rsvmap [$ic_fdt_rsv..$ic_rsv_end)/struct/strings aligned & non-overlapping, <=512 KiB)"
+		[ $((2048 + ic_z + ic_d)) -le "$ic_sz" ]
+		fl_rule $? "DTB lies inside image"
+	else
+		fl_rule 1 "zImage size ($ic_z) valid inside kernel blob ($ic_ks)"
+	fi
+	[ "$(fl_hex "$1" "$ic_ro" 2)" = 1f8b ]
+	fl_rule $? "ramdisk has gzip header"
+	dd if="$1" bs=1M skip="$ic_ro" count="$ic_rs" iflag=skip_bytes,count_bytes 2>/dev/null | gzip -t 2>/dev/null
+	fl_rule $? "ramdisk passes full gzip stream & CRC integrity test"
+	[ $((ic_ra + ic_rs)) -le $((0x46000000)) ]
+	fl_rule $? "ramdisk end below LK (0x46000000)"
+	[ $((ic_ka + ic_ks)) -le "$ic_tags" ]
+	fl_rule $? "kernel blob end below FDT area"
+	ic_id=$({
+		dd if="$1" bs=1M skip="$ic_ko" count="$ic_ks" iflag=skip_bytes,count_bytes 2>/dev/null
+		fl_put_le32 "$ic_ks"
+		dd if="$1" bs=1M skip="$ic_ro" count="$ic_rs" iflag=skip_bytes,count_bytes 2>/dev/null
+		fl_put_le32 "$ic_rs"
+		fl_put_le32 0
+	} | sha1sum | cut -c1-40)
+	[ "$(fl_hex "$1" 576 20)" = "$ic_id" ]
+	fl_rule $? "header SHA-1 id matches kernel+ramdisk"
+	[ "$FL_IMG_OK" = 1 ]
+}
+
+# Read a partition's self-describing Android image via O_DIRECT, verify its
+# canonical full extent and all structural + SHA-1 rules (and optional sha/len).
+# Return codes:
+#   0 : verified valid and matching expected pin
+#   1 : clean O_DIRECT read, but image invalid or does not match expected pin
+#   4 : cache eviction or O_DIRECT I/O error (INDETERMINATE - caller MUST refuse!)
+fl_verify_part_img() {	# <part> <expect_sha or "-"> <expect_len or "-"> <out_file or "">
+	vp_part=$1
+	vp_sha=$2
+	vp_len=$3
+	vp_out=$4
+	fl_drop "$vp_part" || {
+		no "cache eviction failed before verifying $vp_part"
+		return 4
+	}
+	fl_read_dev "$vp_part" 0 2048 "$FL_T/hdr.bin" || {
+		no "O_DIRECT header read failed on $vp_part"
+		return 4
+	}
+	[ "$(fl_hex "$FL_T/hdr.bin" 0 8)" = 414e44524f494421 ] || {
+		no "$vp_part has no Android boot magic"
+		return 1
+	}
+	fl_le32 "$FL_T/hdr.bin" 8 && vp_ks=$FL_V || return 1
+	fl_le32 "$FL_T/hdr.bin" 16 && vp_rs=$FL_V || return 1
+	fl_le32 "$FL_T/hdr.bin" 24 && vp_ss=$FL_V || return 1
+	fl_le32 "$FL_T/hdr.bin" 36 && vp_pg=$FL_V || return 1
+	fl_le32 "$FL_T/hdr.bin" 40 && vp_hv=$FL_V || return 1
+	[ "$vp_pg" = 2048 ] && [ "$vp_hv" = 0 ] && [ "$vp_ss" = 0 ] && [ "$vp_ks" -gt 0 ] && [ "$vp_rs" -gt 0 ] || {
+		no "$vp_part header invalid (ks=$vp_ks rs=$vp_rs ss=$vp_ss page=$vp_pg hv=$vp_hv)"
+		return 1
+	}
+	vp_need=$((2048 + (vp_ks + 2047) / 2048 * 2048 + (vp_rs + 2047) / 2048 * 2048))
+	if [ "$vp_need" -le 2048 ] || [ "$vp_need" -gt "$FL_PART_BYTES" ]; then
+		no "$vp_part canonical image length $vp_need outside (2048..$FL_PART_BYTES]"
+		return 1
+	fi
+	if [ "$vp_len" != - ] && [ "$vp_need" != "$vp_len" ]; then
+		no "$vp_part canonical image length is $vp_need, not requested $vp_len"
+		return 1
+	fi
+	vp_dst=${vp_out:-$FL_T/vpart.bin}
+	fl_read_dev "$vp_part" 0 "$vp_need" "$vp_dst" || {
+		no "O_DIRECT read of $vp_need bytes from $vp_part failed"
+		return 4
+	}
+	fl_img_check "$vp_dst" "$vp_sha" "$vp_need"
+	vp_rc=$?
+	[ -n "$vp_out" ] || rm -f "$vp_dst"
+	if [ "$vp_rc" != 0 ]; then
+		no "$vp_part fails full boot-image validation"
+		return 1
+	fi
+	return 0
+}
+
+# Bind candidate recovery image to the actually running kernel (G9-10).
+# Extracts etc/solis/kernel-notes.sha256 from candidate's ramdisk across all
+# concatenated gzip/cpio archives; on non-virt hardware requires exact match
+# against live /sys/kernel/notes; honors explicit --running-notes on any target.
+fl_verify_running_candidate() {	# <verified_img_file>
+	FL_CAND_NOTES=
+	FL_CAND_VAR=
+	[ "$FL_IMG_RO" -ge 2048 ] && [ "$FL_IMG_RS" -gt 0 ] || {
+		no "internal error: ramdisk offsets missing for candidate binding"
+		return 1
+	}
+	FL_CAND_NOTES=$(dd if="$1" bs=1M skip="$FL_IMG_RO" count="$FL_IMG_RS" iflag=skip_bytes,count_bytes 2>/dev/null |
+		gzip -dc 2>/dev/null |
+		solis-rawio cpio-last etc/solis/kernel-notes.sha256 2>/dev/null |
+		tr -d '\r\n')
+	fl_hex64_ok "$FL_CAND_NOTES" || {
+		no "candidate recovery image lacks valid /etc/solis/kernel-notes.sha256 binding"
+		return 1
+	}
+	FL_CAND_VAR=$(dd if="$1" bs=1M skip="$FL_IMG_RO" count="$FL_IMG_RS" iflag=skip_bytes,count_bytes 2>/dev/null |
+		gzip -dc 2>/dev/null |
+		solis-rawio cpio-last etc/solis/initramfs-variant 2>/dev/null |
+		tr -d '\r\n')
+	case "$FL_CAND_VAR" in
+	rescue | debian | debian_wifi) ;;
+	*)
+		no "candidate recovery image lacks valid /etc/solis/initramfs-variant ('$FL_CAND_VAR')"
+		return 1
+		;;
+	esac
+	out "CANDIDATE_NOTES_SHA256=$FL_CAND_NOTES"
+	out "CANDIDATE_VARIANT=$FL_CAND_VAR"
+	if [ -n "$FL_RUNNING_NOTES" ]; then
+		[ "$FL_CAND_NOTES" = "$FL_RUNNING_NOTES" ] || {
+			no "candidate notes ($FL_CAND_NOTES) != --running-notes ($FL_RUNNING_NOTES)"
+			return 1
+		}
+	fi
+	if ! fl_is_virt; then
+		[ -r /sys/kernel/notes ] || {
+			no "/sys/kernel/notes unreadable: cannot bind candidate to running kernel"
+			return 1
+		}
+		fl_live_notes=$(fl_sha /sys/kernel/notes)
+		fl_hex64_ok "$fl_live_notes" || {
+			no "cannot hash /sys/kernel/notes"
+			return 1
+		}
+		out "RUNNING_NOTES_SHA256=$fl_live_notes"
+		[ "$fl_live_notes" = "$FL_CAND_NOTES" ] || {
+			no "running kernel notes ($fl_live_notes) != candidate recovery notes ($FL_CAND_NOTES): boot the candidate from recovery before promoting"
+			return 1
+		}
+		if [ -n "$FL_RUNNING_NOTES" ] && [ "$fl_live_notes" != "$FL_RUNNING_NOTES" ]; then
+			no "running kernel notes ($fl_live_notes) != --running-notes ($FL_RUNNING_NOTES)"
+			return 1
+		fi
+		[ -r /etc/solis/initramfs-variant ] || {
+			no "running /etc/solis/initramfs-variant absent: cannot bind running initramfs"
+			return 1
+		}
+		fl_live_var=$(tr -d '\r\n' < /etc/solis/initramfs-variant 2>/dev/null)
+		out "RUNNING_VARIANT=$fl_live_var"
+		[ "$fl_live_var" = "$FL_CAND_VAR" ] || {
+			no "running initramfs variant ($fl_live_var) != candidate recovery variant ($FL_CAND_VAR)"
+			return 1
+		}
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- writing a 24 MiB partition
+fl_write_part() {	# <partition> <first_sector> <staged_file> <sha256> <len> [verify_rtc_normal=0|1]
+	wp_rtc=${6:-0}
+	wp_secs=$(($5 / 512))
+	fl_disk_id || { no "cannot read disk identity before write"; return 1; }
+	fl_did0=$FL_V
+	fl_refused_read || { no "cannot read write_window_refused before settle"; return 1; }
+	fl_r_pre=$FL_V
+
+	# Declare exact image-length write window (never exposes unused tail padding, G9-5).
+	fl_unlock "$1" "$2" "$wp_secs" "$wp_rtc" "$fl_r_pre" "$fl_did0"
+	fl_u=$?
+	if [ "$fl_u" != 0 ]; then
+		fl_relock
+		return "$fl_u"
+	fi
+	fl_r0=$FL_R0_POST_SETTLE
+	fl_did_post=$FL_DID_POST_SETTLE
+
+	solis-rawio write "$3" "/dev/$1" 0 "$5" 2> "$FL_T/wr.err"
+	fl_wr=$?
+	fl_drop "$1"
+	fl_dr=$?
+
+	fl_h=
+	if [ "$fl_dr" = 0 ] && fl_read_dev "$1" 0 "$5" "$FL_T/rb.bin"; then
+		fl_h=$(fl_sha "$FL_T/rb.bin")
+	fi
+	rm -f "$FL_T/rb.bin"
+
+	# Relock BEFORE sampling terminal refusal counter, disk identity, and RTC (G9-5/G9-13).
+	fl_relock
+	fl_lk=$?
+	out "READBACK_SHA256=$fl_h"
+
+	fl_r1=
+	fl_refused_read && fl_r1=$FL_V
+	fl_did1=
+	fl_disk_id && fl_did1=$FL_V
+
+	if [ -z "$fl_did1" ] || [ "$fl_did1" != "$fl_did0" ] || [ "$fl_did1" != "$fl_did_post" ]; then
+		bad "disk identity changed during $1 write (before=$fl_did0 post_settle=$fl_did_post after=${fl_did1:-ERR})"
+		return 3
+	fi
+	if [ -z "$fl_r1" ] || [ "$fl_r_pre" != "$fl_r0" ] || [ "$fl_r1" != "$fl_r0" ]; then
+		bad "write_window_refused changed or unreadable (pre=$fl_r_pre post_settle=$fl_r0 final=${fl_r1:-ERR})"
+		return 3
+	fi
+	if [ "$fl_wr" != 0 ]; then
+		bad "O_DIRECT|O_SYNC write to $1 failed (rc=$fl_wr: $(tail -n 1 "$FL_T/wr.err" 2>/dev/null)); $1 may be torn"
+		return 3
+	fi
+	[ "$fl_dr" = 0 ] || {
+		bad "post-write cache eviction failed on $1"
+		return 3
+	}
+	[ "$fl_h" = "$4" ] || {
+		bad "O_DIRECT readback of $1 hashed to '$fl_h', expected '$4'; $1 may be torn"
+		return 3
+	}
+	[ "$fl_lk" = 0 ] || {
+		bad "$1 written and verified, but eMMC relock failed"
+		return 3
+	}
+	if [ "$wp_rtc" = 1 ] && [ -n "$FL_NB" ]; then
+		fl_nb_post=$(cat "$FL_NB" 2>/dev/null)
+		[ "$fl_nb_post" = normal ] || {
+			bad "RTC next_boot changed to '${fl_nb_post:-ERR}' during $1 write"
+			return 3
+		}
+	fi
+	note "$1: $5 bytes O_DIRECT|O_SYNC written and readback-verified, refused=0"
+	return 0
+}
+
+# Positive emulator exception only (G9-13): all other boards require MT6357 next_boot == normal.
+fl_next_boot_normal() {
+	FL_NB=
+	for fl_p in /sys/bus/platform/drivers/mt6357-pwrc/*; do
+		if [ -e "$fl_p/next_boot" ]; then
+			FL_NB=$fl_p/next_boot
+			break
+		fi
+	done
+	if [ -z "$FL_NB" ]; then
+		if fl_is_virt; then
+			out "NEXT_BOOT=absent"
+			return 0
+		fi
+		no "no next_boot attribute (mt6357-pwrc absent or unknown board): cannot verify RTC mark is clear"
+		return 1
+	fi
+	fl_nb=$(cat "$FL_NB" 2>/dev/null)
+	out "NEXT_BOOT=$fl_nb"
+	[ "$fl_nb" = normal ] && return 0
+	[ "$fl_nb" = recovery ] || {
+		no "next_boot reads '$fl_nb' (expected normal or recovery)"
+		return 1
+	}
+	if [ "$FL_DRY" = 1 ]; then
+		note "dry run: RTC mark is armed (recovery); a real run disarms it to 'normal' and reads back"
+		return 0
+	fi
+	printf 'normal\n' 2>> "$FL_LOG" > "$FL_NB" || {
+		no "writing 'normal' to $FL_NB failed"
+		return 1
+	}
+	fl_nb=$(cat "$FL_NB" 2>/dev/null)
+	[ "$fl_nb" = normal ] || {
+		no "next_boot still reads '$fl_nb' after writing 'normal'"
+		return 1
+	}
+	note "disarmed RTC next_boot mark back to 'normal' and confirmed readback"
+	out "NEXT_BOOT=normal"
+	return 0
+}
+
+# ---------------------------------------------------------------- operations
+op_verify_img() {	# <path> <sha256> <len>
+	vi_path=$(fl_safe_path "$1")
+	fl_args_ok "$2" "$3" || return 1
+	fl_img_check "$vi_path" "$2" "$3" || {
+		no "$1 fails image checks"
+		return 1
+	}
+	return 0
+}
+
+# Status contract (G9-7/G9-16):
+#   - Acquires maintenance lock before cache eviction so status cannot race an active writer.
+#   - Any BCB read, cache eviction, O_DIRECT read, or digest error emits STATE=error and returns 1.
+#   - S3 takes precedence when boot holds the verified candidate AND BCB is clear (promotion complete).
+#   - Otherwise an invalid/non-matching recovery yields STATE=not-ready.
+op_status() {	# [<sha256> <len>]
+	out "MODE=$(fl_mode)"
+	if [ ! -d "$FL_SYSB" ]; then
+		out "DISK=absent"
+		return 0
+	fi
+	fl_acquire_maint_lock || { out "STATE=error"; return 1; }
+	out "FORCE_RO=$(cat "$FL_SYSB/force_ro" 2>/dev/null)"
+	out "WRITE_WINDOW=$(cat "$FL_SYSB/write_window" 2>/dev/null)"
+	out "WRITE_WINDOW_REFUSED=$(cat "$FL_SYSB/write_window_refused" 2>/dev/null)"
+	if [ -r "$FL_DRM_PARAM" ]; then
+		out "DEFAULT_RO_MAIN=$(cat "$FL_DRM_PARAM" 2>/dev/null)"
+	else
+		out "DEFAULT_RO_MAIN=absent"
+	fi
+	if fl_mounts 2>/dev/null; then
+		out "MOUNTED=0"
+	else
+		out "MOUNTED=1"
+	fi
+	for fl_p in /sys/bus/platform/drivers/mt6357-pwrc/*; do
+		[ -e "$fl_p/next_boot" ] && out "NEXT_BOOT=$(cat "$fl_p/next_boot" 2>/dev/null)"
+	done
+	fl_find para "$FL_PARA_SECTORS" || { out "STATE=error"; return 1; }
+	fl_bcb_load "$FL_P" || { out "STATE=error"; return 1; }
+	out "BCB=$FL_BCB"
+	out "BCB_LK_RECOVERY=$FL_BCB_LK"
+	[ $# = 2 ] || return 0
+	fl_args_ok "$1" "$2" || { out "STATE=error"; return 1; }
+	fl_space_ok "$2" || { out "STATE=error"; return 1; }
+
+	st_rm=no st_rv=no st_bm=no st_bv=no st_io_err=0
+	fl_find recovery "$FL_BOOT_SECTORS" || { out "STATE=error"; return 1; }
+	fl_verify_part_img "$FL_P" "$1" "$2" "" > /dev/null 2>&1
+	st_rc=$?
+	if [ "$st_rc" = 0 ]; then
+		st_rm=yes
+		st_rv=yes
+	elif [ "$st_rc" = 4 ]; then
+		st_rm=error
+		st_rv=error
+		st_io_err=1
+	else
+		if fl_read_dev "$FL_P" 0 "$2" "$FL_T/st.bin"; then
+			st_sh=$(fl_sha "$FL_T/st.bin")
+			if ! fl_hex64_ok "$st_sh"; then
+				st_rm=error
+				st_io_err=1
+			elif [ "$st_sh" = "$1" ]; then
+				st_rm=yes
+			fi
+		else
+			st_rm=error
+			st_io_err=1
+		fi
+	fi
+	rm -f "$FL_T/st.bin"
+
+	fl_find boot "$FL_BOOT_SECTORS" || { out "STATE=error"; return 1; }
+	fl_verify_part_img "$FL_P" "$1" "$2" "" > /dev/null 2>&1
+	st_rc=$?
+	if [ "$st_rc" = 0 ]; then
+		st_bm=yes
+		st_bv=yes
+	elif [ "$st_rc" = 4 ]; then
+		st_bm=error
+		st_bv=error
+		st_io_err=1
+	else
+		if fl_read_dev "$FL_P" 0 "$2" "$FL_T/st.bin"; then
+			st_sh=$(fl_sha "$FL_T/st.bin")
+			if ! fl_hex64_ok "$st_sh"; then
+				st_bm=error
+				st_io_err=1
+			elif [ "$st_sh" = "$1" ]; then
+				st_bm=yes
+			fi
+		else
+			st_bm=error
+			st_io_err=1
+		fi
+	fi
+	rm -f "$FL_T/st.bin"
+
+	out "RECOVERY_MATCH=$st_rm"
+	out "RECOVERY_VALID=$st_rv"
+	out "BOOT_MATCH=$st_bm"
+	out "BOOT_VALID=$st_bv"
+	if [ "$st_io_err" != 0 ]; then
+		out "STATE=error"
+		no "I/O or cache eviction error while inspecting recovery/boot"
+		return 1
+	fi
+	case "$st_bv:$st_rv:$FL_BCB" in
+	yes:*:clear) out "STATE=S3" ;;
+	yes:yes:set | yes:yes:torn-set | yes:yes:torn-clear) out "STATE=S2" ;;
+	no:yes:set) out "STATE=S1" ;;
+	no:yes:clear | no:yes:torn-set | no:yes:torn-clear) out "STATE=S0" ;;
+	*:*:foreign) out "STATE=foreign" ;;
+	*:no:*) out "STATE=not-ready" ;;
+	*) out "STATE=unknown" ;;
+	esac
+	return 0
+}
+
+# bcb-set requires BOTH destination recovery pin AND return boot pin (G9-3).
+# bcb-clear requires destination boot pin (G9-3).
+op_bcb() {	# set <rec_sha> <rec_len> <boot_sha> <boot_len> | clear <boot_sha> <boot_len>
+	ob_op=$1
+	shift
+	if [ "$ob_op" = set ]; then
+		fl_args_ok "$1" "$2" || return 1
+		fl_args_ok "$3" "$4" || return 1
+		ob_rec_sha=$1 ob_rec_len=$2 ob_boot_sha=$3 ob_boot_len=$4
+		fl_space_ok "$([ "$ob_rec_len" -gt "$ob_boot_len" ] && echo "$ob_rec_len" || echo "$ob_boot_len")" || return 1
+	else
+		fl_args_ok "$1" "$2" || return 1
+		ob_boot_sha=$1 ob_boot_len=$2
+		fl_space_ok "$ob_boot_len" || return 1
+	fi
+	fl_pre || return 1
+	fl_find para "$FL_PARA_SECTORS" || return 1
+	ob_p=$FL_P
+	ob_s=$FL_P_START
+	fl_window_ok "$ob_s 1" || return 1
+	fl_bcb_load "$ob_p" || return 1
+	out "BCB=$FL_BCB"
+	case "$ob_op:$FL_BCB" in
+	set:set | clear:clear)
+		out "ACTION=none"
+		note "BCB command field is already $ob_op: no window declared"
+		return 0
+		;;
+	set:foreign)
+		no "BCB holds a foreign command (hex $FL_BCB_HEX): refusing to overwrite"
+		return 1
+		;;
+	clear:foreign)
+		if [ "$FL_FORCE_FOREIGN" != 1 ]; then
+			no "BCB holds a foreign command (hex $FL_BCB_HEX): pass --force-foreign to clear"
+			return 1
+		fi
+		;;
+	esac
+	# Pinned destination AND return-slot validation (G9-3).
+	if [ "$ob_op" = set ]; then
+		fl_find recovery "$FL_BOOT_SECTORS" || return 1
+		fl_verify_part_img "$FL_P" "$ob_rec_sha" "$ob_rec_len" "" || return 1
+		fl_find boot "$FL_BOOT_SECTORS" || return 1
+		fl_verify_part_img "$FL_P" "$ob_boot_sha" "$ob_boot_len" "" || return 1
+	else
+		fl_find boot "$FL_BOOT_SECTORS" || return 1
+		fl_verify_part_img "$FL_P" "$ob_boot_sha" "$ob_boot_len" "" || return 1
+	fi
+	out "ACTION=bcb-$ob_op"
+	out "TARGET=$ob_p"
+	out "WINDOW=$ob_s 1"
+	fl_bcb_apply "$ob_op" "$ob_p" "$ob_s"
+}
+
+op_write_recovery() {	# <path> <sha256> <len> <boot_sha256> <boot_len>
+	ow_path=$(fl_safe_path "$1")
+	fl_args_ok "$2" "$3" || return 1
+	fl_args_ok "$4" "$5" || return 1
+	[ -f "$ow_path" ] && [ ! -L "$ow_path" ] || {
+		no "$1 is not a regular file"
+		return 1
+	}
+	[ "$(fl_size "$ow_path")" = "$3" ] || {
+		no "$1 size is '$(fl_size "$ow_path")', expected exactly $3 bytes"
+		return 1
+	}
+	fl_pre || return 1
+	fl_space_ok "$([ "$3" -gt "$5" ] && echo "$3" || echo "$5")" || return 1
+	fl_find para "$FL_PARA_SECTORS" || return 1
+	ow_para=$FL_P
+	fl_find recovery "$FL_BOOT_SECTORS" || return 1
+	ow_p=$FL_P
+	ow_s=$FL_P_START
+	ow_secs=$(($3 / 512))
+	fl_window_ok "$ow_s $ow_secs" || return 1
+	fl_bcb_load "$ow_para" || return 1
+	out "BCB=$FL_BCB"
+	[ "$FL_BCB_LK" = 0 ] || {
+		no "BCB selects boot-recovery: never rewrite recovery while BCB points at it"
+		return 1
+	}
+	# Verify return-slot normal boot image BEFORE staging/rewriting recovery (G9-3).
+	fl_find boot "$FL_BOOT_SECTORS" || return 1
+	fl_verify_part_img "$FL_P" "$4" "$5" "" || return 1
+
+	# Private tmpfs copy of exact length (TOCTOU-proof).
+	dd if="$ow_path" of="$FL_T/img.bin" bs=1M count="$3" iflag=count_bytes 2>/dev/null || {
+		no "failed to stage $1 into $FL_T"
+		return 1
+	}
+	fl_img_check "$FL_T/img.bin" "$2" "$3" || {
+		no "$1 fails image checks"
+		return 1
+	}
+	# Fail closed on ANY I/O or cache eviction error during precomparison (G9-5).
+	if ! fl_drop "$ow_p" || ! fl_read_dev "$ow_p" 0 "$3" "$FL_T/rb.bin"; then
+		rm -f "$FL_T/rb.bin"
+		out "RECOVERY_BEFORE=error"
+		no "I/O or cache eviction error reading existing $ow_p before rewrite"
+		return 1
+	fi
+	ow_cur_sha=$(fl_sha "$FL_T/rb.bin")
+	rm -f "$FL_T/rb.bin"
+	if ! fl_hex64_ok "$ow_cur_sha"; then
+		out "RECOVERY_BEFORE=error"
+		no "failed to hash existing $ow_p before rewrite"
+		return 1
+	fi
+	if [ "$ow_cur_sha" = "$2" ]; then
+		ow_b=match
+	else
+		ow_b=differ
+	fi
+	out "RECOVERY_BEFORE=$ow_b"
+	# Decision D4: skip identical verified recovery by default; --force for T-G9-2.
+	if [ "$ow_b" = match ] && [ "$FL_FORCE" != 1 ]; then
+		out "ACTION=none"
+		note "recovery already holds verified image $2: skipped (pass --force to rewrite)"
+		return 0
+	fi
+	fl_next_boot_normal || return 1
+	out "ACTION=write-recovery"
+	out "TARGET=$ow_p"
+	out "WINDOW=$ow_s $ow_secs"
+	if [ "$FL_DRY" = 1 ]; then
+		out "PRE_UNLOCK_SETTLE=deferred-dry-run"
+		note "dry run: read-only preconditions passed (return boot & candidate verified); would declare '$ow_s $ow_secs', O_DIRECT|O_SYNC write $3 B, verify, relock"
+		return 0
+	fi
+	fl_write_part "$ow_p" "$ow_s" "$FL_T/img.bin" "$2" "$3" 1 || return $?
+	note "recovery holds verified image. Only now may next_boot be set to 'recovery' for trial boot."
+	return 0
+}
+
+op_promote() {	# <sha256> <len>
+	fl_args_ok "$1" "$2" || return 1
+	if [ -n "$FL_RUNNING_NOTES" ]; then
+		fl_hex64_ok "$FL_RUNNING_NOTES" || {
+			no "--running-notes must be 64 lower-case hex digits"
+			return 1
+		}
+	fi
+	if [ -n "$FL_FROM_BOOT_SHA" ]; then
+		fl_args_ok "$FL_FROM_BOOT_SHA" "$FL_FROM_BOOT_LEN" || return 1
+	fi
+	fl_pre || return 1
+	fl_space_ok "$2" || return 1
+	fl_find recovery "$FL_BOOT_SECTORS" || return 1
+	op_rec=$FL_P
+	fl_find boot "$FL_BOOT_SECTORS" || return 1
+	op_boot=$FL_P
+	op_boot_s=$FL_P_START
+	fl_find para "$FL_PARA_SECTORS" || return 1
+	op_para=$FL_P
+	op_para_s=$FL_P_START
+	op_mode=$(fl_mode)
+	out "MODE=$op_mode"
+	fl_bcb_load "$op_para" || return 1
+	out "BCB=$FL_BCB"
+
+	# Full canonical boot-image validation on BOTH boot and recovery (G9-4/G9-5):
+	# I/O errors (rc=4) fail closed immediately as indeterminate.
+	op_bv=no
+	fl_verify_part_img "$op_boot" "$1" "$2" "" > /dev/null 2>&1
+	op_brc=$?
+	if [ "$op_brc" = 0 ]; then
+		op_bv=yes
+	elif [ "$op_brc" = 4 ]; then
+		out "BOOT_VALID=error"
+		no "I/O or cache eviction error verifying $op_boot"
+		return 1
+	fi
+	op_rv=no
+	fl_verify_part_img "$op_rec" "$1" "$2" "$FL_T/img.bin" > /dev/null 2>&1
+	op_rrc=$?
+	if [ "$op_rrc" = 0 ]; then
+		op_rv=yes
+	elif [ "$op_rrc" = 4 ]; then
+		rm -f "$FL_T/img.bin"
+		out "RECOVERY_VALID=error"
+		out "BOOT_VALID=$op_bv"
+		no "I/O or cache eviction error verifying $op_rec"
+		return 1
+	else
+		rm -f "$FL_T/img.bin"
+	fi
+	out "RECOVERY_VALID=$op_rv"
+	out "BOOT_VALID=$op_bv"
+
+	case "$op_bv:$FL_BCB" in
+	yes:clear) op_st=S3 ;;
+	yes:set | yes:torn-set | yes:torn-clear) op_st=S2 ;;
+	no:set) op_st=S1 ;;
+	no:clear | no:torn-set | no:torn-clear) op_st=S0 ;;
+	*) op_st=unknown ;;
+	esac
+	out "STATE=$op_st"
+
+	op_boot_secs=$(($2 / 512))
+	case "$op_st" in
+	unknown)
+		out "ACTION=none"
+		no "BCB holds a foreign command (hex $FL_BCB_HEX): refusing promotion"
+		return 1
+		;;
+	S3)
+		out "ACTION=none"
+		FL_NEXT=none
+		note "S3: boot verified complete and BCB clear: promotion complete"
+		return 0
+		;;
+	S0)
+		op_act=bcb-set
+		op_win="$op_para_s 1"
+		;;
+	S1)
+		op_act=write-boot
+		op_win="$op_boot_s $op_boot_secs"
+		;;
+	S2)
+		op_act=bcb-clear
+		op_win="$op_para_s 1"
+		;;
+	esac
+	out "ACTION=$op_act"
+	out "WINDOW=$op_win"
+
+	if [ -d "$FL_STEP_DIR" ]; then
+		no "one promotion step per boot already executed; restart first"
+		return 1
+	fi
+	[ "$op_mode" = recovery ] || {
+		no "not running from recovery (mode='$op_mode'): candidate must boot from recovery before promotion"
+		return 1
+	}
+	[ "$op_rv" = yes ] || {
+		no "recovery does not hold verified full candidate image $1 ($2 bytes)"
+		return 1
+	}
+	# Bind candidate recovery image to the actually running kernel (G9-10).
+	fl_verify_running_candidate "$FL_T/img.bin" || return 1
+
+	# In S0 (before boot is touched), REQUIRE explicit --from-boot pin for the return slot (G9-3).
+	if [ "$op_st" = S0 ]; then
+		[ -n "$FL_FROM_BOOT_SHA" ] || {
+			no "S0 promotion requires --from-boot <boot_sha256> <boot_len> pinning the original normal boot slot"
+			return 1
+		}
+		fl_verify_part_img "$op_boot" "$FL_FROM_BOOT_SHA" "$FL_FROM_BOOT_LEN" "" || return 1
+	fi
+	if [ "$op_st" = S2 ]; then
+		fl_verify_part_img "$op_boot" "$1" "$2" "" || return 1
+	fi
+	fl_window_ok "$op_win" || return 1
+
+	if [ "$FL_DRY" = 1 ]; then
+		if [ "$op_st" = S0 ] || [ "$op_st" = S2 ]; then
+			fl_bcb_apply "$([ "$op_st" = S0 ] && echo set || echo clear)" "$op_para" "$op_para_s" || return $?
+		else
+			out "PRE_UNLOCK_SETTLE=deferred-dry-run"
+		fi
+		FL_NEXT=reboot
+		note "dry run: $op_st preconditions verified; would run '$op_act' in window '$op_win'"
+		return 0
+	fi
+
+	# Atomically claim the one-step-per-boot reservation BEFORE mutation (G9-11).
+	mkdir "$FL_STEP_DIR" 2>/dev/null || {
+		no "could not claim atomic per-boot step lock ($FL_STEP_DIR)"
+		return 1
+	}
+	printf '%s %s\n' "$op_st" "$op_act" > "$FL_STEP_DIR/step" || {
+		rmdir "$FL_STEP_DIR" 2>/dev/null
+		no "failed to record step marker in $FL_STEP_DIR"
+		return 1
+	}
+
+	case "$op_st" in
+	S0) fl_bcb_apply set "$op_para" "$op_para_s" ;;
+	S1) fl_write_part "$op_boot" "$op_boot_s" "$FL_T/img.bin" "$1" "$2" 0 ;;
+	S2) fl_bcb_apply clear "$op_para" "$op_para_s" ;;
+	esac
+	op_rc=$?
+	if [ "$op_rc" != 0 ]; then
+		[ "$FL_DECLARED" = 0 ] && rm -rf "$FL_STEP_DIR"
+		return "$op_rc"
+	fi
+	FL_NEXT=reboot
+	note "$op_st: '$op_act' done and verified. Restart now for the next step."
+	return 0
+}
+
+# ---------------------------------------------------------------- main
+[ $# -ge 1 ] || usage
+fl_cmd=$1
+shift
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--dry-run) FL_DRY=1; shift ;;
+	--force) FL_FORCE=1; shift ;;
+	--force-foreign) FL_FORCE_FOREIGN=1; shift ;;
+	--running-notes)
+		[ $# -ge 2 ] || usage
+		FL_RUNNING_NOTES=$2
+		shift 2
+		;;
+	--from-boot)
+		[ $# -ge 3 ] || usage
+		FL_FROM_BOOT_SHA=$2
+		FL_FROM_BOOT_LEN=$3
+		shift 3
+		;;
+	--) shift; break ;;
+	-*) usage ;;
+	*) break ;;
+	esac
+done
+
+case "$fl_cmd" in
+status)
+	[ "$FL_DRY" = 0 ] && [ "$FL_FORCE" = 0 ] && [ "$FL_FORCE_FOREIGN" = 0 ] &&
+		[ -z "$FL_RUNNING_NOTES" ] && [ -z "$FL_FROM_BOOT_SHA" ] || usage
+	[ $# = 0 ] || [ $# = 2 ] || usage
+	;;
+verify-img)
+	[ "$FL_DRY" = 0 ] && [ "$FL_FORCE" = 0 ] && [ "$FL_FORCE_FOREIGN" = 0 ] &&
+		[ -z "$FL_RUNNING_NOTES" ] && [ -z "$FL_FROM_BOOT_SHA" ] || usage
+	[ $# = 3 ] || usage
+	;;
+write-recovery)
+	[ "$FL_FORCE_FOREIGN" = 0 ] && [ -z "$FL_RUNNING_NOTES" ] && [ -z "$FL_FROM_BOOT_SHA" ] || usage
+	[ $# = 5 ] || usage
+	;;
+bcb-set)
+	[ "$FL_FORCE" = 0 ] && [ "$FL_FORCE_FOREIGN" = 0 ] &&
+		[ -z "$FL_RUNNING_NOTES" ] && [ -z "$FL_FROM_BOOT_SHA" ] || usage
+	[ $# = 4 ] || usage
+	;;
+bcb-clear)
+	[ "$FL_FORCE" = 0 ] && [ -z "$FL_RUNNING_NOTES" ] && [ -z "$FL_FROM_BOOT_SHA" ] || usage
+	[ $# = 2 ] || usage
+	;;
+promote-step)
+	[ "$FL_FORCE" = 0 ] && [ "$FL_FORCE_FOREIGN" = 0 ] || usage
+	[ $# = 2 ] || usage
+	;;
+*) usage ;;
+esac
+
+FL_T=/run/solis-flash.$$
+rm -rf "$FL_T"
+mkdir -m 700 "$FL_T" || {
+	echo "solis-flash: cannot create $FL_T" >&2
+	exit 1
+}
+trap fl_cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+out "COMMAND=$fl_cmd"
+out "DRY_RUN=$FL_DRY"
+case "$fl_cmd" in
+status) op_status "$@" ;;
+verify-img) op_verify_img "$@" ;;
+write-recovery) op_write_recovery "$@" ;;
+bcb-set) op_bcb set "$@" ;;
+bcb-clear) op_bcb clear "$@" ;;
+promote-step) op_promote "$@" ;;
+esac
+fl_rc=$?
+
+case "$fl_rc" in
+0) out "RESULT=ok" ;;
+1)
+	out "RESULT=refused"
+	out "REASON=$FL_REASON"
+	;;
+*)
+	out "RESULT=failed"
+	out "REASON=$FL_REASON"
+	;;
+esac
+out "NEXT=$FL_NEXT"
+exit "$fl_rc"

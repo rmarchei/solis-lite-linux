@@ -13,6 +13,7 @@ import os
 import re
 import selectors
 import socket
+import struct
 import subprocess
 import time
 from pathlib import Path
@@ -71,10 +72,9 @@ def work_copy(variant, name):
 
 def initrd_with(name, files):
     """The production stage 3 initramfs, byte for byte, with a second cpio
-    archive appended that adds `files` ({path: text}, mode 0755).  The kernel
-    unpacks concatenated archives in order, so these files are simply there in
-    addition - used to put slow stand-ins for single commands in front of the
-    real ones in /usr/local/bin, which comes first in the scripts' PATH."""
+    archive appended that adds `files` ({path: text|bytes|("fifo",)|("link", tgt)|
+    ("dir",)|("mode", oct_mode, text|bytes)}).  The kernel unpacks concatenated
+    archives in order, so later entries add or replace files."""
     out = b""
     dirs = set()
     for n in files:
@@ -82,7 +82,18 @@ def initrd_with(name, files):
         for i in range(1, len(parts) + 1):
             dirs.add("/".join(parts[:i]))
     entries = [(d, 0o040755, b"") for d in sorted(dirs)]
-    entries += [(n.lstrip("/"), 0o100755, t.encode() if isinstance(t, str) else t) for n, t in files.items()]
+    for n, t in files.items():
+        n = n.lstrip("/")
+        if isinstance(t, tuple) and t[0] == "fifo":
+            entries.append((n, 0o010644, b""))
+        elif isinstance(t, tuple) and t[0] == "link":
+            entries.append((n, 0o120777, t[1].encode()))
+        elif isinstance(t, tuple) and t[0] == "dir":
+            entries.append((n, 0o040755, b""))
+        elif isinstance(t, tuple) and t[0] == "mode":
+            entries.append((n, 0o100000 | t[1], t[2].encode() if isinstance(t[2], str) else t[2]))
+        else:
+            entries.append((n, 0o100755, t.encode() if isinstance(t, str) else t))
     entries.append(("TRAILER!!!", 0, b""))
     for ino, (path, mode, data) in enumerate(entries, 1000):
         nm = path.encode() + b"\0"
@@ -95,6 +106,61 @@ def initrd_with(name, files):
     dst = WORK / f"initramfs-{name}.cpio.gz"
     dst.write_bytes((OUT.parent.parent / "initramfs_debian.cpio.gz").read_bytes() + gzip.compress(out, mtime=0))
     return dst
+
+
+def _fdt_add_mode(blob, mode):
+    """Append /firmware/android { mode = "<mode>"; } to QEMU's -M virt DTB."""
+    (magic, _total, off_struct, off_strings, off_rsv, version, last_comp, boot_cpu,
+     size_strings, size_struct) = struct.unpack_from(">10I", blob, 0)
+    assert magic == 0xD00DFEED and version >= 17
+    st = blob[off_struct:off_struct + size_struct]
+    strings = blob[off_strings:off_strings + size_strings]
+    assert st[-4:] == struct.pack(">I", 9) and st[-8:-4] == struct.pack(">I", 2)
+    nameoff = len(strings)
+    strings += b"mode\0"
+    val = mode.encode() + b"\0"
+    pad = lambda b: b + b"\0" * (-len(b) % 4)
+    node = (struct.pack(">I", 1) + pad(b"firmware\0") + struct.pack(">I", 1) + pad(b"android\0")
+            + struct.pack(">III", 3, len(val), nameoff) + pad(val)
+            + struct.pack(">I", 2) + struct.pack(">I", 2))
+    st = st[:-8] + node + st[-8:]
+    rsv = blob[off_rsv:off_struct]
+    off_rsv2 = 40
+    off_struct2 = off_rsv2 + len(rsv)
+    off_strings2 = off_struct2 + len(st)
+    total2 = off_strings2 + len(strings)
+    hdr = struct.pack(">10I", magic, total2, off_struct2, off_strings2, off_rsv2, version, last_comp, boot_cpu,
+                      len(strings), len(st))
+    return hdr + rsv + st + strings
+
+
+def virt_dtb(mode):
+    """Dump QEMU's -M virt DTB once and return a copy carrying /firmware/android/mode."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    base = WORK / "virt-base.dtb"
+    if not base.exists():
+        r = helper("qemu-system-arm", "-M", f"virt,highmem=off,dumpdtb={base}",
+                   "-cpu", "cortex-a15", "-smp", "4", "-m", "1024", "-nographic", "-nic", "none")
+        assert base.exists(), r.stdout + r.stderr
+    dst = WORK / f"virt-{mode}.dtb"
+    dst.write_bytes(_fdt_add_mode(base.read_bytes(), mode))
+    return dst
+
+
+def patch_para_realistic(card_path, bcb_cmd=b""):
+    """Give para (sector 51264, 1024 sectors) a realistic LK layout:
+    bytes 0..31 = bcb_cmd zero-padded, non-zero bytes 32..511, ENV_v1 at +0x20000,
+    PICACHU magic 0xff4455ef at +0x40000."""
+    ps = 51264 * 512
+    with open(card_path, "r+b") as f:
+        f.seek(ps)
+        f.write(bcb_cmd.ljust(32, b"\0")[:32])
+        f.write(b"status-field-of-the-BCB".ljust(32, b"\x11"))
+        f.write(bytes((i * 37 + 13) & 0xff for i in range(448)))
+        f.seek(ps + 0x20000)
+        f.write(b"ENV_v1\0\0" + bytes((i * 19 + 5) & 0xff for i in range(0x7ff0)) + b"ENV_v1\0\0")
+        f.seek(ps + 0x40000)
+        f.write(struct.pack("<I", 0xff4455ef) + bytes((i * 29 + 7) & 0xff for i in range(60)))
 
 
 def helper(*args, **kw):

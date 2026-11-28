@@ -77,6 +77,11 @@ if [ -f "$KSRC/arch/arm/configs/solis_wifi.config" ]; then
 			[ -f "$f" ] && install -m 644 "$f" "$WMOD_S/lib/modules/$WREL/$f"
 		done
 	)
+	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KW/vmlinux" "$KW/.notes.bin"
+	install -d -m 755 "$WMOD_S/etc/solis"
+	sha256sum "$KW/.notes.bin" | cut -c1-64 > "$WMOD_S/etc/solis/kernel-notes.sha256"
+	printf 'debian_wifi\n' > "$WMOD_S/etc/solis/initramfs-variant"
+	chmod 644 "$WMOD_S/etc/solis/kernel-notes.sha256" "$WMOD_S/etc/solis/initramfs-variant"
 	[ -x "$KW/usr/gen_init_cpio" ] || make -s -C "$KSRC" O="$KW" $KARGS usr/gen_init_cpio
 	(
 		cd "$KW"

@@ -12,6 +12,20 @@
 . /etc/solis/debian-lib
 DEB_LOG=/run/solis-debian.manual.log
 DEB_ECHO=1
+MAINT_LOCK=/run/solis-maint.lock
+
+reject_charger_mode() {
+	if [ -r /proc/device-tree/firmware/android/mode ] &&
+	   [ "$(tr -d '\0' < /proc/device-tree/firmware/android/mode 2>/dev/null)" = charger ]; then
+		echo "solis-debian: REFUSED: mutating maintenance commands are disabled in charger mode" >&2
+		exit 1
+	fi
+}
+
+acquire_maint_lock() {
+	exec 8>> "$MAINT_LOCK" || { echo "solis-debian: cannot open $MAINT_LOCK" >&2; exit 1; }
+	flock -n 8 || { echo "solis-debian: another maintenance tool holds $MAINT_LOCK" >&2; exit 1; }
+}
 
 show() {
 	deb_state_load
@@ -28,9 +42,13 @@ status)
 	show
 	;;
 check)
+	reject_charger_mode
+	acquire_maint_lock
 	deb_part_check && deb_inspect
 	;;
 attach)
+	reject_charger_mode
+	acquire_maint_lock
 	DEB_FSCK_TIMEOUT=3600
 	deb_state_load
 	[ -z "$DEB_ST_UNLOCKED$DEB_ST_USERDATA$DEB_ST_LOOP$DEB_ST_ROOT" ] || { echo "something is attached already; solis-debian detach first" >&2; show; exit 1; }
@@ -45,6 +63,8 @@ attach)
 	exit 1
 	;;
 fsck)
+	reject_charger_mode
+	acquire_maint_lock
 	deb_state_load
 	[ -n "$DEB_ST_LOOP" ] && [ -e "/sys/block/${DEB_ST_LOOP##*/}/loop/backing_file" ] || { echo "no image attached: solis-debian attach first (it may stop at the mount; that is fine)" >&2; exit 1; }
 	# never check a mounted filesystem: unmount, and make sure it is gone
@@ -63,6 +83,8 @@ fsck)
 	exit $rc
 	;;
 detach)
+	reject_charger_mode
+	acquire_maint_lock
 	if deb_detach; then
 		echo "detached; eMMC read-only again"
 		show

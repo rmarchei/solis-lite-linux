@@ -1,0 +1,1184 @@
+#!/bin/sh
+# Skyroam Solis Lite - stage 3 initramfs: offline charger mode (Rev 21, G8).
+#
+# When the unit is off and a charger is plugged in, LK starts the kernel with
+# /firmware/android/mode = "charger".  /init dispatches into charger_main on a
+# strictly terminal path (debian-lib is never read; eMMC is never mounted or
+# unlocked).  The handler:
+#   - services the hardware watchdog (fd 3, single 'k', never magic 'V'),
+#   - continuously verifies full 34-partition eMMC read-only safety on every
+#     tick, withholding or tearing down the debug hatch on any violation,
+#   - enables the kernel's Rev 19 supervised charging (500 mA in, 480 mA chg,
+#     4.352 V) after verifying managed writable limit attributes, and detects
+#     between-tick driver reprobe or charge_behaviour drift,
+#   - prioritizes lockless charge_guard fault indication on state_red before,
+#     between, and after slow telemetry reads and never lets a denied key press
+#     clobber an active fault LED,
+#   - monitors mtk-pmic-keys via a persistent read-only evdev fd (fd 4) using
+#     solis-rawio (1-event read, persisted SYN_DROPPED + level state, startup
+#     EVIOCGKEY check including late entry probe),
+#   - leaves only via debounced unplug (confirmed inhibit -> LEDs off ->
+#     poweroff -f), power key at >= CHG_BOOT_MIN_UV (reboot -f), or WDT reset.
+#
+# BusyBox ash / POSIX sh, no bashisms, no "local".
+
+export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# shellcheck disable=SC1090	# path is configurable for tests
+[ -r "${CHG_CONF:=/etc/solis-debian.conf}" ] && . "$CHG_CONF"
+
+# chg_default VAR DEFAULT MIN MAX: accept only plain canonical decimal integers
+# within [MIN, MAX] (no leading zeros, no signs, no overflow).
+chg_default() {
+	eval "chg_v=\${$1:-}"
+	case "$chg_v" in
+	'' | 0?* | *[!0-9]*) eval "$1=\$2"; return ;;
+	esac
+	if [ "${#chg_v}" -gt 9 ] || [ "$chg_v" -lt "$3" ] || [ "$chg_v" -gt "$4" ]; then
+		eval "$1=\$2"
+	fi
+}
+chg_default CHG_IINDPM_UA 500000 100000 2000000
+chg_default CHG_ICHG_UA 480000 60000 1980000
+chg_default CHG_VREG_UV 4352000 3856000 4352000
+chg_default CHG_BOOT_MIN_UV 3600000 3000000 4500000
+chg_default CHG_UNPLUG_SAMPLES 3 1 60
+chg_default CHG_TICK 2 1 10
+chg_default CHG_WAIT_SECS 10 1 60
+chg_default CHG_VBUS_MIN_MV 3000 500 20000
+chg_default CHG_LOG_EVERY 30 1 3600
+chg_default CHG_EXPECTED_PARTS 34 1 128
+
+CHG_DISK=${DEB_DISK:-mmcblk0}
+CHG_SYS=${CHG_SYSFS_ROOT:-/sys}
+CHG_DEV=${CHG_DEV_ROOT:-/dev}
+CHG_PS=$CHG_SYS/class/power_supply/bq256xx-charger
+CHG_BAT=$CHG_SYS/class/power_supply/battery
+CHG_LEDS=$CHG_SYS/class/leds
+CHG_DT_COMPAT=${CHG_DT_COMPAT:-/proc/device-tree/compatible}
+CHG_DEBUG_FILE=/etc/solis/charger-debug
+[ "${CHG_DRY_RUN:-0}" = 1 ] || CHG_DRY_RUN=0
+
+# ---------------------------------------------------------------- helpers
+chg_log() {
+	echo "solis-init: charger: $*" 2>/dev/null > /dev/kmsg
+	if [ "$CHG_DRY_RUN" = 1 ] || [ -n "${CHG_ECHO:-}" ]; then
+		echo "charger: $*"
+	fi
+	return 0
+}
+
+chg_rd() {
+	chg_v=
+	[ -r "$1" ] || return 1
+	IFS= read -r chg_v 2>/dev/null < "$1"
+	return 0
+}
+
+chg_put() {
+	[ -e "$1" ] || return 1
+	printf '%s\n' "$2" 2>/dev/null > "$1"
+}
+
+# Normalize a non-negative decimal integer string (stripping leading zeros and
+# rejecting >9 digits or non-digits) into chg_n_out.
+chg_norm_uint() {
+	chg_n_out=
+	case "$1" in
+	'' | *[!0-9]*) return 1 ;;
+	esac
+	chg_n_out=$1
+	while :; do
+		case "$chg_n_out" in
+		0?*) chg_n_out=${chg_n_out#0} ;;
+		*) break ;;
+		esac
+	done
+	[ "${#chg_n_out}" -le 9 ] || {
+		chg_n_out=
+		return 1
+	}
+	return 0
+}
+
+# Exact NUL-separated membership check for QEMU -M virt; any unreadable, empty,
+# or unknown compatible value (including substrings like linux,dummy-virtualized-board)
+# is treated as real hardware (fail-closed).
+chg_is_virt() {
+	[ -r "$CHG_DT_COMPAT" ] || return 1
+	tr '\0' '\n' < "$CHG_DT_COMPAT" 3>&- 4<&- 2>/dev/null | grep -qx 'linux,dummy-virt' 3>&- 4<&-
+}
+
+# Monotonic uptime in 1/100 s in chg_now_cs (no fork).
+chg_now() {
+	chg_now_cs=
+	read -r chg_now_cs _ 2>/dev/null < /proc/uptime
+	case "$chg_now_cs" in
+	*.??) chg_now_cs=${chg_now_cs%.??}${chg_now_cs#*.} ;;
+	*) chg_now_cs= ;;
+	esac
+	chg_norm_uint "$chg_now_cs" || {
+		chg_now_cs=0
+		return 1
+	}
+	chg_now_cs=$chg_n_out
+	return 0
+}
+
+chg_secs() {
+	chg_s=$(($1 / 100)).$(($1 % 100 / 10))$(($1 % 10))
+}
+
+# ---------------------------------------------------------------- watchdog
+chg_wdt=0
+chg_pet_ok=0
+chg_pet_fail=0
+chg_wdt_said=
+
+chg_wdt_open() {
+	[ "$chg_wdt" = 1 ] && return 0
+	if [ "$CHG_DEV" = /dev ]; then
+		# In a hand-run dry soak on the real device, leave /dev/watchdog owned
+		# by the rescue monitor so exiting the soak cannot trigger a reset.
+		if [ "$CHG_DRY_RUN" = 1 ]; then
+			if [ "$chg_wdt_said" != dry ]; then
+				chg_wdt_said=dry
+				chg_log "watchdog: DRY RUN on /dev: leaving /dev/watchdog ownership to rescue monitor"
+			fi
+			return 2
+		fi
+		[ -c /dev/watchdog ] || return 1
+		{ command exec 3> /dev/watchdog; } 2>/dev/null || return 1
+	else
+		[ -e "$CHG_DEV/watchdog" ] || return 1
+		{ command exec 3>> "$CHG_DEV/watchdog"; } 2>/dev/null || return 1
+	fi
+	chg_wdt=1
+	return 0
+}
+
+chg_wdt_pet() {
+	chg_wdt_open
+	chg_wo=$?
+	[ "$chg_wo" = 2 ] && return 0
+	if [ "$chg_wo" = 0 ] && printf k 2>/dev/null >&3; then
+		chg_pet_ok=$((chg_pet_ok + 1))
+		if [ "$chg_wdt_said" != ok ]; then
+			chg_wdt_said=ok
+			chg_log "watchdog: $CHG_DEV/watchdog open, serviced every ${CHG_TICK}s"
+		fi
+		return 0
+	fi
+	chg_pet_fail=$((chg_pet_fail + 1))
+	if [ "$chg_wdt_said" != fail ]; then
+		chg_wdt_said=fail
+		chg_log "watchdog: $CHG_DEV/watchdog NOT serviced (open: $chg_wdt); trying again every tick"
+	fi
+	chg_wdt_release
+	return 1
+}
+
+chg_wdt_release() {
+	[ "$chg_wdt" = 1 ] && exec 3>&-
+	chg_wdt=0
+}
+
+# ---------------------------------------------------------------- eMMC safety
+# Three distinct states:
+#   pending : disk not yet probed OR fewer than CHG_EXPECTED_PARTS partitions
+#             enumerated with no safety violations yet
+#   safe    : full 34-partition inventory present, force_ro=1, write_window=none,
+#             zero eMMC/loop mounts or swaps by device number, boot0/boot1 RO
+#             on real hardware, every block node ro=1
+#   unsafe  : any safety assertion violated
+# Re-evaluated on EVERY tick (never skipped once safe).
+chg_emmc_status=pending
+chg_emmc_unsafe_logged=0
+
+chg_emmc_mounted() {
+	[ -r /proc/self/mountinfo ] && [ -r /proc/swaps ] || return 0
+	[ -r "/sys/block/$CHG_DISK/dev" ] || return 0
+	chg_mhit=$(awk -v disk="$CHG_DISK" '
+		BEGIN {
+			cnt = 0
+			bad = 0
+			cmd = "for d in /sys/class/block/" disk "*; do [ -e \"$d\" ] || continue; if [ -r \"$d/dev\" ]; then cat \"$d/dev\"; else echo BAD_DEV; fi; done"
+			while ((cmd | getline mm) > 0) {
+				if (mm == "BAD_DEV") { bad = 1; continue }
+				if (mm ~ /^[0-9]+:[0-9]+$/) { devs[mm] = 1; cnt++ } else { bad = 1 }
+			}
+			close(cmd)
+		}
+		$3 in devs { print "mount:" $3; exit 0 }
+		$3 ~ /^7:/ { print "loop:" $3; exit 0 }
+		END {
+			if (NR == 0) print "EMPTY_MOUNTINFO"
+			else if (bad || cnt == 0) print "INCOMPLETE_DEVS"
+		}
+	' /proc/self/mountinfo 3>&- 4<&- 2>/dev/null)
+	[ -n "$chg_mhit" ] && return 0
+	while read -r chg_sw _; do
+		case "$chg_sw" in
+		/dev/*)
+			chg_mm=$(stat -L -c '%t:%T' "$chg_sw" 3>&- 4<&- 2>/dev/null)
+			[ -n "$chg_mm" ] || return 0
+			chg_maj=$((0x${chg_mm%:*}))
+			chg_min=$((0x${chg_mm#*:}))
+			for chg_bd in /sys/class/block/"$CHG_DISK"*; do
+				[ -e "$chg_bd" ] || continue
+				chg_rd "$chg_bd/dev" || return 0
+				[ "$chg_v" = "$chg_maj:$chg_min" ] && return 0
+			done
+			;;
+		esac
+	done < /proc/swaps
+	for chg_lb in /sys/class/block/loop*/loop/backing_file; do
+		[ -r "$chg_lb" ] || continue
+		chg_rd "$chg_lb"
+		[ -n "$chg_v" ] && return 0
+	done
+	return 1
+}
+
+chg_emmc_enforce_ro() {
+	chg_ro_bad=0
+	for chg_bd in /sys/class/block/"$CHG_DISK"*; do
+		[ -e "$chg_bd/ro" ] || continue
+		chg_rd "$chg_bd/ro"
+		if [ "$chg_v" != 1 ]; then
+			if [ "$CHG_DRY_RUN" != 1 ]; then
+				blockdev --setro "/dev/${chg_bd##*/}" 3>&- 4<&- 2>/dev/null || chg_ro_bad=1
+			fi
+			chg_rd "$chg_bd/ro"
+			[ "$chg_v" = 1 ] || chg_ro_bad=1
+		fi
+	done
+	return "$chg_ro_bad"
+}
+
+chg_emmc_part_count() {
+	chg_pc=0
+	chg_pc_bad=0
+	for chg_pd in /sys/block/"$CHG_DISK"/"$CHG_DISK"p*; do
+		[ -e "$chg_pd" ] || continue
+		chg_pc=$((chg_pc + 1))
+	done
+	chg_pidx=1
+	while [ "$chg_pidx" -le "$CHG_EXPECTED_PARTS" ]; do
+		chg_pn="/sys/block/$CHG_DISK/${CHG_DISK}p$chg_pidx"
+		if [ ! -r "$chg_pn/ro" ] || [ ! -r "$chg_pn/dev" ]; then
+			chg_pc_bad=1
+			break
+		fi
+		chg_pidx=$((chg_pidx + 1))
+	done
+}
+
+# chg_emmc_check <tag>: updates chg_emmc_status (pending|safe|unsafe) and logs.
+chg_emmc_check() {
+	chg_tag=$1
+	if [ ! -d "/sys/block/$CHG_DISK" ]; then
+		chg_emmc_status=pending
+		if [ "$chg_tag" = entry ] || [ "$chg_tag" = exit ]; then
+			chg_log "eMMC ($chg_tag): $CHG_DISK pending (not yet probed)"
+		fi
+		return 2
+	fi
+	chg_rd "/sys/block/$CHG_DISK/force_ro"
+	chg_fro=$chg_v
+	chg_rd "/sys/block/$CHG_DISK/write_window"
+	chg_ww=$chg_v
+	chg_why=
+
+	if chg_emmc_mounted; then
+		chg_why="${chg_why} mounted_or_swap"
+	fi
+	if [ "$chg_fro" != 1 ]; then
+		if [ "$CHG_DRY_RUN" != 1 ] && [ -z "$chg_why" ]; then
+			chg_put "/sys/block/$CHG_DISK/force_ro" 1
+			chg_rd "/sys/block/$CHG_DISK/force_ro"
+			chg_fro=$chg_v
+		fi
+		[ "$chg_fro" = 1 ] || chg_why="${chg_why} force_ro=$chg_fro"
+	fi
+	[ "$chg_ww" = none ] || chg_why="${chg_why} write_window=$chg_ww"
+
+	if ! chg_is_virt; then
+		for chg_ba in "${CHG_DISK}boot0" "${CHG_DISK}boot1"; do
+			if [ ! -e "/sys/class/block/$chg_ba/ro" ]; then
+				chg_why="${chg_why} missing_$chg_ba"
+			else
+				chg_rd "/sys/class/block/$chg_ba/ro"
+				[ "$chg_v" = 1 ] || chg_why="${chg_why} ${chg_ba}_ro=$chg_v"
+			fi
+		done
+	fi
+	chg_emmc_enforce_ro || chg_why="${chg_why} part_ro_failed"
+	chg_emmc_part_count
+
+	if [ -n "$chg_why" ]; then
+		chg_emmc_status=unsafe
+		if [ "$chg_emmc_unsafe_logged" != 1 ] || [ "$chg_tag" = exit ] || [ "$chg_tag" = debug ]; then
+			chg_emmc_unsafe_logged=1
+			chg_log "eMMC ($chg_tag): ASSERTION FAILED: force_ro=$chg_fro write_window=$chg_ww parts=$chg_pc ($chg_why)"
+		fi
+		return 1
+	fi
+	if [ "$chg_pc" != "$CHG_EXPECTED_PARTS" ] || [ "$chg_pc_bad" != 0 ]; then
+		chg_emmc_status=pending
+		if [ "$chg_tag" = entry ] || [ "$chg_tag" = exit ] || [ "$chg_tag" = debug ]; then
+			chg_log "eMMC ($chg_tag): $CHG_DISK pending ($chg_pc/$CHG_EXPECTED_PARTS exact p1..p$CHG_EXPECTED_PARTS enumerated)"
+		fi
+		return 2
+	fi
+	if [ "$chg_emmc_status" != safe ] || [ "$chg_tag" = exit ]; then
+		chg_emmc_unsafe_logged=0
+		chg_log "eMMC ($chg_tag): $CHG_DISK force_ro=$chg_fro write_window=$chg_ww parts=$chg_pc (SAFE)"
+	fi
+	chg_emmc_status=safe
+	return 0
+}
+
+# ---------------------------------------------------------------- LEDs
+chg_led_steady() {	# <name> <brightness>
+	chg_d=$CHG_LEDS/$1
+	[ -e "$chg_d/trigger" ] && [ -e "$chg_d/brightness" ] || return 1
+	printf 'none\n' 2>/dev/null > "$chg_d/trigger" || return 1
+	printf '%s\n' "$2" 2>/dev/null > "$chg_d/brightness" || return 1
+	return 0
+}
+
+chg_led_blink() {	# <name> <brightness> <on ms> <off ms>
+	chg_d=$CHG_LEDS/$1
+	[ -e "$chg_d/trigger" ] && [ -e "$chg_d/brightness" ] || return 1
+	printf 'timer\n' 2>/dev/null > "$chg_d/trigger" || return 1
+	printf '%s\n' "$2" 2>/dev/null > "$chg_d/brightness" || return 1
+	[ -e "$chg_d/delay_on" ] && { printf '%s\n' "$3" 2>/dev/null > "$chg_d/delay_on" || return 1; }
+	[ -e "$chg_d/delay_off" ] && { printf '%s\n' "$4" 2>/dev/null > "$chg_d/delay_off" || return 1; }
+	return 0
+}
+
+chg_bars() {	# <dark|full|charging|steady|all> <bars>
+	chg_i=0
+	chg_bok=0
+	while [ "$chg_i" -lt 8 ]; do
+		case "$1" in
+		dark)
+			chg_led_steady "state_bar$chg_i" 0 || chg_bok=1
+			;;
+		all)
+			chg_led_steady "state_bar$chg_i" 12 || chg_bok=1
+			;;
+		full)
+			if [ "$chg_i" -lt "$2" ]; then
+				chg_led_steady "state_bar$chg_i" 2 || chg_bok=1
+			else
+				chg_led_steady "state_bar$chg_i" 0 || chg_bok=1
+			fi
+			;;
+		charging)
+			if [ "$2" -gt 0 ] && [ "$chg_i" -eq $(($2 - 1)) ]; then
+				chg_led_blink "state_bar$chg_i" 12 500 500 || chg_bok=1
+			elif [ "$chg_i" -lt "$2" ]; then
+				chg_led_steady "state_bar$chg_i" 6 || chg_bok=1
+			else
+				chg_led_steady "state_bar$chg_i" 0 || chg_bok=1
+			fi
+			;;
+		*)
+			if [ "$chg_i" -lt "$2" ]; then
+				chg_led_steady "state_bar$chg_i" 6 || chg_bok=1
+			else
+				chg_led_steady "state_bar$chg_i" 0 || chg_bok=1
+			fi
+			;;
+		esac
+		chg_i=$((chg_i + 1))
+	done
+	return "$chg_bok"
+}
+
+chg_red() {	# <fault|low|deny|off>
+	case "$1" in
+	fault) chg_led_steady state_red 20 ;;
+	low) chg_led_blink state_red 10 200 1800 ;;
+	deny) chg_led_blink state_red 20 100 100 ;;
+	*) chg_led_steady state_red 0 ;;
+	esac
+}
+
+chg_health_fault() {
+	case "$1" in
+	Overheat | Cold | Hot | Dead | "Over voltage" | "Under voltage" | "Safety timer expire" | "Unspecified failure" | "Over current" | "No battery" | "Blown fuse" | "Cell imbalance")
+		return 0
+		;;
+	esac
+	return 1
+}
+
+chg_guard_is_fault() {
+	case "$1" in
+	cold | hot | ntc-error | adc-error | i2c-error | overvoltage | latched | boost | vreg | gpio-error | verify-error | deadline)
+		return 0
+		;;
+	esac
+	return 1
+}
+
+chg_prev_bars=
+chg_prev_red=
+
+# Apply lockless charge_guard fault immediately; returns 0 if a fault is active.
+chg_red_priority() {
+	chg_rd "$CHG_PS/charge_guard"
+	chg_s_guard=$chg_v
+	if chg_guard_is_fault "$chg_s_guard" || [ "$chg_nodes" != 1 ] ||
+	   { [ "$chg_dry_unplugged" != 1 ] && { [ "$chg_enabled" != 1 ] || [ -z "$chg_s_guard" ]; }; }; then
+		if [ "$chg_prev_red" != fault ]; then
+			chg_red fault && chg_prev_red=fault
+		fi
+		return 0
+	fi
+	return 1
+}
+
+chg_leds() {
+	chg_r=off
+	if chg_guard_is_fault "$chg_s_guard"; then
+		chg_r=fault
+	elif [ "$chg_nodes" != 1 ] || { [ "$chg_dry_unplugged" != 1 ] && [ "$chg_enabled" != 1 ]; }; then
+		chg_r=fault
+	elif [ "$chg_dry_unplugged" != 1 ] && [ -z "$chg_s_guard" ]; then
+		chg_r=fault
+	elif [ "$chg_s_guard" = ok ] && [ "$chg_s_chlth" = "Watchdog timer expire" ]; then
+		chg_r=fault
+	elif chg_health_fault "$chg_s_chlth" || chg_health_fault "$chg_s_bhlth"; then
+		chg_r=fault
+	elif [ -n "$chg_s_cap" ] && [ "$chg_s_cap" -le 15 ] && [ "$chg_s_bstat" != Charging ]; then
+		chg_r=low
+	fi
+	if [ "$chg_r" != "$chg_prev_red" ]; then
+		chg_red "$chg_r" && chg_prev_red=$chg_r
+	fi
+
+	[ -n "$chg_s_cap" ] || return 0
+	if [ "$chg_s_cap" -le 0 ]; then
+		chg_n=0
+	else
+		chg_n=$(((chg_s_cap * 8 + 99) / 100))
+		[ "$chg_n" -le 8 ] || chg_n=8
+	fi
+	case "$chg_s_bstat" in
+	Full) chg_m=full ;;
+	Charging) chg_m=charging ;;
+	*) chg_m=steady ;;
+	esac
+	if [ "$chg_m:$chg_n" != "$chg_prev_bars" ]; then
+		chg_bars "$chg_m" "$chg_n" && chg_prev_bars=$chg_m:$chg_n
+	fi
+	return 0
+}
+
+chg_leds_off() {
+	chg_bars dark 0
+	chg_red off
+	chg_prev_bars=
+	chg_prev_red=
+}
+
+# ---------------------------------------------------------------- charging
+chg_nodes=0
+chg_enabled=0
+chg_ever_enabled=0
+chg_ps_real=
+chg_enable_said=
+chg_dry_unplugged=0
+
+chg_have_nodes() {
+	[ -e "$CHG_PS/charge_behaviour" ] && [ -d "$CHG_BAT" ]
+}
+
+chg_managed() {
+	for chg_f in input_current_limit constant_charge_current constant_charge_voltage; do
+		[ -e "$CHG_PS/$chg_f" ] || return 1
+		case "$(exec 3>&- 4<&-; stat -c '%a' "$CHG_PS/$chg_f" 2>/dev/null)" in
+		[2367]??) ;;
+		*) return 1 ;;
+		esac
+	done
+	return 0
+}
+
+# Request inhibit-charge and positively confirm readback (fail closed if unreadable).
+chg_inhibit_confirm() {
+	[ -e "$CHG_PS/charge_behaviour" ] || return 1
+	chg_put "$CHG_PS/charge_behaviour" inhibit-charge || return 1
+	chg_rd "$CHG_PS/charge_behaviour" || return 1
+	case "$chg_v" in
+	*\[inhibit-charge\]* | inhibit-charge) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+chg_behaviour_is_auto() {
+	chg_rd "$CHG_PS/charge_behaviour" || return 1
+	case "$chg_v" in
+	*\[auto\]* | auto) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+chg_enable() {
+	chg_enabled=0
+	if ! chg_managed; then
+		chg_e="no managed limit files (kernel before Rev 19?)"
+	elif ! chg_put "$CHG_PS/input_current_limit" "$CHG_IINDPM_UA"; then
+		chg_e="input_current_limit=$CHG_IINDPM_UA refused"
+	elif ! chg_put "$CHG_PS/constant_charge_current" "$CHG_ICHG_UA"; then
+		chg_e="constant_charge_current=$CHG_ICHG_UA refused"
+	elif ! chg_put "$CHG_PS/constant_charge_voltage" "$CHG_VREG_UV"; then
+		chg_e="constant_charge_voltage=$CHG_VREG_UV refused"
+	else
+		chg_ever_enabled=1
+		if ! chg_put "$CHG_PS/charge_behaviour" auto; then
+			chg_e="charge_behaviour=auto refused"
+		else
+			chg_enabled=1
+			chg_ps_real=$(readlink -f "$CHG_PS" 3>&- 4<&- 2>/dev/null)
+			chg_enable_said=
+			chg_rd "$CHG_PS/charge_behaviour"
+			chg_b=$chg_v
+			chg_rd "$CHG_PS/charge_guard"
+			chg_log "supervised charging on: ${CHG_IINDPM_UA} uA in, ${CHG_ICHG_UA} uA charge, ${CHG_VREG_UV} uV; behaviour '$chg_b' guard '$chg_v'"
+			return 0
+		fi
+	fi
+	chg_inhibit_confirm || chg_log "WARNING: inhibit-charge fallback not confirmed after enable refusal"
+	if [ "$chg_enable_said" != "$chg_e" ]; then
+		chg_enable_said=$chg_e
+		chg_log "charging NOT enabled: $chg_e"
+	fi
+	return 1
+}
+
+# Detect between-tick driver reprobe or external charge_behaviour drift (G8-3).
+chg_check_reprobe() {
+	[ "$chg_enabled" = 1 ] && [ "$chg_dry_unplugged" != 1 ] || return 0
+	chg_cur_real=$(readlink -f "$CHG_PS" 3>&- 4<&- 2>/dev/null)
+	if [ -n "$chg_ps_real" ] && [ "$chg_cur_real" != "$chg_ps_real" ]; then
+		chg_log "charger device path changed (reprobe detected): re-applying supervised profile"
+		chg_enabled=0
+		chg_prev_red=
+		return 1
+	fi
+	if ! chg_behaviour_is_auto; then
+		chg_log "charger behaviour drifted to '${chg_v:-unreadable}' (reprobe or reset): re-applying supervised profile"
+		chg_enabled=0
+		chg_prev_red=
+		return 1
+	fi
+	return 0
+}
+
+# ---------------------------------------------------------------- telemetry
+chg_vbus_dir=
+chg_vbus_plug() {	# sets chg_v to "1", "0", or "" (unknown)
+	chg_v=
+	if [ -n "$chg_vbus_dir" ] && [ ! -r "$chg_vbus_dir/in_voltage0_raw" ]; then
+		chg_vbus_dir=
+	fi
+	if [ -z "$chg_vbus_dir" ]; then
+		for chg_d in "$CHG_SYS"/bus/iio/devices/iio:device*; do
+			chg_rd "$chg_d/name" || continue
+			if [ "$chg_v" = vbus-voltage ]; then
+				chg_vbus_dir=$chg_d
+				break
+			fi
+		done
+		chg_v=
+		[ -n "$chg_vbus_dir" ] || return 1
+	fi
+	if ! chg_rd "$chg_vbus_dir/in_voltage0_raw"; then
+		chg_vbus_dir=
+		return 1
+	fi
+	chg_raw=$chg_v
+	if ! chg_rd "$chg_vbus_dir/in_voltage0_scale"; then
+		chg_vbus_dir=
+		return 1
+	fi
+	chg_scale=$chg_v
+	chg_v=
+	chg_norm_uint "$chg_raw" || return 1
+	chg_raw=$chg_n_out
+	chg_res=$(awk -v r="$chg_raw" -v s="$chg_scale" -v m="$CHG_VBUS_MIN_MV" '
+		BEGIN {
+			if (s !~ /^[0-9]+(\.[0-9]+)?$/) exit 1
+			sv = s + 0
+			if (!(sv > 0) || sv > 1e6) exit 1
+			print (r * sv >= m) ? 1 : 0
+		}
+	' 3>&- 4<&- 2>/dev/null) || return 1
+	case "$chg_res" in
+	0 | 1) chg_v=$chg_res; return 0 ;;
+	*) chg_v=; return 1 ;;
+	esac
+}
+
+chg_plug_src=
+chg_sample() {
+	# 1. Lockless guard before charger telemetry -> immediate red LED fault if needed.
+	chg_red_priority
+
+	# 2. Charger telemetry.
+	chg_rd "$CHG_PS/online"
+	chg_s_online=$chg_v
+	chg_rd "$CHG_PS/status"
+	chg_s_cstat=$chg_v
+	chg_rd "$CHG_PS/health"
+	chg_s_chlth=$chg_v
+
+	# 3. Re-check lockless guard before battery telemetry.
+	chg_red_priority
+
+	# 4. Battery telemetry.
+	chg_rd "$CHG_BAT/capacity"
+	if chg_norm_uint "$chg_v" && [ "$chg_n_out" -le 100 ]; then
+		chg_s_cap=$chg_n_out
+	else
+		chg_s_cap=
+	fi
+	chg_rd "$CHG_BAT/voltage_now"
+	if chg_norm_uint "$chg_v" && [ "$chg_n_out" -gt 0 ]; then
+		chg_s_volt=$chg_n_out
+	else
+		chg_s_volt=
+	fi
+	chg_rd "$CHG_BAT/status"
+	chg_s_bstat=$chg_v
+	chg_rd "$CHG_BAT/health"
+	chg_s_bhlth=$chg_v
+
+	# 5. Re-check lockless guard after battery telemetry.
+	chg_red_priority
+
+	case "$chg_s_online" in
+	0 | 1)
+		chg_s_plug=$chg_s_online
+		chg_src=charger
+		;;
+	*)
+		chg_vbus_plug
+		chg_s_plug=$chg_v
+		if [ -n "$chg_s_plug" ]; then
+			chg_src=vbus-adc
+		else
+			chg_src=none
+		fi
+		;;
+	esac
+	if [ "$chg_src" != "$chg_plug_src" ]; then
+		chg_plug_src=$chg_src
+		case "$chg_src" in
+		charger) ;;
+		vbus-adc) chg_log "charger 'online' unreadable: unplug detection from PMIC VBUS (>= ${CHG_VBUS_MIN_MV} mV = plugged)" ;;
+		*) chg_log "neither charger 'online' nor PMIC VBUS readable: unplug unknown, watchdog and key still active" ;;
+		esac
+	fi
+}
+
+# ---------------------------------------------------------------- power key
+# Persistent read-only fd 4 on mtk-pmic-keys opened at entry (and retried
+# during startup wait so late input probe still checks entry hold).
+# solis-rawio reads 1 event at a time and persists SYN_DROPPED + level state.
+chg_key_open=0
+chg_key_bad=0
+chg_key_held=0
+chg_key_drop=0
+chg_key_prev_held=0
+chg_key_entry_checked=0
+chg_key_reopen_logged=0
+chg_key_said=
+chg_kdev=
+
+chg_key_setup() {	# [entry|tick]
+	chg_ks_phase=${1:-tick}
+	[ "$chg_key_open" = 1 ] && return 0
+	chg_kdev=
+	for chg_d in "$CHG_SYS"/class/input/event*; do
+		chg_rd "$chg_d/device/name" || continue
+		if [ "$chg_v" = mtk-pmic-keys ]; then
+			chg_kdev=$CHG_DEV/input/${chg_d##*/}
+			break
+		fi
+	done
+	chg_kopen=1
+	if [ -n "$chg_kdev" ] && [ -e "$chg_kdev" ]; then
+		if [ -p "$chg_kdev" ]; then
+			{ command exec 4<> "$chg_kdev"; } 2>/dev/null && chg_kopen=0
+		else
+			{ command exec 4< "$chg_kdev"; } 2>/dev/null && chg_kopen=0
+		fi
+	fi
+	if [ "$chg_kopen" = 0 ]; then
+		chg_key_open=1
+		chg_key_bad=0
+		chg_key_drop=0
+		if [ "$chg_key_said" != open ]; then
+			chg_key_said=open
+			chg_log "power key: $chg_kdev (mtk-pmic-keys) open"
+		fi
+		# Refresh EVIOCGKEY level baseline on EVERY successful open (G8-5).
+		chg_kh=$(solis-rawio keyheld-fd <&4 3>&- 4<&- 2>/dev/null)
+		chg_kh_rc=$?
+		if [ "$chg_kh_rc" = 0 ] && [ "$chg_kh" = 1 ]; then
+			chg_key_prev_held=1
+			# Authorize startup debug hatch ONLY on immediate boot entry (tick 0, first check).
+			if [ "$chg_key_entry_checked" = 0 ]; then
+				chg_key_entry_checked=1
+				if [ "$chg_ks_phase" = entry ]; then
+					chg_key_held=1
+					chg_log "power key: EVIOCGKEY reports KEY_POWER held at entry"
+					chg_debug_request "KEY_POWER held at entry (EVIOCGKEY)"
+				fi
+			fi
+		elif [ "$chg_kh_rc" = 0 ] && [ "$chg_kh" = 0 ]; then
+			chg_key_prev_held=0
+			chg_key_entry_checked=1
+		elif [ "$chg_kh_rc" != 2 ]; then
+			# Non-FIFO device where EVIOCGKEY failed: baseline unknown (do not assume held=0).
+			chg_key_prev_held=0
+			if [ "$chg_key_entry_checked" = 0 ]; then
+				chg_key_entry_checked=1
+				chg_log "power key: EVIOCGKEY failed (rc=$chg_kh_rc); entry hold state unknown"
+			fi
+		else
+			chg_key_entry_checked=1
+		fi
+		return 0
+	fi
+	if [ "$chg_key_said" != missing ]; then
+		chg_key_said=missing
+		chg_log "power key: no usable mtk-pmic-keys event device (${chg_kdev:-none found}); looking again every tick"
+	fi
+	return 1
+}
+
+chg_key_close() {
+	[ "$chg_key_open" = 1 ] && exec 4<&-
+	chg_key_open=0
+	chg_key_drop=0
+}
+
+chg_key_read() {	# <1/100 s>
+	chg_ms=$(($1 * 10))
+	[ "$chg_ms" -gt 0 ] || return 0
+	if [ "$chg_key_open" != 1 ]; then
+		chg_secs "$1"
+		sleep "$chg_s" 3>&- 4<&-
+		return 0
+	fi
+	chg_ev_line=$(solis-rawio keywait-fd "$chg_ms" "$chg_key_drop" "$chg_key_prev_held" <&4 3>&- 4<&- 2>/dev/null)
+	chg_rc=$?
+	chg_ev=
+	chg_nd=
+	chg_nh=
+	# shellcheck disable=SC2086
+	set -- $chg_ev_line
+	chg_ev=${1:-}
+	chg_nd=${2:-}
+	chg_nh=${3:-}
+	case "$chg_nd" in 0 | 1) chg_key_drop=$chg_nd ;; esac
+	case "$chg_nh" in 0 | 1) chg_key_prev_held=$chg_nh ;; esac
+	case "$chg_rc:$chg_ev" in
+	0:PRESS)
+		chg_key_bad=0
+		chg_key_reopen_logged=0
+		chg_key=press
+		;;
+	10:*)
+		chg_key_bad=0
+		chg_key_reopen_logged=0
+		;;
+	*)
+		chg_key_bad=$((chg_key_bad + 1))
+		sleep 0.5 3>&- 4<&-
+		if [ "$chg_key_bad" -ge 3 ]; then
+			chg_key_close
+			if [ "$chg_key_reopen_logged" != 1 ]; then
+				chg_key_reopen_logged=1
+				chg_log "power key: $chg_kdev stopped delivering (3 failures, last exit $chg_rc): closed, retrying (further reopen logs throttled)"
+			fi
+		fi
+		;;
+	esac
+	return 0
+}
+
+chg_wait() {
+	chg_key=
+	if ! chg_now; then
+		chg_key_read $((CHG_TICK * 100))
+		return 0
+	fi
+	chg_end=$((chg_now_cs + CHG_TICK * 100))
+	while chg_now; do
+		chg_left=$((chg_end - chg_now_cs))
+		[ "$chg_left" -ge 5 ] || break
+		[ "$chg_left" -le $((CHG_TICK * 100)) ] || chg_left=$((CHG_TICK * 100))
+		chg_key_read "$chg_left"
+		[ "$chg_key" = press ] && break
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------- ways out
+chg_pwrc_bound() {
+	chg_is_virt && return 0
+	for chg_d in "$CHG_SYS"/bus/platform/drivers/mt6357-pwrc/*; do
+		[ -e "$chg_d/driver" ] && return 0
+	done
+	return 1
+}
+
+chg_restart_now() {
+	chg_key_close
+	chg_wdt_release
+	/sbin/reboot -f
+	sleep 30
+	echo b 2>/dev/null > /proc/sysrq-trigger
+	sleep 5
+	exit 1
+}
+
+chg_poweroff() {
+	chg_log "charger unplugged ($chg_unplug samples): charging off, LEDs off, powering off"
+	if [ -e "$CHG_PS/charge_behaviour" ]; then
+		if ! chg_inhibit_confirm; then
+			chg_log "WARNING: inhibit-charge not confirmed before power-off (kernel driver inhibits on shutdown)"
+		fi
+	elif [ "$chg_ever_enabled" = 1 ]; then
+		chg_log "WARNING: charger control absent before power-off; cannot confirm inhibit-charge"
+	fi
+	chg_enabled=0
+	chg_leds_off
+	chg_emmc_check exit
+	sync 3>&- 4<&-
+	if chg_pwrc_bound; then
+		chg_p=yes
+	else
+		chg_p=no
+	fi
+	if [ "$CHG_DRY_RUN" = 1 ]; then
+		if [ "$chg_p" = yes ]; then
+			chg_log "DRY RUN: would run: poweroff -f"
+		else
+			chg_log "DRY RUN: mt6357-pwrc not bound: would run: reboot -f"
+		fi
+		chg_unplug=0
+		chg_unplug_since_cs=
+		chg_dry_unplugged=1
+		return 0
+	fi
+	if [ "$chg_p" = yes ]; then
+		chg_key_close
+		chg_wdt_release
+		/sbin/poweroff -f
+		sleep 5
+		chg_log "poweroff returned: restarting instead"
+	else
+		chg_log "mt6357-pwrc not bound: restarting instead of powering off"
+	fi
+	chg_restart_now
+}
+
+chg_on_key() {
+	if [ -n "$chg_s_volt" ] && [ "$chg_s_volt" -ge "$CHG_BOOT_MIN_UV" ]; then
+		chg_log "power key: battery at $chg_s_volt uV (>= $CHG_BOOT_MIN_UV): restarting into normal boot"
+		chg_bars all 8
+		chg_red off
+		chg_prev_bars=
+		chg_prev_red=
+		sleep 1 3>&- 4<&-
+		chg_emmc_check exit
+		sync 3>&- 4<&-
+		if [ "$CHG_DRY_RUN" = 1 ]; then
+			chg_log "DRY RUN: would run: reboot -f"
+			return 0
+		fi
+		chg_restart_now
+	fi
+	chg_log "power key: battery at ${chg_s_volt:-unreadable} uV, below $CHG_BOOT_MIN_UV: staying in charger mode"
+	# Never overwrite an active fault indication on state_red (G8-3).
+	if chg_red_priority || [ "$chg_prev_red" = fault ]; then
+		return 0
+	fi
+	chg_red deny
+	chg_di=0
+	while [ "$chg_di" -lt 6 ]; do
+		sleep 0.5 3>&- 4<&-
+		if chg_red_priority; then
+			return 0
+		fi
+		chg_di=$((chg_di + 1))
+	done
+	chg_prev_red=
+	return 0
+}
+
+# ---------------------------------------------------------------- debug hatch
+# Strictly withheld unless chg_emmc_status == "safe" AND RO enforcement passes.
+# If eMMC ever becomes unsafe while the hatch is active, tear it down immediately.
+chg_debug_want=
+chg_debug=0
+chg_usb=0
+chg_dbg_pids=
+
+chg_debug_request() {
+	[ -n "$chg_debug_want" ] || chg_debug_want=$1
+}
+
+chg_debug_stop() {
+	chg_log "CRITICAL: tearing down debug hatch ($1)"
+	for chg_dp in $chg_dbg_pids; do
+		kill -TERM "$chg_dp" 3>&- 4<&- 2>/dev/null
+	done
+	killall -TERM getty telnetd httpd udhcpd 3>&- 4<&- 2>/dev/null
+	if [ -w /sys/kernel/config/usb_gadget/solis/UDC ]; then
+		printf '\n' 2>/dev/null > /sys/kernel/config/usb_gadget/solis/UDC
+	fi
+	sleep 0.2 3>&- 4<&-
+	for chg_dp in $chg_dbg_pids; do
+		kill -KILL "$chg_dp" 3>&- 4<&- 2>/dev/null
+	done
+	killall -KILL getty telnetd httpd udhcpd 3>&- 4<&- 2>/dev/null
+	# Also terminate any interactive shells attached to ttyGS0 or ttyS0.
+	for chg_sp in /proc/[0-9]*; do
+		chg_spid=${chg_sp#/proc/}
+		[ "$chg_spid" = 1 ] || [ "$chg_spid" = "$$" ] && continue
+		chg_t0=$(readlink "$chg_sp/fd/0" 3>&- 4<&- 2>/dev/null)
+		case "$chg_t0" in
+		/dev/ttyGS0 | /dev/ttyS0) kill -KILL "$chg_spid" 3>&- 4<&- 2>/dev/null ;;
+		esac
+	done
+	[ "$CHG_DRY_RUN" != 1 ] && chg_put "/sys/block/$CHG_DISK/force_ro" 1
+	chg_ro_ok=0
+	chg_emmc_enforce_ro && chg_ro_ok=1
+	chg_udc_ok=1
+	if [ -r /sys/kernel/config/usb_gadget/solis/UDC ]; then
+		chg_rd /sys/kernel/config/usb_gadget/solis/UDC
+		[ -z "$chg_v" ] || chg_udc_ok=0
+	fi
+	chg_surv=0
+	for chg_dp in $chg_dbg_pids; do
+		[ -d "/proc/$chg_dp" ] && chg_surv=1
+	done
+	for chg_sp in /proc/[0-9]*; do
+		chg_spid=${chg_sp#/proc/}
+		[ "$chg_spid" = 1 ] || [ "$chg_spid" = "$$" ] && continue
+		chg_t0=$(readlink "$chg_sp/fd/0" 3>&- 4<&- 2>/dev/null)
+		case "$chg_t0" in
+		/dev/ttyGS0 | /dev/ttyS0) chg_surv=1 ;;
+		esac
+	done
+	if [ "$chg_surv" = 0 ] && [ "$chg_ro_ok" = 1 ] && [ "$chg_udc_ok" = 1 ] &&
+	   ! pidof getty telnetd httpd udhcpd 3>&- 4<&- >/dev/null 2>&1; then
+		chg_dbg_pids=
+		chg_debug=0
+		chg_usb=0
+	else
+		chg_log "CRITICAL: debug hatch teardown incomplete (surv=$chg_surv ro_ok=$chg_ro_ok udc_ok=$chg_udc_ok); retrying next tick"
+	fi
+}
+
+chg_debug_try_start() {
+	[ -n "$chg_debug_want" ] && [ "$chg_debug" != 1 ] || return 0
+	chg_emmc_check debug
+	if [ "$chg_emmc_status" != safe ]; then
+		chg_log "debug hatch ($chg_debug_want): withheld while eMMC status is '$chg_emmc_status'"
+		return 1
+	fi
+	if ! chg_emmc_enforce_ro; then
+		chg_emmc_status=unsafe
+		chg_log "debug hatch ($chg_debug_want): withheld because RO enforcement failed"
+		return 1
+	fi
+	if [ "$CHG_DRY_RUN" = 1 ]; then
+		chg_debug=1
+		chg_log "debug hatch ($chg_debug_want): DRY RUN, gadget and shells not started"
+		return 0
+	fi
+	chg_log "debug hatch ($chg_debug_want): eMMC verified safe; starting USB gadget and shells"
+	mkdir -p /run/www 3>&- 4<&-
+	: > /run/stay-up
+	hostname solis 3>&- 4<&- 2>/dev/null
+	ip link set lo up 3>&- 4<&- 2>/dev/null
+	/etc/solis/shell-on ttyGS0 115200 < /dev/null > /dev/null 2>&1 3>&- 4<&- &
+	chg_dbg_pids="$!"
+	/etc/solis/shell-on ttyS0 921600 < /dev/null > /dev/null 2>&1 3>&- 4<&- &
+	chg_dbg_pids="$chg_dbg_pids $!"
+	chg_debug=1
+	return 0
+}
+
+chg_debug_tick() {
+	chg_debug_try_start
+	[ "$chg_debug" = 1 ] && [ "$CHG_DRY_RUN" != 1 ] || return 0
+	if [ "$chg_emmc_status" != safe ] || ! chg_emmc_enforce_ro; then
+		chg_debug_stop "eMMC safety check failed (status=$chg_emmc_status)"
+		return 1
+	fi
+	[ "$chg_usb" != 1 ] || return 0
+	if /etc/solis/usb-gadget < /dev/null > /dev/null 2>&1 3>&- 4<&-; then
+		chg_usb=1
+		chg_log "debug hatch: USB services ready (ACM shell, RNDIS, DHCP, telnet, HTTP)"
+	fi
+	return 0
+}
+
+# Dry-run exit (G8-4): attempt inhibit whenever charger control exists
+# (independent of battery node presence) and fail non-zero if inhibition
+# cannot be confirmed after charging was ever enabled or found active.
+chg_dry_exit() {
+	chg_log "DRY RUN: interrupted: inhibiting charging and turning LEDs off"
+	chg_exit_rc=0
+	if [ -e "$CHG_PS/charge_behaviour" ]; then
+		if ! chg_inhibit_confirm; then
+			chg_log "DRY RUN: FAILED to confirm inhibit-charge on exit"
+			chg_exit_rc=1
+		fi
+	elif [ "$chg_ever_enabled" = 1 ]; then
+		chg_log "DRY RUN: FAILED: $CHG_PS/charge_behaviour vanished after charging was enabled"
+		chg_exit_rc=1
+	fi
+	chg_leds_off
+	chg_key_close
+	chg_wdt_release
+	exit "$chg_exit_rc"
+}
+
+# ---------------------------------------------------------------- main
+charger_main() {
+	chg_unplug=0
+	chg_unplug_since_cs=
+	chg_tick=0
+	chg_last=
+	chg_s_plug=
+	chg_s_guard=
+	chg_s_chlth=
+	chg_s_bhlth=
+	chg_s_cap=
+	chg_s_volt=
+	chg_s_bstat=
+	chg_s_cstat=
+	chg_dry_unplugged=0
+	chg_ever_enabled=0
+	chg_ps_real=
+
+	chg_log "charger mode (tick ${CHG_TICK}s, unplug $CHG_UNPLUG_SAMPLES samples, key >= $CHG_BOOT_MIN_UV uV, dry run $CHG_DRY_RUN)"
+	[ "$CHG_DRY_RUN" = 1 ] && trap chg_dry_exit INT TERM HUP
+	chg_wdt_pet
+	# Detect already-active charger behaviour before entry.
+	chg_behaviour_is_auto && chg_ever_enabled=1
+	# Open power key as early as possible so EVIOCGKEY captures startup hold.
+	chg_key_setup entry
+	[ -e "$CHG_DEBUG_FILE" ] && chg_debug_request "$CHG_DEBUG_FILE"
+	chg_emmc_check entry
+	chg_leds_off
+	chg_debug_try_start
+
+	chg_w=$((CHG_WAIT_SECS * 2))
+	while ! chg_have_nodes && [ "$chg_w" -gt 0 ]; do
+		chg_wdt_pet
+		[ "$chg_key_open" = 1 ] || chg_key_setup tick
+		chg_emmc_check entry
+		chg_debug_try_start
+		sleep 0.5 3>&- 4<&-
+		chg_w=$((chg_w - 1))
+	done
+	if chg_have_nodes; then
+		chg_nodes=1
+		chg_enable
+	else
+		chg_log "no $CHG_PS/charge_behaviour or $CHG_BAT after ${CHG_WAIT_SECS}s: red LED, NOT charging"
+		chg_red fault && chg_prev_red=fault
+	fi
+
+	chg_unplug_min_cs=$(((CHG_UNPLUG_SAMPLES - 1) * CHG_TICK * 100))
+
+	while :; do
+		chg_wdt_pet
+		chg_wait
+		chg_tick=$((chg_tick + 1))
+
+		# Continuous full eMMC safety check on every tick (G8-2).
+		chg_emmc_check tick
+		[ "$chg_key_open" = 1 ] || chg_key_setup tick
+
+		# Revalidate nodes AND detect reprobe/drift every tick (G8-3).
+		if chg_have_nodes; then
+			if [ "$chg_nodes" != 1 ]; then
+				chg_nodes=1
+				chg_prev_bars=
+				chg_prev_red=
+				chg_log "charger and battery nodes present"
+			fi
+			chg_check_reprobe
+			if [ "$chg_dry_unplugged" != 1 ] && [ "$chg_enabled" != 1 ]; then
+				chg_enable
+			fi
+		else
+			if [ "$chg_nodes" = 1 ]; then
+				chg_log "charger or battery node disappeared: marking fault"
+			fi
+			chg_nodes=0
+			chg_enabled=0
+			chg_ps_real=
+			chg_prev_bars=
+		fi
+
+		chg_sample
+		chg_leds
+
+		# In dry run after a simulated unplug, stay inhibited until replugged.
+		if [ "$chg_dry_unplugged" = 1 ] && [ "$chg_s_plug" = 1 ]; then
+			chg_dry_unplugged=0
+			chg_log "DRY RUN: valid replug detected, re-enabling charging"
+			[ "$chg_nodes" = 1 ] && chg_enable
+		fi
+
+		chg_line="plug=$chg_s_plug charger=$chg_s_cstat guard=$chg_s_guard health=$chg_s_chlth battery=$chg_s_bstat/$chg_s_bhlth red=$chg_prev_red emmc=$chg_emmc_status"
+		if [ "$chg_line" != "$chg_last" ] || [ $((chg_tick % CHG_LOG_EVERY)) = 0 ]; then
+			chg_last=$chg_line
+			chg_log "tick $chg_tick: $chg_line cap=$chg_s_cap% v=${chg_s_volt}uV bars=$chg_prev_bars wdt ok=$chg_pet_ok fail=$chg_pet_fail"
+		fi
+
+		chg_debug_tick
+		[ "$chg_key" = press ] && chg_on_key
+
+		# Debounced unplug using both valid sample count and independent monotonic
+		# elapsed time (repeated denied power-key presses cannot indefinitely delay it).
+		if [ "$chg_s_plug" = 0 ]; then
+			chg_unplug=$((chg_unplug + 1))
+			if [ -z "$chg_unplug_since_cs" ] && chg_now; then
+				chg_unplug_since_cs=$chg_now_cs
+			fi
+			chg_el_ok=0
+			if [ -n "$chg_unplug_since_cs" ] && chg_now; then
+				[ $((chg_now_cs - chg_unplug_since_cs)) -ge "$chg_unplug_min_cs" ] && chg_el_ok=1
+			elif [ "$chg_unplug" -ge "$CHG_UNPLUG_SAMPLES" ]; then
+				chg_el_ok=1
+			fi
+			if [ "$chg_unplug" -ge "$CHG_UNPLUG_SAMPLES" ] && [ "$chg_el_ok" = 1 ]; then
+				chg_poweroff
+			fi
+		else
+			chg_unplug=0
+			chg_unplug_since_cs=
+		fi
+	done
+}
+
+case "${0##*/}" in
+charger) charger_main ;;
+esac

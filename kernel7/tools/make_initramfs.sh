@@ -42,6 +42,21 @@ if [ "$variant" = debian ]; then
 		"$K7/tools/solis-check-extents.c" -o "$K7/out/solis-check-extents"
 	"${CROSS_COMPILE}strip" -s "$K7/out/solis-check-extents"
 	install -m 755 "$K7/out/solis-check-extents" "$S/usr/local/bin/solis-check-extents"
+	# Zero-libc static ARM32 strict O_DIRECT + BLKFLSBUF + evdev helper (Rev 21 G8/G9).
+	"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -Werror -ffreestanding -nostdlib -static -fno-ident \
+		-ffile-prefix-map="$K7=." -Wl,--build-id=none \
+		"$K7/tools/solis-rawio.c" -o "$K7/out/solis-rawio"
+	"${CROSS_COMPILE}strip" -s "$K7/out/solis-rawio"
+	install -m 755 "$K7/out/solis-rawio" "$S/usr/local/bin/solis-rawio"
+fi
+# Embed exact ELF .notes SHA-256 of the built kernel so promote-step can bind
+# the candidate boot image to the actually running kernel (/sys/kernel/notes).
+if [ -f "$KOUT/vmlinux" ]; then
+	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KOUT/vmlinux" "$KOUT/.notes.bin"
+	install -d -m 755 "$S/etc/solis"
+	sha256sum "$KOUT/.notes.bin" | cut -c1-64 > "$S/etc/solis/kernel-notes.sha256"
+	printf '%s\n' "$variant" > "$S/etc/solis/initramfs-variant"
+	chmod 644 "$S/etc/solis/kernel-notes.sha256" "$S/etc/solis/initramfs-variant"
 fi
 # Strip any group/world write bits inherited from non-022 input trees (keep sticky dirs intact).
 find "$S" ! -type l ! -perm -1000 -perm /022 -exec chmod go-w {} +

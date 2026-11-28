@@ -103,9 +103,10 @@ def check(a):
          "load addresses equal LK's defaults (no mblock re-reservation path)")
     rule(page == PAGE and hv == 0 and ss == 0, "header v0, 2048-byte pages, no second stage")
 
-    # LK bootopt parser (0x46024eb8): finds "bootopt=", compares 2 chars at +18 with "64"/"32"
+    # LK bootopt parser (0x46024eb8): cursor increments before comparing with base+490,
+    # scanning starts 0..489 (0x1E9), then compares 2 chars at +18 with "64"/"32".
     i = cmd.find("bootopt=")
-    rule(i >= 0 and i <= 0x1EA, "'bootopt=' present within the scanned part of the cmdline")
+    rule(i >= 0 and i <= 0x1E9, "'bootopt=' present within the scanned part of the cmdline")
     field = cmd[i + 18:i + 20] if i >= 0 else ""
     rule(field == "32", f"bootopt third field is {field!r} -> LK takes the 32-bit kernel path")
 

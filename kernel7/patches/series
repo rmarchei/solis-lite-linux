@@ -63,3 +63,4 @@
 0063-pinctrl-mediatek-eint-cap-retry-loop-in-mtk_eint_flip_edge.patch
 0064-i2c-mediatek-warn-ratelimited-on-transfer-timeout-and-arbitration-lo.patch
 0065-power-reset-mt6357-add-RTC_PDN1-next_boot-sysfs-and-reboot-notifier.patch
+0066-mmc-block-expose-monotonic-write_window_refused-counter.patch

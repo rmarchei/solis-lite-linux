@@ -20,6 +20,50 @@ mount -t pstore pstore /sys/fs/pstore 2>/dev/null
 
 echo "solis-init: initramfs /init reached (stage 3: Debian from userdata, rescue system as fallback)" > /dev/kmsg
 
+# Offline charger mode (G8).  Dispatch on /firmware/android/mode FIRST; once
+# LK selects "charger", this path is strictly terminal and can NEVER fall
+# through to debian-lib or deb_boot (no eMMC mount or write window).
+init_mode=
+[ -r /proc/device-tree/firmware/android/mode ] &&
+	init_mode=$(tr -d '\0' < /proc/device-tree/firmware/android/mode 2>/dev/null)
+if [ "$init_mode" = charger ]; then
+	init_rc=127
+	if [ -r /etc/solis/charger ]; then
+		. /etc/solis/charger
+		charger_main
+		init_rc=$?
+	else
+		echo "solis-init: charger: FATAL: /etc/solis/charger missing or unreadable" > /dev/kmsg
+	fi
+	# Terminal fail-closed fallback if charger_main ever fails or returns.
+	echo "solis-init: charger: FATAL: charger handler exited unexpectedly (rc=$init_rc); locking eMMC and shutting down" > /dev/kmsg
+	if [ -w /sys/block/mmcblk0/force_ro ]; then
+		echo 1 > /sys/block/mmcblk0/force_ro 2>/dev/null
+	fi
+	if [ -w /sys/class/power_supply/bq256xx-charger/charge_behaviour ]; then
+		echo inhibit-charge > /sys/class/power_supply/bq256xx-charger/charge_behaviour 2>/dev/null
+	fi
+	exec 3>&- 2>/dev/null
+	sync
+	init_pwrc=0
+	if [ -r /proc/device-tree/compatible ] &&
+	   tr '\0' '\n' < /proc/device-tree/compatible 2>/dev/null | grep -qx 'linux,dummy-virt'; then
+		init_pwrc=1
+	else
+		for init_d in /sys/bus/platform/drivers/mt6357-pwrc/*; do
+			[ -e "$init_d/driver" ] && init_pwrc=1 && break
+		done
+	fi
+	if [ "$init_pwrc" = 1 ]; then
+		/sbin/poweroff -f
+		sleep 5
+	fi
+	/sbin/reboot -f
+	sleep 30
+	echo b > /proc/sysrq-trigger 2>/dev/null
+	exit 1
+fi
+
 . /etc/solis/debian-lib
 deb_boot
 # Only reached if Debian was not started.

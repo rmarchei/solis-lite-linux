@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Sat, 28 Nov 2026 02:00:00 +0000
+Subject: [PATCH] mmc: block: expose monotonic write_window_refused counter
+
+Expose a read-only sysfs attribute write_window_refused next to write_window that counts every request rejected by mmc_blk_write_denied() with an atomic64 counter, unaffected by dmesg ratelimiting or ring-buffer wrapping.
+
+diff --git a/drivers/mmc/core/block.c b/drivers/mmc/core/block.c
+index 539c0af5fdb249d1d8b97723dd967fb29717d55e..621ed9bf753397b1fe3c84473589a4d873190933 100644
+--- a/drivers/mmc/core/block.c
++++ b/drivers/mmc/core/block.c
+@@ -156,6 +156,7 @@ struct mmc_blk_data {
+ 	bool		wr_window;
+ 	sector_t	wr_start;
+ 	sector_t	wr_end;
++	atomic64_t	wr_refused;
+ 
+ 	/* debugfs files (only in main mmc_blk_data) */
+ 	struct dentry *status_dentry;
+@@ -431,6 +432,20 @@ static ssize_t write_window_store(struct device *dev,
+ 
+ static DEVICE_ATTR_RW(write_window);
+ 
++static ssize_t write_window_refused_show(struct device *dev,
++					 struct device_attribute *attr,
++					 char *buf)
++{
++	struct mmc_blk_data *md = mmc_blk_get(dev_to_disk(dev));
++	int ret;
++
++	ret = sysfs_emit(buf, "%lld\n", (long long)atomic64_read(&md->wr_refused));
++	mmc_blk_put(md);
++	return ret;
++}
++
++static DEVICE_ATTR_RO(write_window_refused);
++
+ /*
+  * Called for every request before it is started.  Reads, flushes and driver
+  * (ioctl) requests are never affected.
+@@ -476,6 +491,7 @@ bool mmc_blk_write_denied(struct mmc_queue *mq, struct request *req)
+ 	else
+ 		return false;
+ 
++	atomic64_inc(&md->wr_refused);
+ 	pr_warn_ratelimited("%s: %s[%d]: write to sectors %llu+%u refused: %s\n",
+ 			    md->disk->disk_name, current->comm,
+ 			    task_pid_nr(current), (unsigned long long)pos, nr,
+@@ -486,6 +502,7 @@ bool mmc_blk_write_denied(struct mmc_queue *mq, struct request *req)
+ static struct attribute *mmc_disk_attrs[] = {
+ 	&dev_attr_force_ro.attr,
+ 	&dev_attr_write_window.attr,
++	&dev_attr_write_window_refused.attr,
+ 	&dev_attr_ro_lock_until_next_power_on.attr,
+ 	NULL,
+ };
