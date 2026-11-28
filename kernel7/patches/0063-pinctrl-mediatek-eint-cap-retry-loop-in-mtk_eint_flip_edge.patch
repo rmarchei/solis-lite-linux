@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 23:15:07 +0000
+Subject: [PATCH] pinctrl: mediatek: eint: cap retry loop in mtk_eint_flip_edge
+
+
+diff --git a/drivers/pinctrl/mediatek/mtk-eint.c b/drivers/pinctrl/mediatek/mtk-eint.c
+index 827231dc0d2463a79013d754698460ff59cf5b5b..43a7ddd2bb91e4bedfff3444aa1cec103433eb17 100644
+--- a/drivers/pinctrl/mediatek/mtk-eint.c
++++ b/drivers/pinctrl/mediatek/mtk-eint.c
+@@ -108,6 +108,7 @@ static unsigned int mtk_eint_can_en_debounce(struct mtk_eint *eint,
+ static int mtk_eint_flip_edge(struct mtk_eint *eint, int hwirq)
+ {
+ 	int start_level, curr_level;
++	unsigned int tries = 16;
+ 	unsigned int reg_offset;
+ 	unsigned int mask = BIT(eint->pins[hwirq].index & 0x1f);
+ 	unsigned int port = (eint->pins[hwirq].index >> 5) & eint->hw->port_mask;
+@@ -125,7 +126,14 @@ static int mtk_eint_flip_edge(struct mtk_eint *eint, int hwirq)
+ 
+ 		curr_level = eint->gpio_xlate->get_gpio_state(eint->pctl,
+ 							      hwirq);
+-	} while (start_level != curr_level);
++	} while (start_level != curr_level && --tries);
++
++	if (unlikely(!tries)) {
++		dev_warn_ratelimited(eint->dev,
++				     "eint %d: level kept changing while setting polarity\n",
++				     hwirq);
++		return -EBUSY;
++	}
+ 
+ 	return start_level;
+ }
+@@ -157,8 +165,12 @@ static void mtk_eint_unmask(struct irq_data *d)
+ 
+ 	writel(mask, reg);
+ 
+-	if (eint->pins[d->hwirq].dual_edge)
+-		mtk_eint_flip_edge(eint, d->hwirq);
++	if (eint->pins[d->hwirq].dual_edge &&
++	    mtk_eint_flip_edge(eint, d->hwirq) < 0) {
++		reg = mtk_eint_get_offset(eint, d->hwirq,
++					  eint->regs->soft_set);
++		writel(mask, reg);
++	}
+ }
+ 
+ static unsigned int mtk_eint_get_mask(struct mtk_eint *eint,
+@@ -410,7 +422,7 @@ static void mtk_eint_irq_handler(struct irq_desc *desc)
+ 					 * If level changed, we might lost one edge
+ 					 * interrupt, raised it through soft-irq.
+ 					 */
+-					if (start_level != curr_level) {
++					if (curr_level < 0 || start_level != curr_level) {
+ 						reg = mtk_eint_get_offset(eint, eint_num,
+ 									  eint->regs->soft_set);
+ 						writel(mask, reg);

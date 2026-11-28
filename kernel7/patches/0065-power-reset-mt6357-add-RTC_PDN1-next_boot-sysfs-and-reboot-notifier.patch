@@ -1,0 +1,255 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 23:15:08 +0000
+Subject: [PATCH] power: reset: mt6357: add RTC_PDN1 next_boot sysfs and reboot
+ notifier
+
+
+diff --git a/drivers/power/reset/mt6357-poweroff.c b/drivers/power/reset/mt6357-poweroff.c
+index 01b424ed5652be0caf100c711f45b4fba1e4f1fc..194c8096f18de9d97ffab724cbbdc4dd4096a3b9 100644
+--- a/drivers/power/reset/mt6357-poweroff.c
++++ b/drivers/power/reset/mt6357-poweroff.c
+@@ -31,6 +31,8 @@
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+ #include <linux/regmap.h>
++#include <linux/string.h>
++#include <linux/sysfs.h>
+ #include <linux/time.h>
+ 
+ #define MT6357_TMA_KEY_UNLOCK		0x9ca8
+@@ -57,7 +59,10 @@
+ #define MT6357_RTC_OSC32CON_UNLOCK2	0x2b68
+ #define MT6357_RTC_EMBCK_SRC_SEL	BIT(8)
+ 
++#define MT6357_RTC_PDN1_BOOT_MASK	GENMASK(5, 4)	/* stock RTC_FAC_RESET */
++#define MT6357_RTC_PDN1_BOOT_RECOVERY	BIT(4)
+ #define MT6357_RTC_PDN1_GPIO32K_MASK	GENMASK(12, 8)
++#define MT6357_RTC_PDN1_FASTBOOT	BIT(13)
+ #define MT6357_RTC_CON_F32KOB		BIT(5)
+ 
+ #define MT6357_RG_PWRHOLD		BIT(0)
+@@ -67,10 +72,19 @@
+ #define MT6357_RTC_POLL_TIMEOUT_US	(500 * USEC_PER_MSEC)
+ #define MT6357_POWEROFF_WAIT_MS		1500
+ 
++static bool fastboot_mark;			/* mt6357_poweroff.fastboot_mark=1 */
++module_param(fastboot_mark, bool, 0444);
++MODULE_PARM_DESC(fastboot_mark,
++		 "Allow 'reboot bootloader' to set MT6357 RTC_PDN1 fastboot bit (default=0)");
++
+ struct mt6357_pwrc {
+ 	struct device *dev;
+ 	struct mt6397_chip *chip;
+ 	struct regmap *regmap;
++	struct notifier_block reboot_nb;
++	bool pdn1_dirty;
++	bool pdn1_known;
++	unsigned int pdn1_confirmed;
+ 	bool prepared;
+ 	bool pwrhold_cleared;
+ 	int prep_err;
+@@ -499,6 +513,170 @@ static int mt6357_pwrc_poweroff(struct sys_off_data *data)
+ 	return NOTIFY_STOP;
+ }
+ 
++/* Caller holds pwrc->chip->rtc_lock; may sleep. */
++static int mt6357_boot_mark_set(struct mt6357_pwrc *pwrc,
++				unsigned int mask, unsigned int val)
++{
++	bool wrtgr_ok = false;
++	unsigned int old, want, now;
++	int ret;
++
++	if (val & ~mask)
++		return -EINVAL;
++
++	ret = mt6357_rtc_busy_wait(pwrc);
++	if (ret)
++		return ret;
++
++	ret = regmap_read(pwrc->regmap, MT6357_RTC_PDN1, &old);
++	if (ret)
++		return ret;
++
++	if (!pwrc->pdn1_dirty) {
++		pwrc->pdn1_confirmed = old;
++		pwrc->pdn1_known = true;
++	}
++
++	want = (old & ~mask) | val;
++	if (!pwrc->pdn1_dirty && old == want)
++		return 0;	/* idempotent: clean core already matches */
++
++	pwrc->pdn1_dirty = true;
++
++	ret = regmap_write(pwrc->regmap, MT6357_RTC_PDN1, want);
++	if (ret)
++		goto out_err;
++
++	ret = mt6357_rtc_write_trigger(pwrc);
++	if (ret)
++		goto out_err;
++	wrtgr_ok = true;
++
++	ret = mt6357_reload_bbpu(pwrc, false);
++	if (ret)
++		goto out_err;
++
++	ret = regmap_read(pwrc->regmap, MT6357_RTC_PDN1, &now);
++	if (ret)
++		goto out_err;
++
++	if (now != want) {
++		dev_err(pwrc->dev,
++			"RTC_PDN1 boot mark verify mismatch (old=0x%04x want=0x%04x got=0x%04x)\n",
++			old, want, now);
++		ret = -EIO;
++		goto out_err;
++	}
++
++	pwrc->pdn1_confirmed = want;
++	pwrc->pdn1_known = true;
++	pwrc->pdn1_dirty = false;
++	return 0;
++
++out_err:
++	/*
++	 * If WRTGR did not complete and we know the last confirmed core value,
++	 * best-effort restore the shadow register to that confirmed value
++	 * (without triggering WRTGR) across any number of consecutive failed
++	 * attempts so an unrelated subsequent RTC WRTGR (e.g. time update)
++	 * cannot silently latch an unacknowledged boot mark.  If WRTGR already
++	 * completed, confirmed core state is ambiguous until a later write +
++	 * WRTGR + reload + verify succeeds.
++	 */
++	if (!wrtgr_ok && pwrc->pdn1_known)
++		regmap_write(pwrc->regmap, MT6357_RTC_PDN1,
++			     pwrc->pdn1_confirmed);
++	else if (wrtgr_ok)
++		pwrc->pdn1_known = false;
++	return ret;
++}
++
++static int mt6357_pwrc_reboot_notify(struct notifier_block *nb,
++				     unsigned long action, void *data)
++{
++	struct mt6357_pwrc *pwrc = container_of(nb, struct mt6357_pwrc,
++						reboot_nb);
++	const char *cmd = data;
++	unsigned int mask, val;
++	int ret;
++
++	if (action != SYS_RESTART || !cmd)
++		return NOTIFY_DONE;
++
++	if (!strcmp(cmd, "recovery")) {
++		mask = MT6357_RTC_PDN1_BOOT_MASK;
++		val = MT6357_RTC_PDN1_BOOT_RECOVERY;
++	} else if (fastboot_mark && !strcmp(cmd, "bootloader")) {
++		mask = MT6357_RTC_PDN1_FASTBOOT;
++		val = MT6357_RTC_PDN1_FASTBOOT;
++	} else {
++		return NOTIFY_DONE;
++	}
++
++	mutex_lock(&pwrc->chip->rtc_lock);
++	ret = mt6357_boot_mark_set(pwrc, mask, val);
++	mutex_unlock(&pwrc->chip->rtc_lock);
++
++	if (ret)
++		dev_err(pwrc->dev,
++			"failed to set RTC boot mark for '%s': %d\n", cmd, ret);
++	else
++		dev_info(pwrc->dev, "armed RTC boot mark for '%s'\n", cmd);
++
++	return NOTIFY_DONE;
++}
++
++static ssize_t next_boot_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct mt6357_pwrc *pwrc = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	mutex_lock(&pwrc->chip->rtc_lock);
++	if (pwrc->pdn1_dirty) {
++		mutex_unlock(&pwrc->chip->rtc_lock);
++		return -EIO;
++	}
++	ret = regmap_read(pwrc->regmap, MT6357_RTC_PDN1, &val);
++	mutex_unlock(&pwrc->chip->rtc_lock);
++	if (ret)
++		return ret;
++
++	return sysfs_emit(buf, "%s\n",
++			  (val & MT6357_RTC_PDN1_BOOT_MASK) ==
++			  MT6357_RTC_PDN1_BOOT_RECOVERY ? "recovery" : "normal");
++}
++
++static ssize_t next_boot_store(struct device *dev,
++			       struct device_attribute *attr,
++			       const char *buf, size_t count)
++{
++	struct mt6357_pwrc *pwrc = dev_get_drvdata(dev);
++	unsigned int val;
++	int ret;
++
++	if (sysfs_streq(buf, "recovery"))
++		val = MT6357_RTC_PDN1_BOOT_RECOVERY;
++	else if (sysfs_streq(buf, "normal"))
++		val = 0;
++	else
++		return -EINVAL;
++
++	mutex_lock(&pwrc->chip->rtc_lock);
++	ret = mt6357_boot_mark_set(pwrc, MT6357_RTC_PDN1_BOOT_MASK, val);
++	mutex_unlock(&pwrc->chip->rtc_lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_RW(next_boot);
++
++static struct attribute *mt6357_pwrc_attrs[] = {
++	&dev_attr_next_boot.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(mt6357_pwrc);
++
+ static int mt6357_pwrc_probe(struct platform_device *pdev)
+ {
+ 	struct mt6397_chip *mt6397_chip = dev_get_drvdata(pdev->dev.parent);
+@@ -520,6 +698,7 @@ static int mt6357_pwrc_probe(struct platform_device *pdev)
+ 	pwrc->regmap = mt6397_chip->regmap;
+ 	pwrc->chrdet = -1;
+ 	pwrc->ppcctl0 = -1;
++	platform_set_drvdata(pdev, pwrc);
+ 
+ 	ret = devm_register_sys_off_handler(pwrc->dev,
+ 					    SYS_OFF_MODE_POWER_OFF_PREPARE,
+@@ -539,7 +718,15 @@ static int mt6357_pwrc_probe(struct platform_device *pdev)
+ 		return dev_err_probe(pwrc->dev, ret,
+ 				     "failed to register power-off handler\n");
+ 
+-	dev_info(pwrc->dev, "registered MT6357 PWRHOLD power-off handler\n");
++	pwrc->reboot_nb.notifier_call = mt6357_pwrc_reboot_notify;
++	pwrc->reboot_nb.priority = 0;
++	ret = devm_register_reboot_notifier(pwrc->dev, &pwrc->reboot_nb);
++	if (ret)
++		return dev_err_probe(pwrc->dev, ret,
++				     "failed to register reboot notifier\n");
++
++	dev_info(pwrc->dev,
++		 "registered MT6357 PWRHOLD power-off handler and RTC boot-mode marks\n");
+ 
+ 	return 0;
+ }
+@@ -554,6 +741,7 @@ static struct platform_driver mt6357_pwrc_driver = {
+ 	.probe = mt6357_pwrc_probe,
+ 	.driver = {
+ 		.name = "mt6357-pwrc",
++		.dev_groups = mt6357_pwrc_groups,
+ 		.of_match_table = mt6357_pwrc_dt_match,
+ 	},
+ };

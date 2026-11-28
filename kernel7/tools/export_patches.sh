@@ -1,6 +1,6 @@
 #!/bin/sh
-# Export the canonical kernel7 base patch stack (0001-0058, v7.3.6-pristine..solis-base-r19)
-# plus wifi.series (148 Wi-Fi patches from ../wifi7/patches/ on top of solis-base-r19)
+# Export the canonical kernel7 base patch stack (0001-0065, v7.3.6-pristine..solis-base-r20)
+# plus wifi.series (148 Wi-Fi patches from ../wifi7/patches/ on top of solis-base-r20)
 # and SHA256SUMS + TREE_SHA deterministically.
 set -eu
 K7=$(cd "$(dirname "$0")/.." && pwd)
@@ -10,8 +10,8 @@ P="$K7/patches"
 W7P="$K7/../wifi7/patches"
 G="git -C $KSRC"
 
-BASE_REF=${1:-solis-base-r19}
-WIFI_REF=${2:-solis-wifi-r19}
+BASE_REF=${1:-solis-base-r20}
+WIFI_REF=${2:-solis-wifi-r20}
 
 $G rev-parse --verify -q v7.3.6-pristine >/dev/null || { echo "missing tag v7.3.6-pristine in $KSRC" >&2; exit 1; }
 $G rev-parse --verify -q "$BASE_REF" >/dev/null || { echo "missing ref $BASE_REF in $KSRC" >&2; exit 1; }
@@ -28,7 +28,7 @@ $G -c core.abbrev=40 -c diff.algorithm=myers -c diff.context=3 -c diff.renames=f
 
 ( cd "$P" && ls 0*.patch | LC_ALL=C sort > series )
 
-# List the 143 non-base Wi-Fi patches from ../wifi7/patches/series in apply order
+# List the 148 non-base Wi-Fi patches from ../wifi7/patches/series in apply order
 while IFS= read -r p; do
 	case "$p" in
 		0025-*|0026-*|0027-*|0028-*|0029-*|0152-*|0154-*|0156-*|0158-*|0159-*|0169-*|0170-*)

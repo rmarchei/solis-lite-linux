@@ -1,0 +1,266 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 23:15:07 +0000
+Subject: [PATCH] watchdog: mtk_wdt: register MT6739 ATF stage-1 FIQ panic
+ entry
+
+
+diff --git a/drivers/watchdog/mtk_wdt.c b/drivers/watchdog/mtk_wdt.c
+index 039aaf1fb83797a209628c9503a7909b1f7f6644..d8ba0e0c875ee804e552069c7f2c0b7600207c7a 100644
+--- a/drivers/watchdog/mtk_wdt.c
++++ b/drivers/watchdog/mtk_wdt.c
+@@ -18,19 +18,25 @@
+ #include <dt-bindings/reset/mt8188-resets.h>
+ #include <dt-bindings/reset/mt8192-resets.h>
+ #include <dt-bindings/reset/mt8195-resets.h>
++#include <linux/arm-smccc.h>
++#include <linux/atomic.h>
+ #include <linux/delay.h>
+ #include <linux/err.h>
+ #include <linux/init.h>
+ #include <linux/io.h>
+ #include <linux/jiffies.h>
+ #include <linux/kernel.h>
++#include <linux/memblock.h>
+ #include <linux/module.h>
+ #include <linux/moduleparam.h>
+ #include <linux/of.h>
++#include <linux/of_address.h>
++#include <linux/panic.h>
+ #include <linux/platform_device.h>
+ #include <linux/reboot.h>
+ #include <linux/reset-controller.h>
+ #include <linux/sched.h>
++#include <linux/smp.h>
+ #include <linux/types.h>
+ #include <linux/watchdog.h>
+ #include <linux/interrupt.h>
+@@ -102,6 +108,8 @@ struct mtk_wdt_data {
+ 	int restart_priority;
+ 	/* register a high-priority power-off restart fallback ahead of broken PSCI */
+ 	bool poweroff_fallback_restart;
++	/* register ARM32 ATF stage-1 watchdog FIQ entry via MTK_SIP_KERNEL_WDT */
++	bool atf_wdt_entry;
+ };
+ 
+ static const struct mtk_wdt_data mt2712_data = {
+@@ -121,6 +129,7 @@ static const struct mtk_wdt_data mt6739_data = {
+ 	.toprgu_sw_rst_num = MT6739_TOPRGU_SW_RST_NUM,
+ 	.restart_priority = 192,
+ 	.poweroff_fallback_restart = true,
++	.atf_wdt_entry = true,
+ };
+ 
+ static const struct mtk_wdt_data mt6735_data = {
+@@ -488,6 +497,201 @@ static int mtk_wdt_poweroff_fallback(struct sys_off_data *data)
+ 	return NOTIFY_STOP;
+ }
+ 
++#if defined(CONFIG_ARM) && defined(CONFIG_HAVE_ARM_SMCCC) && \
++	IS_BUILTIN(CONFIG_MEDIATEK_WATCHDOG)
++
++#define MTK_SIP_KERNEL_WDT	0x82000204	/* SMC32 fast call, SiP */
++#define MT6739_AEE_BUF_LEN	0x4000
++#define MT6739_AEE_SLOT		0x110		/* u64 regs[31], sp, pc, pstate */
++#define MT6739_AEE_LR_SVC	(18 * 8)
++#define MT6739_AEE_PC		0x100
++#define MT6739_AEE_PSTATE	0x108
++
++static bool atf_fiq = true;			/* mtk_wdt.atf_fiq=0 turns registration off */
++module_param(atf_fiq, bool, 0444);
++MODULE_PARM_DESC(atf_fiq,
++		 "Register MT6739 ATF stage-1 watchdog FIQ entry (default=1)");
++
++static void __iomem *mt6739_fiq_wdt;		/* own mapping, never unmapped */
++static void __iomem *mt6739_fiq_aee;
++static atomic_t mt6739_fiq_entered __used;
++#ifdef __arm__
++static u8 mt6739_fiq_stack[8192] __aligned(8) __used;
++#endif
++
++static bool mt6739_aee_range_valid(phys_addr_t pa)
++{
++	struct device_node *np;
++	struct resource atf_res;
++	phys_addr_t p, end;
++	int ret;
++
++	if (!pa || pa == 0xffffffffU || !IS_ALIGNED(pa, PAGE_SIZE) ||
++	    pa > ~(phys_addr_t)0 - MT6739_AEE_BUF_LEN)
++		return false;
++
++	np = of_find_compatible_node(NULL, NULL, "mediatek,atf-log-reserved");
++	if (!np)
++		return false;
++	if (!of_property_read_bool(np, "no-map")) {
++		of_node_put(np);
++		return false;
++	}
++	ret = of_address_to_resource(np, 0, &atf_res);
++	of_node_put(np);
++	if (ret || resource_size(&atf_res) < MT6739_AEE_BUF_LEN)
++		return false;
++	if (pa < atf_res.start ||
++	    pa > atf_res.end - (MT6739_AEE_BUF_LEN - 1))
++		return false;
++
++	end = pa + MT6739_AEE_BUF_LEN;
++	for (p = pa; p < end; p += PAGE_SIZE) {
++		if (memblock_is_map_memory(p))
++			return false;
++	}
++
++	return true;
++}
++
++static void notrace __noreturn __used mt6739_wdt_fiq_panic(void)
++{
++	void __iomem *wdt, *aee;
++	u32 pc[4] = { 0 }, lr[4] = { 0 }, ps[4] = { 0 };
++	u32 sta = 0, req_mode = 0, req_irq_en = 0;
++	int i;
++
++	wdt = READ_ONCE(mt6739_fiq_wdt);
++	if (wdt) {
++		writel(WDT_RST_RELOAD, wdt + WDT_RST);	/* restart the second stage */
++		mdelay(1000);	/* let the other cores fill their slots (stock waits 1 s) */
++		sta = readl(wdt + WDT_STA);
++		req_mode = readl(wdt + WDT_REQ_MODE);
++		req_irq_en = readl(wdt + WDT_REQ_IRQ_EN);
++	}
++
++	aee = READ_ONCE(mt6739_fiq_aee);
++	smp_rmb();
++	for (i = 0; aee && i < 4; i++) {
++		void __iomem *s = aee + i * MT6739_AEE_SLOT;
++
++		pc[i] = readl(s + MT6739_AEE_PC);
++		lr[i] = readl(s + MT6739_AEE_LR_SVC);
++		ps[i] = readl(s + MT6739_AEE_PSTATE);
++	}
++
++	panic("TOPRGU FIQ on cpu%u: sta=%#x req=%#x/%#x pc=%08x/%08x/%08x/%08x lr=%08x/%08x/%08x/%08x cpsr=%08x/%08x/%08x/%08x",
++	      raw_smp_processor_id(), sta, req_mode, req_irq_en,
++	      pc[0], pc[1], pc[2], pc[3], lr[0], lr[1], lr[2], lr[3],
++	      ps[0], ps[1], ps[2], ps[3]);
++}
++
++/*
++ * Entered by ATF from the secure TOPRGU FIQ: SVC mode, ARM state, IRQs masked,
++ * on the interrupted context's registers, once per core that was in SVC mode.
++ * Do not touch the inherited stack (may lack headroom or 8-byte alignment) and
++ * do not trust TPIDRURO (may hold user TLS if interrupted inside
++ * ret_fast_syscall before movs pc, lr).  Elect a single core in assembly,
++ * park losing cores without touching any stack, switch the winner onto the
++ * dedicated 8 KiB stack, restore TPIDRURO from this CPU's __entry_task via
++ * TPIDRPRW (__my_cpu_offset), and tail-branch to C panic.  Never returns.
++ */
++#ifdef __arm__
++asmlinkage void mt6739_wdt_fiq_entry(void);
++asm(
++	".pushsection .text, \"ax\"\n"
++	".arm\n"
++	".balign 4\n"
++	".type mt6739_wdt_fiq_entry, %function\n"
++	"mt6739_wdt_fiq_entry:\n"
++	"	cpsid	if\n"
++	"	dmb	ish\n"
++	"	ldr	r0, =mt6739_fiq_entered\n"
++	"	mov	r1, #1\n"
++	"1:	ldrex	r2, [r0]\n"
++	"	strex	r3, r1, [r0]\n"
++	"	teq	r3, #0\n"
++	"	bne	1b\n"
++	"	dmb	ish\n"
++	"	cmp	r2, #0\n"
++	"	beq	3f\n"
++	"2:	wfe\n"
++	"	b	2b\n"
++	"3:	ldr	sp, =mt6739_fiq_stack + 8192\n"
++	"	mov	fp, #0\n"
++	"	mov	lr, #0\n"
++#ifdef CONFIG_SMP
++	"	mrc	p15, 0, r1, c13, c0, 4\n"
++	"	ldr	r0, =__entry_task\n"
++	"	ldr	r0, [r0, r1]\n"
++#else
++	"	ldr	r0, =__entry_task\n"
++	"	ldr	r0, [r0]\n"
++#endif
++	"	cmp	r0, #0\n"
++	"	mcrne	p15, 0, r0, c13, c0, 3\n"
++	"	isb\n"
++	"	b	mt6739_wdt_fiq_panic\n"
++	"	.ltorg\n"
++	".size mt6739_wdt_fiq_entry, . - mt6739_wdt_fiq_entry\n"
++	".popsection\n"
++);
++#else
++static void notrace __noreturn mt6739_wdt_fiq_entry(void)
++{
++	if (atomic_xchg(&mt6739_fiq_entered, 1))
++		for (;;)
++			cpu_relax();
++
++	mt6739_wdt_fiq_panic();
++}
++#endif
++
++static void mt6739_wdt_register_fiq(struct device *dev, struct resource *res)
++{
++	struct arm_smccc_res smc;
++	void __iomem *wdt, *aee = NULL;
++	phys_addr_t pa;
++
++	BUILD_BUG_ON(IS_ENABLED(CONFIG_THUMB2_KERNEL));
++	if (!atf_fiq || READ_ONCE(mt6739_fiq_wdt))
++		return;
++	if (resource_size(res) < WDT_REQ_IRQ_EN + sizeof(u32))
++		return;
++
++	wdt = ioremap(res->start, resource_size(res));
++	if (!wdt)
++		return;				/* nothing registered, behaviour as before */
++
++	WRITE_ONCE(mt6739_fiq_wdt, wdt);
++	smp_wmb();
++
++	arm_smccc_smc(MTK_SIP_KERNEL_WDT, (unsigned long)mt6739_wdt_fiq_entry,
++		      0, 0, 0, 0, 0, 0, &smc);
++	pa = lower_32_bits(smc.a0);
++	if (mt6739_aee_range_valid(pa)) {
++		aee = ioremap(pa, MT6739_AEE_BUF_LEN);
++		if (aee) {
++			memset_io(aee, 0, 4 * MT6739_AEE_SLOT);
++			smp_wmb();
++			WRITE_ONCE(mt6739_fiq_aee, aee);
++		}
++	}
++	if (pa == 0xffffffffU)
++		dev_warn(dev,
++			 "ATF watchdog SMC returned %pa (unsupported); AEE buffer not mapped\n",
++			 &pa);
++	else
++		dev_info(dev, "ATF watchdog entry registered, AEE buffer %pa%s\n",
++			 &pa, aee ? "" : " (not mapped)");
++}
++#else
++static inline void mt6739_wdt_register_fiq(struct device *dev,
++					   struct resource *res)
++{
++}
++#endif
++
+ static int mtk_wdt_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -589,6 +793,9 @@ static int mtk_wdt_probe(struct platform_device *pdev)
+ 				 err);
+ 	}
+ 
++	if (wdt_data && wdt_data->atf_wdt_entry)
++		mt6739_wdt_register_fiq(dev, res);
++
+ 	return 0;
+ }
+ 

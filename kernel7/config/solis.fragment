@@ -403,10 +403,12 @@ CONFIG_PANIC_ON_OOPS=y
 CONFIG_PANIC_TIMEOUT=5
 CONFIG_SOFTLOCKUP_DETECTOR=y
 CONFIG_DETECT_HUNG_TASK=y
-# trial 2 diagnostics: report (with a stack trace) any task blocked for 10 s,
-# and a CPU that has stopped taking its timer interrupt.  Neither panics.
+# report (with a stack trace) any task blocked for 10 s; that does not panic.
+# A CPU that has stopped taking its timer interrupt (buddy detector, the only
+# hard-lockup detector on 32-bit ARM) panics, so one dead core means a reboot.
 CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=10
 CONFIG_HARDLOCKUP_DETECTOR=y
+CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
 # watchdog0/{identity,state,status,timeout} for the boot report and the probe
 CONFIG_WATCHDOG_SYSFS=y
 CONFIG_WQ_WATCHDOG=y

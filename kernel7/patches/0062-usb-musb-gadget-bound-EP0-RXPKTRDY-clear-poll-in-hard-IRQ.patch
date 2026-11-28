@@ -1,0 +1,69 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 23:15:07 +0000
+Subject: [PATCH] usb: musb: gadget: bound EP0 RXPKTRDY clear poll in hard IRQ
+
+
+diff --git a/drivers/usb/musb/musb_gadget_ep0.c b/drivers/usb/musb/musb_gadget_ep0.c
+index f0786f8fbb25c2a956f5b408cc9e126f82222457..bf1dafd47ccfbf21d5acf60a5ddf4d846db4213a 100644
+--- a/drivers/usb/musb/musb_gadget_ep0.c
++++ b/drivers/usb/musb/musb_gadget_ep0.c
+@@ -14,6 +14,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/device.h>
+ #include <linux/interrupt.h>
++#include <linux/iopoll.h>
+ 
+ #include "musb_core.h"
+ 
+@@ -571,11 +572,12 @@ static void ep0_txstate(struct musb *musb)
+  *
+  * Context:  caller holds controller lock.
+  */
+-static void
++static int
+ musb_read_setup(struct musb *musb, struct usb_ctrlrequest *req)
+ {
+ 	struct musb_request	*r;
+ 	void __iomem		*regs = musb->control_ep->regs;
++	u16			csr;
+ 
+ 	musb_read_fifo(&musb->endpoints[0], sizeof *req, (u8 *)req);
+ 
+@@ -611,12 +613,22 @@ musb_read_setup(struct musb *musb, struct usb_ctrlrequest *req)
+ 	} else if (req->bRequestType & USB_DIR_IN) {
+ 		musb->ep0_state = MUSB_EP0_STAGE_TX;
+ 		musb_writew(regs, MUSB_CSR0, MUSB_CSR0_P_SVDRXPKTRDY);
+-		while ((musb_readw(regs, MUSB_CSR0)
+-				& MUSB_CSR0_RXPKTRDY) != 0)
+-			cpu_relax();
++		/* Hard IRQ, controller lock held: never wait without a bound. */
++		if (read_poll_timeout_atomic(musb_readw, csr,
++					     !(csr & MUSB_CSR0_RXPKTRDY),
++					     1, 1000, false, regs, MUSB_CSR0)) {
++			dev_err_ratelimited(musb->controller,
++					    "ep0: RXPKTRDY still set after SVDRXPKTRDY (csr0 %04x)\n",
++					    csr);
++			musb->ep0_state = MUSB_EP0_STAGE_IDLE;
++			musb->ackpend = 0;
++			return -ETIMEDOUT;
++		}
+ 		musb->ackpend = 0;
+ 	} else
+ 		musb->ep0_state = MUSB_EP0_STAGE_RX;
++
++	return 0;
+ }
+ 
+ static int
+@@ -779,8 +791,9 @@ irqreturn_t musb_g_ep0_irq(struct musb *musb)
+ 				ERR("SETUP packet len %d != 8 ?\n", len);
+ 				break;
+ 			}
+-			musb_read_setup(musb, &setup);
+ 			retval = IRQ_HANDLED;
++			if (musb_read_setup(musb, &setup) < 0)
++				break;
+ 
+ 			/* sometimes the RESET won't be reported */
+ 			if (unlikely(musb->g.speed == USB_SPEED_UNKNOWN)) {

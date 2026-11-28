@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 23:15:07 +0000
+Subject: [PATCH] mmc: mtk-sd: bound hardware reset and clock stability polls
+
+
+diff --git a/drivers/mmc/host/mtk-sd.c b/drivers/mmc/host/mtk-sd.c
+index 5b160fdad3f02dcbb2dcad797dd5082cc04e8288..31139f7fd963c6329e611daa0862f46a6144c44e 100644
+--- a/drivers/mmc/host/mtk-sd.c
++++ b/drivers/mmc/host/mtk-sd.c
+@@ -506,6 +506,9 @@ struct msdc_host {
+ 	u32 src_clk_freq;	/* source clock frequency */
+ 	unsigned char timing;
+ 	bool vqmmc_enabled;
++	bool reset_failed;
++	bool mclk_failed;
++	bool dma_fault;
+ 	u32 latch_ck;
+ 	u32 hs400_ds_delay;
+ 	u32 hs400_ds_dly3;
+@@ -764,19 +767,36 @@ static void sdr_get_field(void __iomem *reg, u32 field, u32 *val)
+ 	*val = ((tv & field) >> (ffs((unsigned int)field) - 1));
+ }
+ 
+-static void msdc_reset_hw(struct msdc_host *host)
++static int msdc_reset_hw(struct msdc_host *host)
+ {
+ 	u32 val;
++	int ret, err = 0;
+ 
+ 	sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_RST);
+-	readl_poll_timeout_atomic(host->base + MSDC_CFG, val, !(val & MSDC_CFG_RST), 0, 0);
++	ret = readl_poll_timeout_atomic(host->base + MSDC_CFG, val,
++					!(val & MSDC_CFG_RST), 1, 5000);
++	if (ret) {
++		dev_err_ratelimited(host->dev,
++				    "controller reset did not complete (MSDC_CFG %#x)\n",
++				    val);
++		err = ret;
++	}
+ 
+ 	sdr_set_bits(host->base + MSDC_FIFOCS, MSDC_FIFOCS_CLR);
+-	readl_poll_timeout_atomic(host->base + MSDC_FIFOCS, val,
+-				  !(val & MSDC_FIFOCS_CLR), 0, 0);
++	ret = readl_poll_timeout_atomic(host->base + MSDC_FIFOCS, val,
++					!(val & MSDC_FIFOCS_CLR), 1, 5000);
++	if (ret) {
++		dev_err_ratelimited(host->dev,
++				    "FIFO clear did not complete (MSDC_FIFOCS %#x)\n",
++				    val);
++		if (!err)
++			err = ret;
++	}
+ 
+ 	val = readl(host->base + MSDC_INT);
+ 	writel(val, host->base + MSDC_INT);
++	WRITE_ONCE(host->reset_failed, err != 0);
++	return err;
+ }
+ 
+ static void msdc_cmd_next(struct msdc_host *host,
+@@ -882,6 +902,9 @@ static bool msdc_data_prepared(struct mmc_data *data)
+ 
+ static void msdc_unprepare_data(struct msdc_host *host, struct mmc_data *data)
+ {
++	if (READ_ONCE(host->dma_fault))
++		return;
++
+ 	if (data->host_cookie & MSDC_ASYNC_FLAG)
+ 		return;
+ 
+@@ -1021,6 +1044,7 @@ static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
+ 		dev_dbg(host->dev, "set mclk to 0\n");
+ 		host->mclk = 0;
+ 		mmc->actual_clock = 0;
++		WRITE_ONCE(host->mclk_failed, false);
+ 		sdr_clr_bits(host->base + MSDC_CFG, MSDC_CFG_CKPDN);
+ 		return;
+ 	}
+@@ -1092,7 +1116,17 @@ static void msdc_set_mclk(struct msdc_host *host, unsigned char timing, u32 hz)
+ 			      (mode << 12) | div);
+ 
+ 	clk_prepare_enable(host->src_clk_cg);
+-	readl_poll_timeout(host->base + MSDC_CFG, val, (val & MSDC_CFG_CKSTB), 0, 0);
++	if (readl_poll_timeout(host->base + MSDC_CFG, val,
++			       (val & MSDC_CFG_CKSTB), 1, 20000)) {
++		dev_err(host->dev, "card clock not stable (MSDC_CFG %#x)\n",
++			val);
++		mmc->actual_clock = 0;
++		host->mclk = 0;
++		WRITE_ONCE(host->mclk_failed, true);
++		sdr_set_bits(host->base + MSDC_INTEN, flags);
++		return;
++	}
++	WRITE_ONCE(host->mclk_failed, false);
+ 	sdr_set_bits(host->base + MSDC_CFG, MSDC_CFG_CKPDN);
+ 	mmc->actual_clock = sclk;
+ 	host->mclk = hz;
+@@ -1333,7 +1367,7 @@ static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
+ 	 */
+ 	hsq_req_done = host->hsq_en ? mmc_hsq_finalize_request(mmc, mrq) : false;
+ 	if (hsq_req_done) {
+-		if (host->error)
++		if (host->error && !READ_ONCE(host->reset_failed))
+ 			msdc_reset_hw(host);
+ 		return;
+ 	}
+@@ -1345,7 +1379,7 @@ static void msdc_request_done(struct msdc_host *host, struct mmc_request *mrq)
+ 	msdc_track_cmd_data(host, mrq->cmd);
+ 	if (mrq->data)
+ 		msdc_unprepare_data(host, mrq->data);
+-	if (host->error)
++	if (host->error && !READ_ONCE(host->reset_failed))
+ 		msdc_reset_hw(host);
+ 	mmc_request_done(mmc, mrq);
+ 	if (host->dev_comp->recheck_sdio_irq)
+@@ -1457,6 +1491,24 @@ static inline bool msdc_cmd_is_ready(struct msdc_host *host,
+ 	return true;
+ }
+ 
++static void msdc_fail_start_command(struct msdc_host *host,
++				    struct mmc_request *mrq,
++				    struct mmc_command *cmd, int err)
++{
++	unsigned long flags;
++
++	spin_lock_irqsave(&host->lock, flags);
++	if (host->cmd != cmd) {
++		spin_unlock_irqrestore(&host->lock, flags);
++		return;
++	}
++	host->cmd = NULL;
++	spin_unlock_irqrestore(&host->lock, flags);
++
++	cmd->error = err;
++	msdc_request_done(host, mrq);
++}
++
+ static void msdc_start_command(struct msdc_host *host,
+ 		struct mmc_request *mrq, struct mmc_command *cmd)
+ {
+@@ -1467,13 +1519,37 @@ static void msdc_start_command(struct msdc_host *host,
+ 	host->cmd = cmd;
+ 
+ 	mod_delayed_work(system_percpu_wq, &host->req_timeout, DAT_TIMEOUT);
++	if (READ_ONCE(host->dma_fault)) {
++		dev_err_ratelimited(host->dev,
++				    "refusing cmd %u after unquiesced DMA fault\n",
++				    cmd->opcode);
++		msdc_fail_start_command(host, mrq, cmd, -EIO);
++		return;
++	}
++
++	if (READ_ONCE(host->mclk_failed)) {
++		dev_err_ratelimited(host->dev,
++				    "refusing cmd %u while card clock is unstable\n",
++				    cmd->opcode);
++		msdc_fail_start_command(host, mrq, cmd, -EIO);
++		return;
++	}
++
++	if (READ_ONCE(host->reset_failed) && msdc_reset_hw(host)) {
++		msdc_fail_start_command(host, mrq, cmd, -EIO);
++		return;
++	}
++
+ 	if (!msdc_cmd_is_ready(host, mrq, cmd))
+ 		return;
+ 
+ 	if ((readl(host->base + MSDC_FIFOCS) & MSDC_FIFOCS_TXCNT) >> 16 ||
+ 	    readl(host->base + MSDC_FIFOCS) & MSDC_FIFOCS_RXCNT) {
+ 		dev_err(host->dev, "TX/RX FIFO non-empty before start of IO. Reset\n");
+-		msdc_reset_hw(host);
++		if (msdc_reset_hw(host)) {
++			msdc_fail_start_command(host, mrq, cmd, -EIO);
++			return;
++		}
+ 	}
+ 
+ 	cmd->error = 0;
+@@ -1554,7 +1630,7 @@ static void msdc_post_req(struct mmc_host *mmc, struct mmc_request *mrq,
+ 	struct msdc_host *host = mmc_priv(mmc);
+ 	struct mmc_data *data = mrq->data;
+ 
+-	if (!data)
++	if (!data || READ_ONCE(host->dma_fault))
+ 		return;
+ 
+ 	if (data->host_cookie) {
+@@ -1633,6 +1709,31 @@ static void msdc_data_xfer_done(struct msdc_host *host, u32 events,
+ 				(int)data->error, data->bytes_xfered);
+ 		}
+ 
++		val = readl(host->base + MSDC_DMA_CFG);
++		if (val & MSDC_DMA_CFG_STS) {
++			/*
++			 * Attempt one bounded controller reset if the happy
++			 * path did not already reset; if DMA still reports
++			 * active, retain request and DMA mapping ownership so
++			 * live DMA cannot write into freed or reused pages.
++			 */
++			if ((events & MSDC_INT_XFER_COMPL) && (!stop || !stop->error))
++				msdc_reset_hw(host);
++			val = readl(host->base + MSDC_DMA_CFG);
++			if (val & MSDC_DMA_CFG_STS) {
++				WRITE_ONCE(host->dma_fault, true);
++				host->error |= REQ_DAT_ERR;
++				data->bytes_xfered = 0;
++				if (!data->error)
++					data->error = -EIO;
++				dev_err(host->dev,
++					"DMA still active after stop/reset (MSDC_DMA_CFG %#x); latching fault and retaining request mapping\n",
++					val);
++				cancel_delayed_work(&host->req_timeout);
++				return;
++			}
++		}
++
+ 		msdc_data_xfer_next(host, mrq);
+ 	}
+ }

@@ -56,3 +56,10 @@
 0056-power-supply-bq256xx-add-supervised-host-managed-charging-mode-for-B.patch
 0057-ARM-dts-mediatek-mt6739-enable-supervised-managed-BQ25601-charging-o.patch
 0058-mfd-mt6358-irq-only-update-enable-cache-after-regmap_update_bits-suc.patch
+0059-ARM-configs-solis-enable-CONFIG_BOOTPARAM_HARDLOCKUP_PANIC.patch
+0060-watchdog-mtk_wdt-register-MT6739-ATF-stage-1-FIQ-panic-entry.patch
+0061-mmc-mtk-sd-bound-hardware-reset-and-clock-stability-polls.patch
+0062-usb-musb-gadget-bound-EP0-RXPKTRDY-clear-poll-in-hard-IRQ.patch
+0063-pinctrl-mediatek-eint-cap-retry-loop-in-mtk_eint_flip_edge.patch
+0064-i2c-mediatek-warn-ratelimited-on-transfer-timeout-and-arbitration-lo.patch
+0065-power-reset-mt6357-add-RTC_PDN1-next_boot-sysfs-and-reboot-notifier.patch

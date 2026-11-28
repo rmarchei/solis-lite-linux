@@ -1,0 +1,18 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 27 Nov 2026 23:15:07 +0000
+Subject: [PATCH] ARM: configs: solis: enable CONFIG_BOOTPARAM_HARDLOCKUP_PANIC
+
+
+diff --git a/arch/arm/configs/solis_defconfig b/arch/arm/configs/solis_defconfig
+index 95091d72e88d5474f16db964e013ecf5c2ae694b..6902c807b63d7ce69612d383f4e8f15366941086 100644
+--- a/arch/arm/configs/solis_defconfig
++++ b/arch/arm/configs/solis_defconfig
+@@ -319,6 +319,7 @@ CONFIG_DEBUG_FS=y
+ CONFIG_PANIC_ON_OOPS=y
+ CONFIG_PANIC_TIMEOUT=5
+ CONFIG_HARDLOCKUP_DETECTOR=y
++CONFIG_BOOTPARAM_HARDLOCKUP_PANIC=y
+ CONFIG_DEFAULT_HUNG_TASK_TIMEOUT=10
+ # CONFIG_DETECT_HUNG_TASK_BLOCKER is not set
+ CONFIG_WQ_WATCHDOG=y
