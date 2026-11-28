@@ -1,0 +1,1345 @@
+From 2a57f9aed446f96f4ebc7ae19d57466f3469b066 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 28 Nov 2026 13:46:18 +0100
+Subject: [PATCH 177/178] misc: mediatek: connectivity: RCU STP callbacks,
+ persistent bt_state, WMT length checks, and privacy
+
+Protect STP RX/event/TX-resume callback dispatch with RCU lifetime and
+reset-epoch TX fencing under the STP context lock, expose a persistent
+getter-only mtk_wcn_mainline.bt_state (off/turning_on/on/turning_off/
+unknown, pinning the module while unknown is latched), suppress manual
+CONSYS platform unbind, synchronize the STP BlueZ routing flag with
+READ_ONCE/WRITE_ONCE, validate complete WMT TX/RX byte counts and
+preserve failed sub-function off uncertainty in wmt_core.c, and suppress
+raw BTIF/STP payload byte dumps so BD_ADDR values cannot leak.
+
+Add synchronous quick-PS TX wake-hold (stp_psm_tx_wake_hold/release/signal)
+for epoch-fenced STP TX so btmtkstp wakes CONSYS before acquiring stp_psm_lock
+and holds PSM in ACT across frame submission without deadlocking stp_psmd or
+livelocking against quick-PS immediate sleep on empty hold_fifo.
+---
+ drivers/misc/mediatek/btif/common/mtk_btif.c  |  55 ++----
+ .../wmt/common_main/core/include/psm_core.h   |   8 +
+ .../wmt/common_main/core/psm_core.c           | 102 ++++++++++-
+ .../wmt/common_main/core/stp_core.c           | 173 ++++++++++++++----
+ .../wmt/common_main/core/stp_exp.c            |  79 ++++++--
+ .../wmt/common_main/core/wmt_core.c           | 123 ++++++++++---
+ .../wmt/common_main/include/stp_exp.h         |  43 +++++
+ .../wmt/common_main/linux/include/stp_sdio.h  |   2 +
+ .../wmt/common_main/linux/stp_dbg.c           |   8 +
+ .../wmt/common_main/linux/stp_sdio.c          |  30 ++-
+ .../common_main/platform/mtk_wcn_consys_hw.c  |   7 +
+ .../misc/mediatek/include/mtk_wcn_mainline.h  |  27 +++
+ drivers/misc/mediatek/mtk_wcn_mainline.c      |  72 ++++++++
+ 13 files changed, 585 insertions(+), 144 deletions(-)
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index ec6a281fe..e104a1a01 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -3212,17 +3212,13 @@ int _btif_pio_write(p_mtk_btif p_btif,
+ 	return i_ret;
+ }
+ 
++/*
++ * Mainline port: length only. BTIF carries STP frames with Bluetooth HCI
++ * traffic, including the device address; no byte of it is printed.
++ */
+ int _btif_dump_memory(char *str, unsigned char *p_buf, unsigned int buf_len)
+ {
+-	unsigned int idx = 0;
+-
+-	pr_debug("%s:, length:%d\n", str, buf_len);
+-	for (idx = 0; idx < buf_len;) {
+-		pr_debug("%02x ", p_buf[idx]);
+-		idx++;
+-		if (idx % 8 == 0)
+-			pr_debug("\n");
+-	}
++	pr_debug("%s:, length:%d (content not logged)\n", str, buf_len);
+ 	return 0;
+ }
+ 
+@@ -3384,28 +3380,10 @@ int btif_rx_notify_reg(p_mtk_btif p_btif, MTK_BTIF_RX_NOTIFY rx_notify)
+ 	return 0;
+ }
+ 
++/* mainline port: length only, never the bytes (see btif_log_buf_dmp_in()) */
+ int btif_dump_data(char *p_buf, int len)
+ {
+-	unsigned int idx = 0;
+-	unsigned char str[30];
+-	unsigned char *p_str;
+-
+-	p_str = &str[0];
+-	for (idx = 0; idx < len; idx++, p_buf++) {
+-		sprintf(p_str, "%02x ", *p_buf);
+-		p_str += 3;
+-		if (7 == (idx % 8)) {
+-			*p_str++ = '\n';
+-			*p_str = '\0';
+-			pr_debug("%s", str);
+-			p_str = &str[0];
+-		}
+-	}
+-	if (len % 8) {
+-		*p_str++ = '\n';
+-		*p_str = '\0';
+-		pr_debug("%s", str);
+-	}
++	pr_debug("BTIF data: %d bytes (content not logged)\n", len);
+ 	return 0;
+ }
+ 
+@@ -3443,9 +3421,18 @@ int btif_log_buf_dmp_in(P_BTIF_LOG_QUEUE_T p_log_que, const char *p_buf,
+ 	btif_do_gettimeofday(p_timer);
+ 	*p_ts = ktime_to_timespec64(ktime_get());
+ 
+-/*record data information including length and content*/
++/*
++ * Mainline port: record length and time only, never the content (BT HCI
++ * traffic carries the device address). The one content check made on this
++ * history, the STP resync pattern 7f 7f counted by
++ * mtk_btif_rxd_be_blocked_by_data(), keeps working: only that marker is kept.
++ */
+ 	p_log_buf->len = len;
+-	memcpy(p_log_buf->buffer, p_buf, len > BTIF_LOG_SZ ? BTIF_LOG_SZ : len);
++	memset(p_log_buf->buffer, 0, BTIF_LOG_SZ);
++	if (len >= 2 && p_buf[0] == 0x7f && p_buf[1] == 0x7f) {
++		p_log_buf->buffer[0] = 0x7f;
++		p_log_buf->buffer[1] = 0x7f;
++	}
+ 
+ /*update log queue size information*/
+ 	p_log_que->size++;
+@@ -3463,8 +3450,7 @@ int btif_log_buf_dmp_in(P_BTIF_LOG_QUEUE_T p_log_que, const char *p_buf,
+ 		pr_debug("BTIF-DBG, dir:%s, %d.%ds(%lld.%.9ld) len:%d\n",
+ 			 dir, (int)p_timer->tv_sec, (int)p_timer->tv_usec,
+ 			 (long long)p_ts->tv_sec, p_ts->tv_nsec, len);
+-/*output buffer content*/
+-		btif_dump_data((char *)p_buf, len);
++		/* mainline port: content never printed (see above) */
+ 	}
+ 	BTIF_DBG_FUNC("--\n");
+ 
+@@ -3508,8 +3494,7 @@ static void btif_log_buf_dmp_out_work(struct work_struct *work)
+ 			(int)p_timer->tv_usec,
+ 			(long long)p_ts->tv_sec,
+ 			p_ts->tv_nsec, len);
+-		/*output buffer content*/
+-		btif_dump_data(p_log_buf->buffer, len);
++		/* mainline port: content not recorded (btif_log_buf_dmp_in()) */
+ 	}
+ 	p_log_que->dump_size = 0;
+ 	kfree(p_log_que->p_dump_queue);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+index b967c2b39..990b1e61a 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/include/psm_core.h
+@@ -22,6 +22,8 @@
+ #ifndef _PSM_CORE_H
+ #define _PSM_CORE_H
+ 
++#include <linux/atomic.h>
++#include <linux/wait.h>
+ #include <linux/workqueue.h>
+ #include "osal_typedef.h"
+ #include "stp_wmt.h"
+@@ -182,6 +184,8 @@ typedef struct mtk_stp_psm {
+ 	OSAL_SLEEPABLE_LOCK stp_psm_lock;
+ 	struct mutex dpidle_lock;
+ 	struct work_struct fault_work;
++	atomic_t tx_wake_cnt;
++	wait_queue_head_t tx_wake_q;
+ 	MTK_WCN_BOOL host_in_dpidle;
+ 	MTK_WCN_BOOL coredump_wake_held;
+ 	MTK_WCN_BOOL coredump_block_owned;
+@@ -273,6 +277,10 @@ MTK_WCN_BOOL mtk_wcn_stp_psm_dbg_level(UINT32 dbglevel);
+ INT32 stp_psm_sleep_for_thermal(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_thread_lock_aquire(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_thread_lock_release(MTKSTP_PSM_T *stp_psm);
++INT32 stp_psm_tx_wake_hold(MTKSTP_PSM_T *stp_psm,
++			   MTK_WCN_BOOL (*abort_cb)(VOID *), VOID *ctx);
++VOID stp_psm_tx_wake_release(MTKSTP_PSM_T *stp_psm);
++VOID stp_psm_tx_wake_signal(MTKSTP_PSM_T *stp_psm);
+ INT32 stp_psm_set_state(MTKSTP_PSM_T *stp_psm, MTKSTP_PSM_STATE_T state);
+ MTK_WCN_BOOL stp_psm_is_quick_ps_support(VOID);
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+index 56a7074e7..bae6ec2dd 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/psm_core.c
+@@ -635,6 +635,7 @@ static inline INT32 _stp_psm_set_state(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_S
+ 			osal_set_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
+ 			/* osal_unlock_unsleepable_lock(&stp_psm->flagSpinlock); */
+ 		}
++		wake_up_all(&stp_psm->tx_wake_q);
+ 	} else
+ 		STP_PSM_ERR_FUNC("work_state = %d, invalid\n", stp_psm->work_state);
+ 
+@@ -877,7 +878,8 @@ static inline INT32 _stp_psm_notify_wmt_sleep_wq(MTKSTP_PSM_T *stp_psm)
+ 	if (osal_test_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR_RX_HIGH_DENSITY, &stp_psm->flag))
+ 		return 0;
+ #endif
+-	if (osal_test_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag))
++	if (osal_test_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag) ||
++	    atomic_read(&stp_psm->tx_wake_cnt) > 0)
+ 		return 0;
+ 	pOp = _stp_psm_get_free_op(stp_psm);
+ 	if (!pOp) {
+@@ -972,6 +974,7 @@ INT32 stp_psm_coredump_notify_publish(MTKSTP_PSM_T *stp_psm, UINT32 value,
+ 		osal_set_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag);
+ 		stp_psm->coredump_block_owned = MTK_WCN_BOOL_TRUE;
+ 		osal_unlock_unsleepable_lock(&stp_psm->wq_spinlock);
++		wake_up_all(&stp_psm->tx_wake_q);
+ 		osal_wake_lock(&stp_psm->wake_lock);
+ 		stp_psm->coredump_wake_held = MTK_WCN_BOOL_TRUE;
+ 		if (stp_psm->host_in_dpidle == MTK_WCN_BOOL_TRUE) {
+@@ -1001,8 +1004,10 @@ INT32 stp_psm_coredump_notify_publish(MTKSTP_PSM_T *stp_psm, UINT32 value,
+ 			 */
+ 			if (_stp_psm_get_state(stp_psm) == ACT &&
+ 			    stp_psm->host_in_dpidle == MTK_WCN_BOOL_FALSE &&
+-			    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
++			    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE) {
+ 				osal_clear_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++				wake_up_all(&stp_psm->tx_wake_q);
++			}
+ 		}
+ 		if (_stp_psm_get_state(stp_psm) == INACT &&
+ 		    wmt_plat_transport_fault() == MTK_WCN_BOOL_FALSE)
+@@ -1589,8 +1594,9 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 			UINT32 req_reset_gen;
+ 
+ 			osal_lock_sleepable_lock(&stp_psm->user_lock);
+-			if (osal_test_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag)) {
+-				STP_PSM_ERR_FUNC("psm monitor disabled, can't do sleep op\n");
++			if (osal_test_bit(STP_PSM_WMT_EVENT_DISABLE_MONITOR, &stp_psm->flag) ||
++			    atomic_read(&stp_psm->tx_wake_cnt) > 0) {
++				STP_PSM_DBG_FUNC("monitor off or tx wake held, skip sleep\n");
+ 				osal_unlock_sleepable_lock(&stp_psm->user_lock);
+ 				return STP_PSM_OPERATION_FAIL;
+ 			}
+@@ -1643,6 +1649,7 @@ static inline INT32 _stp_psm_notify_wmt(MTKSTP_PSM_T *stp_psm, const MTKSTP_PSM_
+ 							STP_PSM_WARN_FUNC("SLEEP cancelled before submit: staying ACT with transport awake\n");
+ 							_stp_psm_set_state(stp_psm, ACT);
+ 							osal_clear_bit(STP_PSM_BLOCK_DATA_EN, &stp_psm->flag);
++							wake_up_all(&stp_psm->tx_wake_q);
+ 							can_unblock = MTK_WCN_BOOL_TRUE;
+ 						}
+ 					}
+@@ -2360,6 +2367,87 @@ INT32 stp_psm_enable(MTKSTP_PSM_T *stp_psm, INT32 idle_time_to_sleep)
+ 	return _stp_psm_enable(stp_psm, idle_time_to_sleep);
+ }
+ 
++/*
++ * mainline port: keep STP-PSM awake across an epoch-fenced TX when quick-PS
++ * is active. Acquiring user_lock around the refcount increment serializes
++ * against _stp_psm_notify_wmt(ACT, SLEEP) so SLEEP either rejects immediately
++ * or already marked BLOCK_DATA_EN before we check traffic blocking.
++ */
++INT32 stp_psm_tx_wake_hold(MTKSTP_PSM_T *stp_psm,
++			   MTK_WCN_BOOL (*abort_cb)(VOID *), VOID *ctx)
++{
++	unsigned long deadline;
++	MTK_WCN_BOOL wake_queued = MTK_WCN_BOOL_FALSE;
++
++	if (!stp_psm)
++		return STP_PSM_OPERATION_FAIL;
++
++	if (osal_lock_sleepable_lock(&stp_psm->user_lock))
++		return STP_PSM_OPERATION_FAIL;
++	atomic_inc(&stp_psm->tx_wake_cnt);
++	/* Order tx_wake_cnt increment before reading BLOCK_DATA_EN outside user_lock. */
++	smp_mb__after_atomic();
++	osal_unlock_sleepable_lock(&stp_psm->user_lock);
++
++	if (!stp_psm_is_to_block_traffic(stp_psm))
++		return STP_PSM_OPERATION_SUCCESS;
++
++	deadline = jiffies + msecs_to_jiffies(500);
++	for (;;) {
++		MTKSTP_PSM_STATE_T cur_state;
++
++		if ((abort_cb && abort_cb(ctx) == MTK_WCN_BOOL_TRUE) ||
++		    !mtk_wcn_stp_is_enable() ||
++		    mtk_wcn_stp_coredump_start_get() != 0 ||
++		    wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE)
++			goto fail;
++
++		if (!stp_psm_is_to_block_traffic(stp_psm))
++			return STP_PSM_OPERATION_SUCCESS;
++
++		cur_state = _stp_psm_get_state(stp_psm);
++		if (cur_state == INACT) {
++			_stp_psm_notify_wmt_wakeup_wq(stp_psm);
++			wake_queued = MTK_WCN_BOOL_TRUE;
++		} else if (cur_state != INACT_ACT) {
++			wake_queued = MTK_WCN_BOOL_FALSE;
++		}
++
++		if (time_after_eq(jiffies, deadline))
++			goto fail;
++
++		wait_event_timeout(stp_psm->tx_wake_q,
++				   !stp_psm_is_to_block_traffic(stp_psm) ||
++				   (wake_queued == MTK_WCN_BOOL_FALSE &&
++				    _stp_psm_get_state(stp_psm) == INACT) ||
++				   (abort_cb && abort_cb(ctx) == MTK_WCN_BOOL_TRUE) ||
++				   !mtk_wcn_stp_is_enable() ||
++				   mtk_wcn_stp_coredump_start_get() != 0 ||
++				   wmt_plat_transport_fault() == MTK_WCN_BOOL_TRUE,
++				   msecs_to_jiffies(20));
++	}
++fail:
++	if (atomic_dec_and_test(&stp_psm->tx_wake_cnt) &&
++	    !stp_psm_is_quick_ps_support())
++		_stp_psm_start_monitor(stp_psm);
++	return STP_PSM_OPERATION_FAIL;
++}
++
++VOID stp_psm_tx_wake_release(MTKSTP_PSM_T *stp_psm)
++{
++	if (!stp_psm)
++		return;
++	if (atomic_dec_and_test(&stp_psm->tx_wake_cnt) &&
++	    !stp_psm_is_quick_ps_support())
++		_stp_psm_start_monitor(stp_psm);
++}
++
++VOID stp_psm_tx_wake_signal(MTKSTP_PSM_T *stp_psm)
++{
++	if (stp_psm)
++		wake_up_all(&stp_psm->tx_wake_q);
++}
++
+ INT32 stp_psm_reset(MTKSTP_PSM_T *stp_psm)
+ {
+ 	stp_psm_set_sleep_enable(stp_psm);
+@@ -2609,6 +2697,8 @@ MTKSTP_PSM_T *stp_psm_init(VOID)
+ 	osal_sleepable_lock_init(&stp_psm->stp_psm_lock);
+ 	mutex_init(&stp_psm->dpidle_lock);
+ 	INIT_WORK(&stp_psm->fault_work, _stp_psm_fault_work_fn);
++	atomic_set(&stp_psm->tx_wake_cnt, 0);
++	init_waitqueue_head(&stp_psm->tx_wake_q);
+ 	stp_psm->host_in_dpidle = MTK_WCN_BOOL_FALSE;
+ 	stp_psm->coredump_wake_held = MTK_WCN_BOOL_FALSE;
+ 	stp_psm->coredump_block_owned = MTK_WCN_BOOL_FALSE;
+@@ -2758,8 +2848,10 @@ static VOID _stp_psm_fault_cb(VOID *ctx)
+ {
+ 	MTKSTP_PSM_T *stp_psm = (MTKSTP_PSM_T *)ctx;
+ 
+-	if (stp_psm)
++	if (stp_psm) {
++		wake_up_all(&stp_psm->tx_wake_q);
+ 		schedule_work(&stp_psm->fault_work);
++	}
+ }
+ 
+ INT32 stp_psm_deinit(MTKSTP_PSM_T *stp_psm)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+index b0c91d0bc..b05557ced 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_core.c
+@@ -75,9 +75,13 @@ static mtkstp_context_struct stp_core_ctx = { 0 };
+ 
+ #define STP_BLUE_ANGEL        (0)
+ #define STP_BLUE_Z            (1)
+-#define STP_BT_STK(x)         ((x).f_bluez)
+-#define STP_BT_STK_IS_BLUEZ(x) ((x).f_bluez == (STP_BLUE_Z))
+-#define STP_SET_BT_STK(x, v) ((x).f_bluez = (v))
++/*
++ * Mainline port: f_bluez is written by mtk_wcn_stp_set_bluez() (btmtkstp
++ * open/close) and read by the STP parser thread without a common lock.
++ */
++#define STP_BT_STK(x)         READ_ONCE((x).f_bluez)
++#define STP_BT_STK_IS_BLUEZ(x) (READ_ONCE((x).f_bluez) == (STP_BLUE_Z))
++#define STP_SET_BT_STK(x, v) WRITE_ONCE((x).f_bluez, (v))
+ 
+ #define STP_IS_ENABLE_DBG(x)         ((x).f_dbg_en != 0)
+ #define STP_NOT_ENABLE_DBG(x)        ((x).f_dbg_en == 0)
+@@ -542,6 +546,11 @@ static UINT16 crc16(const UINT8 *buffer, const UINT32 length)
+ VOID stp_dbg_pkt_log(INT32 type, INT32 txAck, INT32 seq, INT32 crc, INT32 dir, const PUINT8 pBuf,
+ 		     INT32 len)
+ {
++	/*
++	 * Mainline port: the ring keeps the header fields of BT task packets
++	 * but never their bytes (HCI traffic carries the device address).
++	 */
++	const PUINT8 body = (type == BT_TASK_INDX) ? NULL : pBuf;
+ 
+ #ifndef CONFIG_LOG_STP_INTERNAL
+ 	return;
+@@ -557,7 +566,7 @@ VOID stp_dbg_pkt_log(INT32 type, INT32 txAck, INT32 seq, INT32 crc, INT32 dir, c
+ 					crc,	/* crc */
+ 					dir,	/* dir */
+ 					len,	/* len */
+-					pBuf);	/* body */
++					body);	/* body: NULL for BT */
+ 	} else {
+ 		STP_DBG_FUNC("stp_dbg not enabled or not ready or len is 0\n");
+ 	}
+@@ -850,9 +859,14 @@ VOID stp_do_tx_timeout(VOID)
+ 	    ("==============================================================================#\n");
+ }
+ 
++/*
++ * Mainline port: length only, never the bytes. STP frames carry Bluetooth
++ * HCI traffic, including the device address (Read BD_ADDR replies, the
++ * 0xfc1a vendor command), and this file logs to the kernel log.
++ */
+ static VOID stp_dump_data(const PUINT8 buf, const PUINT8 title, const UINT32 len)
+ {
+-	osal_buffer_dump(buf, title, len, 32);
++	STP_INFO_FUNC("%s: %u bytes (content not logged)\n", title, len);
+ }
+ 
+ /*****************************************************************************
+@@ -1093,7 +1107,7 @@ static INT32 wmt_parser_data(PUINT8 buffer, UINT32 length, UINT8 type)
+ 				STP_DBG_FUNC("wmt/lte coex package!\n");
+ 				stp_notify_btm_handle_wmt_lte_coex(STP_BTM_CORE(stp_core_ctx));
+ 			} else
+-				osal_buffer_dump(buffer, "coex_packet_print", length, 128);
++				STP_ERR_FUNC("coex packet not queued (%d bytes)\n", length);
+ #else
+ 			STP_WARN_FUNC("BT/WIFI & LTE coex in non-LTE projects,drop it...\n");
+ #endif
+@@ -1103,7 +1117,7 @@ static INT32 wmt_parser_data(PUINT8 buffer, UINT32 length, UINT8 type)
+ 				STP_DBG_FUNC("wmt package!\n");
+ 				(*sys_event_set)(type);
+ 			} else
+-				osal_buffer_dump(buffer, "wmt_packet_print", length, 128);
++				STP_ERR_FUNC("wmt packet not queued (%d bytes)\n", length);
+ 		}
+ 		parser_length += packet_length + 4;
+ 	}
+@@ -1884,9 +1898,8 @@ static INT32 stp_parser_data_in_mand_mode(UINT32 length, UINT8 *p_data)
+ 				stp_change_rx_state(MTKSTP_NAK);
+ 				stp_core_ctx.rx_counter++;
+ 			} else {
+-				STP_WARN_FUNC("non-0x80 (0x%x) detected, discard %d bytes\n",
+-					      *p_data, i);
+-				osal_buffer_dump(p_data, "mandatory mode abnormal data", i, 0);
++				/* mainline port: lengths only, never received bytes */
++				STP_WARN_FUNC("non-0x80 header byte, discard %d bytes\n", i);
+ 				i = 0;
+ 				/* Drop them and keep at MTKSTP_SYNC state */
+ 				continue;
+@@ -1900,9 +1913,8 @@ static INT32 stp_parser_data_in_mand_mode(UINT32 length, UINT8 *p_data)
+ 				stp_core_ctx.parser.length = (*p_data & 0x0f) << 8;
+ 				stp_core_ctx.rx_counter++;
+ 			} else {
+-				STP_WARN_FUNC("abnormal type (0x%x) detected, discard %d bytes\n",
++				STP_WARN_FUNC("abnormal type (0x%x), discard %d bytes\n",
+ 					      stp_core_ctx.parser.type, i);
+-				osal_buffer_dump(p_data, "mandatory mode abnormal data", i, 0);
+ 
+ 				/* Drop them and back to MTKSTP_SYNC state */
+ 				i = 0;
+@@ -1920,9 +1932,8 @@ static INT32 stp_parser_data_in_mand_mode(UINT32 length, UINT8 *p_data)
+ 			if (stp_core_ctx.parser.length < 2000)
+ 				stp_core_ctx.rx_counter++;
+ 			else {
+-				STP_WARN_FUNC("abnormal length (0x%x) detected, discard %d bytes\n",
++				STP_WARN_FUNC("abnormal length (0x%x), discard %d bytes\n",
+ 					      stp_core_ctx.parser.length, i);
+-				osal_buffer_dump(p_data, "mandatory mode abnormal data", i, 0);
+ 
+ 				/* Drop them and back to MTKSTP_SYNC state */
+ 				i = 0;
+@@ -2213,9 +2224,8 @@ static INT32 stp_parser_data_in_full_mode(UINT32 length, UINT8 *p_data)
+ 				/* do nothing for delimiter */
+ 			} else {	/* unexpected, drop them */
+ 				osal_assert(0);
+-				STP_WARN_FUNC("error header(0x%x) detected, discard %d bytes\n",
+-					      *p_data, i);
+-				osal_buffer_dump(p_data, "full mode unexpected header", i, 0);
++				/* mainline port: lengths only, never received bytes */
++				STP_WARN_FUNC("unexpected header byte, discard %d bytes\n", i);
+ 				i = 0;
+ 				continue;
+ 			}
+@@ -2247,9 +2257,8 @@ static INT32 stp_parser_data_in_full_mode(UINT32 length, UINT8 *p_data)
+ 					     stp_core_ctx.parser.length);
+ 				stp_change_rx_state(MTKSTP_RESYNC1);
+ 				stp_core_ctx.rx_counter = 0;
+-				STP_WARN_FUNC("error length(0x%x) detected, discard %d bytes\n",
++				STP_WARN_FUNC("error length(0x%x), discard %d bytes\n",
+ 					      stp_core_ctx.parser.length, i);
+-				osal_buffer_dump(p_data, "full mode unexpected length", i, 0);
+ 				i = 0;
+ 				continue;
+ 			}
+@@ -2272,9 +2281,8 @@ static INT32 stp_parser_data_in_full_mode(UINT32 length, UINT8 *p_data)
+ 				/* header only packet */
+ 				stp_process_header_only_packet();
+ 			} else {
+-				STP_ERR_FUNC("The checksum of header is error !!! %02x %02x %02x %02x\n",
+-					     stp_core_ctx.rx_buf[0], stp_core_ctx.rx_buf[1],
+-					     stp_core_ctx.rx_buf[2], *p_data);
++				STP_ERR_FUNC("header checksum error: type %d length %d\n",
++					     stp_core_ctx.parser.type, stp_core_ctx.parser.length);
+ 				stp_change_rx_state(MTKSTP_RESYNC1);
+ 				stp_core_ctx.rx_counter = 0;
+ 				/* since checksum error is usually related to interface
+@@ -2282,7 +2290,7 @@ static INT32 stp_parser_data_in_full_mode(UINT32 length, UINT8 *p_data)
+ 				 * handle such error.
+ 				 */
+ 				/*stp_send_ack(1); NAK mechanism is removed */
+-				osal_buffer_dump(p_data, "full mode unexpected checksum", i, 0);
++				STP_WARN_FUNC("header checksum error, discard %d bytes\n", i);
+ 				i = 0;
+ 				continue;
+ 			}
+@@ -2336,8 +2344,8 @@ static INT32 stp_parser_data_in_full_mode(UINT32 length, UINT8 *p_data)
+ 				else
+ 					STP_WARN_FUNC("inband reset state,drop the packet\n");
+ 			} else {
+-				STP_ERR_FUNC("CRC error, drop the packet\n");
+-				osal_buffer_dump(&stp_core_ctx.rx_buf[0], "CRC data", stp_core_ctx.rx_counter, 0);
++				STP_ERR_FUNC("CRC error, drop the packet (type %d, %d bytes)\n",
++					     stp_core_ctx.parser.type, stp_core_ctx.rx_counter);
+ 				stp_change_rx_state(MTKSTP_SYNC);
+ 				stp_core_ctx.rx_counter = 0;
+ 
+@@ -2511,12 +2519,29 @@ EXPORT_SYMBOL(mtk_wcn_stp_parser_data);
+ * RETURNS
+ *  INT32    0=success, others=error
+ *****************************************************************************/
++/*
++ * mainline port: the TX epoch. Every STP enable change starts a new one, under
++ * the context lock: WMT disables STP before RESET_START and enables it again
++ * before RESET_END, and powers it on and off with CONSYS. A sender that read
++ * the epoch with mtk_wcn_stp_tx_epoch() and submits with
++ * mtk_wcn_stp_send_data_epoch() is refused (-ESTALE) once it changed: the check
++ * and the submission to the transport are one context-lock section, so a frame
++ * decided before a reset can never reach the chip after it.
++ */
++static UINT32 stp_tx_epoch;
++
+ INT32 mtk_wcn_stp_enable(INT32 value)
+ {
+ 	STP_DBG_FUNC("%s: set the current enable = (%d)\n", __func__, value);
+ 
+ 	stp_rest_ctx_state();
++	stp_ctx_lock_uninterruptible(&stp_core_ctx);
++	WRITE_ONCE(stp_tx_epoch, stp_tx_epoch + 1);
+ 	STP_SET_ENABLE(stp_core_ctx, value);
++	stp_ctx_unlock_uninterruptible(&stp_core_ctx);
++#ifdef CONFIG_POWER_SAVING_SUPPORT
++	stp_psm_tx_wake_signal(STP_PSM_CORE(stp_core_ctx));
++#endif
+ 	if (!value)
+ 		mtk_wcn_stp_psm_reset();
+ 	else {
+@@ -2695,20 +2720,34 @@ UINT32 mtk_wcn_stp_get_wmt_last_close(VOID)
+ * RETURNS
+ *  INT32    > 0: length transmitted; = 0: error
+ *****************************************************************************/
+-#if STP_EXP_HID_API_EXPORT
+-INT32 _mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT8 type)
+-#else
+-INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT8 type)
++/* mainline port: abort callback for stp_psm_tx_wake_hold() */
++#ifdef CONFIG_POWER_SAVING_SUPPORT
++static MTK_WCN_BOOL stp_tx_epoch_changed(VOID *ctx)
++{
++	const UINT32 *epoch = (const UINT32 *)ctx;
++
++	return (epoch && *epoch != READ_ONCE(stp_tx_epoch)) ?
++		MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
+ #endif
++
++/* mainline port: the send, with an optional TX epoch (NULL: none) */
++static INT32 stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT8 type,
++			   const UINT32 *epoch)
+ {
+ 	UINT8 mtkstp_header[MTKSTP_HEADER_SIZE], temp[2];
+ 	PUINT8 p_tx_buf = NULL;
+ 	UINT16 crc;
+ 	INT32 ret = 0;
++#ifdef CONFIG_POWER_SAVING_SUPPORT
++	MTK_WCN_BOOL tx_wake_held = MTK_WCN_BOOL_FALSE;
++#endif
+ 
+ 	/* osal_buffer_dump(buffer,"tx", length, 32); */
+ 	osal_ftrace_print("%s|S|T%d|L%d\n", __func__, type, length);
+ 
++	if (epoch && *epoch != READ_ONCE(stp_tx_epoch))
++		return -ESTALE;		/* checked again under the context lock */
+ 	if (STP_WMT_LAST_CLOSE(stp_core_ctx) != 0) {
+ 		STP_ERR_FUNC("WMT lats close,should not have tx request!\n");
+ 		return length;
+@@ -2723,14 +2762,6 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 		return 0;
+ 	}
+ #ifdef CONFIG_POWER_SAVING_SUPPORT
+-	if (type != WMT_TASK_INDX) {
+-#if PSM_USE_COUNT_PACKAGE
+-		stp_psm_disable_by_tx_rx_density(STP_PSM_CORE(stp_core_ctx), 0);
+-#else
+-		stp_psm_disable_by_tx_rx_density(STP_PSM_CORE(stp_core_ctx), 0, length);
+-#endif
+-	}
+-
+ 	if (type == WMT_TASK_INDX)
+ 		goto DONT_MONITOR;
+ 	if ((type == BT_TASK_INDX) && (wmt_plat_get_comm_if_type() == STP_SDIO_IF_TX)) {
+@@ -2738,16 +2769,43 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 			stp_psm_notify_wmt_wakeup(STP_PSM_CORE(stp_core_ctx));
+ 		goto DONT_MONITOR;
+ 	}
++	if (epoch) {
++		/*
++		 * mainline port: never buffer an epoch-fenced frame in PSM's
++		 * hold_fifo (where a release could cross a reset), and never
++		 * return 0 under quick-PS without waiting for ACT (quick-PS
++		 * immediately sleeps again on empty hold_fifo). Hold PSM awake
++		 * synchronously BEFORE acquiring stp_psm_lock so stp_psmd can
++		 * run WAKEUP (which acquires stp_psm_lock) without deadlocking.
++		 */
++		if (stp_psm_tx_wake_hold(STP_PSM_CORE(stp_core_ctx),
++					 stp_tx_epoch_changed,
++					 (VOID *)epoch) != STP_PSM_OPERATION_SUCCESS)
++			return (*epoch != READ_ONCE(stp_tx_epoch)) ? -ESTALE : 0;
++		tx_wake_held = MTK_WCN_BOOL_TRUE;
++	}
+ 	/*-----------------------------STP_PSM_Lock----------------------------------------*/
+ 	ret = stp_psm_thread_lock_aquire(STP_PSM_CORE(stp_core_ctx));
+ 	if (ret) {
++		if (tx_wake_held == MTK_WCN_BOOL_TRUE)
++			stp_psm_tx_wake_release(STP_PSM_CORE(stp_core_ctx));
+ 		STP_ERR_FUNC("--->lock psm_thread_lock failed ret=%d\n", ret);
+ 		return ret;
+ 	}
+ 
+-	if (!stp_psm_is_to_block_traffic(STP_PSM_CORE(stp_core_ctx))) {
++	if (epoch) {
++		if (stp_psm_is_to_block_traffic(STP_PSM_CORE(stp_core_ctx))) {
++			stp_psm_tx_wake_release(STP_PSM_CORE(stp_core_ctx));
++			stp_psm_thread_lock_release(STP_PSM_CORE(stp_core_ctx));
++			return (*epoch != READ_ONCE(stp_tx_epoch)) ? -ESTALE : 0;
++		}
+ 		if (stp_psm_has_pending_data(STP_PSM_CORE(stp_core_ctx))) {
+-			STP_WARN_FUNC("***** Release psm hold data before send normal data *****\n");
++			STP_WARN_FUNC("Release psm hold data before send normal data\n");
++			stp_psm_release_data(STP_PSM_CORE(stp_core_ctx));
++		}
++	} else if (!stp_psm_is_to_block_traffic(STP_PSM_CORE(stp_core_ctx))) {
++		if (stp_psm_has_pending_data(STP_PSM_CORE(stp_core_ctx))) {
++			STP_WARN_FUNC("Release psm hold data before send normal data\n");
+ 			stp_psm_release_data(STP_PSM_CORE(stp_core_ctx));
+ 		}
+ 	} else {
+@@ -2757,6 +2815,13 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 		stp_psm_thread_lock_release(STP_PSM_CORE(stp_core_ctx));
+ 		return ret;
+ 	}
++	if (type != WMT_TASK_INDX) {
++#if PSM_USE_COUNT_PACKAGE
++		stp_psm_disable_by_tx_rx_density(STP_PSM_CORE(stp_core_ctx), 0);
++#else
++		stp_psm_disable_by_tx_rx_density(STP_PSM_CORE(stp_core_ctx), 0, length);
++#endif
++	}
+ DONT_MONITOR:
+ #endif
+ 
+@@ -2766,6 +2831,11 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 		ret = 0;
+ 		goto STP_LOCK_FAIL;
+ 	}
++	if (epoch && *epoch != stp_tx_epoch) {
++		stp_ctx_unlock(&stp_core_ctx);
++		ret = -ESTALE;
++		goto STP_LOCK_FAIL;
++	}
+ 	if (STP_FW_COREDUMP_FLAG(stp_core_ctx) != 0) {
+ 		STP_WARN_FUNC("mtk_wcn_stp_send_data blocked while coredump active\n");
+ 		stp_ctx_unlock(&stp_core_ctx);
+@@ -2893,6 +2963,8 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 	stp_ctx_unlock(&stp_core_ctx);
+ STP_LOCK_FAIL:
+ #ifdef CONFIG_POWER_SAVING_SUPPORT
++	if (tx_wake_held == MTK_WCN_BOOL_TRUE)
++		stp_psm_tx_wake_release(STP_PSM_CORE(stp_core_ctx));
+ 
+ 	if (stp_psm_is_quick_ps_support() == MTK_WCN_BOOL_TRUE) {
+ 		stp_psm_notify_wmt_sleep(STP_PSM_CORE(stp_core_ctx));
+@@ -2907,10 +2979,33 @@ INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT
+ 	osal_ftrace_print("%s|E|T|%d|L|%d\n", __func__, type, length);
+ 	return ret;
+ }
++
++#if STP_EXP_HID_API_EXPORT
++INT32 _mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT8 type)
++#else
++INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT8 type)
++#endif
++{
++	return stp_send_data(buffer, length, type, NULL);
++}
+ #ifdef MTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
+ EXPORT_SYMBOL(mtk_wcn_stp_send_data);
+ #endif
+ 
++/* mainline port: see stp_tx_epoch */
++UINT32 mtk_wcn_stp_tx_epoch(void)
++{
++	return READ_ONCE(stp_tx_epoch);
++}
++EXPORT_SYMBOL(mtk_wcn_stp_tx_epoch);
++
++INT32 mtk_wcn_stp_send_data_epoch(const PUINT8 buffer, const UINT32 length, const UINT8 type,
++				  UINT32 epoch)
++{
++	return stp_send_data(buffer, length, type, &epoch);
++}
++EXPORT_SYMBOL(mtk_wcn_stp_send_data_epoch);
++
+ /*****************************************************************************
+ * FUNCTION
+ *  mtk_wcn_stp_send_data_raw
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_exp.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_exp.c
+index 5cb7d718c..bf2f8a7ae 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_exp.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/stp_exp.c
+@@ -41,6 +41,8 @@
+ #include <linux/uaccess.h>
+ #include <asm/system.h>
+ #endif
++#include <linux/atomic.h>
++#include <linux/rcupdate.h>
+ #include "osal_typedef.h"
+ #include "stp_core.h"
+ #include "stp_exp.h"
+@@ -72,9 +74,16 @@ static MTK_WCN_STP_IF_TX stp_uart_if_tx;
+ static MTK_WCN_STP_IF_TX stp_sdio_if_tx;
+ static MTK_WCN_STP_IF_TX stp_btif_if_tx;
+ static ENUM_STP_TX_IF_TYPE g_stp_if_type = STP_MAX_IF_TX;
+-static MTK_WCN_STP_IF_RX stp_if_rx;
+-static MTK_WCN_STP_EVENT_CB event_callback_tbl[MTKSTP_MAX_TASK_NUM] = { 0x0 };
+-static MTK_WCN_STP_EVENT_CB tx_event_callback_tbl[MTKSTP_MAX_TASK_NUM] = { 0x0 };
++/*
++ * Mainline port: callback lifetime of the three receive-side callback slots
++ * (contract in stp_exp.h). Readers fetch a slot with rcu_dereference() and
++ * call it inside one rcu_read_lock() section; a registration swaps the slot
++ * with xchg() and, when that removed or replaced a callback, waits in
++ * synchronize_rcu() until no call of the old one can still be running.
++ */
++static VOID (__rcu *stp_if_rx)(const PUINT8 data, INT32 size);
++static VOID (__rcu *event_callback_tbl[MTKSTP_MAX_TASK_NUM])(VOID);
++static VOID (__rcu *tx_event_callback_tbl[MTKSTP_MAX_TASK_NUM])(VOID);
+ 
+ /******************************************************************************
+ *                   F U N C T I O N   D E C L A R A T I O N S
+@@ -88,10 +97,18 @@ static MTK_WCN_STP_EVENT_CB tx_event_callback_tbl[MTKSTP_MAX_TASK_NUM] = { 0x0 }
+ 
+ INT32 mtk_wcn_sys_if_rx(PUINT8 data, INT32 size)
+ {
+-	if (stp_if_rx == 0x0)
+-		return -1;
+-	(*stp_if_rx)(data, size);
+-	return 0;
++	MTK_WCN_STP_IF_RX rx;
++	INT32 ret = -1;
++
++	rcu_read_lock();
++	rx = rcu_dereference(stp_if_rx);
++	if (rx) {
++		(*rx)(data, size);
++		ret = 0;
++	}
++	rcu_read_unlock();
++
++	return ret;
+ }
+ 
+ static INT32 mtk_wcn_sys_if_tx(const PUINT8 data, const UINT32 size, PUINT32 written_size)
+@@ -108,9 +125,16 @@ static INT32 mtk_wcn_sys_if_tx(const PUINT8 data, const UINT32 size, PUINT32 wri
+ 
+ static INT32 mtk_wcn_sys_event_set(UINT8 function_type)
+ {
+-	if ((function_type < MTKSTP_MAX_TASK_NUM) && (event_callback_tbl[function_type] != 0x0))
+-		(*event_callback_tbl[function_type])();
+-	else {
++	MTK_WCN_STP_EVENT_CB cb = NULL;
++
++	rcu_read_lock();
++	if (function_type < MTKSTP_MAX_TASK_NUM)
++		cb = rcu_dereference(event_callback_tbl[function_type]);
++	if (cb)
++		(*cb)();
++	rcu_read_unlock();
++
++	if (!cb) {
+ 		/* FIXME: error handling */
+ 		osal_dbg_print("[%s] STP set event fail. It seems the function is not active.\n",
+ 			       __func__);
+@@ -121,12 +145,16 @@ static INT32 mtk_wcn_sys_event_set(UINT8 function_type)
+ 
+ static INT32 mtk_wcn_sys_event_tx_resume(UINT8 winspace)
+ {
++	MTK_WCN_STP_EVENT_CB cb;
+ 	int type = 0;
+ 
++	rcu_read_lock();
+ 	for (type = 0; type < MTKSTP_MAX_TASK_NUM; type++) {
+-		if (tx_event_callback_tbl[type])
+-			tx_event_callback_tbl[type]();
++		cb = rcu_dereference(tx_event_callback_tbl[type]);
++		if (cb)
++			(*cb)();
+ 	}
++	rcu_read_unlock();
+ 
+ 	return 0;
+ }
+@@ -139,7 +167,7 @@ static INT32 mtk_wcn_sys_check_function_status(UINT8 type, UINT8 op)
+ 		return STATUS_FUNCTION_INVALID;
+ 
+ 	if (op == OP_FUNCTION_ACTIVE) {
+-		if (event_callback_tbl[type] != 0x0)
++		if (rcu_access_pointer(event_callback_tbl[type]))
+ 			return STATUS_FUNCTION_ACTIVE;
+ 		return STATUS_FUNCTION_INACTIVE;
+ 	}
+@@ -154,7 +182,11 @@ INT32 _mtk_wcn_stp_register_if_rx(MTK_WCN_STP_IF_RX func)
+ INT32 mtk_wcn_stp_register_if_rx(MTK_WCN_STP_IF_RX func)
+ #endif
+ {
+-	stp_if_rx = func;
++	MTK_WCN_STP_IF_RX old;
++
++	old = unrcu_pointer(xchg(&stp_if_rx, RCU_INITIALIZER(func)));
++	if (old && old != func)
++		synchronize_rcu();	/* no call of the old callback is running */
+ 
+ 	return 0;
+ }
+@@ -201,8 +233,12 @@ INT32 _mtk_wcn_stp_register_event_cb(INT32 type, MTK_WCN_STP_EVENT_CB func)
+ INT32 mtk_wcn_stp_register_event_cb(INT32 type, MTK_WCN_STP_EVENT_CB func)
+ #endif
+ {
+-	if (type < MTKSTP_MAX_TASK_NUM) {
+-		event_callback_tbl[type] = func;
++	MTK_WCN_STP_EVENT_CB old;
++
++	if (type >= 0 && type < MTKSTP_MAX_TASK_NUM) {
++		old = unrcu_pointer(xchg(&event_callback_tbl[type], RCU_INITIALIZER(func)));
++		if (old && old != func)
++			synchronize_rcu();	/* no call of the old callback is running */
+ 
+ 		/*clear rx queue */
+ 		mtk_wcn_stp_flush_rx_queue(type);
+@@ -220,10 +256,15 @@ INT32 _mtk_wcn_stp_register_tx_event_cb(INT32 type, MTK_WCN_STP_EVENT_CB func)
+ INT32 mtk_wcn_stp_register_tx_event_cb(INT32 type, MTK_WCN_STP_EVENT_CB func)
+ #endif
+ {
+-	if (type < MTKSTP_MAX_TASK_NUM)
+-		tx_event_callback_tbl[type] = func;
+-	else
++	MTK_WCN_STP_EVENT_CB old;
++
++	if (type >= 0 && type < MTKSTP_MAX_TASK_NUM) {
++		old = unrcu_pointer(xchg(&tx_event_callback_tbl[type], RCU_INITIALIZER(func)));
++		if (old && old != func)
++			synchronize_rcu();	/* no call of the old callback is running */
++	} else {
+ 		osal_bug_on(0);
++	}
+ 
+ 	return 0;
+ }
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+index 04831430d..f6da5666b 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/core/wmt_core.c
+@@ -347,6 +347,11 @@ wmt_core_tx(const PUINT8 pData, const UINT32 size, PUINT32 writtenSize, const MT
+ 			retry_times++;
+ 		}
+ 	}
++	if (!iRet && *writtenSize != size) {
++		/* mainline port: a command written in part is a failed write */
++		WMT_ERR_FUNC("WMT-CORE: short write (%u of %u bytes)\n", *writtenSize, size);
++		iRet = -EIO;
++	}
+ 	return iRet;
+ }
+ 
+@@ -434,6 +439,15 @@ INT32 wmt_core_func_ctrl_cmd(ENUM_WMTDRV_TYPE_T type, MTK_WCN_BOOL fgEn)
+ 			wmt_lib_trigger_assert(WMTDRV_TYPE_WMT, 32);
+ 			break;
+ 		}
++		/*
++		 * mainline port: only a complete event is an acknowledgment (the
++		 * event buffer is zero-initialized: a short one would read as status 0)
++		 */
++		if (u4ReadSize != u4WmtEventPduLen) {
++			WMT_ERR_FUNC("WMT-CORE: wmt_func_ctrl_cmd short event (%u of %u bytes)\n",
++				     u4ReadSize, u4WmtEventPduLen);
++			break;
++		}
+ 
+ 		/* Error Checking */
+ 		if (rWmtPktEvent.eType != WMT_PKT_TYPE_EVENT) {
+@@ -1081,6 +1095,58 @@ static VOID wmt_core_latch_transport_fault(const char *reason)
+ 	wmt_plat_latch_transport_fault(reason);
+ }
+ 
++/*
++ * Mainline port: g_func_off_unacked holds the functions whose last FUNC_OFF was
++ * not acknowledged (wmt_core_func_off_unacked()). Such a function stays
++ * DRV_STS_FUNC_ON: a later off sends the command again instead of reporting
++ * "already off", and a function-on is refused. It does not keep CONSYS up:
++ * with no other function on, the domain is powered down as the vendor does,
++ * and only a confirmed power-down (WMT DRV_STS_POWER_OFF) records it off. The
++ * call whose off was not acknowledged reports the failure all the same: a
++ * domain power-down is not the function's own acknowledgment.
++ */
++static UINT32 g_func_off_unacked;
++
++static MTK_WCN_BOOL wmt_core_func_off_unacked(UINT32 type)
++{
++	return ((g_func_off_unacked & BIT(type)) &&
++		gMtkWmtCtx.eDrvStatus[type] == DRV_STS_FUNC_ON) ?
++		MTK_WCN_BOOL_TRUE : MTK_WCN_BOOL_FALSE;
++}
++
++/* no function on that keeps CONSYS up */
++static MTK_WCN_BOOL wmt_core_no_func_on(VOID)
++{
++	static const UINT32 types[] = {
++		WMTDRV_TYPE_BT, WMTDRV_TYPE_GPS, WMTDRV_TYPE_FM, WMTDRV_TYPE_WIFI,
++		WMTDRV_TYPE_LPBK, WMTDRV_TYPE_ANT, WMTDRV_TYPE_COREDUMP,
++	};
++	UINT32 i;
++
++	for (i = 0; i < ARRAY_SIZE(types); i++) {
++		if (gMtkWmtCtx.eDrvStatus[types[i]] != DRV_STS_POWER_OFF &&
++		    wmt_core_func_off_unacked(types[i]) == MTK_WCN_BOOL_FALSE)
++			return MTK_WCN_BOOL_FALSE;
++	}
++	return MTK_WCN_BOOL_TRUE;
++}
++
++/* after opfunc_pwr_off(): a confirmed power-down records every function off */
++static VOID wmt_core_pwr_off_done(INT32 pwr_ret)
++{
++	UINT32 i;
++
++	if (pwr_ret || gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] != DRV_STS_POWER_OFF)
++		return;
++	for (i = 0; i < WMTDRV_TYPE_MAX; i++) {
++		if (wmt_core_func_off_unacked(i) == MTK_WCN_BOOL_FALSE)
++			continue;
++		WMT_WARN_FUNC("WMT-CORE: Fun(%u) unacknowledged: off by CONSYS power-down\n", i);
++		gMtkWmtCtx.eDrvStatus[i] = DRV_STS_POWER_OFF;
++	}
++	g_func_off_unacked = 0;
++}
++
+ static INT32 opfunc_pwr_on(P_WMT_OP pWmtOp)
+ {
+ 
+@@ -1271,9 +1337,14 @@ static INT32 opfunc_func_on(P_WMT_OP pWmtOp)
+ 
+ 	/* check if func already on */
+ 	if (gMtkWmtCtx.eDrvStatus[drvType] == DRV_STS_FUNC_ON) {
++		if (wmt_core_func_off_unacked(drvType) == MTK_WCN_BOOL_TRUE) {
++			WMT_ERR_FUNC("func(%d) on refused: last off unacknowledged\n", drvType);
++			return -EIO;
++		}
+ 		WMT_WARN_FUNC("func(%d) already on\n", drvType);
+ 		return 0;
+ 	}
++	g_func_off_unacked &= ~BIT(drvType);	/* left by a reset or power-down */
+ 	/*enable power off flag, if flag=0, power off connsys will not be executed */
+ 	mtk_wcn_set_connsys_power_off_flag(MTK_WCN_BOOL_TRUE);
+ 	/* check if chip power on is needed */
+@@ -1363,16 +1434,11 @@ static INT32 opfunc_func_on(P_WMT_OP pWmtOp)
+ 		osal_assert(0);
+ 		/* FIX-ME:[Chaozhong Liang], Error handling? check subsystem state and do pwr off if necessary? */
+ 		/* check all sub-func and do power off */
+-		if ((gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_BT] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_GPS] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_FM] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WIFI] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_LPBK] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_ANT] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_COREDUMP] == DRV_STS_POWER_OFF)) {
++		if (wmt_core_no_func_on() == MTK_WCN_BOOL_TRUE) {
+ 			WMT_INFO_FUNC("WMT-CORE:Fun(%d) [POWER_OFF] and power down chip\n", drvType);
+ 			mtk_wcn_wmt_system_state_reset();
+ 			iPwrOffRet = opfunc_pwr_off(pWmtOp);
++			wmt_core_pwr_off_done(iPwrOffRet);
+ 			if (iPwrOffRet) {
+ 				WMT_ERR_FUNC
+ 				    ("WMT-CORE: wmt_pwr_off fail(%d) when turn off func(%d)\n",
+@@ -1420,16 +1486,12 @@ static INT32 opfunc_func_off(P_WMT_OP pWmtOp)
+ 		}
+ 		if (g_pwr_off_unconfirmed == MTK_WCN_BOOL_TRUE &&
+ 		    gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WMT] != DRV_STS_POWER_OFF &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_BT] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_GPS] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_FM] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WIFI] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_LPBK] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_ANT] == DRV_STS_POWER_OFF) &&
+-		    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_COREDUMP] == DRV_STS_POWER_OFF)) {
++		    wmt_core_no_func_on() == MTK_WCN_BOOL_TRUE) {
+ 			WMT_WARN_FUNC("WMT-CORE: Fun(%d) already non-FUN_ON, retrying unconfirmed CONSYS power-off\n",
+ 				      drvType);
+-			return opfunc_pwr_off(pWmtOp);
++			iRet = opfunc_pwr_off(pWmtOp);
++			wmt_core_pwr_off_done(iRet);
++			return iRet;
+ 		}
+ 		WMT_WARN_FUNC
+ 		    ("WMT-CORE: Fun(%d) DRV_STS_[0x%x] already non-FUN_ON in wmt_func_off\n",
+@@ -1470,8 +1532,15 @@ static INT32 opfunc_func_off(P_WMT_OP pWmtOp)
+ 		iRet = 0;
+ 	}
+ 
+-	if (drvType != WMTDRV_TYPE_WMT)
+-		gMtkWmtCtx.eDrvStatus[drvType] = DRV_STS_POWER_OFF;
++	/* mainline port: an off that was not acknowledged leaves the function on */
++	if (drvType != WMTDRV_TYPE_WMT) {
++		if (iRet) {
++			g_func_off_unacked |= BIT(drvType);
++		} else {
++			g_func_off_unacked &= ~BIT(drvType);
++			gMtkWmtCtx.eDrvStatus[drvType] = DRV_STS_POWER_OFF;
++		}
++	}
+ 
+ 	if (iRet) {
+ 		WMT_ERR_FUNC("WMT-CORE: type(0x%x) function off failed, ret(%d)\n", drvType, iRet);
+@@ -1483,21 +1552,21 @@ static INT32 opfunc_func_off(P_WMT_OP pWmtOp)
+ 	}
+ 
+ 	/* check all sub-func and do power off */
+-	if ((gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_BT] == DRV_STS_POWER_OFF) &&
+-	    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_GPS] == DRV_STS_POWER_OFF) &&
+-	    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_FM] == DRV_STS_POWER_OFF) &&
+-	    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_WIFI] == DRV_STS_POWER_OFF) &&
+-	    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_LPBK] == DRV_STS_POWER_OFF) &&
+-	    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_ANT] == DRV_STS_POWER_OFF) &&
+-	    (gMtkWmtCtx.eDrvStatus[WMTDRV_TYPE_COREDUMP] == DRV_STS_POWER_OFF)) {
++	if (wmt_core_no_func_on() == MTK_WCN_BOOL_TRUE) {
++		INT32 pwr_ret;
++
+ 		WMT_INFO_FUNC("WMT-CORE:Fun(%d) [POWER_OFF] and power down chip\n", drvType);
+ 
+-		iRet = opfunc_pwr_off(pWmtOp);
+-		if (iRet) {
++		pwr_ret = opfunc_pwr_off(pWmtOp);
++		wmt_core_pwr_off_done(pwr_ret);
++		if (pwr_ret) {
+ 			WMT_ERR_FUNC("WMT-CORE: wmt_pwr_off fail(%d) when turn off func(%d)\n",
+-				     iRet, drvType);
++				     pwr_ret, drvType);
+ 			osal_assert(0);
+ 		}
++		/* mainline port: the domain's result never turns a failed off into success */
++		if (!iRet)
++			iRet = pwr_ret;
+ 	}
+ 
+ 	wmt_core_dump_func_state("AF FUNC OFF");
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/include/stp_exp.h b/drivers/misc/mediatek/connectivity/wmt/common_main/include/stp_exp.h
+index 3bad4a9f5..63015bc61 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/include/stp_exp.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/include/stp_exp.h
+@@ -88,6 +88,36 @@ typedef INT32 (*MTK_WCN_STP_IF_TX) (const PUINT8 data, const UINT32 size, PUINT3
+ /* export for HIF driver */
+ typedef VOID(*MTK_WCN_STP_IF_RX)(const PUINT8 data, INT32 size);
+ 
++/*
++ * Callback lifetime contract (mainline port) for the callbacks registered
++ * with mtk_wcn_stp_register_if_rx(), mtk_wcn_stp_register_event_cb() and
++ * mtk_wcn_stp_register_tx_event_cb():
++ * 1. Every invocation runs inside rcu_read_lock(), from the STP parser (the
++ *    BTIF receive thread) and, for the TX-resume callbacks, possibly with
++ *    the STP context lock held. A callback must not sleep, must not block
++ *    on anything that waits for WMT or STP, and must not call any of the
++ *    three registration functions.
++ * 2. A call that removes a callback (func == NULL) or replaces it with a
++ *    different one returns only after no invocation of the old callback is
++ *    in progress, and none can start after it returned. The module that
++ *    owns the old callback may then free its data or unload.
++ * 3. Because of 2, the registration functions may sleep (synchronize_rcu());
++ *    call them from process context with no spinlock held.
++ * 4. The receive callback gets a pointer into the STP receive buffer that is
++ *    only valid during the call: copy what is needed before returning.
++ * 5. Out-of-range types are ignored (register_tx_event_cb() keeps its
++ *    osal_bug_on()); the return value is always 0, as before.
++ * 6. Single owner per slot. Each slot has exactly one owner at a time (BT:
++ *    btmtkstp for the receive callback; WMT: wmt_ctrl for its event slot),
++ *    and that owner serialises its own register and unregister calls. The
++ *    exchange does not arbitrate between owners: an unregister that finds
++ *    the slot already empty returns at once, even while another caller is
++ *    still waiting in 2 for the callback it displaced, and a concurrent
++ *    registration by a second party can put back a callback that was just
++ *    removed. A second owner of a slot, or concurrent register/unregister
++ *    calls by one owner, need their own serialisation outside this API.
++ */
++
+ typedef enum {
+ 	STP_UART_IF_TX = 0,
+ 	STP_SDIO_IF_TX = 1,
+@@ -138,6 +168,19 @@ extern INT32 mtk_wcn_stp_receive_data(PUINT8 buffer, UINT32 length, UINT8 type);
+ *****************************************************************************/
+ extern INT32 mtk_wcn_stp_send_data(const PUINT8 buffer, const UINT32 length, const UINT8 type);
+ 
++/*
++ * mainline port: the STP TX epoch. mtk_wcn_stp_tx_epoch() returns the current
++ * one; every STP enable change (CONSYS power on/off, the whole-chip reset)
++ * starts a new one. mtk_wcn_stp_send_data_epoch() sends as
++ * mtk_wcn_stp_send_data() only while the epoch is still the given one, checked
++ * in the same context-lock section as the submission; otherwise it returns
++ * -ESTALE and nothing is sent. Such a send is never held for a later release
++ * by the STP power saving (it returns 0: retry).
++ */
++UINT32 mtk_wcn_stp_tx_epoch(void);
++INT32 mtk_wcn_stp_send_data_epoch(const PUINT8 buffer, const UINT32 length, const UINT8 type,
++				  UINT32 epoch);
++
+ /*****************************************************************************
+ * FUNCTION
+ *  mtk_wcn_stp_is_rxqueue_empty
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/stp_sdio.h b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/stp_sdio.h
+index c1b9f4508..8d0ecfb20 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/stp_sdio.h
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/include/stp_sdio.h
+@@ -314,6 +314,8 @@ INT32 stp_sdio_rw_retry(ENUM_STP_SDIO_HIF_TYPE_T type, UINT32 retry_limit,
+ VOID stp_sdio_retry_flag_ctrl(INT32 flag);
+ INT32 stp_sdio_retry_flag_get(VOID);
+ INT32 stp_sdio_wake_up_ctrl(MTK_WCN_HIF_SDIO_CLTCTX ctx);
++/* exported wrapper in core/stp_exp.c (declared for -Wmissing-prototypes) */
++INT32 mtk_wcn_stp_sdio_wake_up_ctrl(MTK_WCN_HIF_SDIO_CLTCTX ctx);
+ VOID stp_sdio_dump_register(VOID);
+ INT32 stp_sdio_issue_fake_coredump(UINT8 *str);
+ VOID stp_sdio_dump_info(MTK_WCN_STP_SDIO_HIF_INFO *p_info);
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+index cc9d220e3..b5f414748 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_dbg.c
+@@ -1424,6 +1424,14 @@ static _osal_inline_ INT32 stp_dbg_add_pkt(MTKSTP_DBG_T *stp_dbg, STP_DBG_HDR_T
+ 	else
+ 		body_sz = (hdr->len <= STP_DMP_SZ) ? (hdr->len) : (STP_DMP_SZ);
+ 
++	/*
++	 * Mainline port: no body, no bytes. stp_pkt is static: without this a
++	 * header-only entry (BT packets, see stp_dbg_pkt_log()) would carry the
++	 * bytes of an earlier packet into the ring.
++	 */
++	if (!body)
++		body_sz = 0;
++
+ 	hdr->no = stp_dbg->pkt_trace_no++;
+ 	memcpy((PUINT8) &stp_pkt.hdr, (PUINT8) hdr, hdr_sz);
+ 	if (body != NULL)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+index c62db13c3..0a7af67d5 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/linux/stp_sdio.c
+@@ -1880,15 +1880,12 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 				stp_sdio_txdbg_buffer[idx].bus_txlen = bus_txlen;
+ 				stp_sdio_txdbg_buffer[idx].four_byte_align_len =
+ 				    four_byte_align_len;
+-				/* store content */
+-				if (bus_txlen <= STP_SDIO_TX_ENTRY_SIZE) {
+-					memcpy(&stp_sdio_txdbg_buffer[idx].tx_pkt_buf[0], buf_tx,
+-					       bus_txlen);
+-				} else {
+-					memcpy(&stp_sdio_txdbg_buffer[idx].tx_pkt_buf[0], buf_tx,
+-					       STP_SDIO_TX_ENTRY_SIZE);
++				/*
++				 * Mainline port: content not stored (BT HCI
++				 * traffic carries the device address).
++				 */
++				if (bus_txlen > STP_SDIO_TX_ENTRY_SIZE)
+ 					STPSDIO_ERR_FUNC("abnormal bus_txlen (%d)!\n", bus_txlen);
+-				}
+ 			} while (0);
+ #endif
+ 			if (ret) {
+@@ -2067,15 +2064,12 @@ static VOID stp_sdio_tx_wkr(struct work_struct *work)
+ 				stp_sdio_txdbg_buffer[idx].bus_txlen = bus_txlen;
+ 				stp_sdio_txdbg_buffer[idx].four_byte_align_len =
+ 				    four_byte_align_len;
+-				/* store content */
+-				if (bus_txlen <= STP_SDIO_TX_ENTRY_SIZE) {
+-					memcpy(&stp_sdio_txdbg_buffer[idx].tx_pkt_buf[0], buf_tx,
+-					       bus_txlen);
+-				} else {
+-					memcpy(&stp_sdio_txdbg_buffer[idx].tx_pkt_buf[0], buf_tx,
+-					       STP_SDIO_TX_ENTRY_SIZE);
++				/*
++				 * Mainline port: content not stored (BT HCI
++				 * traffic carries the device address).
++				 */
++				if (bus_txlen > STP_SDIO_TX_ENTRY_SIZE)
+ 					STPSDIO_ERR_FUNC("abnormal bus_txlen(%d)!\n", bus_txlen);
+-				}
+ 			} while (0);
+ #endif
+ 
+@@ -2274,9 +2268,7 @@ static VOID stp_sdio_rx_wkr(struct work_struct *work)
+ 		stp_sdio_rxdbg_buffer[idx].ts = jiffies;
+ 		stp_sdio_rxdbg_buffer[idx].chisr_rxlen = chisr_rxlen;
+ 		stp_sdio_rxdbg_buffer[idx].bus_rxlen = bus_rxlen;
+-		/* store content */
+-		memcpy(&stp_sdio_rxdbg_buffer[idx].rx_pkt_buf[0], &p_info->pkt_buf.rx_buf[0],
+-		       bus_rxlen);
++		/* mainline port: content not stored (BT HCI traffic, device address) */
+ 	} while (0);
+ #endif
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index c697b46de..6ecca2da5 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -101,6 +101,13 @@ static struct platform_driver mtk_wmt_dev_drv = {
+ 	.driver = {
+ 		   .name = "mtk_wmt",
+ 		   .owner = THIS_MODULE,
++		   /*
++		    * Mainline port: no manual unbind through sysfs. The CONSYS
++		    * device is the parent of the Bluetooth HCI device and of
++		    * the CONSYS power state; it only goes away with wmt_drv,
++		    * which its users (btmtkstp, Wi-Fi) pin while loaded.
++		    */
++		   .suppress_bind_attrs = true,
+ #ifdef CONFIG_OF
+ 		   .of_match_table = apwmt_of_ids,
+ #endif
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index d2f0743d0..8106662a1 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -304,6 +304,33 @@ void mtk_wcn_mainline_latch_transport_fault(const char *reason);
+ bool mtk_wcn_mainline_transport_fault(void);
+ void mtk_wcn_mainline_register_transport_fault_cb(mtk_wcn_transport_fault_cb_t cb, void *ctx);
+ void mtk_wcn_mainline_unregister_transport_fault_cb(mtk_wcn_transport_fault_cb_t cb, void *ctx);
++
++/*
++ * WMT Bluetooth function state, kept here rather than in btmtkstp so that it
++ * outlives an unload of the Bluetooth driver. User space reads it from the
++ * read-only module parameter mtk_wcn_mainline.bt_state ("off", "turning_on",
++ * "on", "turning_off" or "unknown"); btmtkstp is the only writer.
++ *  - OFF: no BT function-on was requested since boot, or the last one was
++ *    followed by a function-off that WMT reported successful.
++ *  - TURNING_ON / TURNING_OFF: published before the blocking WMT call.
++ *  - UNKNOWN: a function-on or function-off whose outcome was not confirmed
++ *    (an error, or a timeout after which WMT may still complete the
++ *    abandoned operation and queue an unfenced compensating off), or a
++ *    failed whole-chip reset. Sticky until reboot; latching it pins this
++ *    module, so the state cannot be lost by unloading it.
++ * Setting returns the state in effect afterwards (UNKNOWN once latched).
++ * Safe in any context (spinlock).
++ */
++enum mtk_wcn_bt_state {
++	MTK_WCN_BT_OFF,
++	MTK_WCN_BT_TURNING_ON,
++	MTK_WCN_BT_ON,
++	MTK_WCN_BT_TURNING_OFF,
++	MTK_WCN_BT_UNKNOWN,
++};
++
++enum mtk_wcn_bt_state mtk_wcn_mainline_bt_state(void);
++enum mtk_wcn_bt_state mtk_wcn_mainline_bt_state_set(enum mtk_wcn_bt_state state);
+ /*
+  * Read a 32-bit CONN-domain register while holding the CONN power-state
+  * spinlock so concurrent power-down cannot gate the domain between the
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 32da8a2dc..09cfbcf06 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -38,6 +38,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/stdarg.h>
+ #include <linux/string.h>
++#include <linux/sysfs.h>
+ 
+ #include <mtk_wcn_mainline.h>
+ 
+@@ -1025,6 +1026,77 @@ bool mtk_wcn_mainline_transport_fault(void)
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_transport_fault);
+ 
++/* see enum mtk_wcn_bt_state in the header */
++static DEFINE_SPINLOCK(bt_state_lock);
++static enum mtk_wcn_bt_state bt_state = MTK_WCN_BT_OFF;
++
++static const char *const mtk_wcn_bt_state_name[] = {
++	[MTK_WCN_BT_OFF]	 = "off",
++	[MTK_WCN_BT_TURNING_ON]	 = "turning_on",
++	[MTK_WCN_BT_ON]		 = "on",
++	[MTK_WCN_BT_TURNING_OFF] = "turning_off",
++	[MTK_WCN_BT_UNKNOWN]	 = "unknown",
++};
++
++enum mtk_wcn_bt_state mtk_wcn_mainline_bt_state(void)
++{
++	enum mtk_wcn_bt_state state;
++	unsigned long flags;
++
++	spin_lock_irqsave(&bt_state_lock, flags);
++	state = bt_state;
++	spin_unlock_irqrestore(&bt_state_lock, flags);
++	return state;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_bt_state);
++
++enum mtk_wcn_bt_state mtk_wcn_mainline_bt_state_set(enum mtk_wcn_bt_state state)
++{
++	unsigned long flags;
++	bool latched = false;
++
++	if ((unsigned int)state >= ARRAY_SIZE(mtk_wcn_bt_state_name))
++		state = MTK_WCN_BT_UNKNOWN;
++	spin_lock_irqsave(&bt_state_lock, flags);
++	if (bt_state != MTK_WCN_BT_UNKNOWN) {
++		bt_state = state;
++		latched = state == MTK_WCN_BT_UNKNOWN;
++	}
++	state = bt_state;
++	spin_unlock_irqrestore(&bt_state_lock, flags);
++
++	if (latched) {
++		/* as the transport fault: the latch must survive an rmmod */
++		if (!try_module_get(THIS_MODULE))
++			pr_warn("Bluetooth state unknown latched while module is unloading\n");
++		pr_err("Bluetooth function state unknown: latched until reboot\n");
++	}
++	return state;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_bt_state_set);
++
++static int mtk_wcn_bt_state_param_get(char *buf, const struct kernel_param *kp)
++{
++	return sysfs_emit(buf, "%s\n", mtk_wcn_bt_state_name[mtk_wcn_mainline_bt_state()]);
++}
++
++/*
++ * Read only. The sysfs file is 0444, and the kernel parameter parser calls
++ * .set without a NULL check, so a load-time "bt_state=..." is refused here.
++ */
++static int mtk_wcn_bt_state_param_set(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++static const struct kernel_param_ops mtk_wcn_bt_state_param_ops = {
++	.set = mtk_wcn_bt_state_param_set,
++	.get = mtk_wcn_bt_state_param_get,
++};
++module_param_cb(bt_state, &mtk_wcn_bt_state_param_ops, NULL, 0444);
++MODULE_PARM_DESC(bt_state,
++		 "WMT Bluetooth function state (read only): off, turning_on, on, turning_off or unknown (sticky until reboot)");
++
+ bool mtk_wcn_mainline_conn_pwr_is_on(void)
+ {
+ 	return glue.conn_held;

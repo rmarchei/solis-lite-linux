@@ -18,13 +18,17 @@ systemctl enable \
 	solis-failsafe.service \
 	solis-boot-report.timer \
 	solis-sshd-keygen.service \
-	solis-wifi.timer
+	solis-wifi.timer \
+	solis-bt.timer
 # (the getty on the USB serial port is started by udev when ttyGS0 appears:
 # /etc/udev/rules.d/91-solis-ttygs0.rules)
 # headless: no display manager will ever want graphical.target
 systemctl set-default multi-user.target
 # nothing to manage yet; started by udev per interface when Wi-Fi is enabled
 systemctl disable wpa_supplicant.service
+# bluez enables bluetooth.service; solis-bt starts it when /etc/solis/bt.conf
+# says so (disabled, not masked: the D-Bus activation alias goes with it)
+systemctl disable bluetooth.service
 # Masked, not just disabled:
 #  - periodic jobs that download or rewrite things on their own
 #  - fstrim: a discard on the root would punch holes into debian.img, i.e.
@@ -44,6 +48,15 @@ systemctl mask \
 update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
 install -d -m 700 /var/lib/solis/wifi
 ln -sf /usr/local/lib/solis/wifi /usr/local/sbin/solis-wifi
+
+# --- Bluetooth: persistent fail-safe state directory, CLI symlink (shares
+# /usr/local/lib/solis/consys and the CONSYS lock with Wi-Fi). bt.conf can
+# hold this unit's address (BT_ADDRESS): root only, after the overlay copy
+# made it world-readable; solis-bt refuses to read it with any other mode.
+install -d -m 700 /var/lib/solis/bt
+ln -sf /usr/local/lib/solis/bt /usr/local/sbin/solis-bt
+chown root:root /etc/solis/bt.conf
+chmod 0600 /etc/solis/bt.conf
 
 # --- accounts: root has no password (serial autologin or opt-in SSH key).
 # Default admin user 'solis' (password 'solis', member of sudo) can log in by
@@ -110,4 +123,6 @@ systemd-analyze verify --man=no \
 	/etc/systemd/system/solis-sshd-keygen.service \
 	/etc/systemd/system/solis-wifi.service \
 	/etc/systemd/system/solis-wifi.timer \
+	/etc/systemd/system/solis-bt.service \
+	/etc/systemd/system/solis-bt.timer \
 	/etc/systemd/system/solis-wifi-ap.service 2>&1 | grep -v 'Failed to connect\|does not exist, proceeding\|Unit .* not found' || true

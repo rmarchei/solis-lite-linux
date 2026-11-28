@@ -1,0 +1,28 @@
+[Unit]
+Description=Solis: Bluetooth (MT6739 CONSYS, btmtkstp + BlueZ): load, address, power on (/etc/solis/bt.conf)
+# off switches: the unit shows "condition failed" and nothing is touched
+# (solis-bt up checks the same switches itself, for the CLI)
+ConditionKernelCommandLine=!solis.nobt
+ConditionPathExists=!/etc/solis/bt-disable
+ConditionPathExists=!/mnt/userdata/.disable-debian-bt
+ConditionPathExists=!/var/lib/solis/bt/disabled
+# a firmware source exists: this unit's vendor partition, or an image built with blobs
+ConditionPathExists=|/dev/disk/by-partlabel/vendor
+ConditionPathExists=|/usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg
+# CONSYS steps are serialised by /run/solis-consys.lock; the ordering only
+# makes a shutdown take Bluetooth down before Wi-Fi
+After=local-fs.target systemd-udevd.service dbus.service solis-wifi.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# exit 1 = skipped, not failed: unfinished earlier attempt, configuration, modules for this kernel, bluez, address, firmware
+ExecCondition=/usr/local/lib/solis/bt check
+ExecStart=/usr/local/lib/solis/bt up
+ExecStop=/usr/local/lib/solis/bt down
+# above the script's own deadlines (bt: BT_CHECK_BUDGET 300 s + BT_UP_BUDGET
+# 900 s, of which 120 s are kept for a rollback; BT_DOWN_BUDGET 210 s), with
+# 60 s / 30 s to spare: a unit kill never cuts a confirmation step short
+TimeoutStartSec=1260
+TimeoutStopSec=240
+Restart=no

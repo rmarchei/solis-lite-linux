@@ -1,0 +1,1449 @@
+From f46323e3e10ad87588a9ae4085ebaae9c0b15936 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 28 Nov 2026 19:33:58 +0100
+Subject: [PATCH 178/178] Bluetooth: mediatek: add btmtkstp HCI driver over
+ CONSYS WMT/STP
+
+---
+ arch/arm/configs/solis_wifi.config            |   30 +
+ drivers/misc/mediatek/Kconfig                 |   34 +-
+ drivers/misc/mediatek/connectivity/Makefile   |    1 +
+ .../misc/mediatek/connectivity/bt/Makefile    |   22 +
+ .../misc/mediatek/connectivity/bt/btmtkstp.c  | 1228 +++++++++++++++++
+ net/bluetooth/hci_core.c                      |   45 +-
+ 6 files changed, 1354 insertions(+), 6 deletions(-)
+ create mode 100644 drivers/misc/mediatek/connectivity/bt/Makefile
+ create mode 100644 drivers/misc/mediatek/connectivity/bt/btmtkstp.c
+
+diff --git a/arch/arm/configs/solis_wifi.config b/arch/arm/configs/solis_wifi.config
+index 9b3097c80..d82387f8a 100644
+--- a/arch/arm/configs/solis_wifi.config
++++ b/arch/arm/configs/solis_wifi.config
+@@ -84,3 +84,33 @@ CONFIG_MTK_COMBO_WIFI=m
+ # CONFIG_MTK_COMBO_WIFI_ANDROID_VENDOR is not set
+ # nl80211 testmode (MediaTek tools, AGPS events, sw-ctrl tunnel): off.
+ # CONFIG_NL80211_TESTMODE is not set
++
++#
++# Bluetooth: BlueZ core and the CONSYS HCI driver (btmtkstp.ko), all modules.
++# Nothing is loaded at boot: solis-bt.service loads btmtkstp only when
++# /etc/solis/bt.conf says so (btmtkstp has no alias; modprobe.d blacklists it).
++#
++# BT: Bluetooth core (bluetooth.ko); selects CRC16, CRYPTO, CRYPTO_LIB_AES,
++# CRYPTO_LIB_AES_CBC_MACS and CRYPTO_ECDH (ecdh_generic + ecc, as modules).
++CONFIG_BT=m
++# BT_BREDR / BT_LE: classic and Low Energy (both default y with BT; stated).
++CONFIG_BT_BREDR=y
++CONFIG_BT_LE=y
++# BT_RFCOMM (+TTY): serial port profile. BT_BNEP (+filters): PAN, the
++# hotspot use. Both modules.
++CONFIG_BT_RFCOMM=m
++CONFIG_BT_RFCOMM_TTY=y
++CONFIG_BT_BNEP=m
++CONFIG_BT_BNEP_MC_FILTER=y
++CONFIG_BT_BNEP_PROTO_FILTER=y
++# Not needed here: HID host, LED trigger, Microsoft/AOSP vendor extensions.
++# CONFIG_BT_HIDP is not set
++# CONFIG_BT_LEDS is not set
++# CONFIG_BT_MSFTEXT is not set
++# CONFIG_BT_AOSPEXT is not set
++# MTK_COMBO_BT_HCI: btmtkstp.ko, HCI over WMT/STP
++# (drivers/misc/mediatek/connectivity/bt/btmtkstp.c).
++CONFIG_MTK_COMBO_BT_HCI=m
++# bluetoothd: AF_ALG "ecb(aes)" and "cmac(aes)" (LE privacy and signing).
++CONFIG_CRYPTO_USER_API_SKCIPHER=m
++CONFIG_CRYPTO_CMAC=m
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+index 752cbd5ba..5659772f1 100644
+--- a/drivers/misc/mediatek/Kconfig
++++ b/drivers/misc/mediatek/Kconfig
+@@ -1,12 +1,12 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ #
+ # MediaTek connectivity (BTIF / WMT / CONSYS Wi-Fi) drivers imported from the
+-# vendor BSP. Only the top-level switches live here. btif/Kconfig and
+-# connectivity/Kconfig are the imported vendor files, kept as reference and
+-# not sourced.
++# vendor BSP, and the BlueZ HCI driver for the CONSYS Bluetooth function. Only
++# the top-level switches live here. btif/Kconfig and connectivity/Kconfig are
++# the imported vendor files, kept as reference and not sourced.
+ #
+ 
+-menu "MediaTek connectivity (BTIF, WMT, CONSYS Wi-Fi)"
++menu "MediaTek connectivity (BTIF, WMT, CONSYS Wi-Fi and Bluetooth)"
+ 	depends on ARCH_MEDIATEK || COMPILE_TEST
+ 
+ config MTK_WCN_MAINLINE
+@@ -106,4 +106,30 @@ config MTK_COMBO_WIFI
+ 	  If unsure, say N.
+ 
+ source "drivers/misc/mediatek/connectivity/wlan/Kconfig"
++
++# Not MTK_COMBO_BT: wmt/Makefile defines CONFIG_MTK_COMBO_BT=1 by hand for the
++# vendor WMT sources (BT function support inside wmt_drv).
++config MTK_COMBO_BT_HCI
++	tristate "MediaTek CONSYS Bluetooth (BlueZ HCI over WMT/STP)"
++	depends on MTK_COMBO && BT
++	help
++	  BlueZ HCI driver (btmtkstp) for the Bluetooth function of the
++	  MediaTek CONSYS combo chip, carried over the WMT/STP transport of
++	  wmt_drv; no user-space bridge and no /dev/stpbt. Opening the HCI
++	  device switches the WMT Bluetooth function on (and CONSYS with it
++	  when it was off); closing it switches the function off again.
++
++	  The module has no device table and no alias and is never loaded
++	  automatically. Loading it registers the controller, and the
++	  Bluetooth core powers it on once for its setup stage. The device
++	  address is read from the unit's NVRAM record, staged by user space
++	  in the firmware search path as mediatek/mt6739/nvram/BT_Addr;
++	  without a usable record the controller registers unconfigured
++	  until an address is set through the management interface.
++
++	  To compile this driver as a module, choose M here: the module
++	  will be called btmtkstp.
++
++	  If unsure, say N.
++
+ endmenu
+diff --git a/drivers/misc/mediatek/connectivity/Makefile b/drivers/misc/mediatek/connectivity/Makefile
+index 2054da6d0..2df6d7dad 100644
+--- a/drivers/misc/mediatek/connectivity/Makefile
++++ b/drivers/misc/mediatek/connectivity/Makefile
+@@ -1,3 +1,4 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ obj-$(CONFIG_MTK_COMBO)		+= wmt/
+ obj-$(CONFIG_MTK_COMBO_WIFI)	+= wlan/
++obj-$(CONFIG_MTK_COMBO_BT_HCI)	+= bt/
+diff --git a/drivers/misc/mediatek/connectivity/bt/Makefile b/drivers/misc/mediatek/connectivity/bt/Makefile
+new file mode 100644
+index 000000000..ec7a08c4a
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/bt/Makefile
+@@ -0,0 +1,22 @@
++# SPDX-License-Identifier: GPL-2.0-only
++#
++# btmtkstp.ko: BlueZ HCI driver for the Bluetooth function of the MT6739
++# CONSYS combo chip, over the WMT/STP transport of wmt_drv.
++#
++# The two macros below select declarations in the WMT/STP export headers
++# (stp_exp.h, wmt_exp.h) and must have the values wmt_drv is compiled with
++# (wmt/Makefile), as for the wmtWifi adaptor (wlan/adaptor/Makefile).
++#
++WMT_SRC := $(srctree)/drivers/misc/mediatek/connectivity/wmt/common_main
++
++ccflags-y += -I$(WMT_SRC)/include
++ccflags-y += -I$(WMT_SRC)/linux/include
++# shared headers of the WMT port: mtk_wcn_cmb_stub.h, mtk_wcn_mainline.h and
++# the connectivity build-in adapter compat headers
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/include
++ccflags-y += -I$(srctree)/drivers/misc/mediatek/connectivity/common
++
++ccflags-y += -DWMT_IDC_SUPPORT=1
++ccflags-y += -DMTK_WCN_WMT_STP_EXP_SYMBOL_ABSTRACT
++
++obj-$(CONFIG_MTK_COMBO_BT_HCI) += btmtkstp.o
+diff --git a/drivers/misc/mediatek/connectivity/bt/btmtkstp.c b/drivers/misc/mediatek/connectivity/bt/btmtkstp.c
+new file mode 100644
+index 000000000..16bd4996c
+--- /dev/null
++++ b/drivers/misc/mediatek/connectivity/bt/btmtkstp.c
+@@ -0,0 +1,1228 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * btmtkstp: BlueZ HCI driver for the Bluetooth function of the MediaTek
++ * CONSYS combo chip (MT6739 + MT6625LN), on top of the WMT/STP common driver
++ * (wmt_drv).
++ *
++ * Transport: the STP payload of function 0 (BT) is a plain H:4 stream, one
++ * packet type byte followed by the HCI packet. STP frames, sequence numbers,
++ * acknowledgements and retransmission are handled by wmt_drv. In "BlueZ"
++ * receive mode (mtk_wcn_stp_set_bluez(TRUE)) the STP parser hands every BT
++ * payload to btmtkstp_rx(); h4_recv_skb() reassembles packets, also when one
++ * spans STP frames.
++ *
++ * Power: open() switches the WMT BT function on (WMT powers CONSYS on first
++ * when BT is the first function), close() switches it off (CONSYS goes off
++ * with the last function). Nothing survives a close, so the core runs
++ * setup() at every open (HCI_QUIRK_NON_PERSISTENT_SETUP).
++ *
++ * Function state: published in mtk_wcn_mainline (module parameter
++ * mtk_wcn_mainline.bt_state, read only), which outlives this module.
++ * "turning_on" is published before WMT is asked, "on" only after WMT
++ * confirmed and no reset or removal raced, "off" only after WMT confirmed the
++ * function-off and no earlier outcome was uncertain. A function-on or -off
++ * that WMT did not confirm (a timed-out WMT operation can still complete
++ * later, and a late function-on is compensated by an unfenced function-off),
++ * or a failed whole-chip reset, latches "unknown" until reboot and
++ * quarantines this driver: no further open until the module is reloaded,
++ * and user space keeps the CONSYS base modules loaded.
++ *
++ * Loading the module registers the HCI device and the Bluetooth core powers
++ * it on once for its setup stage: loading is a hardware power-on attempt.
++ * There is no device table and no module alias, so nothing loads it
++ * automatically.
++ *
++ * Device address: setup() reads the unit's NVRAM record from the RAM
++ * firmware tree (BTS_ADDR_FW, staged mode 0600 by user space), or takes the
++ * address set through mgmt, programs it with the MediaTek vendor command
++ * 0xfc1a and verifies it with Read BD_ADDR. Every address goes through one
++ * policy (all-zero, broadcast, group and the MediaTek default 00:00:46:xx:xx:01
++ * are refused). Only the first setup after registration may end without a
++ * usable address: the controller is then registered unconfigured
++ * (HCI_QUIRK_INVALID_BDADDR) until user space sets an address through mgmt.
++ * Any later open (power cycle, hardware-error recovery, configuration) fails
++ * instead, and the core powers the controller down again. A configuration
++ * through mgmt (Set Public Address) that does not end in a configured init
++ * leaves the controller unconfigured again (HCI_QUIRK_INVALID_BDADDR; the
++ * core then announces the unconfigured index again, hci_power_on()), so a
++ * corrected address can be set: a failed init (close()) and an open() that
++ * fails before the core would call close() alike. post_init()
++ * requires the core's own Read BD_ADDR after its HCI Reset to return the
++ * programmed address. The address is never logged; only the outcome class.
++ *
++ * Whole-chip reset (WMT RESET_START ... RESET_END): a new reset generation
++ * starts, queued TX and the partial RX packet are dropped, and send() and RX
++ * framing stay closed until the session that was open at START has been torn
++ * down by close() and END has arrived. Every frame goes to STP with the STP TX
++ * epoch of its session (mtk_wcn_stp_send_data_epoch(), stp_exp.h): WMT
++ * disables STP before START, so STP refuses a frame dequeued before a reset,
++ * also one whose sender was preempted until after the reset. The recovery runs
++ * from recover_work, outside the WMT callback, until close() has ended the
++ * old session: while the core is still in its init it looks again later (the
++ * init may succeed after the driver's last check); otherwise it injects a
++ * Hardware Error event (the core closes and reopens) and checks that the
++ * session closed, retrying a bounded number of times. An event that cannot
++ * be delivered and a session that does not close are quarantined, and the
++ * device is closed through the core (hci_dev_close(), serialized with the
++ * core's own open and close); the close is then checked: HCI down, the BT
++ * function off or unknown. An exclusive user channel cannot be closed from
++ * here: the BT function state is published unknown, traffic stays closed and
++ * the session is followed until the channel's release closes it.
++ *
++ * Contexts:
++ *  - btmtkstp_rx(): STP parser (BTIF receive thread) inside rcu_read_lock()
++ *    (callback contract in stp_exp.h): never sleeps.
++ *  - btmtkstp_wmt_cb(): STP BTM thread with the WMT message-callback rwsem
++ *    read-held: never calls into WMT and never waits.
++ *  - btmtkstp_tx_work(): ordered workqueue; mtk_wcn_stp_send_data() sleeps.
++ *  - btmtkstp_recover_work(): system workqueue (delayed work); takes the
++ *    core's request lock in hci_dev_close(), which nothing holding it waits
++ *    for (only the module exit cancels it, after hci_unregister_dev()).
++ *  - the hci_dev operations: process context; open/close/setup/post_init/
++ *    set_bdaddr under the core's request lock, reset() from the command
++ *    timer work.
++ *
++ * The STP and WMT callbacks carry no context argument: one instance only.
++ */
++#define pr_fmt(fmt) KBUILD_MODNAME ": " fmt
++
++#include <linux/atomic.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/device.h>
++#include <linux/err.h>
++#include <linux/firmware.h>
++#include <linux/module.h>
++#include <linux/skbuff.h>
++#include <linux/slab.h>
++#include <linux/spinlock.h>
++#include <linux/string.h>
++#include <linux/workqueue.h>
++
++#include <net/bluetooth/bluetooth.h>
++#include <net/bluetooth/hci_core.h>
++#include <net/bluetooth/hci_h4.h>
++
++#include "osal_typedef.h"
++#include "stp_exp.h"
++#include "wmt_exp.h"
++#include "mtk_wcn_mainline.h"
++
++/* one STP send: H:4 type byte + HCI packet (STP_PSM_PACKET_SIZE_MAX) */
++#define BTS_MAX_FRAME		2000
++/* a send that returns 0 (STP window closed, PSM waking the link) is retried */
++#define BTS_TX_TRIES		100
++#define BTS_TX_RETRY_MS		20
++/* command-timeout recoveries without a completed init, then quarantine */
++#define BTS_MAX_RESETS		3
++/* reset recovery: look again while the core is in its init; check the close */
++#define BTS_RECOVER_RETRY_MS	100
++#define BTS_RECOVER_CHECK_MS	2000
++#define BTS_RECOVER_TRIES	3
++
++/* MediaTek "set BD address" vendor command (as drivers/bluetooth/btmtk.c) */
++#define BTS_OP_SET_BDADDR	0xfc1a
++/* the unit's NVRAM BT record, staged in the RAM firmware tree */
++#define BTS_ADDR_FW		"mediatek/mt6739/nvram/BT_Addr"
++#define BTS_ADDR_REC_SIZE	64	/* nvdata file */
++#define BTS_ADDR_BIN_SIZE	66	/* BinRegion copy: record + 2-byte trailer */
++
++enum {
++	BTS_OPEN,		/* open() done or running; cleared first by close() */
++	BTS_RESET,		/* WMT whole-chip reset: RESET_START seen, END pending */
++	BTS_RESET_PENDING,	/* reset seen: TX/RX closed until it is settled */
++	BTS_STALE,		/* the open session predates the reset: close pending */
++	BTS_DEAD,		/* quarantined until the module is reloaded */
++	BTS_REMOVING,		/* module exit started */
++};
++
++/* outcome classes of an address; the only thing ever logged */
++enum btmtkstp_addr_class {
++	BTS_ADDR_USABLE,
++	BTS_ADDR_MISSING,
++	BTS_ADDR_BAD_SIZE,
++	BTS_ADDR_ZERO,
++	BTS_ADDR_BROADCAST,
++	BTS_ADDR_MULTICAST,
++	BTS_ADDR_VENDOR_DEFAULT,
++};
++
++static const char *const btmtkstp_addr_class_name[] = {
++	[BTS_ADDR_USABLE]	  = "usable",
++	[BTS_ADDR_MISSING]	  = "missing",
++	[BTS_ADDR_BAD_SIZE]	  = "wrong size",
++	[BTS_ADDR_ZERO]		  = "all zero",
++	[BTS_ADDR_BROADCAST]	  = "broadcast",
++	[BTS_ADDR_MULTICAST]	  = "group (multicast) address",
++	[BTS_ADDR_VENDOR_DEFAULT] = "vendor default",
++};
++
++static const char *const btmtkstp_state_name[] = {
++	[MTK_WCN_BT_OFF]	 = "off",
++	[MTK_WCN_BT_TURNING_ON]	 = "turning_on",
++	[MTK_WCN_BT_ON]		 = "on",
++	[MTK_WCN_BT_TURNING_OFF] = "turning_off",
++	[MTK_WCN_BT_UNKNOWN]	 = "unknown",
++};
++
++struct btmtkstp {
++	struct hci_dev *hdev;
++	unsigned long flags;		/* BTS_* bits */
++	struct workqueue_struct *wq;	/* ordered: one sender at a time */
++	struct work_struct tx_work;
++	struct delayed_work recover_work;
++	struct sk_buff_head txq;	/* H:4 framed, ready for STP */
++	/*
++	 * lock: rx_skb, reset_gen, open_gen, tx_epoch, closes, recover_track,
++	 * the OPEN/RESET/RESET_PENDING/STALE transitions, and admission to txq
++	 * (send() and the TX worker's requeue), so a reset cannot pass between
++	 * a check and a queueing.
++	 */
++	spinlock_t lock;
++	struct sk_buff *rx_skb;		/* partial packet: NULL or valid skb */
++	u32 reset_gen;			/* whole-chip resets seen */
++	u32 open_gen;			/* reset_gen when this session opened */
++	u32 tx_epoch;			/* STP TX epoch of this session */
++	u32 closes;			/* sessions ended (btmtkstp_session_done()) */
++	bool recover_track;		/* recover_work follows a session to its close */
++	u32 recover_closes;		/* recover_work only: closes when it began */
++	bool recover_held;		/* recover_work only: a user channel holds it */
++	int recover_tries;		/* recover_work only */
++	atomic_t resets;		/* reset() calls since the last init */
++	bool func_on;			/* WMT BT function switched on by open() */
++	bool ever_on;			/* a function-on was requested since load */
++	bool uncertain;			/* an unconfirmed WMT outcome since load */
++	bool ever_configured;		/* a configured init completed since load */
++	bool config_pending;		/* this session configures (HCI_CONFIG) */
++	bool addr_set;			/* addr programmed and read back, this open */
++	bdaddr_t addr;			/* never logged; cleared at close */
++};
++
++static struct btmtkstp *g_bt;
++
++static const struct h4_recv_pkt btmtkstp_pkts[] = {
++	{ H4_RECV_ACL,   .recv = hci_recv_frame },
++	{ H4_RECV_SCO,   .recv = hci_recv_frame },
++	{ H4_RECV_EVENT, .recv = hci_recv_frame },
++};
++
++/* TX and RX framing allowed (caller holds bt->lock, or accepts a race) */
++static bool btmtkstp_traffic_ok(struct btmtkstp *bt)
++{
++	return test_bit(BTS_OPEN, &bt->flags) &&
++	       !test_bit(BTS_RESET_PENDING, &bt->flags) &&
++	       !test_bit(BTS_DEAD, &bt->flags) &&
++	       !test_bit(BTS_REMOVING, &bt->flags);
++}
++
++/* STP parser, inside rcu_read_lock() (stp_exp.h): must not sleep */
++static void btmtkstp_rx(u8 *data, int size)
++{
++	struct btmtkstp *bt = READ_ONCE(g_bt);
++	struct hci_dev *hdev;
++	unsigned long flags;
++
++	if (!bt || !data || size <= 0)
++		return;
++	hdev = bt->hdev;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	if (btmtkstp_traffic_ok(bt)) {
++		bt->rx_skb = h4_recv_skb(hdev, NULL, NULL, bt->rx_skb, data, size,
++					 btmtkstp_pkts, ARRAY_SIZE(btmtkstp_pkts));
++		if (IS_ERR(bt->rx_skb)) {
++			/* rest of this STP frame dropped; resync on the next one */
++			hdev->stat.err_rx++;
++			bt->rx_skb = NULL;
++		} else {
++			hdev->stat.byte_rx += size;
++		}
++	}
++	spin_unlock_irqrestore(&bt->lock, flags);
++}
++
++/*
++ * Quarantine: BTS_DEAD until the module is reloaded, queued frames dropped.
++ * recover_work then makes the core close the device if it is up; open()
++ * refuses from here on. True on the first quarantine.
++ */
++static bool __btmtkstp_quarantine(struct btmtkstp *bt, const char *why)
++{
++	bool first = !test_and_set_bit(BTS_DEAD, &bt->flags);
++
++	skb_queue_purge(&bt->txq);
++	if (first)
++		bt_dev_err(bt->hdev, "quarantined until module reload: %s", why);
++	return first;
++}
++
++static void btmtkstp_quarantine(struct btmtkstp *bt, const char *why)
++{
++	if (__btmtkstp_quarantine(bt, why))
++		mod_delayed_work(system_percpu_wq, &bt->recover_work, 0);
++}
++
++/* the BT function state is not known: published unknown until reboot */
++static void btmtkstp_mark_unknown(struct btmtkstp *bt)
++{
++	bt->uncertain = true;
++	mtk_wcn_mainline_bt_state_set(MTK_WCN_BT_UNKNOWN);
++}
++
++/* unconfirmed WMT outcome: unknown until reboot, quarantined until reload */
++static void btmtkstp_latch_unknown(struct btmtkstp *bt, const char *why)
++{
++	btmtkstp_mark_unknown(bt);
++	btmtkstp_quarantine(bt, why);
++}
++
++/* the reset is settled once END arrived and the pre-reset session is gone */
++static void btmtkstp_reset_settle(struct btmtkstp *bt)
++{
++	lockdep_assert_held(&bt->lock);
++	if (!test_bit(BTS_RESET, &bt->flags) && !test_bit(BTS_STALE, &bt->flags) &&
++	    !test_bit(BTS_DEAD, &bt->flags) &&
++	    test_and_clear_bit(BTS_RESET_PENDING, &bt->flags))
++		bt_dev_info(bt->hdev, "whole-chip reset recovery complete");
++}
++
++/*
++ * End of a session (close, or a failed open): it no longer predates a reset.
++ * A session recover_work follows is checked by it now.
++ */
++static void btmtkstp_session_done(struct btmtkstp *bt)
++{
++	unsigned long flags;
++	bool track;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	clear_bit(BTS_STALE, &bt->flags);
++	btmtkstp_reset_settle(bt);
++	bt->closes++;
++	track = bt->recover_track;
++	spin_unlock_irqrestore(&bt->lock, flags);
++	if (track)
++		mod_delayed_work(system_percpu_wq, &bt->recover_work, 0);
++}
++
++/* recover_work starts following the session to its close; true the first time */
++static bool btmtkstp_recover_track(struct btmtkstp *bt, u32 seen)
++{
++	unsigned long flags;
++	bool first;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	first = !bt->recover_track;
++	if (first) {
++		bt->recover_track = true;
++		bt->recover_closes = seen;	/* closes when the session was seen open */
++	}
++	spin_unlock_irqrestore(&bt->lock, flags);
++	return first;
++}
++
++/* has the followed session ended (btmtkstp_session_done())? */
++static bool btmtkstp_recover_closed(struct btmtkstp *bt)
++{
++	unsigned long flags;
++	bool closed;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	closed = bt->recover_track && bt->closes != bt->recover_closes;
++	spin_unlock_irqrestore(&bt->lock, flags);
++	return closed;
++}
++
++/*
++ * The followed session ended (closed through the core, or at the release of
++ * a user channel): the core must be down and the BT function off, or
++ * unknown. Anything else is published unknown.
++ */
++static void btmtkstp_recover_ended(struct btmtkstp *bt)
++{
++	struct hci_dev *hdev = bt->hdev;
++	enum mtk_wcn_bt_state state;
++	unsigned long flags;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	bt->recover_track = false;
++	spin_unlock_irqrestore(&bt->lock, flags);
++	bt->recover_held = false;
++	bt->recover_tries = 0;
++
++	state = mtk_wcn_mainline_bt_state();
++	if (test_bit(HCI_UP, &hdev->flags) || bt->func_on ||
++	    (state != MTK_WCN_BT_OFF && state != MTK_WCN_BT_UNKNOWN)) {
++		bt_dev_err(hdev, "stale session closed, but HCI or the BT function is still up");
++		btmtkstp_mark_unknown(bt);
++		state = MTK_WCN_BT_UNKNOWN;
++	}
++	bt_dev_warn(hdev, "stale session closed: HCI down, BT function %s",
++		    state == MTK_WCN_BT_OFF ? "off" : "state unknown until reboot");
++}
++
++/*
++ * The core did not end the quarantined session itself: close the device
++ * through the core (hci_dev_close(), as HCIDEVDOWN: under the core's request
++ * lock, after an open or close in progress), then check the close. Still open
++ * (-EBUSY: an exclusive user channel took it meanwhile; the next check holds
++ * it): otherwise unresolved, the BT function state is published unknown, and
++ * the next check tries again.
++ */
++static void btmtkstp_recover_close(struct btmtkstp *bt, u32 seen)
++{
++	struct hci_dev *hdev = bt->hdev;
++	int err;
++
++	if (btmtkstp_recover_track(bt, seen))
++		bt_dev_warn(hdev, "closing the stale session through the core");
++	err = hci_dev_close(hdev->id);
++	if (test_bit(BTS_REMOVING, &bt->flags))
++		return;			/* hci_unregister_dev() closes */
++	if (btmtkstp_recover_closed(bt)) {
++		btmtkstp_recover_ended(bt);
++		return;
++	}
++	if (err != -EBUSY) {
++		if (!bt->uncertain)
++			bt_dev_err(hdev, "the core did not close the stale session (%d): BT function state unknown",
++				   err);
++		btmtkstp_mark_unknown(bt);
++	}
++	schedule_delayed_work(&bt->recover_work, msecs_to_jiffies(BTS_RECOVER_CHECK_MS));
++}
++
++/*
++ * An exclusive user channel holds the session: the core passes its events to
++ * the channel unprocessed and refuses hci_dev_close() while it is bound, so
++ * only the channel's release (hci_sock_release(): hci_dev_do_close()) ends
++ * it. Until then the BT function state is published unknown, traffic stays
++ * closed, and the session is followed; its close is checked by
++ * btmtkstp_recover_ended().
++ */
++static void btmtkstp_recover_hold(struct btmtkstp *bt, u32 seen)
++{
++	struct hci_dev *hdev = bt->hdev;
++
++	btmtkstp_recover_track(bt, seen);
++	if (!bt->recover_held) {
++		bt->recover_held = true;
++		__btmtkstp_quarantine(bt, "reset recovery needs the user channel closed");
++		btmtkstp_mark_unknown(bt);
++		bt_dev_err(hdev, "HCI user channel owner still holds the stale session: BT function state unknown until the channel is released");
++		hci_reset_dev(hdev);	/* passed to the channel; no close follows */
++	}
++	schedule_delayed_work(&bt->recover_work, msecs_to_jiffies(BTS_RECOVER_CHECK_MS));
++}
++
++/*
++ * Recovery, in process context outside the WMT callback, until close() has
++ * ended a session that predates a finished whole-chip reset, or a quarantined
++ * one: the core closes on a Hardware Error event (stock injects 04 10 01 00)
++ * and reopens unless quarantined. While the core is in its init, it looks
++ * again later: the init either fails (and the core closes) or succeeds after
++ * the driver's last check. After an injection it checks that the session
++ * closed and tries again, BTS_RECOVER_TRIES times. An event that cannot be
++ * delivered, or a session still open after the last try, is quarantined and
++ * closed through the core; an exclusive user channel is held until its
++ * release. Either way the session is followed to its close, which is checked.
++ */
++static void btmtkstp_recover_work(struct work_struct *work)
++{
++	struct btmtkstp *bt = container_of(to_delayed_work(work), struct btmtkstp,
++					   recover_work);
++	struct hci_dev *hdev = bt->hdev;
++	unsigned long flags;
++	bool act, track, closed;
++	u32 seen;
++	int err;
++
++	if (test_bit(BTS_REMOVING, &bt->flags))
++		return;			/* hci_unregister_dev() closes */
++
++	spin_lock_irqsave(&bt->lock, flags);
++	act = test_bit(BTS_OPEN, &bt->flags) &&
++	      ((test_bit(BTS_STALE, &bt->flags) && !test_bit(BTS_RESET, &bt->flags)) ||
++	       test_bit(BTS_DEAD, &bt->flags));
++	seen = bt->closes;
++	track = bt->recover_track;
++	closed = track && seen != bt->recover_closes;
++	spin_unlock_irqrestore(&bt->lock, flags);
++	if (closed) {
++		btmtkstp_recover_ended(bt);
++		return;
++	}
++	if (!act) {
++		/* closed, or nothing to recover; a followed close() calls back */
++		if (!track)
++			bt->recover_tries = 0;
++		return;
++	}
++	if (test_bit(HCI_INIT, &hdev->flags)) {
++		schedule_delayed_work(&bt->recover_work,
++				      msecs_to_jiffies(BTS_RECOVER_RETRY_MS));
++		return;
++	}
++	if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL)) {
++		btmtkstp_recover_hold(bt, seen);
++		return;
++	}
++	if (!track) {
++		if (++bt->recover_tries <= BTS_RECOVER_TRIES) {
++			err = hci_reset_dev(hdev);
++			if (!err) {
++				schedule_delayed_work(&bt->recover_work,
++						      msecs_to_jiffies(BTS_RECOVER_CHECK_MS));
++				return;
++			}
++			/* -ENXIO: neither up nor in init; -ENOMEM: no event */
++			bt_dev_err(hdev, "recovery event not delivered (%d)", err);
++			__btmtkstp_quarantine(bt, "recovery event not delivered");
++		} else {
++			__btmtkstp_quarantine(bt, "the session did not close after recovery");
++		}
++	}
++	btmtkstp_recover_close(bt, seen);
++}
++
++/*
++ * The STP epoch of this session ended without (or before) a reset message:
++ * the session is over, as after RESET_START; recover_work closes it. (After
++ * a RESET_START the session is stale already; close() clears BTS_OPEN before
++ * it waits for the TX worker.)
++ */
++static void btmtkstp_epoch_ended(struct btmtkstp *bt)
++{
++	unsigned long flags;
++	bool first = false;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	if (test_bit(BTS_OPEN, &bt->flags) && !test_and_set_bit(BTS_STALE, &bt->flags)) {
++		set_bit(BTS_RESET_PENDING, &bt->flags);
++		first = true;
++	}
++	spin_unlock_irqrestore(&bt->lock, flags);
++	skb_queue_purge(&bt->txq);
++	if (!first)
++		return;
++	bt_dev_warn(bt->hdev, "STP transport restarted during the session: closing it");
++	mod_delayed_work(system_percpu_wq, &bt->recover_work, 0);
++}
++
++static void btmtkstp_tx_work(struct work_struct *work)
++{
++	struct btmtkstp *bt = container_of(work, struct btmtkstp, tx_work);
++	struct hci_dev *hdev = bt->hdev;
++	struct sk_buff *skb;
++	unsigned long flags;
++	bool requeued;
++	int tries = 0;
++	u32 gen, epoch;
++	int ret;
++
++	for (;;) {
++		spin_lock_irqsave(&bt->lock, flags);
++		gen = bt->reset_gen;		/* the generation this skb belongs to */
++		epoch = bt->tx_epoch;
++		skb = btmtkstp_traffic_ok(bt) ? skb_dequeue(&bt->txq) : NULL;
++		spin_unlock_irqrestore(&bt->lock, flags);
++		if (!skb)
++			return;
++
++		/* STP refuses it once the session's epoch ended (a reset) */
++		ret = mtk_wcn_stp_send_data_epoch(skb->data, skb->len, BT_TASK_INDX, epoch);
++		if (ret > 0 && (unsigned int)ret == skb->len) {
++			hdev->stat.byte_tx += skb->len;
++			kfree_skb(skb);
++			tries = 0;
++			continue;
++		}
++		if (ret == -ESTALE) {
++			hdev->stat.err_tx++;
++			kfree_skb(skb);		/* never sent: the transport was reset */
++			btmtkstp_epoch_ended(bt);
++			tries = 0;
++			continue;
++		}
++		if (mtk_wcn_mainline_transport_fault()) {
++			/* STP returns 0 for ever: never retry, drop everything */
++			hdev->stat.err_tx++;
++			kfree_skb(skb);
++			btmtkstp_quarantine(bt, "transport fault latched");
++			return;
++		}
++
++		requeued = false;
++		if (ret == 0 && ++tries < BTS_TX_TRIES) {
++			/* window closed or link waking: keep the order, same generation only */
++			spin_lock_irqsave(&bt->lock, flags);
++			if (gen == bt->reset_gen && btmtkstp_traffic_ok(bt)) {
++				skb_queue_head(&bt->txq, skb);
++				requeued = true;
++			}
++			spin_unlock_irqrestore(&bt->lock, flags);
++		}
++		if (requeued) {
++			msleep(BTS_TX_RETRY_MS);
++			continue;
++		}
++		hdev->stat.err_tx++;
++		if (gen == READ_ONCE(bt->reset_gen) && btmtkstp_traffic_ok(bt))
++			bt_dev_err_ratelimited(hdev, "STP send failed (%d after %d tries)",
++					       ret, tries);
++		kfree_skb(skb);			/* never resent across a reset */
++		tries = 0;
++	}
++}
++
++static int btmtkstp_send(struct hci_dev *hdev, struct sk_buff *skb)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++	u8 type = hci_skb_pkt_type(skb);
++	unsigned long flags;
++	int err;
++
++	if (test_bit(BTS_DEAD, &bt->flags) || test_bit(BTS_REMOVING, &bt->flags))
++		return -ENODEV;			/* the core frees the skb */
++	if (!btmtkstp_traffic_ok(bt))
++		return -EBUSY;
++
++	switch (type) {
++	case HCI_COMMAND_PKT:
++	case HCI_ACLDATA_PKT:
++	case HCI_SCODATA_PKT:
++		break;
++	default:
++		return -EILSEQ;
++	}
++	if (skb->len + 1 > BTS_MAX_FRAME)
++		return -EMSGSIZE;
++
++	err = skb_cow_head(skb, 1);
++	if (err)
++		return err;
++	*(u8 *)skb_push(skb, 1) = type;		/* H:4 packet type */
++
++	spin_lock_irqsave(&bt->lock, flags);
++	if (!btmtkstp_traffic_ok(bt)) {
++		/* a reset or close got in: never queue into a new generation */
++		spin_unlock_irqrestore(&bt->lock, flags);
++		skb_pull(skb, 1);
++		return -EBUSY;
++	}
++	skb_queue_tail(&bt->txq, skb);
++	spin_unlock_irqrestore(&bt->lock, flags);
++
++	switch (type) {
++	case HCI_COMMAND_PKT:
++		hdev->stat.cmd_tx++;
++		break;
++	case HCI_ACLDATA_PKT:
++		hdev->stat.acl_tx++;
++		break;
++	case HCI_SCODATA_PKT:
++		hdev->stat.sco_tx++;
++		break;
++	}
++	queue_work(bt->wq, &bt->tx_work);
++	return 0;
++}
++
++/* stop RX and wait until btmtkstp_rx() cannot be running (stp_exp.h) */
++static void btmtkstp_stop_rx(struct btmtkstp *bt)
++{
++	struct sk_buff *skb;
++	unsigned long flags;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	clear_bit(BTS_OPEN, &bt->flags);
++	spin_unlock_irqrestore(&bt->lock, flags);
++
++	mtk_wcn_stp_set_bluez(MTK_WCN_BOOL_FALSE);
++	mtk_wcn_stp_register_if_rx(NULL);	/* synchronize_rcu() */
++
++	spin_lock_irqsave(&bt->lock, flags);
++	skb = bt->rx_skb;
++	bt->rx_skb = NULL;
++	spin_unlock_irqrestore(&bt->lock, flags);
++	kfree_skb(skb);
++}
++
++/*
++ * WMT BT function off (blocks, bounded by WMT). "off" is published only for
++ * a confirmed off with no earlier uncertain outcome; anything else latches
++ * "unknown".
++ */
++static bool btmtkstp_func_off(struct btmtkstp *bt)
++{
++	bool ok;
++
++	mtk_wcn_mainline_bt_state_set(MTK_WCN_BT_TURNING_OFF);	/* kept if unknown */
++	ok = mtk_wcn_wmt_func_off(WMTDRV_TYPE_BT) == MTK_WCN_BOOL_TRUE;
++	bt->func_on = false;
++	if (ok && !bt->uncertain &&
++	    mtk_wcn_mainline_bt_state_set(MTK_WCN_BT_OFF) == MTK_WCN_BT_OFF)
++		return true;
++	btmtkstp_latch_unknown(bt, ok ? "BT function state unknown" :
++				   "BT function off failed or timed out");
++	return false;
++}
++
++/* a whole-chip reset, a quarantine or the module exit got in during open() */
++static bool btmtkstp_open_raced(struct btmtkstp *bt)
++{
++	unsigned long flags;
++	bool raced;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	raced = bt->reset_gen != bt->open_gen || !btmtkstp_traffic_ok(bt);
++	spin_unlock_irqrestore(&bt->lock, flags);
++	return raced;
++}
++
++/*
++ * A configuration through mgmt (HCI_CONFIG) that does not end in a configured
++ * init: the controller is unconfigured again, so that the core announces an
++ * unconfigured index whose missing option is the address (hci_power_on(),
++ * Read Config Info) and a corrected address can be set
++ */
++static void btmtkstp_unconfigure(struct hci_dev *hdev, struct btmtkstp *bt)
++{
++	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
++	bt->config_pending = false;
++	bt_dev_warn(hdev, "configuration not completed: controller unconfigured again");
++}
++
++static int btmtkstp_open_session(struct hci_dev *hdev, struct btmtkstp *bt)
++{
++	unsigned long flags;
++
++	if (test_bit(BTS_REMOVING, &bt->flags))
++		return -ENODEV;
++	if (test_bit(BTS_DEAD, &bt->flags) ||
++	    mtk_wcn_mainline_bt_state() == MTK_WCN_BT_UNKNOWN) {
++		bt_dev_err(hdev, "BT function state unknown or driver quarantined: not opening");
++		return -EIO;
++	}
++	if (mtk_wcn_mainline_transport_fault()) {
++		btmtkstp_quarantine(bt, "transport fault latched");
++		return -EIO;
++	}
++
++	spin_lock_irqsave(&bt->lock, flags);
++	if (test_bit(BTS_RESET_PENDING, &bt->flags)) {
++		spin_unlock_irqrestore(&bt->lock, flags);
++		return -EBUSY;			/* whole-chip reset not settled */
++	}
++	bt->open_gen = bt->reset_gen;
++	set_bit(BTS_OPEN, &bt->flags);
++	spin_unlock_irqrestore(&bt->lock, flags);
++
++	bt->addr_set = false;
++	bt->config_pending = hci_dev_test_flag(hdev, HCI_CONFIG);
++	mtk_wcn_stp_register_if_rx(btmtkstp_rx);
++	mtk_wcn_stp_set_bluez(MTK_WCN_BOOL_TRUE);	/* host-side routing only */
++
++	/* "may be on" is visible before WMT is asked */
++	mtk_wcn_mainline_bt_state_set(MTK_WCN_BT_TURNING_ON);
++	bt->ever_on = true;
++	if (mtk_wcn_wmt_func_on(WMTDRV_TYPE_BT) != MTK_WCN_BOOL_TRUE) {	/* blocks */
++		/*
++		 * Failed or timed out. A timed-out FUNC_ON stays with mtk_wmtd,
++		 * may still succeed and then queues an unfenced FUNC_OFF: no
++		 * completion can be observed from here.
++		 */
++		bt_dev_err(hdev, "BT function on failed");
++		btmtkstp_latch_unknown(bt, "BT function on failed or timed out");
++		goto fail;
++	}
++	bt->func_on = true;
++	spin_lock_irqsave(&bt->lock, flags);
++	bt->tx_epoch = mtk_wcn_stp_tx_epoch();	/* after a CONSYS power-on, if any */
++	spin_unlock_irqrestore(&bt->lock, flags);
++	if (btmtkstp_open_raced(bt)) {
++		bt_dev_err(hdev, "whole-chip reset or removal during BT function on");
++		goto fail_off;
++	}
++	if (mtk_wcn_stp_is_ready() != MTK_WCN_BOOL_TRUE) {
++		bt_dev_err(hdev, "STP not ready after BT function on");
++		goto fail_off;
++	}
++	if (mtk_wcn_mainline_bt_state_set(MTK_WCN_BT_ON) != MTK_WCN_BT_ON) {
++		bt_dev_err(hdev, "BT function state became unknown during open");
++		goto fail_off;
++	}
++	bt_dev_info(hdev, "BT function on");
++	return 0;
++
++fail_off:
++	btmtkstp_func_off(bt);
++fail:
++	btmtkstp_stop_rx(bt);
++	btmtkstp_session_done(bt);
++	return -EIO;
++}
++
++/*
++ * The core calls close() only after a successful open(): a configuration
++ * whose open() fails, on any path, is ended here instead
++ */
++static int btmtkstp_open(struct hci_dev *hdev)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++	int err;
++
++	err = btmtkstp_open_session(hdev, bt);
++	if (err && hci_dev_test_flag(hdev, HCI_CONFIG))
++		btmtkstp_unconfigure(hdev, bt);
++	return err;
++}
++
++static int btmtkstp_close(struct hci_dev *hdev)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++	bool was_on = bt->func_on;
++	unsigned long flags;
++	bool ok = true;
++
++	spin_lock_irqsave(&bt->lock, flags);
++	clear_bit(BTS_OPEN, &bt->flags);	/* RX and TX stop here */
++	spin_unlock_irqrestore(&bt->lock, flags);
++	cancel_work_sync(&bt->tx_work);		/* a running send is bounded by STP */
++	skb_queue_purge(&bt->txq);
++
++	if (was_on)
++		ok = btmtkstp_func_off(bt);	/* blocks, bounded by WMT */
++	btmtkstp_stop_rx(bt);
++
++	bt->addr_set = false;
++	memzero_explicit(&bt->addr, sizeof(bt->addr));
++	if (bt->config_pending)		/* the init of a configuration failed */
++		btmtkstp_unconfigure(hdev, bt);
++	btmtkstp_session_done(bt);
++	if (was_on)
++		bt_dev_info(hdev, "BT function off %s", ok ? "OK" : "FAILED");
++	return ok ? 0 : -EIO;
++}
++
++static int btmtkstp_flush(struct hci_dev *hdev)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++
++	skb_queue_purge(&bt->txq);
++	return 0;
++}
++
++/* six address bytes, most significant first (display order) */
++static enum btmtkstp_addr_class btmtkstp_addr_classify(const u8 *a)
++{
++	static const u8 zero[6];
++	static const u8 ones[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
++
++	if (!memcmp(a, zero, sizeof(zero)))
++		return BTS_ADDR_ZERO;
++	if (!memcmp(a, ones, sizeof(ones)))
++		return BTS_ADDR_BROADCAST;
++	if (a[0] & 0x01)			/* I/G bit of the company ID */
++		return BTS_ADDR_MULTICAST;
++	if (a[0] == 0x00 && a[1] == 0x00 && a[2] == 0x46 && a[5] == 0x01)
++		return BTS_ADDR_VENDOR_DEFAULT;	/* 00:00:46:xx:xx:01 */
++	return BTS_ADDR_USABLE;
++}
++
++/* the same policy for an HCI (LSB-first) address */
++static enum btmtkstp_addr_class btmtkstp_bdaddr_classify(const bdaddr_t *ba)
++{
++	enum btmtkstp_addr_class cls;
++	u8 disp[6];
++	int i;
++
++	for (i = 0; i < 6; i++)
++		disp[i] = ba->b[5 - i];
++	cls = btmtkstp_addr_classify(disp);
++	memzero_explicit(disp, sizeof(disp));
++	return cls;
++}
++
++/* the unit's address from the staged NVRAM record, in HCI (LSB-first) order */
++static int btmtkstp_load_addr(struct hci_dev *hdev, bdaddr_t *addr)
++{
++	enum btmtkstp_addr_class cls;
++	const struct firmware *fw;
++	int i;
++
++	if (request_firmware_direct(&fw, BTS_ADDR_FW, &hdev->dev)) {
++		cls = BTS_ADDR_MISSING;
++	} else {
++		if (fw->size != BTS_ADDR_REC_SIZE && fw->size != BTS_ADDR_BIN_SIZE)
++			cls = BTS_ADDR_BAD_SIZE;
++		else
++			cls = btmtkstp_addr_classify(fw->data);
++		if (cls == BTS_ADDR_USABLE)
++			for (i = 0; i < 6; i++)
++				addr->b[i] = fw->data[5 - i];
++		release_firmware(fw);
++	}
++
++	if (cls == BTS_ADDR_USABLE) {
++		bt_dev_info(hdev, "address record: usable");
++		return 0;
++	}
++	bt_dev_warn(hdev, "address record: %s", btmtkstp_addr_class_name[cls]);
++	return -ENOENT;
++}
++
++static int btmtkstp_read_bdaddr(struct hci_dev *hdev, bdaddr_t *out)
++{
++	struct hci_rp_read_bd_addr *rp;
++	struct sk_buff *skb;
++	int err = 0;
++
++	skb = __hci_cmd_sync(hdev, HCI_OP_READ_BD_ADDR, 0, NULL, HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb))
++		return PTR_ERR(skb);
++	if (skb->len != sizeof(*rp)) {
++		err = -EIO;
++	} else {
++		rp = (struct hci_rp_read_bd_addr *)skb->data;
++		if (rp->status)
++			err = -EIO;
++		else
++			bacpy(out, &rp->bdaddr);
++	}
++	kfree_skb(skb);
++	return err;
++}
++
++/*
++ * The common programming entry: setup() for the record or the mgmt address,
++ * and the core (unconfigured-to-configured) for the mgmt address, possibly
++ * twice per open. Applies the address policy, programs the address and
++ * reads it back. Some MediaTek ROMs apply 0xfc1a only at the next HCI
++ * Reset, so a first mismatch is followed by one HCI Reset and a second
++ * read. Only the outcome is logged, never an address.
++ */
++static int btmtkstp_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++	enum btmtkstp_addr_class cls;
++	bool after_reset = false;
++	struct sk_buff *skb;
++	bdaddr_t now;
++	int err;
++
++	bt->addr_set = false;
++	memzero_explicit(&bt->addr, sizeof(bt->addr));
++
++	cls = btmtkstp_bdaddr_classify(bdaddr);
++	if (cls != BTS_ADDR_USABLE) {
++		bt_dev_err(hdev, "address refused: %s", btmtkstp_addr_class_name[cls]);
++		return -EINVAL;
++	}
++
++	skb = __hci_cmd_sync(hdev, BTS_OP_SET_BDADDR, sizeof(*bdaddr), bdaddr,
++			     HCI_INIT_TIMEOUT);
++	if (IS_ERR(skb)) {
++		err = PTR_ERR(skb);
++		bt_dev_err(hdev, "address programming failed (%d)", err);
++		return err;
++	}
++	kfree_skb(skb);
++
++	err = btmtkstp_read_bdaddr(hdev, &now);
++	if (!err && bacmp(&now, bdaddr)) {
++		after_reset = true;
++		skb = __hci_cmd_sync(hdev, HCI_OP_RESET, 0, NULL, HCI_INIT_TIMEOUT);
++		if (IS_ERR(skb)) {
++			err = PTR_ERR(skb);
++		} else {
++			kfree_skb(skb);
++			err = btmtkstp_read_bdaddr(hdev, &now);
++		}
++	}
++	if (err) {
++		bt_dev_err(hdev, "address read-back failed (%d)", err);
++	} else if (bacmp(&now, bdaddr)) {
++		bt_dev_err(hdev, "address mismatch");
++		err = -EADDRNOTAVAIL;
++	} else {
++		bt_dev_info(hdev, "address programmed%s",
++			    after_reset ? " (applied at HCI Reset)" : "");
++		bacpy(&bt->addr, bdaddr);
++		bt->addr_set = true;
++	}
++	memzero_explicit(&now, sizeof(now));
++	return err;
++}
++
++/* every open (HCI_QUIRK_NON_PERSISTENT_SETUP) */
++static int btmtkstp_setup(struct hci_dev *hdev)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++	bool mgmt = bacmp(&hdev->public_addr, BDADDR_ANY);
++	bool enrol;
++	bdaddr_t addr;
++	int err;
++
++	/*
++	 * Enrolment: the first setup after registration, never configured,
++	 * no mgmt address. Only then may the controller end up unconfigured.
++	 */
++	enrol = hci_dev_test_flag(hdev, HCI_SETUP) && !bt->ever_configured && !mgmt;
++
++	if (mgmt) {
++		bacpy(&addr, &hdev->public_addr);	/* an address set through mgmt wins */
++		err = 0;
++	} else {
++		err = btmtkstp_load_addr(hdev, &addr);
++	}
++	if (!err)
++		err = btmtkstp_set_bdaddr(hdev, &addr);
++	memzero_explicit(&addr, sizeof(addr));
++
++	if (!err) {
++		hci_clear_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
++		return 0;
++	}
++	if (enrol) {
++		hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
++		bt_dev_warn(hdev, "controller left unconfigured");
++		return 0;
++	}
++	/*
++	 * A reopen must come up with the expected identity or not at all. The
++	 * quirk is cleared: with it set the core would turn this failure into
++	 * an unconfigured (minimal) init and leave the device up.
++	 */
++	hci_clear_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
++	bt_dev_err(hdev, "no usable address on reopen: not powering up (%d)", err);
++	return err;
++}
++
++/* configured controller, core init (with its own HCI Reset) completed */
++static int btmtkstp_post_init(struct hci_dev *hdev)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++
++	if (btmtkstp_open_raced(bt)) {
++		bt_dev_err(hdev, "whole-chip reset or quarantine during init: not running");
++		return -EIO;
++	}
++	/* hdev->bdaddr: the core's Read BD_ADDR after its HCI Reset */
++	if (!bt->addr_set || bacmp(&hdev->bdaddr, &bt->addr)) {
++		bt_dev_err(hdev, "address mismatch after HCI Reset: not running with it");
++		return -EADDRNOTAVAIL;
++	}
++	atomic_set(&bt->resets, 0);
++	bt->ever_configured = true;
++	bt->config_pending = false;
++	return 0;
++}
++
++/* HCI command timeout (command timer work) */
++static void btmtkstp_reset(struct hci_dev *hdev)
++{
++	struct btmtkstp *bt = hci_get_drvdata(hdev);
++	int err;
++
++	if (test_bit(BTS_RESET_PENDING, &bt->flags) || test_bit(BTS_DEAD, &bt->flags) ||
++	    test_bit(BTS_REMOVING, &bt->flags))
++		return;			/* the reset recovery runs, or nothing will */
++	if (mtk_wcn_mainline_transport_fault()) {
++		btmtkstp_quarantine(bt, "transport fault latched");
++		return;
++	}
++	if (atomic_inc_return(&bt->resets) > BTS_MAX_RESETS) {
++		btmtkstp_quarantine(bt, "no completed init after repeated resets");
++		return;
++	}
++	if (test_bit(HCI_INIT, &hdev->flags))
++		return;			/* the init fails and closes by itself */
++	/*
++	 * Close + open = BT function off/on only. No firmware assert (stock
++	 * user space asserts, which resets the whole chip including Wi-Fi).
++	 */
++	bt_dev_warn(hdev, "command timeout: restarting the BT function");
++	err = hci_reset_dev(hdev);
++	if (err)
++		btmtkstp_quarantine(bt, "command-timeout recovery event not delivered");
++}
++
++/* WMT reset messages: STP BTM thread, msgcb rwsem read-held (wmt_exp.h) */
++static void btmtkstp_wmt_cb(ENUM_WMTDRV_TYPE_T src, ENUM_WMTDRV_TYPE_T dst,
++			    ENUM_WMTMSG_TYPE_T type, void *buf, u32 sz)
++{
++	struct btmtkstp *bt = READ_ONCE(g_bt);
++	struct sk_buff_head old;
++	ENUM_WMTRSTMSG_TYPE_T msg;
++	struct sk_buff *skb;
++	unsigned long flags;
++	bool stale;
++
++	if (!bt || test_bit(BTS_REMOVING, &bt->flags))
++		return;
++	if (src != WMTDRV_TYPE_WMT || dst != WMTDRV_TYPE_BT ||
++	    type != WMTMSG_TYPE_RESET || !buf || sz != sizeof(msg))
++		return;
++	memcpy(&msg, buf, sizeof(msg));
++
++	switch (msg) {
++	case WMTRSTMSG_RESET_START:
++		__skb_queue_head_init(&old);
++		spin_lock_irqsave(&bt->lock, flags);
++		bt->reset_gen++;
++		set_bit(BTS_RESET, &bt->flags);
++		set_bit(BTS_RESET_PENDING, &bt->flags);	/* send() and RX closed */
++		if (test_bit(BTS_OPEN, &bt->flags))
++			set_bit(BTS_STALE, &bt->flags);
++		skb = bt->rx_skb;			/* never completed by new bytes */
++		bt->rx_skb = NULL;
++		spin_lock(&bt->txq.lock);
++		skb_queue_splice_init(&bt->txq, &old);
++		spin_unlock(&bt->txq.lock);
++		spin_unlock_irqrestore(&bt->lock, flags);
++		kfree_skb(skb);
++		__skb_queue_purge(&old);
++		bt_dev_warn(bt->hdev, "whole-chip reset started");
++		break;
++	case WMTRSTMSG_RESET_END_FAIL:
++		/* WMT's BT state after a failed reset is not known */
++		btmtkstp_latch_unknown(bt, "whole-chip reset failed");
++		spin_lock_irqsave(&bt->lock, flags);
++		clear_bit(BTS_RESET, &bt->flags);
++		spin_unlock_irqrestore(&bt->lock, flags);
++		break;
++	case WMTRSTMSG_RESET_END:
++		spin_lock_irqsave(&bt->lock, flags);
++		clear_bit(BTS_RESET, &bt->flags);
++		btmtkstp_reset_settle(bt);
++		stale = test_bit(BTS_STALE, &bt->flags);
++		spin_unlock_irqrestore(&bt->lock, flags);
++		bt_dev_warn(bt->hdev, "whole-chip reset done%s", stale ? ": reopening" : "");
++		if (stale)
++			mod_delayed_work(system_percpu_wq, &bt->recover_work, 0);
++		break;
++	default:
++		break;
++	}
++}
++
++static int __init btmtkstp_init(void)
++{
++	struct device *parent;
++	struct hci_dev *hdev;
++	struct btmtkstp *bt;
++	int err;
++
++	parent = mtk_wcn_mainline_consys_dev();
++	if (!parent) {
++		pr_err("CONSYS device not bound\n");
++		return -ENODEV;
++	}
++	if (mtk_wcn_mainline_preflight_only()) {
++		pr_err("CONSYS pre-flight mode: not registering\n");
++		return -EPERM;
++	}
++	if (mtk_wcn_mainline_bt_state() == MTK_WCN_BT_UNKNOWN) {
++		pr_err("BT function state unknown since an earlier load: reboot first\n");
++		return -EIO;
++	}
++
++	bt = kzalloc(sizeof(*bt), GFP_KERNEL);
++	if (!bt)
++		return -ENOMEM;
++	bt->wq = alloc_ordered_workqueue("btmtkstp_tx", 0);
++	if (!bt->wq) {
++		err = -ENOMEM;
++		goto err_free_bt;
++	}
++	INIT_WORK(&bt->tx_work, btmtkstp_tx_work);
++	INIT_DELAYED_WORK(&bt->recover_work, btmtkstp_recover_work);
++	skb_queue_head_init(&bt->txq);
++	spin_lock_init(&bt->lock);
++	atomic_set(&bt->resets, 0);
++
++	hdev = hci_alloc_dev();
++	if (!hdev) {
++		err = -ENOMEM;
++		goto err_free_wq;
++	}
++	hdev->bus = HCI_UART;
++	hci_set_drvdata(hdev, bt);
++	SET_HCIDEV_DEV(hdev, parent);
++	hdev->open = btmtkstp_open;
++	hdev->close = btmtkstp_close;
++	hdev->flush = btmtkstp_flush;
++	hdev->send = btmtkstp_send;
++	hdev->setup = btmtkstp_setup;
++	hdev->post_init = btmtkstp_post_init;
++	hdev->set_bdaddr = btmtkstp_set_bdaddr;
++	hdev->reset = btmtkstp_reset;
++	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
++	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LOCAL_EXT_FEATURES_PAGE_2);
++	bt->hdev = hdev;
++
++	WRITE_ONCE(g_bt, bt);
++	if (mtk_wcn_wmt_msgcb_reg(WMTDRV_TYPE_BT, btmtkstp_wmt_cb) != MTK_WCN_BOOL_TRUE) {
++		pr_err("WMT reset callback registration failed\n");
++		err = -EBUSY;
++		goto err_clear;
++	}
++	err = hci_register_dev(hdev);	/* queues the first power-on */
++	if (err < 0)
++		goto err_unreg_cb;
++	return 0;
++
++err_unreg_cb:
++	/* a reset message may have queued the recovery: fence it, as exit does */
++	set_bit(BTS_REMOVING, &bt->flags);
++	mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_BT);	/* waits for a running one */
++	cancel_delayed_work_sync(&bt->recover_work);
++err_clear:
++	WRITE_ONCE(g_bt, NULL);
++	destroy_workqueue(bt->wq);
++	hci_free_dev(hdev);
++	kfree_sensitive(bt);
++	return err;
++
++err_free_wq:
++	destroy_workqueue(bt->wq);
++err_free_bt:
++	kfree(bt);
++	return err;
++}
++
++static void __exit btmtkstp_exit(void)
++{
++	struct btmtkstp *bt = g_bt;
++	struct hci_dev *hdev = bt->hdev;
++	enum mtk_wcn_bt_state state;
++	bool uncertain, ever_on;
++
++	set_bit(BTS_REMOVING, &bt->flags);	/* reset messages ignored */
++	mtk_wcn_wmt_msgcb_unreg(WMTDRV_TYPE_BT);	/* waits for a running one */
++	hci_unregister_dev(hdev);	/* closes if up: BT off, RX unregistered */
++	cancel_delayed_work_sync(&bt->recover_work);
++	cancel_work_sync(&bt->tx_work);
++	destroy_workqueue(bt->wq);
++	skb_queue_purge(&bt->txq);
++	uncertain = bt->uncertain;
++	ever_on = bt->ever_on;
++	WRITE_ONCE(g_bt, NULL);
++	hci_free_dev(hdev);
++	kfree_sensitive(bt);
++
++	state = mtk_wcn_mainline_bt_state();
++	if (state == MTK_WCN_BT_OFF && !uncertain)
++		pr_info("unloaded; %s\n", ever_on ? "BT function off confirmed" :
++			"BT function was never switched on");
++	else
++		pr_err("unloaded; BT function state %s: NOT confirmed off\n",
++		       btmtkstp_state_name[state]);
++}
++
++module_init(btmtkstp_init);
++module_exit(btmtkstp_exit);
++
++MODULE_DESCRIPTION("MediaTek CONSYS Bluetooth over WMT/STP (BlueZ HCI)");
++MODULE_LICENSE("GPL");
+diff --git a/net/bluetooth/hci_core.c b/net/bluetooth/hci_core.c
+index becac4a22..33fd32948 100644
+--- a/net/bluetooth/hci_core.c
++++ b/net/bluetooth/hci_core.c
+@@ -530,6 +530,7 @@ int hci_dev_close(__u16 dev)
+ 	hci_dev_put(hdev);
+ 	return err;
+ }
++EXPORT_SYMBOL_GPL(hci_dev_close);
+ 
+ static int hci_dev_do_reset(struct hci_dev *hdev)
+ {
+@@ -911,9 +912,24 @@ static void hci_power_on(struct work_struct *work)
+ 
+ 	BT_DBG("%s", hdev->name);
+ 
++	/* A configured controller still up for its automatic power off,
++	 * given a new public address (Set Public Address: HCI_CONFIG set,
++	 * index removed): the address is only programmed by an open. Close
++	 * it first, as the automatic power off would (not reported as a
++	 * power off), keeping the pending automatic power off, then open it
++	 * below with the new address; that outcome announces the index
++	 * again. power_off is on this ordered workqueue: not running now.
++	 */
+ 	if (test_bit(HCI_UP, &hdev->flags) &&
+-	    hci_dev_test_flag(hdev, HCI_MGMT) &&
+-	    hci_dev_test_and_clear_flag(hdev, HCI_AUTO_OFF)) {
++	    hci_dev_test_flag(hdev, HCI_CONFIG)) {
++		bool auto_off = hci_dev_test_flag(hdev, HCI_AUTO_OFF);
++
++		hci_dev_do_close(hdev);
++		if (auto_off)
++			hci_dev_set_flag(hdev, HCI_AUTO_OFF);
++	} else if (test_bit(HCI_UP, &hdev->flags) &&
++		   hci_dev_test_flag(hdev, HCI_MGMT) &&
++		   hci_dev_test_and_clear_flag(hdev, HCI_AUTO_OFF)) {
+ 		cancel_delayed_work(&hdev->power_off);
+ 		err = hci_powered_update_sync(hdev);
+ 		mgmt_power_on(hdev, err);
+@@ -924,6 +940,31 @@ static void hci_power_on(struct work_struct *work)
+ 	if (err < 0) {
+ 		hci_dev_lock(hdev);
+ 		mgmt_set_powered_failed(hdev, err);
++		/* A failed configuration (Set Public Address): with
++		 * HCI_CONFIG left set, no index would ever be announced
++		 * again and every management command for it would be
++		 * rejected. Fall back without the address, so that another
++		 * one can be set: unconfigured exactly when the management
++		 * interface then reports a missing option (is_configured()
++		 * in mgmt.c), whether or not the open reached the driver,
++		 * so that a controller with its own address stays
++		 * configured.
++		 */
++		if (hci_dev_test_and_clear_flag(hdev, HCI_CONFIG)) {
++			bacpy(&hdev->public_addr, BDADDR_ANY);
++			hci_dev_clear_flag(hdev, HCI_AUTO_OFF);
++			if ((hci_test_quirk(hdev, HCI_QUIRK_EXTERNAL_CONFIG) &&
++			     !hci_dev_test_flag(hdev, HCI_EXT_CONFIGURED)) ||
++			    hci_test_quirk(hdev, HCI_QUIRK_INVALID_BDADDR) ||
++			    hci_test_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY)) {
++				hci_dev_set_flag(hdev, HCI_UNCONFIGURED);
++				set_bit(HCI_RAW, &hdev->flags);
++			} else {
++				hci_dev_clear_flag(hdev, HCI_UNCONFIGURED);
++				clear_bit(HCI_RAW, &hdev->flags);
++			}
++			mgmt_index_added(hdev);
++		}
+ 		hci_dev_unlock(hdev);
+ 		return;
+ 	}

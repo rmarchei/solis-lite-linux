@@ -17,6 +17,10 @@ RemainAfterExit=yes
 ExecCondition=/usr/local/lib/solis/wifi check
 ExecStart=/usr/local/lib/solis/wifi up
 ExecStop=/usr/local/lib/solis/wifi down
-TimeoutStartSec=360
-TimeoutStopSec=60
+# above the script's own deadlines (wifi: WIFI_CHECK_BUDGET 240 s +
+# WIFI_UP_BUDGET 600 s, of which 90 s are kept for a rollback;
+# WIFI_DOWN_BUDGET 180 s), with 60 s / 30 s to spare: a unit kill never cuts
+# a confirmation step short
+TimeoutStartSec=900
+TimeoutStopSec=210
 Restart=no

@@ -1,0 +1,898 @@
+# Shared helpers of the two CONSYS users, Wi-Fi (solis-wifi) and Bluetooth
+# (solis-bt). POSIX sh; sourced after /usr/local/lib/solis/functions.
+# Installed as /usr/local/lib/solis/consys.
+#
+#  - one lock, /run/solis-consys.lock, around every check/up/down/firmware/
+#    preflight/reconcile step of either service, so bring-ups, take-downs
+#    and the durable attempt stamps never overlap;
+#  - who uses CONSYS: Wi-Fi from its record (solis-wifi alone switches the
+#    radio), Bluetooth from the kernel's own state (mtk_wcn_mainline.bt_state,
+#    which outlives btmtkstp), because BlueZ can power the controller on and
+#    off at any time; a service that could not confirm its off keeps an
+#    "unconfirmed" record until reboot or "<service> reconcile" (in RAM, and
+#    on the eMMC for this boot when the RAM record cannot be written); an
+#    attempt stamp of either service that is not the step running now, and
+#    not positively of an earlier boot, counts the same for both gates;
+#  - a record is absent only when that is positively established (its
+#    directory listed, or an ancestor missing from its parent's listing),
+#    never on a failed lookup: a directory of records that cannot be looked
+#    up counts as the records of every service it may hold; a record's
+#    bytes are checked (one line, no NUL or other control byte, exactly one
+#    boot field) before the shell could drop or split on any;
+#  - "rails and CONN match the remaining users", from a stable sample of
+#    observations, each made by one child whose every read (the module list
+#    once, the Bluetooth state, the records, the rails, the CONN domain) is
+#    bounded by the time left, which the caller never waits for past it, and
+#    only with a readable module list and state;
+#  - module removal one module at a time (rmmod, never recursive), checked
+#    against /proc/modules; an unreadable module list is never "absent";
+#    the CONSYS base only when nothing can be on;
+#  - one monotonic deadline per command, and an end time for every poll
+#    within it, so no step, query or sleep can eat the time that a later
+#    confirmation or rollback needs;
+#  - no copy of the Bluetooth address record in any RAM firmware tree
+#    generation whenever Bluetooth is not up.
+# Nothing here prints or stores a device address. Every temporary variable of
+# these functions starts with cs_ (sh has no local variables).
+
+CONSYS_LOCK=${SOLIS_CONSYS_LOCK:-/run/solis-consys.lock}
+CONSYS_USERS=${SOLIS_CONSYS_USERS:-/run/solis-consys/users}
+# the same-boot "unconfirmed" latch on the eMMC (when the RAM record fails)
+CONSYS_DURABLE=${SOLIS_CONSYS_DURABLE:-/var/lib/solis/consys}
+# the two services' persistent state (their attempt stamps, read by both)
+CONSYS_BT_DIR=${SOLIS_BT_STATE_DIR:-/var/lib/solis/bt}
+CONSYS_WIFI_DIR=${SOLIS_WIFI_STATE_DIR:-/var/lib/solis/wifi}
+CONSYS_LOCK_WAIT=${SOLIS_CONSYS_LOCK_WAIT:-120}
+# the one RAM firmware tree of both services (built by "solis-wifi firmware");
+# firmware_class.path is global
+CONSYS_FW=${SOLIS_CONSYS_FW:-/run/solis-wifi/firmware}
+# this unit's Bluetooth NVRAM record as staged by solis-bt (RAM, 0600); the
+# firmware tree builder copies it to mediatek/mt6739/nvram/BT_Addr
+CONSYS_BT_REC=${SOLIS_CONSYS_BT_REC:-/run/solis-bt/BT_Addr}
+CONSYS_BT_FWREC=mediatek/mt6739/nvram/BT_Addr
+# test hooks (the QEMU suite sets the SOLIS_WIFI_* names)
+CONSYS_REG_ROOT=${SOLIS_CONSYS_REG_ROOT:-${SOLIS_WIFI_REG_ROOT:-/sys/class/regulator}}
+CONSYS_GENPD_SUMMARY=${SOLIS_CONSYS_GENPD_SUMMARY:-${SOLIS_WIFI_GENPD_SUMMARY:-/sys/kernel/debug/pm_genpd/pm_genpd_summary}}
+CONSYS_BT_STATE=${SOLIS_CONSYS_BT_STATE:-/sys/module/mtk_wcn_mainline/parameters/bt_state}
+CONSYS_MODULES=${SOLIS_CONSYS_MODULES:-/proc/modules}
+# this file and the shell its bounded children (consys_ask) run it with
+CONSYS_SELF=${SOLIS_CONSYS_SELF:-${SOLIS_LIB:-/usr/local/lib/solis}/consys}
+CONSYS_SH=${SOLIS_CONSYS_SH:-sh}
+# leaves (one per function) and the base, in removal order
+CONSYS_LEAVES="btmtkstp wlan_drv_gen2 wmt_chrdev_wifi"
+CONSYS_BASE="wmt_drv btif mtk_wcn_mainline"
+# a newline, and character lists spelled out (a range such as [a-z] can
+# depend on the locale)
+CONSYS_NL='
+'
+CONSYS_LOWER=abcdefghijklmnopqrstuvwxyz
+CONSYS_UPPER=ABCDEFGHIJKLMNOPQRSTUVWXYZ
+CONSYS_DIGIT=0123456789
+# CONSYS_ACTIVE_ATTEMPT: the service (bt | wifi) whose stamped step runs now
+# under the lock: its own attempt stamp is that step's, not an interrupted
+# one. Set by its stamp, cleared by its unstamp, exported to the children of
+# the step (solis-bt runs "solis-wifi preflight" under its lock); kept only by
+# a child that inherited the lock (fd 9, consys_lock), reset anywhere else.
+if [ "${SOLIS_CONSYS_LOCK_HELD:-}" != 1 ] || [ "$(readlink "/proc/$$/fd/9" 2>/dev/null)" != "$CONSYS_LOCK" ]; then
+	CONSYS_ACTIVE_ATTEMPT=
+fi
+
+# ---- the lock ---------------------------------------------------------------
+# consys_lock [seconds]: hold the shared lock on fd 9 until this process
+# exits, waiting at most that long (default CONSYS_LOCK_WAIT; 0: do not
+# wait). A child started by a holder (it inherits fd 9 and
+# SOLIS_CONSYS_LOCK_HELD=1, e.g. solis-bt running "solis-wifi firmware") goes
+# on under the parent's lock.
+consys_lock() {
+	if [ "${SOLIS_CONSYS_LOCK_HELD:-}" = 1 ] &&
+		[ "$(readlink "/proc/$$/fd/9" 2>/dev/null)" = "$CONSYS_LOCK" ] &&
+		flock -n 9 2>/dev/null; then
+		return 0
+	fi
+	CONSYS_ACTIVE_ATTEMPT=		# a lock of its own: no step of ours runs yet
+	exec 9> "$CONSYS_LOCK" || return 1
+	if [ "${1:-$CONSYS_LOCK_WAIT}" -gt 0 ] 2>/dev/null; then
+		flock -w "${1:-$CONSYS_LOCK_WAIT}" 9 || return 1
+	else
+		flock -n 9 || return 1
+	fi
+	SOLIS_CONSYS_LOCK_HELD=1
+	export SOLIS_CONSYS_LOCK_HELD
+}
+# consys_stamped <bt|wifi>: its attempt stamp was written, its step runs now;
+# consys_unstamped: the stamp is gone again
+consys_stamped() { CONSYS_ACTIVE_ATTEMPT=$1; export CONSYS_ACTIVE_ATTEMPT; }
+consys_unstamped() { CONSYS_ACTIVE_ATTEMPT=; }
+
+# ---- the time budget ----------------------------------------------------------
+# consys_tick: CS_NOW and CS_NOW_S, the uptime (monotonic) in centiseconds
+# and in whole seconds, read with a shell builtin (no process: these run in
+# every poll; /proc/uptime does not block)
+consys_tick() {
+	read -r cs_u < /proc/uptime
+	cs_u=${cs_u%% *}
+	CS_NOW_S=${cs_u%.*}
+	CS_NOW=$((CS_NOW_S * 100 + 1${cs_u#*.} - 100))
+}
+# consys_deadline <seconds>: this command must be done that long from now
+consys_deadline() { consys_tick; CONSYS_END=$((CS_NOW_S + $1)); }
+# consys_budget <want> [reserve]: seconds a step may still take, at most
+# <want>, keeping <reserve> for what has to follow (0: no time left)
+consys_budget() {
+	if [ -z "${CONSYS_END:-}" ]; then
+		echo "$1"
+		return 0
+	fi
+	consys_tick
+	cs_b=$((CONSYS_END - CS_NOW_S - ${2:-0}))
+	[ "$cs_b" -gt "$1" ] && cs_b=$1
+	[ "$cs_b" -gt 0 ] || cs_b=0
+	echo "$cs_b"
+}
+# Polls: an end time in centiseconds of uptime (monotonic). CONSYS_POLL_END
+# is the end of the poll running now (empty: none); every command and sleep
+# inside it is bounded by it (consys_run, consys_ask, consys_nap).
+CONSYS_POLL_END=
+consys_cs() { consys_tick; echo "$CS_NOW"; }
+# consys_until <want> [reserve]: the end of a wait of at most <want> s that
+# keeps <reserve> s of the deadline, and ends with the poll it is part of
+consys_until() {
+	consys_tick
+	cs_e=$((CS_NOW + $1 * 100))
+	if [ -n "${CONSYS_END:-}" ] && [ $(((CONSYS_END - ${2:-0}) * 100)) -lt "$cs_e" ]; then
+		cs_e=$(((CONSYS_END - ${2:-0}) * 100))
+	fi
+	if [ -n "$CONSYS_POLL_END" ] && [ "$CONSYS_POLL_END" -lt "$cs_e" ]; then
+		cs_e=$CONSYS_POLL_END
+	fi
+	echo "$cs_e"
+}
+# consys_left <end>: centiseconds left until <end> (0 when past it); also in
+# CS_LEFT (consys_left_set: only there, with no process)
+consys_left_set() { consys_tick; CS_LEFT=$(($1 - CS_NOW)); [ "$CS_LEFT" -gt 0 ] || CS_LEFT=0; }
+consys_left() { consys_left_set "$1"; echo "$CS_LEFT"; }
+# consys_secs <centiseconds>: as timeout(1) and sleep(1) take it
+consys_secs() { echo "$(($1 / 100)).$(($1 % 100 / 10))$(($1 % 10))"; }
+# consys_nap <end> [centiseconds]: sleep that long (default 20), never past <end>
+consys_nap() {
+	consys_left_set "$1"
+	cs_n=$CS_LEFT
+	[ "$cs_n" -gt "${2:-20}" ] && cs_n=${2:-20}
+	[ "$cs_n" -gt 0 ] && sleep "$((cs_n / 100)).$((cs_n % 100 / 10))$((cs_n % 10))"
+	return 0
+}
+# consys_limit <want> [reserve]: centiseconds a command may take now: at most
+# <want> s, within the deadline (keeping <reserve> s, as consys_budget) and
+# the current poll; also in CS_LIMIT (consys_limit_set: only there)
+consys_limit_set() {
+	consys_tick
+	cs_t=$1
+	if [ -n "${CONSYS_END:-}" ]; then
+		cs_b=$((CONSYS_END - CS_NOW_S - ${2:-0}))
+		[ "$cs_b" -lt "$cs_t" ] && cs_t=$cs_b
+		[ "$cs_t" -gt 0 ] || cs_t=0
+	fi
+	cs_t=$((cs_t * 100))
+	if [ -n "$CONSYS_POLL_END" ]; then
+		cs_p=$((CONSYS_POLL_END - CS_NOW))
+		[ "$cs_p" -gt 0 ] || cs_p=0
+		[ "$cs_p" -lt "$cs_t" ] && cs_t=$cs_p
+	fi
+	CS_LIMIT=$cs_t
+}
+consys_limit() { consys_limit_set "$@"; echo "$CS_LIMIT"; }
+# consys_run <want> <reserve> <command...>: timeout within consys_limit; 124
+# (as timeout) without running it when no time is left
+consys_run() {
+	consys_limit_set "$1" "$2"
+	shift 2
+	[ "$CS_LIMIT" -gt 0 ] || return 124
+	timeout "$((CS_LIMIT / 100)).$((CS_LIMIT % 100 / 10))$((CS_LIMIT % 10))" "$@"
+}
+# consys_bounded: a deadline or a poll runs: the module list, the Bluetooth
+# state and the rails are read by a bounded child (consys_ask), never here
+consys_bounded() { [ -n "${CONSYS_END:-}" ] || [ -n "$CONSYS_POLL_END" ]; }
+
+# ---- bounded observations -----------------------------------------------------
+# consys_ask <want> <operation> [argument]: one operation of consys_worker in
+# a child of its own, within consys_limit <want>; prints its result. The
+# caller never waits for the child: the child holds no lock descriptor (fd 9
+# closed: a child stuck in the kernel, e.g. on module_mutex in /proc/modules,
+# cannot keep the CONSYS lock), writes its one line ("<result> .") to a
+# private file, and is left to its timeout (its process group killed when it
+# can be). 124, nothing printed: no complete result within the time.
+consys_ask() {
+	consys_limit_set "$1"
+	cs_at=$CS_LIMIT
+	shift
+	[ "$cs_at" -gt 0 ] && [ -r "$CONSYS_SELF" ] || return 124
+	cs_ae=$((CS_NOW + cs_at))
+	cs_ad=${CONSYS_USERS%/*}
+	[ -d "$cs_ad" ] || install -d -m 755 "$cs_ad" 2> /dev/null
+	cs_af=$(mktemp "$cs_ad/.ask.XXXXXX" 2> /dev/null) || return 124
+	# shellcheck disable=SC2016  # expanded by the child shell
+	timeout -k 1 "$((cs_at / 100)).$((cs_at % 100 / 10))$((cs_at % 10))" "$CONSYS_SH" -c \
+		'. "$1" && shift && consys_worker "$@"' sh \
+		"$CONSYS_SELF" "$CONSYS_MODULES" "$CONSYS_BT_STATE" "$CONSYS_USERS" "$CONSYS_DURABLE" \
+		"$CONSYS_BT_DIR" "$CONSYS_WIFI_DIR" "$CONSYS_REG_ROOT" "$CONSYS_GENPD_SUMMARY" \
+		"${CONSYS_ACTIVE_ATTEMPT:-}" "$@" < /dev/null > "$cs_af" 2> /dev/null 9>&- &
+	cs_ar=
+	cs_an=1
+	while :; do
+		{ IFS= read -r cs_ar < "$cs_af"; } 2> /dev/null
+		case "$cs_ar" in *" .") break ;; esac
+		cs_ar=
+		consys_left_set "$cs_ae"
+		[ "$CS_LEFT" -gt 0 ] || break
+		# look again after 1, 2, 4, 5, 5, ... cs (a result usually comes soon)
+		[ "$CS_LEFT" -gt "$cs_an" ] && CS_LEFT=$cs_an
+		sleep "0.$((CS_LEFT / 10))$((CS_LEFT % 10))"
+		cs_an=$((cs_an * 2))
+		[ "$cs_an" -gt 5 ] && cs_an=5
+	done
+	rm -f "$cs_af"
+	[ -n "$cs_ar" ] || return 124
+	echo "${cs_ar% .}"
+}
+# consys_worker <the caller's paths and active step> <operation> [argument]:
+# the child of consys_ask (this file sourced again): the caller's values (test
+# hooks included), no deadline or poll of its own (the caller bounds it), one
+# operation, its result on one line ending in " ."
+consys_worker() {
+	CONSYS_MODULES=$1 CONSYS_BT_STATE=$2 CONSYS_USERS=$3 CONSYS_DURABLE=$4
+	CONSYS_BT_DIR=$5 CONSYS_WIFI_DIR=$6 CONSYS_REG_ROOT=$7 CONSYS_GENPD_SUMMARY=$8
+	CONSYS_ACTIVE_ATTEMPT=$9
+	CONSYS_END='' CONSYS_POLL_END=''
+	shift 9
+	case "$1" in
+	module) consys_module_loaded "$2"; echo "$? ." ;;
+	modules) consys_modules_loaded; echo "$? ." ;;
+	state) echo "$(consys_bt_state) ." ;;
+	rails) consys_rails_read; echo "$CS_RAILS9 ." ;;
+	observe) consys_observe "$2"; echo "$CS_OBS ." ;;
+	esac
+}
+# consys_get <file>: CS_GOT, the first line of a small file (a sysfs
+# attribute, a record), read with a shell builtin; 1 when it cannot be read
+consys_get() {
+	CS_GOT=
+	{ IFS= read -r CS_GOT < "$1"; } 2> /dev/null && return 0
+	[ -n "$CS_GOT" ]			# a last line without its newline
+}
+
+# ---- lookups: absent only when positively so -----------------------------------
+# A failed lookup is never "absent": [ -e ] is false as well when a parent
+# cannot be searched (a mode 0400 /var/lib/solis for a root without
+# CAP_DAC_OVERRIDE and CAP_DAC_READ_SEARCH). A name is absent when its
+# directory was listed without it, or when one of its ancestors was missing
+# from the listing of its own parent. Shell builtins only (these run in every
+# observation): a directory is searched ([ -d <dir>/. ]) and opened for
+# reading before the shell lists it, by a pattern on the name (one character
+# in brackets: the shell reads the directory).
+# consys_dir_ok <dir>: a directory that can be searched and listed
+consys_dir_ok() { [ -d "$1/." ] && { true < "$1"; } 2> /dev/null; }
+# consys_entry <dir> <name>: CS_ENTRY, present | absent | unreadable (the
+# directory cannot be listed, or the name does not start, after its dots,
+# with a letter, a digit, "_" or "-")
+consys_entry() {
+	cs_eb=${1%/}/
+	CS_ENTRY=present
+	{ [ -e "$cs_eb$2" ] || [ -L "$cs_eb$2" ]; } && return 0
+	CS_ENTRY=unreadable
+	consys_dir_ok "$1" || return 0
+	cs_ed=${2%%[!.]*}
+	cs_et=${2#"$cs_ed"}
+	cs_et=${cs_et#?}
+	cs_ec=${2#"$cs_ed"}
+	cs_ec=${cs_ec%"$cs_et"}
+	case "$cs_ec" in [$CONSYS_LOWER$CONSYS_UPPER${CONSYS_DIGIT}_-]) ;; *) return 0 ;; esac
+	case "$2" in */*) return 0 ;; esac
+	for cs_ex in "$cs_eb$cs_ed"[$cs_ec]"$cs_et"; do
+		[ "$cs_ex" = "$cs_eb$2" ] && { CS_ENTRY=present; return 0; }
+	done
+	CS_ENTRY=absent
+}
+# consys_path_state <path>: CS_PATH, present | absent | unreadable (a lookup
+# error). An absolute path only. Its directory listed is enough; else every
+# ancestor from / down, each present in its parent's listing and a directory
+# that can be searched and listed, down to one that is missing.
+consys_path_state() {
+	CS_PATH=present
+	{ [ -e "$1" ] || [ -L "$1" ]; } && return 0
+	CS_PATH=unreadable
+	case "$1" in /*) ;; *) return 0 ;; esac
+	cs_pd=${1%/*}
+	if consys_dir_ok "${cs_pd:-/}"; then
+		consys_entry "${cs_pd:-/}" "${1##*/}"
+		CS_PATH=$CS_ENTRY
+		return 0
+	fi
+	consys_dir_ok / || return 0
+	cs_pp=/ cs_pr=${1#/}
+	while [ -n "$cs_pr" ]; do
+		cs_pc=${cs_pr%%/*}
+		case "$cs_pr" in */*) cs_pr=${cs_pr#*/} ;; *) cs_pr= ;; esac
+		case "$cs_pc" in "" | .) continue ;; ..) return 0 ;; esac
+		consys_entry "$cs_pp" "$cs_pc"
+		case $CS_ENTRY in
+		absent) CS_PATH=absent; return 0 ;;
+		unreadable) return 0 ;;
+		esac
+		cs_pp=${cs_pp%/}/$cs_pc
+		[ -n "$cs_pr" ] || { CS_PATH=present; return 0; }
+		consys_dir_ok "$cs_pp" || return 0
+	done
+}
+# consys_absent <path>: positively absent (a removal is seen done)
+consys_absent() { consys_path_state "$1"; [ "$CS_PATH" = absent ]; }
+# consys_dir_state <dir>: CS_DIR, listable | absent | unreadable
+consys_dir_state() {
+	CS_DIR=listable
+	consys_dir_ok "$1" && return 0
+	consys_path_state "$1"
+	CS_DIR=unreadable
+	[ "$CS_PATH" != absent ] || CS_DIR=absent
+}
+
+# ---- user records -------------------------------------------------------------
+# records in /run/solis-consys/users/<name>: "on" (the service switched its
+# function on), or "unconfirmed" (an off or unload could not be confirmed:
+# counts as holding CONSYS until reboot or "<service> reconcile"). Writes are
+# atomic and checked: a caller treats a failure as an unknown state.
+consys_user_add() {
+	install -d -m 755 "$CONSYS_USERS" &&
+		printf '%s\n' "${2:-on}" > "$CONSYS_USERS/.$1.tmp" &&
+		mv -f "$CONSYS_USERS/.$1.tmp" "$CONSYS_USERS/$1" &&
+		[ "$(cat "$CONSYS_USERS/$1" 2>/dev/null)" = "${2:-on}" ]
+}
+consys_user_del() { rm -f "$CONSYS_USERS/$1" && consys_absent "$CONSYS_USERS/$1"; }
+consys_record() { cat "$CONSYS_USERS/$1" 2>/dev/null; }
+consys_boot() { consys_get /proc/sys/kernel/random/boot_id && echo "$CS_GOT"; }
+# consys_valid_boot_id <string>: exactly a boot id as the kernel gives it (a
+# lowercase hexadecimal UUID, 36 characters)
+consys_valid_boot_id() {
+	cs_h='[0123456789abcdef]'
+	# shellcheck disable=SC2254  # $cs_h is a pattern on purpose
+	case "$1" in
+	$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h-$cs_h$cs_h$cs_h$cs_h-$cs_h$cs_h$cs_h$cs_h-$cs_h$cs_h$cs_h$cs_h-$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h$cs_h) return 0 ;;
+	esac
+	return 1
+}
+# consys_record_load <file>: CS_REC, the bytes of a record (the first 4097)
+# as one pipeline hands them to the shell, so that none is dropped or split
+# on unseen: every control byte but the newline (NUL, CR, tab, ...) and DEL
+# turned into a newline, every byte above 0x7f into "?", nothing else
+# changed (as many characters as bytes). 1, CS_REC empty: not a regular file
+# (a link, a directory, a FIFO, ...), unreadable, or empty.
+consys_record_load() {
+	CS_REC=
+	[ ! -L "$1" ] && [ -f "$1" ] || return 1
+	CS_REC=$({ LC_ALL=C head -c 4097 < "$1" | LC_ALL=C tr '\000-\011\013-\037\177\200-\377' '[\n*32][?*]'; } 2> /dev/null; echo .)
+	CS_REC=${CS_REC%.}
+	[ -n "$CS_REC" ]
+}
+# consys_record_other_boot <file> [attempt | latch]: 0 only for a record
+# positively of an earlier boot: a regular file of 1 to 4096 bytes holding
+# exactly one line of text and its newline (no NUL, CR or other control byte:
+# checked on the bytes, consys_record_load), with exactly one "boot=" in it,
+# as a whole field "boot=<id>" (an attempt stamp: any field; a latch: its
+# first), <id> a valid boot id other than this boot's, which is valid too.
+# 1 otherwise: unreadable, empty, truncated, a control byte, a second line, a
+# second or a malformed boot field, this boot (the record then counts as
+# this boot's, or as indeterminate).
+consys_record_other_boot() {
+	consys_record_load "$1" || return 1
+	[ "${#CS_REC}" -le 4096 ] || return 1
+	case "$CS_REC" in *"$CONSYS_NL") ;; *) return 1 ;; esac
+	cs_ol=${CS_REC%"$CONSYS_NL"}
+	case "$cs_ol" in *"$CONSYS_NL"* | *boot=*boot=*) return 1 ;; esac
+	case "${2:-attempt}:$cs_ol" in
+	attempt:boot=* | latch:boot=*) cs_ov=${cs_ol#boot=} ;;
+	attempt:*" boot="*) cs_ov=${cs_ol#* boot=} ;;
+	*) return 1 ;;
+	esac
+	cs_ov=${cs_ov%% *}
+	consys_valid_boot_id "$cs_ov" || return 1
+	consys_get /proc/sys/kernel/random/boot_id || return 1
+	consys_valid_boot_id "$CS_GOT" || return 1
+	[ "$cs_ov" != "$CS_GOT" ]
+}
+# consys_record_phase <file>: CS_PHASE, the step an attempt stamp names (its
+# first field "phase=<p>", <p> a lowercase letter, then at most 31 lowercase
+# letters, digits, "_" or "-"), else "unknown". Only this word of a stamp
+# ever goes into a message or a latch, never its other bytes.
+# shellcheck disable=SC2034  # CS_PHASE is read by the callers
+consys_record_phase() {
+	CS_PHASE=unknown
+	consys_record_load "$1" || return 0
+	cs_pl=${CS_REC%%"$CONSYS_NL"*}
+	case "$cs_pl" in phase=*) ;; *) return 0 ;; esac
+	cs_pl=${cs_pl#phase=}
+	cs_pl=${cs_pl%% *}
+	case "$cs_pl" in [$CONSYS_LOWER]*) ;; *) return 0 ;; esac
+	case "$cs_pl" in *[!$CONSYS_LOWER${CONSYS_DIGIT}_-]*) return 0 ;; esac
+	[ "${#cs_pl}" -le 32 ] || return 0
+	CS_PHASE=$cs_pl
+}
+# consys_unconfirmed_durable <user> <reason>: the same-boot latch on the
+# eMMC, for an off that is unconfirmed while the RAM record cannot be written
+# (it ends with this boot, "<service> enable" does not clear it). Always one
+# line "boot=<this boot> <reason>": a valid boot id (none: not written), the
+# reason as printable text (a control byte becomes a space; at most 3500
+# characters), with no "boot=" of its own (written "boot:").
+consys_unconfirmed_durable() {
+	consys_get /proc/sys/kernel/random/boot_id && consys_valid_boot_id "$CS_GOT" || return 1
+	cs_db=$CS_GOT
+	cs_dr=$(printf '%s' "$2" | LC_ALL=C tr -c ' -~' '[ *]' | head -c 3500)
+	while :; do
+		case "$cs_dr" in *boot=*) cs_dr="${cs_dr%%boot=*}boot:${cs_dr#*boot=}" ;; *) break ;; esac
+	done
+	install -d -m 700 "$CONSYS_DURABLE" &&
+		printf 'boot=%s %s\n' "$cs_db" "$cs_dr" > "$CONSYS_DURABLE/.$1.tmp" &&
+		sync "$CONSYS_DURABLE/.$1.tmp" &&
+		mv -f "$CONSYS_DURABLE/.$1.tmp" "$CONSYS_DURABLE/$1.unconfirmed" &&
+		sync -f "$CONSYS_DURABLE/$1.unconfirmed"
+}
+# consys_unconfirmed: the services whose off is unconfirmed this boot (space
+# separated, each once): a RAM record "unconfirmed" (or one that cannot be
+# read); an eMMC latch, and an attempt stamp of bt or wifi that is not the
+# step running now (CONSYS_ACTIVE_ATTEMPT), unless positively of an earlier
+# boot (consys_record_other_boot: an unreadable or malformed one counts); a
+# directory of them that cannot be looked up or listed counts for every
+# service it may hold (the RAM records and the latches: bt and wifi; a state
+# directory: its service), and is named in CS_UNREAD. Also in
+# CS_UNCONFIRMED (consys_unconfirmed_set: only there, with no process).
+consys_unconfirmed() { consys_unconfirmed_set; echo "$CS_UNCONFIRMED"; }
+consys_ul_add() { case " $cs_ul " in *" $1 "*) ;; *) cs_ul="${cs_ul:+$cs_ul }$1" ;; esac; }
+consys_unconfirmed_set() {
+	cs_ul='' CS_UNREAD=''
+	consys_dir_state "$CONSYS_USERS"
+	case $CS_DIR in
+	listable)
+		for cs_f in "$CONSYS_USERS"/*; do
+			[ -e "$cs_f" ] || [ -L "$cs_f" ] || continue
+			if [ -f "$cs_f" ] && consys_get "$cs_f"; then [ "$CS_GOT" = unconfirmed ] || continue; fi
+			consys_ul_add "${cs_f##*/}"
+		done ;;
+	absent) ;;
+	*) consys_ul_add bt; consys_ul_add wifi; CS_UNREAD=$CONSYS_USERS ;;
+	esac
+	consys_dir_state "$CONSYS_DURABLE"
+	case $CS_DIR in
+	listable)
+		for cs_f in "$CONSYS_DURABLE"/*.unconfirmed; do
+			[ -e "$cs_f" ] || [ -L "$cs_f" ] || continue
+			consys_record_other_boot "$cs_f" latch && continue
+			cs_n=${cs_f##*/}
+			consys_ul_add "${cs_n%.unconfirmed}"
+		done ;;
+	absent) ;;
+	*) consys_ul_add bt; consys_ul_add wifi; CS_UNREAD="${CS_UNREAD:+$CS_UNREAD }$CONSYS_DURABLE" ;;
+	esac
+	for cs_n in bt wifi; do
+		[ "$cs_n" = "${CONSYS_ACTIVE_ATTEMPT:-}" ] && continue
+		if [ "$cs_n" = bt ]; then cs_f=$CONSYS_BT_DIR/attempt; else cs_f=$CONSYS_WIFI_DIR/attempt; fi
+		consys_path_state "$cs_f"
+		case $CS_PATH in
+		absent) continue ;;
+		present) consys_record_other_boot "$cs_f" attempt && continue ;;
+		*) CS_UNREAD="${CS_UNREAD:+$CS_UNREAD }${cs_f%/*}" ;;
+		esac
+		consys_ul_add "$cs_n"
+	done
+	CS_UNCONFIRMED=$cs_ul
+}
+consys_is_unconfirmed() { consys_unconfirmed_set; case " $CS_UNCONFIRMED " in *" $1 "*) return 0 ;; esac; return 1; }
+# consys_unconfirmed_clear <user>: both latches gone (reconcile)
+consys_unconfirmed_clear() {
+	rm -f "$CONSYS_DURABLE/$1.unconfirmed" && consys_absent "$CONSYS_DURABLE/$1.unconfirmed" &&
+		consys_user_del "$1"
+}
+
+# ---- modules ---------------------------------------------------------------------
+# consys_module_loaded <module>: 0 loaded, 1 not loaded, 2 the module list
+# cannot be read (never to be taken for "not loaded"); within a deadline or
+# poll read by a bounded child (no complete answer in time: 2)
+consys_module_loaded() {
+	if consys_bounded; then
+		cs_mr=$(consys_ask 5 module "$1") || return 2
+		case "$cs_mr" in 0 | 1) return "$cs_mr" ;; esac
+		return 2
+	fi
+	[ -r "$CONSYS_MODULES" ] || return 2
+	grep -q "^$1 " "$CONSYS_MODULES" 2>/dev/null
+	case $? in 0) return 0 ;; 1) return 1 ;; esac
+	return 2
+}
+consys_modules_loaded() { # any CONSYS module at all; 0 / 1 / 2 as above
+	if consys_bounded; then
+		cs_mr=$(consys_ask 5 modules) || return 2
+		case "$cs_mr" in 0 | 1) return "$cs_mr" ;; esac
+		return 2
+	fi
+	[ -r "$CONSYS_MODULES" ] || return 2
+	grep -qE '^(mtk_wcn_mainline|btif|wmt_drv|btmtkstp|wlan_drv_gen2|wmt_chrdev_wifi) ' "$CONSYS_MODULES" 2>/dev/null
+	case $? in 0) return 0 ;; 1) return 1 ;; esac
+	return 2
+}
+# consys_rmmod <module> [seconds]: remove exactly this module (rmmod does not
+# touch dependencies), then require it to be positively gone from the list
+consys_rmmod() {
+	consys_module_loaded "$1"
+	case $? in 1) return 0 ;; 2) return 1 ;; esac
+	consys_run "${2:-30}" 0 rmmod "$1" > /dev/null 2>&1 || true
+	consys_module_loaded "$1"
+	[ $? = 1 ]
+}
+
+# ---- Bluetooth function state (the kernel's, mtk_wcn_mainline.bt_state) ----------
+# off | turning_on | on | turning_off | unknown; "absent" when mtk_wcn_mainline
+# is positively not loaded (nothing can be on: an unknown state pins the
+# module until reboot); "unreadable" otherwise, also with no module list or
+# no complete answer in time
+consys_bt_state() {
+	if consys_bounded; then
+		cs_sr=$(consys_ask 5 state) || cs_sr=
+		case "$cs_sr" in off | turning_on | on | turning_off | unknown | absent) echo "$cs_sr" ;; *) echo unreadable ;; esac
+		return 0
+	fi
+	consys_module_loaded mtk_wcn_mainline
+	case $? in
+	1) echo absent; return 0 ;;
+	2) echo unreadable; return 0 ;;
+	esac
+	consys_get "$CONSYS_BT_STATE"
+	cs_s=$CS_GOT
+	case "$cs_s" in
+	off | turning_on | on | turning_off | unknown) echo "$cs_s" ;;
+	*) echo unreadable ;;
+	esac
+}
+# Bluetooth holds CONSYS unless the kernel positively says off (or nothing is
+# loaded), and when solis-bt could not confirm an earlier off.
+consys_bt_active() {
+	consys_is_unconfirmed bt && return 0
+	case "$(consys_bt_state)" in off | absent) return 1 ;; esac
+	return 0
+}
+
+# consys_users [except]: the users holding CONSYS now, space separated (for
+# messages; the rail checks build their user set from one observation)
+consys_users() {
+	cs_us=
+	if { [ -e "$CONSYS_USERS/wifi" ] || consys_is_unconfirmed wifi; } && [ "${1:-}" != wifi ]; then cs_us=wifi; fi
+	if [ "${1:-}" != bt ] && consys_bt_active; then cs_us="${cs_us:+$cs_us }bt"; fi
+	echo "$cs_us"
+}
+
+# ---- rails and the CONN domain ---------------------------------------------------
+# consys_rails_read: one reading of the four MT6357 VCN rails (regulator name
+# / num_users) and the CONN row of pm_genpd_summary (it takes the power-domain
+# locks); run in the bounded child only (consys_ask). Sets CS_RAILS9 to
+#   <count vcn18> <count vcn28> <count vcn33_bt> <count vcn33_wifi>
+#   <users vcn18> <users vcn28> <users vcn33_bt> <users vcn33_wifi> <conn>
+# (counts: regulators of that name; users: num_users, x if unreadable; conn:
+# on | off | other | unreadable). The attributes are read with shell
+# builtins, the summary (whose read can fail midway) by cat, the CONN row
+# found by the shell: one process in all (the child is cheap even when the
+# system is busy).
+consys_rails_read() {
+	cs_c18=0 cs_c28=0 cs_c33b=0 cs_c33w=0 cs_r18=x cs_r28=x cs_r33b=x cs_r33w=x
+	for cs_r in "$CONSYS_REG_ROOT"/regulator.*; do
+		[ -r "$cs_r/name" ] || continue
+		consys_get "$cs_r/name" || continue
+		cs_nm=$CS_GOT
+		case "$cs_nm" in vcn18 | vcn28 | vcn33_bt | vcn33_wifi) ;; *) continue ;; esac
+		cs_nu=x
+		consys_get "$cs_r/num_users" && cs_nu=$CS_GOT
+		case "$cs_nu" in "" | *[!0-9]*) cs_nu=x ;; esac
+		case "$cs_nm" in
+		vcn18) cs_c18=$((cs_c18 + 1)) cs_r18=$cs_nu ;;
+		vcn28) cs_c28=$((cs_c28 + 1)) cs_r28=$cs_nu ;;
+		vcn33_bt) cs_c33b=$((cs_c33b + 1)) cs_r33b=$cs_nu ;;
+		vcn33_wifi) cs_c33w=$((cs_c33w + 1)) cs_r33w=$cs_nu ;;
+		esac
+	done
+	cs_conn=unreadable
+	if cs_g=$(cat "$CONSYS_GENPD_SUMMARY" 2>/dev/null); then
+		# a row "conn<blanks>off-..." (off) or "conn<blanks>on..." (on), as
+		# grep -E '^conn[[:space:]]+off-' / '^conn[[:space:]]+on'
+		cs_goff=0 cs_gon=0
+		while [ -n "$cs_g" ]; do
+			cs_gl=${cs_g%%"$CONSYS_NL"*}
+			case "$cs_g" in *"$CONSYS_NL"*) cs_g=${cs_g#*"$CONSYS_NL"} ;; *) cs_g= ;; esac
+			case "$cs_gl" in conn[[:space:]]*) ;; *) continue ;; esac
+			cs_gl=${cs_gl#conn}
+			cs_gl=${cs_gl#"${cs_gl%%[![:space:]]*}"}
+			case "$cs_gl" in off-*) cs_goff=1 ;; on*) cs_gon=1 ;; esac
+		done
+		cs_conn=other
+		if [ "$cs_goff" = 1 ]; then cs_conn=off; elif [ "$cs_gon" = 1 ]; then cs_conn=on; fi
+	fi
+	CS_RAILS9="$cs_c18 $cs_c28 $cs_c33b $cs_c33w $cs_r18 $cs_r28 $cs_r33b $cs_r33w $cs_conn"
+}
+# consys_observe <me|->: one observation, in the bounded child only: the
+# module list read once (by cat: a read that fails midway is an error, not
+# a shorter list); the Bluetooth state from it (absent, or the state file
+# read once); the users other than <me> ("-": everybody) from that state,
+# the records, latches and attempt stamps (consys_unconfirmed_set); then one
+# rail reading. Sets CS_OBS to
+#   ok <state> <the nine fields of consys_rails_read> [users...]
+# or, when the module list or the state cannot be read (never a user set):
+#   err <what>
+consys_observe() {
+	cs_ml=$(cat "$CONSYS_MODULES" 2>/dev/null) || { CS_OBS="err module list"; return 0; }
+	case "
+$cs_ml" in
+	*"
+mtk_wcn_mainline "*)
+		consys_get "$CONSYS_BT_STATE"
+		cs_os=$CS_GOT
+		case "$cs_os" in
+		off | turning_on | on | turning_off | unknown) ;;
+		*) CS_OBS="err Bluetooth state"; return 0 ;;
+		esac ;;
+	*) cs_os=absent ;;
+	esac
+	consys_unconfirmed_set
+	cs_ou=$CS_UNCONFIRMED
+	cs_ow=
+	if [ "$1" != wifi ]; then
+		if [ -e "$CONSYS_USERS/wifi" ]; then
+			cs_ow=wifi
+		else
+			case " $cs_ou " in *" wifi "*) cs_ow=wifi ;; esac
+		fi
+	fi
+	if [ "$1" != bt ]; then
+		case " $cs_ou " in
+		*" bt "*) cs_ow="${cs_ow:+$cs_ow }bt" ;;
+		*) case "$cs_os" in off | absent) ;; *) cs_ow="${cs_ow:+$cs_ow }bt" ;; esac ;;
+		esac
+	fi
+	consys_rails_read
+	CS_OBS="ok $cs_os $CS_RAILS9${cs_ow:+ $cs_ow}"
+}
+# consys_rails_judge <users> <the nine fields>: positive, readable evidence
+# that the CONN power domain and the four MT6357 VCN rails are what the given
+# users need; never succeeds without the sysfs/debugfs evidence. Sets
+# CONSYS_RAILS to the counts (no address or other unit data):
+#   no user:  vcn18, vcn28, vcn33_bt, vcn33_wifi all num_users 0, conn "off-"
+#             (exactly the check solis-wifi used before Bluetooth existed)
+#   users:    conn "on", vcn28 0, vcn18 >= 1, vcn33_bt >= 1 (the CONSYS core
+#             vote holds it for any function), vcn33_wifi >= 1 if wifi is a
+#             user and 0 if not
+# A count is a regulator use count, not a per-function acknowledgement: the
+# Bluetooth PALDO vote and the core vote share one vcn33_bt handle. The
+# Bluetooth function state comes from the kernel (consys_bt_state); the counts
+# with Bluetooth on are logged so live runs record them.
+consys_rails_judge() {
+	cs_us=$1 cs_wifi=0 cs_any=0
+	shift
+	for cs_jn in $cs_us; do
+		cs_any=1
+		[ "$cs_jn" = wifi ] && cs_wifi=1
+	done
+	CONSYS_RAILS=unreadable
+	[ "$#" = 9 ] || return 1
+	cs_n18=$5 cs_n28=$6 cs_n33b=$7 cs_n33w=$8 cs_conn=$9
+	[ "$1" = 1 ] && [ "$2" = 1 ] && [ "$3" = 1 ] && [ "$4" = 1 ] || return 1
+	case "$cs_n18.$cs_n28.$cs_n33b.$cs_n33w" in *x*) return 1 ;; esac
+	[ "$cs_conn" != unreadable ] || return 1
+	CONSYS_RAILS="vcn18=$cs_n18 vcn28=$cs_n28 vcn33_bt=$cs_n33b vcn33_wifi=$cs_n33w"
+	if [ "$cs_any" = 0 ]; then
+		CONSYS_RAILS="$CONSYS_RAILS conn=off? (no user)"
+		[ "$cs_n18" = 0 ] && [ "$cs_n28" = 0 ] && [ "$cs_n33b" = 0 ] && [ "$cs_n33w" = 0 ] || return 1
+		[ "$cs_conn" = off ] || return 1
+		CONSYS_RAILS="vcn18=0 vcn28=0 vcn33_bt=0 vcn33_wifi=0 conn=off (no user)"
+		return 0
+	fi
+	CONSYS_RAILS="$CONSYS_RAILS conn=on? (users: $cs_us)"
+	[ "$cs_conn" = on ] || return 1
+	[ "$cs_n28" = 0 ] && [ "$cs_n18" -ge 1 ] && [ "$cs_n33b" -ge 1 ] || return 1
+	if [ "$cs_wifi" = 1 ]; then
+		[ "$cs_n33w" -ge 1 ] || return 1
+	else
+		[ "$cs_n33w" = 0 ] || return 1
+	fi
+	CONSYS_RAILS="vcn18=$cs_n18 vcn28=$cs_n28 vcn33_bt=$cs_n33b vcn33_wifi=$cs_n33w conn=on (users: $cs_us)"
+	return 0
+}
+# consys_rails_match <users>: one bounded reading (consys_ask, at most 5 s
+# within the deadline and the poll), judged for the given users; never
+# succeeds with a reading that did not complete in time
+consys_rails_match() {
+	CONSYS_RAILS=unreadable
+	cs_sm=$(consys_ask 5 rails) || { CONSYS_RAILS="unreadable (no complete reading in time)"; return 1; }
+	# shellcheck disable=SC2086  # the reading is split into its fields on purpose
+	consys_rails_judge "$1" $cs_sm
+}
+
+# consys_rails_stable <me|-> [seconds] [reserve]: the rails and CONN match
+# the users other than <me> ("-": everybody), the same user set, in three
+# observations in a row, 0.2 s apart, before an end time (at most <seconds>,
+# default 5; keeping <reserve> of the deadline; within the current poll); a
+# transition or a change of the user set restarts the count. Each
+# observation is one bounded child (consys_observe, consys_ask): nothing is
+# read here, none is started without time left, none counts that ended past
+# the end. An observation whose module list or Bluetooth state cannot be
+# read ends the poll without a match (never "Bluetooth holds CONSYS" here).
+consys_rails_stable() {
+	cs_me=$1 cs_ok=0 cs_prev=- cs_rs=1 cs_seen=''
+	cs_end=$(consys_until "${2:-5}" "${3:-0}")
+	cs_pouter=$CONSYS_POLL_END
+	CONSYS_POLL_END=$cs_end
+	while consys_left_set "$cs_end" && [ "$CS_LEFT" -gt 0 ]; do
+		if ! cs_obs=$(consys_ask 5 observe "$cs_me"); then
+			# (CONSYS_RAILS keeps the last judged observation's reason, if any)
+			CONSYS_RAILS="unreadable (no complete reading in time)"
+			[ -z "$cs_seen" ] || CONSYS_RAILS="$cs_seen; then no complete reading in time"
+			cs_ok=0
+			consys_nap "$cs_end" 20
+			continue
+		fi
+		consys_left_set "$cs_end"
+		[ "$CS_LEFT" -gt 0 ] || break
+		# shellcheck disable=SC2086  # the observation is split into its fields on purpose
+		set -- $cs_obs
+		if [ "${1:-}" != ok ] || [ "$#" -lt 11 ]; then
+			CONSYS_RAILS="unreadable (module/state inventory)"
+			break
+		fi
+		cs_f9="$3 $4 $5 $6 $7 $8 $9"
+		shift 9
+		cs_f9="$cs_f9 $1 $2"
+		shift 2
+		cs_who=$*
+		[ "$cs_who" = "$cs_prev" ] || cs_ok=0
+		cs_prev=$cs_who
+		# shellcheck disable=SC2086  # the nine fields
+		if consys_rails_judge "$cs_who" $cs_f9; then
+			cs_ok=$((cs_ok + 1))
+			if [ "$cs_ok" -ge 3 ]; then cs_rs=0; break; fi
+		else
+			cs_ok=0
+		fi
+		cs_seen=$CONSYS_RAILS
+		consys_nap "$cs_end" 20
+	done
+	CONSYS_POLL_END=$cs_pouter
+	return "$cs_rs"
+}
+
+# ---- the CONSYS base modules ------------------------------------------------------
+# consys_base_unload: remove wmt_drv, btif, mtk_wcn_mainline, one at a time,
+# only when every one of these holds (CONSYS_WHY names the first that does
+# not): the module list readable; no leaf module loaded; no unconfirmed
+# record; the kernel Bluetooth state readable and "off"; no CONSYS user
+# recorded; a stable all-off rail and CONN sample. The caller checks its
+# unload policy first.
+# 0: removed (or nothing loaded); 1: kept (CONSYS_WHY); 2: a removal failed
+# shellcheck disable=SC2034  # CONSYS_WHY is read by the callers
+consys_base_unload() {
+	CONSYS_WHY=
+	for cs_m in $CONSYS_LEAVES; do
+		consys_module_loaded "$cs_m"
+		case $? in
+		0) CONSYS_WHY="$cs_m is loaded"; return 1 ;;
+		2) CONSYS_WHY="the module list ($CONSYS_MODULES) cannot be read"; return 1 ;;
+		esac
+	done
+	cs_un=$(consys_unconfirmed)
+	if [ -n "$cs_un" ]; then
+		CONSYS_WHY="unconfirmed off of: $cs_un"
+		return 1
+	fi
+	cs_st=$(consys_bt_state)
+	case "$cs_st" in
+	off) ;;
+	absent)
+		for cs_m in $CONSYS_BASE; do
+			consys_module_loaded "$cs_m"
+			case $? in
+			0) CONSYS_WHY="mtk_wcn_mainline absent but $cs_m loaded"; return 1 ;;
+			2) CONSYS_WHY="the module list ($CONSYS_MODULES) cannot be read"; return 1 ;;
+			esac
+		done
+		return 0 ;;
+	*) CONSYS_WHY="Bluetooth function state is $cs_st"; return 1 ;;
+	esac
+	for cs_f in "$CONSYS_USERS"/*; do
+		if [ -e "$cs_f" ]; then
+			CONSYS_WHY="CONSYS user recorded: ${cs_f##*/}"
+			return 1
+		fi
+	done
+	if ! consys_rails_stable - 5; then
+		CONSYS_WHY="CONN/rails not stably off ($CONSYS_RAILS)"
+		return 1
+	fi
+	for cs_m in $CONSYS_BASE; do
+		if ! consys_rmmod "$cs_m" 20; then
+			CONSYS_WHY="rmmod $cs_m failed (not seen gone from $CONSYS_MODULES)"
+			return 2
+		fi
+	done
+	consys_rmmod zlib_deflate 10 > /dev/null 2>&1 || true	# may serve others
+	return 0
+}
+
+# ---- the Bluetooth address record in RAM --------------------------------------------
+# consys_bt_rec_wanted: the staged record belongs in the firmware tree (solis-bt
+# is staging it, SOLIS_BT_STAGING=1, or btmtkstp is loaded and reads it at
+# every open); a stale one (an interrupted bring-up) is removed here, but only
+# when btmtkstp is positively absent: an unreadable module list keeps it (a
+# live controller's record is never removed on an inconclusive read)
+consys_bt_rec_wanted() {
+	[ -f "$CONSYS_BT_REC" ] || return 1
+	[ "${SOLIS_BT_STAGING:-}" = 1 ] && return 0
+	consys_module_loaded btmtkstp
+	case $? in 0 | 2) return 0 ;; esac
+	rm -f "$CONSYS_BT_REC"
+	return 1
+}
+
+# consys_fw_drop_bt: the published RAM firmware tree without nvram/BT_Addr;
+# a copy of the tree is published atomically, every other file as it was
+consys_fw_drop_bt() {
+	consys_path_state "$CONSYS_FW"
+	case $CS_PATH in absent) return 0 ;; unreadable) return 1 ;; esac
+	if [ ! -L "$CONSYS_FW" ]; then		# a plain directory (older builder)
+		rm -f "$CONSYS_FW/$CONSYS_BT_FWREC"
+		consys_absent "$CONSYS_FW/$CONSYS_BT_FWREC"
+		return
+	fi
+	cs_cur=$(readlink -f "$CONSYS_FW") || return 1
+	consys_path_state "$cs_cur/$CONSYS_BT_FWREC"
+	case $CS_PATH in absent) return 0 ;; unreadable) return 1 ;; esac
+	cs_dir=${CONSYS_FW%/*}
+	cs_stg=$(mktemp -d "$cs_dir/firmware.staging.XXXXXX") || return 1
+	if ! { cp -a "$cs_cur/." "$cs_stg/" && rm -f "$cs_stg/$CONSYS_BT_FWREC" &&
+		chmod 700 "$cs_stg" && ln -sfn "$cs_stg" "$cs_dir/firmware.link" &&
+		mv -Tf "$cs_dir/firmware.link" "$CONSYS_FW"; }; then
+		rm -rf "$cs_stg" "$cs_dir/firmware.link"
+		return 1
+	fi
+	case "$cs_cur" in "$cs_dir"/firmware.staging.*) rm -rf "$cs_cur" ;; esac
+	consys_absent "$CONSYS_FW/$CONSYS_BT_FWREC"
+}
+
+# consys_fw_sweep: every generation of the RAM firmware directory but the
+# published one is removed (inactive, or left by an interrupted publication:
+# it may hold a copy of the record); a dangling publication link as well.
+# Under the lock (no builder runs). Every one is tried; fails if any is left.
+consys_fw_sweep() {
+	cs_dir=${CONSYS_FW%/*}
+	consys_dir_state "$cs_dir"
+	case $CS_DIR in absent) return 0 ;; unreadable) return 1 ;; esac
+	cs_cur='' cs_sw=0
+	[ -L "$CONSYS_FW" ] && cs_cur=$(readlink -f "$CONSYS_FW" 2>/dev/null)
+	for cs_g in "$cs_dir"/firmware.staging.*; do
+		[ -e "$cs_g" ] || continue
+		[ "$cs_g" = "$cs_cur" ] && continue
+		rm -rf "$cs_g" 2>/dev/null
+		[ ! -e "$cs_g" ] || cs_sw=1
+	done
+	if [ -L "$cs_dir/firmware.link" ] || [ -e "$cs_dir/firmware.link" ]; then
+		rm -f "$cs_dir/firmware.link" 2>/dev/null || cs_sw=1
+	fi
+	return "$cs_sw"
+}
+
+# consys_bt_retire: no copy of the address record left in RAM: the staged one,
+# the published tree (republished without it), every other generation
+# (removed); then no BT_Addr anywhere below the firmware directory. Each is
+# tried whatever happened to the others; fails if any copy may be left.
+consys_bt_retire() {
+	cs_rr=0
+	rm -f "$CONSYS_BT_REC" 2>/dev/null
+	consys_absent "$CONSYS_BT_REC" || cs_rr=1
+	consys_fw_drop_bt || cs_rr=1
+	consys_fw_sweep || cs_rr=1
+	cs_dir=${CONSYS_FW%/*}
+	if [ -d "$cs_dir" ]; then
+		cs_left=$(find "$cs_dir" -name BT_Addr 2>/dev/null) || cs_rr=1
+		[ -z "$cs_left" ] || cs_rr=1
+	fi
+	return "$cs_rr"
+}

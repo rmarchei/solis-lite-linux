@@ -2,45 +2,83 @@
 # solis-wifi: the MediaTek CONSYS Wi-Fi stack, up and down, fail-safe.
 #   check      (ExecCondition) exit 0 = go, 1 = skip (reason in the kernel log)
 #   up         (ExecStart)  stamp; [pre-flight]; load; country; power on; settle; unstamp
-#   down       (ExecStop)   stamp; power off; confirm CONN/rails off; [unload]; unstamp
+#   down       (ExecStop)   stamp; power off; confirm CONN/rails as the other users need; [unload]; unstamp
+#   down --unload           the same, unloading the Wi-Fi leaves (and the CONSYS base when nothing
+#                           can be on) whatever WIFI_UNLOAD says; with the radio already off (the
+#                           service's stop ran): stamp; CONN/rails stably as the other users need;
+#                           unload; unstamp
+#   reconcile  clear an unconfirmed Wi-Fi power-off once CONN and the rails show it off
 #   status | enable | disable | firmware   (by hand)
+#   preflight <first|always|never>         (for solis-bt, under its CONSYS lock)
 # Everything it does goes to the kernel log as "solis-debian: wifi: ..." (pstore).
 # It never prints or stores the unit's MAC address: the NVRAM record holding it
 # is assembled in /run (RAM, 0600) and read by the kernel only.
-. /usr/local/lib/solis/functions
-CONF=/etc/solis/wifi.conf
-STATE=/var/lib/solis/wifi          # persistent: attempt stamp, disabled marker
+# CONSYS is shared with Bluetooth (solis-bt): each step runs under the shared
+# lock, rails/CONN are checked against the other users, modules are removed
+# one at a time (rmmod) and the CONSYS base only when nothing can be on, and
+# every command keeps to one monotonic deadline (lib/solis/consys).
+SOLIS_LIB=${SOLIS_LIB:-/usr/local/lib/solis}
+# shellcheck disable=SC1091  # installed files, sourced on the device
+. "$SOLIS_LIB/functions"
+# shellcheck disable=SC1091
+. "$SOLIS_LIB/consys"
+# (the SOLIS_WIFI_* paths below are test hooks; the service sets none of them)
+CONF=${SOLIS_WIFI_CONF:-/etc/solis/wifi.conf}
+STATE=${SOLIS_WIFI_STATE_DIR:-/var/lib/solis/wifi}   # persistent: attempt stamp, disabled marker
 RUN=/run/solis-wifi                # RAM: firmware tree, mode files
-MODROOT=/run/solis-modules         # modules handed over by the stage 3 initramfs
+MODROOT=${SOLIS_MODROOT:-/run/solis-modules}         # modules handed over by the stage 3 initramfs
+SWITCH=${SOLIS_WIFI_SWITCH:-/etc/solis/wifi-disable}
+UD_SWITCH=${SOLIS_WIFI_UD_SWITCH:-/mnt/userdata/.disable-debian-wifi}
+CMDLINE=${SOLIS_WIFI_CMDLINE:-/proc/cmdline}
+REGDB=${SOLIS_WIFI_REGDB:-/lib/firmware/regulatory.db}
+WMTWIFI=${SOLIS_WIFI_WMTWIFI:-/dev/wmtWifi}          # the radio's control node (wmt_chrdev_wifi)
+NET=${SOLIS_WIFI_NET:-/sys/class/net}
 FW=$RUN/firmware/mediatek/mt6739
 PINS=/etc/solis/wifi-firmware.pins
-REG_ROOT=${SOLIS_WIFI_REG_ROOT:-/sys/class/regulator}
-GENPD_SUMMARY=${SOLIS_WIFI_GENPD_SUMMARY:-/sys/kernel/debug/pm_genpd/pm_genpd_summary}
+PF_OK=$STATE/preflight-ok          # a passed CONSYS pre-flight (shared with solis-bt)
 REL=$(uname -r)
-MODS="wlan_drv_gen2 wmt_chrdev_wifi wmt_drv btif mtk_wcn_mainline"
+# Wi-Fi modules: wlan_drv_gen2 wmt_chrdev_wifi; CONSYS base, shared with
+# Bluetooth (btmtkstp): wmt_drv btif mtk_wcn_mainline
 BAD='NOT confirmed|fault latched|deliberately leaked|still busy after|Maybe has a consys power on issue|MISMATCH|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
 BAD_OFF='WMT turn off WIFI fail|CONN power-off NOT confirmed|fault latched|deliberately leaked|still busy after|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
+# the reserve the waits of the step running now keep (up: RESERVE; else none)
+QRES=0
 
 WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
 WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto
 WIFI_LOG_LEVEL=0xff:0x03 WIFI_UNLOAD=no
 [ -r "$CONF" ] && . "$CONF"
-case "$WIFI_SETTLE_SECS" in '' | *[!0-9]*) WIFI_SETTLE_SECS=30 ;; esac
+# time budgets (s; one monotonic deadline per command) and the part of the up
+# budget always kept for a rollback; the unit timeouts are set above them
+WIFI_CHECK_BUDGET=240 WIFI_UP_BUDGET=600 WIFI_DOWN_BUDGET=180 RESERVE=90
+# settings that are checked, not guessed (WHY_CONF): check skips, up refuses
+WHY_CONF=
+case "$WIFI_SETTLE_SECS" in
+'' | *[!0-9]*) WHY_CONF="WIFI_SETTLE_SECS=$WIFI_SETTLE_SECS is not a number of seconds (0..120)" ;;
+*) [ "$WIFI_SETTLE_SECS" -le 120 ] || WHY_CONF="WIFI_SETTLE_SECS=$WIFI_SETTLE_SECS above the 120 s limit" ;;
+esac
+case "$WIFI_PREFLIGHT" in first | always | never) ;; *) WHY_CONF="WIFI_PREFLIGHT=$WIFI_PREFLIGHT unknown (first | always | never)" ;; esac
+case "$WIFI_UNLOAD" in yes | no) ;; *) WHY_CONF="WIFI_UNLOAD=$WIFI_UNLOAD unknown (yes | no)" ;; esac
 
 say() { log "wifi: $*"; }
 skip() { say "skipped: $*"; exit 1; }
 bootid() { cat /proc/sys/kernel/random/boot_id; }
 
-# --- the attempt stamp: on the eMMC before the step it guards
+# --- the attempt stamp: on the eMMC before the step it guards; while it is
+# this run's (consys_stamped) the shared checks do not take it for an
+# interrupted one
 stamp() {
 	install -d -m 700 "$STATE" &&
 	printf 'phase=%s boot=%s uptime=%s kernel=%s mode=%s\n' "$1" "$(bootid)" "$(uptime_s)" "$REL" "$WIFI_MODE" \
 		> "$STATE/attempt.tmp" && sync "$STATE/attempt.tmp" &&
 	mv -f "$STATE/attempt.tmp" "$STATE/attempt" && sync -f "$STATE/attempt" ||
 		{ say "FAILED: cannot write the attempt stamp"; exit 2; }
+	consys_stamped wifi
 }
-unstamp() { rm -f "$STATE/attempt" && sync -f "$STATE"; }
-disable() { # disable <reason>: sticky until "solis-wifi enable"; keep attempt stamp if write/sync fails
+unstamp() { rm -f "$STATE/attempt" && consys_absent "$STATE/attempt" && sync -f "$STATE" && consys_unstamped; }
+# disable <reason> [keep]: sticky until "solis-wifi enable"; the attempt stamp
+# stays if the marker cannot be written, or with "keep"
+disable() {
 	led wifi_white 0
 	led wifi_red 64
 	if install -d -m 700 "$STATE" &&
@@ -48,13 +86,43 @@ disable() { # disable <reason>: sticky until "solis-wifi enable"; keep attempt s
 		sync "$STATE/disabled.tmp" &&
 		mv -f "$STATE/disabled.tmp" "$STATE/disabled" &&
 		sync -f "$STATE/disabled"; then
-		rm -f "$STATE/attempt" && sync -f "$STATE" || true
+		if [ "${2:-}" != keep ]; then rm -f "$STATE/attempt" && sync -f "$STATE" || true; fi
 		say "DISABLED: $1 (solis-wifi enable to try again)"
 		return 0
 	fi
 	rm -f "$STATE/disabled.tmp" 2>/dev/null || true
 	say "FAILED: cannot durably write $STATE/disabled for: $1 (retaining attempt stamp)"
 	return 1
+}
+
+# a stamp found under the lock is an earlier run that never finished (power
+# loss, crash, unit kill). Unless it is positively of an earlier boot (a
+# complete stamp with a valid boot id other than this one,
+# consys_record_other_boot: the reboot reset CONSYS), it left CONSYS in an
+# unknown state this boot: the eMMC latch goes first (both services' gates
+# read it; enable keeps it, reconcile or another boot clears it), and if that
+# cannot be written the stamp stays (both gates read it too; the next run
+# tries again). Then the durable disable, consuming the stamp. Runs before
+# any stamp of this run. A stamp that cannot be looked up counts as one of
+# this boot. The reason names the stamp's step only (consys_record_phase),
+# never its other bytes.
+stale_attempt() {
+	consys_path_state "$STATE/attempt"
+	sa_at=$CS_PATH
+	[ "$sa_at" != absent ] || return 1
+	consys_record_phase "$STATE/attempt"
+	sa_why="the $CS_PHASE step of an earlier run never finished"
+	[ "$sa_at" = present ] || sa_why="$STATE/attempt cannot be looked up: an earlier run may have been cut off"
+	if [ "$sa_at" != present ] || ! consys_record_other_boot "$STATE/attempt" attempt; then
+		if ! consys_unconfirmed_durable wifi "$sa_why"; then
+			say "FAILED: cannot latch on the eMMC that a run cut off this boot left CONSYS unknown: keeping the attempt stamp"
+			disable "$sa_why" keep
+			return 0
+		fi
+		say "a run cut off this boot left CONSYS unknown: latched on the eMMC ($CONSYS_DURABLE)"
+	fi
+	disable "$sa_why"
+	return 0
 }
 
 # --- partitions of the eMMC by GPT name (unique, as stage 3 checks userdata)
@@ -92,7 +160,7 @@ nvram_check() { # structure as extract-wifi-nvram.py validate_record(); MAC neve
 nvram_from_partition() { # this unit's record from the raw nvram partition (MTK BinRegion)
 	n=$(part nvram) || { WHY="no unique partition 'nvram'"; return 1; }
 	t=$RUN/bin.table
-	dd if="$n" of="$t" bs=4096 count=8 2>/dev/null || { WHY="cannot read $n"; return 1; }
+	consys_run 20 0 dd if="$n" of="$t" bs=4096 count=8 2>/dev/null || { WHY="cannot read $n"; return 1; }
 	end=$(u32 "$t" 0)
 	case "$end" in '' | *[!0-9]*) rm -f "$t"; WHY="no BinRegion on $n"; return 1 ;; esac
 	[ "$end" -gt 52 ] && [ "$end" -le 32768 ] || { rm -f "$t"; WHY="implausible BinRegion table end $end"; return 1; }
@@ -121,7 +189,7 @@ nvram_from_partition() { # this unit's record from the raw nvram partition (MTK 
 	case "$match_off" in '' | *[!0-9]*) WHY="invalid WIFI record offset"; return 1 ;; esac
 	[ "$match_size" = 1026 ] || { WHY="WIFI record has size $match_size, expected 1026"; return 1; }
 	[ "$match_off" -le 4194304 ] || { WHY="implausible WIFI record offset $match_off"; return 1; }
-	dd if="$n" of="$1" iflag=skip_bytes,count_bytes skip=$((131072 + match_off)) count=1024 bs=4096 2>/dev/null ||
+	consys_run 20 0 dd if="$n" of="$1" iflag=skip_bytes,count_bytes skip=$((131072 + match_off)) count=1024 bs=4096 2>/dev/null ||
 		{ WHY="cannot read WIFI record from $n"; return 1; }
 	return 0
 }
@@ -146,10 +214,10 @@ firmware() { # assemble, verify, and atomically publish the firmware tree in RAM
 	device)
 		v=$(part vendor) || { rm -rf "$stg"; WHY="no unique partition 'vendor'"; return 1; }
 		for f in WMT_SOC.cfg ROMv2_lm_patch_1_0_hdr.bin ROMv2_lm_patch_1_1_hdr.bin WIFI_RAM_CODE_6755; do
-			debugfs -R "dump /firmware/$f $stg_fw/$f" "$v" > /dev/null 2>&1 && [ -s "$stg_fw/$f" ] ||
+			consys_run 30 0 debugfs -R "dump /firmware/$f $stg_fw/$f" "$v" > /dev/null 2>&1 && [ -s "$stg_fw/$f" ] ||
 				{ rm -rf "$stg"; WHY="cannot read /firmware/$f from $v (debugfs, read-only)"; return 1; }
 		done
-		debugfs -R "dump /lib/libcustom_nvram.so $RUN/lib.so" "$v" > /dev/null 2>&1 && [ -s "$RUN/lib.so" ] ||
+		consys_run 30 0 debugfs -R "dump /lib/libcustom_nvram.so $RUN/lib.so" "$v" > /dev/null 2>&1 && [ -s "$RUN/lib.so" ] ||
 			{ rm -rf "$stg"; WHY="cannot read /lib/libcustom_nvram.so from $v"; return 1; }
 		[ "$(sha "$RUN/lib.so")" = "$(pin libcustom_nvram.so)" ] ||
 			{ rm -rf "$stg" "$RUN/lib.so"; WHY="libcustom_nvram.so is not the pinned build"; return 1; }
@@ -176,6 +244,13 @@ firmware() { # assemble, verify, and atomically publish the firmware tree in RAM
 	fi
 	rm -f "$RUN/default.rec"
 	nvram_check "$stg_fw/nvram/WIFI" || { rm -rf "$stg"; return 1; }
+	# this unit's Bluetooth address record (RAM, 0600) while solis-bt stages it
+	# or Bluetooth is up, never otherwise (a stale one is removed here):
+	# firmware_class.path is global, so both services use this one tree
+	if consys_bt_rec_wanted; then
+		cp "$CONSYS_BT_REC" "$stg_fw/nvram/BT_Addr" ||
+			{ rm -rf "$stg"; WHY="cannot stage the Bluetooth address record"; return 1; }
+	fi
 	find "$stg" -type f -exec chmod 600 {} + || { rm -rf "$stg"; WHY="cannot set 0600 on staged firmware files"; return 1; }
 	find "$stg" -type d -exec chmod 700 {} + || { rm -rf "$stg"; WHY="cannot set 0700 on staged firmware directories"; return 1; }
 	# Atomic, gap-free publication via symlink swap: $RUN/firmware always resolves
@@ -194,83 +269,131 @@ firmware() { # assemble, verify, and atomically publish the firmware tree in RAM
 	if [ -n "$old_target" ] && [ "$old_target" != "$stg" ]; then
 		case "$old_target" in "$RUN"/firmware.staging.*) rm -rf "$old_target" ;; esac
 	fi
+	# generations left by an interrupted publication (they may hold a copy of
+	# the Bluetooth address record): only the published one stays
+	[ "$CONSYS_FW" = "$RUN/firmware" ] && { consys_fw_sweep || say "note: an earlier firmware generation could not be removed"; }
 	say "firmware ($src, NVRAM $WIFI_NVRAM) verified in $RUN/firmware"
 }
 
 check() {
+	consys_deadline "$WIFI_CHECK_BUDGET"
+	# the stamp is only ever read, written or converted under the lock
+	consys_lock "$(consys_budget 120 30)" || skip "CONSYS lock not taken within 120 s"
 	install -d -m 700 "$STATE" || skip "no $STATE"
-	if [ -e "$STATE/attempt" ]; then
-		disable "the $(sed -n 's/^phase=\([a-z]*\).*/\1/p' "$STATE/attempt") step of an earlier boot never finished ($(tr '\n' ' ' < "$STATE/attempt"))"
-		exit 1
-	fi
-	[ ! -e "$STATE/disabled" ] || skip "disabled marker present ($STATE/disabled)"
-	case "$WIFI_MODE" in sta | ap) ;; *) skip "WIFI_MODE=${WIFI_MODE:-off} (/etc/solis/wifi.conf)" ;; esac
-	case "$WIFI_COUNTRY" in [A-Z][A-Z]) ;; *) skip "WIFI_COUNTRY not set (/etc/solis/wifi.conf)" ;; esac
-	[ -n "$(find "$MODROOT/lib/modules/$REL" -name wlan_drv_gen2.ko 2>/dev/null)" ] ||
-		skip "this boot image brought no Wi-Fi modules for $REL"
-	case "$(readlink -f /lib/firmware/regulatory.db)" in
-	*/regulatory.db-upstream) ;;
-	*) skip "regulatory.db is not the upstream-signed copy this kernel can verify" ;;
-	esac
+	stale_attempt && exit 1
+	gate || skip "$WHY"
 	firmware || skip "no usable firmware: $WHY"
 	exit 0
 }
 
-kmsg_since() { dmesg | awk -v m="$1" 'f; index($0, m) { f = 1 }'; }
-bad_lines() { kmsg_since "$1" | grep -E "$BAD" | grep -v 'solis-debian: wifi:'; }
-bad_off_lines() { kmsg_since "$1" | grep -E "$BAD_OFF" | grep -v 'solis-debian: wifi:'; }
-wait_for() { # wait_for <seconds> <shell test>
-	n=$(($1 * 5)); shift
-	while ! eval "$*"; do [ "$n" -gt 0 ] || return 1; n=$((n - 1)); sleep 0.2; done
+# gate: every reason not to bring Wi-Fi up, for the service (check) and a
+# direct "solis-wifi up" alike (WHY): the mode and settings, every off switch
+# (the unit's conditions, for the CLI), the disabled marker, the latches of
+# both CONSYS users; called under the lock
+gate() {
+	[ ! -e "$STATE/disabled" ] || { WHY="disabled marker present ($STATE/disabled)"; return 1; }
+	case "$WIFI_MODE" in sta | ap) ;; *) WHY="WIFI_MODE=${WIFI_MODE:-off} ($CONF)"; return 1 ;; esac
+	case "$WIFI_COUNTRY" in [A-Z][A-Z]) ;; *) WHY="WIFI_COUNTRY not set ($CONF)"; return 1 ;; esac
+	[ -n "$(find "$MODROOT/lib/modules/$REL" -name wlan_drv_gen2.ko 2>/dev/null)" ] ||
+		{ WHY="this boot image brought no Wi-Fi modules for $REL"; return 1; }
+	case "$(readlink -f "$REGDB")" in
+	*/regulatory.db-upstream) ;;
+	*) WHY="regulatory.db is not the upstream-signed copy this kernel can verify"; return 1 ;;
+	esac
+	[ -z "$WHY_CONF" ] || { WHY="$WHY_CONF ($CONF)"; return 1; }
+	if grep -qw solis.nowifi "$CMDLINE" 2>/dev/null; then WHY="solis.nowifi on the kernel command line"; return 1; fi
+	[ ! -e "$SWITCH" ] || { WHY="switch $SWITCH present"; return 1; }
+	[ ! -e "$UD_SWITCH" ] || { WHY="switch $UD_SWITCH present"; return 1; }
+	latched
+}
+
+# latched: an off of either CONSYS user is unconfirmed this boot, or the
+# kernel Bluetooth state is not known (CONSYS state unknown): no bring-up (WHY)
+latched() {
+	if consys_is_unconfirmed wifi; then
+		WHY="an earlier Wi-Fi power-off is unconfirmed this boot (reboot, or solis-wifi reconcile)"
+		return 1
+	fi
+	if consys_is_unconfirmed bt; then
+		WHY="an earlier Bluetooth off is unconfirmed this boot (reboot, or solis-bt reconcile)"
+		return 1
+	fi
+	lt_s=$(consys_bt_state)
+	case "$lt_s" in
+	unknown | unreadable) WHY="the kernel Bluetooth function state is $lt_s (CONSYS state unknown)"; return 1 ;;
+	esac
+	return 0
+}
+
+# kmsg_since <mark>: the kernel log after the line holding <mark>, read once
+# (dmesg bounded by the time left: the deadline, the step's reserve QRES and
+# the current poll); fails if the log cannot be read in time or no longer
+# holds the mark (rotated out; 124: no time left to read it)
+kmsg_since() {
+	ks_log=$(consys_run 10 "$QRES" dmesg 2>/dev/null) || { [ $? = 124 ] && return 124; return 1; }
+	printf '%s\n' "$ks_log" | awk -v m="$1" 'f; index($0, m) { f = 1 } END { exit !f }'
+}
+# bad_lines <mark> [pattern]: 0 no bad kernel line (BAD, or <pattern>) after
+# <mark>; 1 one found (BAD_LINE); 2 the interval cannot be read (BAD_LINE)
+bad_lines() {
+	BAD_LINE=
+	bl_k=$(kmsg_since "$1")
+	case $? in
+	0) ;;
+	124) BAD_LINE="kernel log not read within the time left"; return 2 ;;
+	*) BAD_LINE="kernel log unreadable, or the mark $1 rotated out of it"; return 2 ;;
+	esac
+	BAD_LINE=$(printf '%s\n' "$bl_k" | grep -E "${2:-$BAD}" | grep -v 'solis-debian: wifi:' | head -n1)
+	[ -z "$BAD_LINE" ]
+}
+# wait_for <seconds> <shell test>: poll until an end time (at most <seconds>,
+# keeping QRES of the deadline); every command (consys_run) and sleep inside
+# is bounded by it
+wait_for() {
+	wf_end=$(consys_until "$1" "$QRES")
+	shift
+	wf_outer=$CONSYS_POLL_END
+	CONSYS_POLL_END=$wf_end
+	while ! eval "$*"; do
+		if [ "$(consys_left "$wf_end")" -le 0 ]; then
+			CONSYS_POLL_END=$wf_outer
+			return 1
+		fi
+		consys_nap "$wf_end" 20
+	done
+	CONSYS_POLL_END=$wf_outer
 }
 
 # Verify CONSYS power domain and all 4 MT6357 VCN regulator votes are released (off).
 # Requires positive, readable evidence (never succeeds when sysfs/debugfs evidence is absent):
 #   - exactly one readable regulator.*/num_users == 0 for each of vcn18, vcn28, vcn33_bt, vcn33_wifi
 #   - readable pm_genpd_summary with a 'conn  off-...' row
-conn_rails_off() {
-	c18=0 c28=0 c33b=0 c33w=0
-	for r in "$REG_ROOT"/regulator.*; do
-		[ -r "$r/name" ] || continue
-		nm=$(cat "$r/name" 2>/dev/null) || continue
-		case "$nm" in
-		vcn18 | vcn28 | vcn33_bt | vcn33_wifi)
-			[ -r "$r/num_users" ] || return 1
-			nu=$(cat "$r/num_users" 2>/dev/null) || return 1
-			[ "$nu" = 0 ] || return 1
-			case "$nm" in
-			vcn18) c18=$((c18 + 1)) ;;
-			vcn28) c28=$((c28 + 1)) ;;
-			vcn33_bt) c33b=$((c33b + 1)) ;;
-			vcn33_wifi) c33w=$((c33w + 1)) ;;
-			esac
-			;;
-		esac
-	done
-	[ "$c18" = 1 ] && [ "$c28" = 1 ] && [ "$c33b" = 1 ] && [ "$c33w" = 1 ] || return 1
-	[ -r "$GENPD_SUMMARY" ] || return 1
-	grep -qE -e '^conn[[:space:]]+off-' "$GENPD_SUMMARY" 2>/dev/null || return 1
-	return 0
-}
+# (consys_rails_match with no user; SOLIS_WIFI_REG_ROOT/_GENPD_SUMMARY still apply)
+conn_rails_off() { consys_rails_match ""; }
+# The same evidence for the CONSYS users other than Wi-Fi, i.e. Bluetooth while
+# btmtkstp has its function on: all off when there is no other user.
+conn_rails_others() { consys_rails_stable wifi 2; }
 
 # Power radio off via /dev/wmtWifi and verify interface removal, clean kernel log,
-# CONN domain off, and all VCN regulator votes released.
+# and CONN domain and VCN regulator votes as the other CONSYS users need (all
+# off when Wi-Fi was the only one).
 power_off_clean() {
 	off_mark=$1
 	expect_wmt_ok=$2
-	if [ ! -c /dev/wmtWifi ]; then
-		wait_for 5 conn_rails_off
+	if [ ! -c "$WMTWIFI" ]; then
+		wait_for 5 conn_rails_others
 		return $?
 	fi
 	say "power-off ($off_mark)"
-	timeout 45 sh -c 'printf 0 > /dev/wmtWifi' || return 1
-	wait_for 10 '[ ! -d /sys/class/net/wlan0 ] && [ ! -d /sys/class/net/ap0 ]' || return 1
-	l=$(bad_off_lines "$off_mark" | head -n1)
-	[ -z "$l" ] || return 1
+	# shellcheck disable=SC2016  # expanded by the child shell
+	consys_run 45 0 sh -c 'printf 0 > "$1"' sh "$WMTWIFI" || return 1
+	# shellcheck disable=SC2016  # evaluated by wait_for
+	wait_for 10 '[ ! -d "$NET/wlan0" ] && [ ! -d "$NET/ap0" ]' || return 1
+	bad_lines "$off_mark" "$BAD_OFF" || return 1
 	if [ "$expect_wmt_ok" = yes ]; then
 		kmsg_since "$off_mark" | grep -qF -e 'WMT turn off WIFI OK!' || return 1
 	fi
-	wait_for 5 conn_rails_off || return 1
+	wait_for 5 conn_rails_others || return 1
 	return 0
 }
 
@@ -307,6 +430,117 @@ preflight_report_ok() {
 	return 0
 }
 
+# CONSYS pre-flight: mtk_wcn_mainline preflight_only=1 + wmt_drv, keep the
+# read-only report, unload, validate. 0 = passed; 1 = failed cleanly (WHY);
+# 2 = must disable (WHY).
+preflight_run() {
+	M="modprobe -d $MODROOT"
+	pf_mark="solis-wifi-pf-$(cat /proc/sys/kernel/random/uuid)"
+	say "pre-flight load (read-only CONSYS report, nothing written; $pf_mark)"
+	consys_run 60 "$RESERVE" $M mtk_wcn_mainline preflight_only=1 || { WHY="pre-flight mtk_wcn_mainline load failed"; return 1; }
+	if [ "$(cat /sys/module/mtk_wcn_mainline/parameters/preflight_only 2>/dev/null)" != Y ]; then
+		consys_rmmod mtk_wcn_mainline 20 || true
+		WHY="CONSYS pre-flight refused: preflight_only parameter is not Y"
+		return 2
+	fi
+	if ! consys_run 60 "$RESERVE" $M wmt_drv; then
+		for m in $CONSYS_BASE; do consys_rmmod "$m" 20 || true; done
+		consys_rmmod zlib_deflate 10 || true
+		WHY="pre-flight wmt_drv load failed"
+		return 1
+	fi
+	kmsg_since "$pf_mark" | grep -F '[CONSYS preflight]' > "$STATE/preflight.log.tmp"
+	# one module at a time, each checked against /proc/modules
+	for m in $CONSYS_BASE; do
+		if ! consys_rmmod "$m" 20; then
+			WHY="CONSYS pre-flight unload failed ($m not seen gone)"
+			return 2
+		fi
+	done
+	consys_rmmod zlib_deflate 10 || true
+	for m in $CONSYS_BASE; do
+		consys_module_loaded "$m"
+		case $? in
+		0) WHY="CONSYS pre-flight modules still loaded after unload"; return 2 ;;
+		2) WHY="the module list ($CONSYS_MODULES) cannot be read after the pre-flight unload"; return 2 ;;
+		esac
+	done
+	mv -f "$STATE/preflight.log.tmp" "$STATE/preflight.log" || { WHY="cannot keep the pre-flight report"; return 2; }
+	if ! preflight_report_ok "$STATE/preflight.log"; then
+		WHY="CONSYS pre-flight MISMATCH, read failure, or incomplete report (see $STATE/preflight.log)"
+		return 2
+	fi
+	if ! { : > "$PF_OK" && sync -f "$STATE"; }; then
+		WHY="cannot record the passed pre-flight"
+		return 2
+	fi
+	return 0
+}
+
+# preflight_gate <first|always|never>: run the pre-flight when the policy asks
+# for it. It needs CONSYS unused: with a CONSYS module loaded (Bluetooth up, or
+# a stack left loaded) it is skipped if an earlier pre-flight passed, and
+# refused (1, WHY) if none did.
+preflight_gate() {
+	case "$1" in
+	first | always | never) ;;
+	*) WHY="pre-flight policy '$1' unknown (first | always | never)"; return 1 ;;
+	esac
+	# the latches of both CONSYS users and the kernel Bluetooth state come
+	# first, whatever the policy and whatever passed before
+	pg_un=$(consys_unconfirmed)
+	if [ -n "$pg_un" ]; then
+		WHY="CONSYS refused: unconfirmed off of $pg_un this boot (reboot, or reconcile)"
+		return 1
+	fi
+	pg_s=$(consys_bt_state)
+	case "$pg_s" in
+	unknown | unreadable) WHY="CONSYS refused: the kernel Bluetooth function state is $pg_s"; return 1 ;;
+	esac
+	case "$1" in
+	first) [ ! -e "$PF_OK" ] || return 0 ;;
+	never) return 0 ;;
+	esac
+	# a pre-flight needs CONSYS unused, also with every module absent
+	consys_modules_loaded
+	case $? in
+	0)
+		if [ -e "$PF_OK" ]; then
+			say "pre-flight skipped: CONSYS modules are loaded (users: $(consys_users)); an earlier pre-flight passed"
+			return 0
+		fi
+		WHY="a CONSYS pre-flight is required but CONSYS modules are loaded (users: $(consys_users)); take them down first"
+		return 1 ;;
+	2) WHY="a CONSYS pre-flight is refused: the module list ($CONSYS_MODULES) cannot be read"; return 1 ;;
+	esac
+	case "$pg_s" in
+	off | absent) ;;
+	*) WHY="CONSYS pre-flight refused: the kernel Bluetooth function state is $pg_s"; return 1 ;;
+	esac
+	preflight_run
+}
+
+# unconfirmed <reason>: the same-boot latch of Wi-Fi: the RAM record, or the
+# eMMC latch when that cannot be written (consys); 1 when neither can be
+unconfirmed() {
+	consys_user_add wifi unconfirmed && return 0
+	say "FAILED: cannot write the unconfirmed Wi-Fi record"
+	if consys_unconfirmed_durable wifi "unconfirmed-record write failed: $1"; then
+		say "unconfirmed Wi-Fi power-off latched on the eMMC for this boot ($CONSYS_DURABLE)"
+		return 0
+	fi
+	say "FAILED: cannot write the eMMC latch either: keeping the attempt stamp"
+	return 1
+}
+# latch <reason>: an off that could not be confirmed: the latch, and a durable
+# disable; the attempt stamp stays when no latch could be written at all (the
+# next run converts it and latches then)
+latch() {
+	lt_keep=''
+	unconfirmed "$1" || lt_keep=keep
+	disable "$1" $lt_keep
+}
+
 RADIO_ON_ATTEMPTED=0
 fail() { # clean failure if rollback is confirmed off; durable disable if power-off is unconfirmed
 	reason=$*
@@ -314,143 +548,265 @@ fail() { # clean failure if rollback is confirmed off; durable disable if power-
 	led wifi_white 0
 	led wifi_red 64
 	rm -f "$RUN"/mode-*
+	QRES=0
 	off_mark="solis-wifi-off-$(cat /proc/sys/kernel/random/uuid)"
 	if [ "$RADIO_ON_ATTEMPTED" = 1 ]; then
 		if ! power_off_clean "$off_mark" yes; then
-			disable "unconfirmed power-off during rollback after: $reason"
+			latch "unconfirmed power-off during rollback after: $reason"
 			exit 2
 		fi
 	else
-		if ! wait_for 5 conn_rails_off; then
-			disable "CONN/rails still active during rollback after: $reason"
+		if ! wait_for 5 conn_rails_others; then
+			disable "CONN/rails not as the other CONSYS users need during rollback after: $reason ($CONSYS_RAILS)"
 			exit 2
 		fi
+	fi
+	if ! consys_user_del wifi; then
+		disable "cannot clear the Wi-Fi CONSYS record after: $reason"
+		exit 2
 	fi
 	unstamp
 	exit 2
 }
 
 up() {
+	consys_deadline "$WIFI_UP_BUDGET"
 	M="modprobe -d $MODROOT"
 	RADIO_ON_ATTEMPTED=0
-	if [ -e "$STATE/disabled" ]; then
-		say "FAILED: $STATE/disabled is set (run solis-wifi enable)"
-		exit 2
-	fi
+	QRES=$RESERVE
+	consys_lock "$(consys_budget 120 "$RESERVE")" || { say "FAILED: CONSYS lock not taken within 120 s"; exit 2; }
+	install -d -m 700 "$STATE" || { say "FAILED: no $STATE"; exit 2; }
+	# a stamp found under the lock is an earlier run that never finished
+	stale_attempt && exit 2
+	# a direct "solis-wifi up" goes through the same gate as the service
+	gate || { say "FAILED: not starting: $WHY"; exit 2; }
 	[ -f "$FW/WMT_SOC.cfg" ] || firmware || { say "FAILED: no usable firmware: $WHY"; exit 2; }
-	if ! conn_rails_off; then
-		disable "CONN domain or VCN rails not confirmed off before bring-up"
+	if ! conn_rails_others; then
+		disable "CONN domain or VCN rails not as expected before bring-up (other CONSYS users: $(consys_users wifi); $CONSYS_RAILS)"
 		exit 2
 	fi
 	stamp up
 	mark="solis-wifi-$(cat /proc/sys/kernel/random/uuid)"
 	say "bring-up: mode $WIFI_MODE, country $WIFI_COUNTRY ($mark)"
 	printf %s "$RUN/firmware" > /sys/module/firmware_class/parameters/path || fail "cannot set firmware_class.path"
-	depmod -b "$MODROOT" "$REL" || fail "depmod -b $MODROOT failed"
-	if [ "$WIFI_PREFLIGHT" = always ] || { [ "$WIFI_PREFLIGHT" = first ] && [ ! -e "$STATE/preflight-ok" ]; }; then
-		pf_mark="solis-wifi-pf-$(cat /proc/sys/kernel/random/uuid)"
-		say "pre-flight load (read-only CONSYS report, nothing written; $pf_mark)"
-		timeout 60 $M mtk_wcn_mainline preflight_only=1 || fail "pre-flight mtk_wcn_mainline load failed"
-		if [ "$(cat /sys/module/mtk_wcn_mainline/parameters/preflight_only 2>/dev/null)" != Y ]; then
-			timeout 60 $M -r mtk_wcn_mainline 2>/dev/null || true
-			disable "CONSYS pre-flight refused: preflight_only parameter is not Y"
-			exit 2
-		fi
-		if ! timeout 60 $M wmt_drv; then
-			timeout 60 $M -r wmt_drv btif mtk_wcn_mainline 2>/dev/null || true
-			$M -r zlib_deflate 2>/dev/null || true
-			fail "pre-flight wmt_drv load failed"
-		fi
-		kmsg_since "$pf_mark" | grep -F '[CONSYS preflight]' > "$STATE/preflight.log.tmp"
-		if ! timeout 60 $M -r wmt_drv btif mtk_wcn_mainline; then
-			disable "CONSYS pre-flight unload failed"
-			exit 2
-		fi
-		$M -r zlib_deflate 2>/dev/null || true
-		if grep -qE '^(wmt_drv|btif|mtk_wcn_mainline) ' /proc/modules 2>/dev/null; then
-			disable "CONSYS pre-flight modules still loaded after unload"
-			exit 2
-		fi
-		mv -f "$STATE/preflight.log.tmp" "$STATE/preflight.log"
-		if ! preflight_report_ok "$STATE/preflight.log"; then
-			disable "CONSYS pre-flight MISMATCH, read failure, or incomplete report (see $STATE/preflight.log)"
-			exit 2
-		fi
-		: > "$STATE/preflight-ok"; sync -f "$STATE"
-	fi
-	timeout 60 $M wlan_drv_gen2 || fail "modprobe wlan_drv_gen2 failed"
-	wait_for 5 '[ -c /dev/wmtWifi ]' || fail "no /dev/wmtWifi after the load"
+	consys_run 30 "$RESERVE" depmod -b "$MODROOT" "$REL" || fail "depmod -b $MODROOT failed"
+	preflight_gate "$WIFI_PREFLIGHT"
+	case $? in
+	0) ;;
+	1) fail "$WHY" ;;
+	*) disable "$WHY"; exit 2 ;;
+	esac
+	consys_run 60 "$RESERVE" $M wlan_drv_gen2 || fail "modprobe wlan_drv_gen2 failed"
+	# shellcheck disable=SC2016  # evaluated by wait_for
+	wait_for 5 '[ -c "$WMTWIFI" ]' || fail "no $WMTWIFI after the load"
 	if [ "$(cat /sys/module/mtk_wcn_mainline/parameters/preflight_only 2>/dev/null)" != N ]; then
 		fail "mtk_wcn_mainline preflight_only is not N during normal load"
 	fi
-	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel during load: $l"
-	if kmsg_since "$mark" | grep -F '[CONSYS preflight]' | grep -qE -e 'read failed|not read|no handle'; then
+	bad_lines "$mark" || fail "kernel during load: $BAD_LINE"
+	kl=$(kmsg_since "$mark") || fail "kernel log unreadable, or the mark $mark rotated out of it"
+	if printf '%s\n' "$kl" | grep -F '[CONSYS preflight]' | grep -qE -e 'read failed|not read|no handle'; then
 		fail "CONSYS normal-load pre-flight reported read failure"
 	fi
-	timeout 15 iw reg reload || fail "the kernel did not accept /lib/firmware/regulatory.db"
-	timeout 15 iw reg set "$WIFI_COUNTRY" || fail "iw reg set $WIFI_COUNTRY failed"
-	wait_for 10 "iw reg get | grep -q '^country $WIFI_COUNTRY:'" || fail "country $WIFI_COUNTRY not in effect"
+	kl=
+	consys_run 15 "$RESERVE" iw reg reload || fail "the kernel did not accept /lib/firmware/regulatory.db"
+	consys_run 15 "$RESERVE" iw reg set "$WIFI_COUNTRY" || fail "iw reg set $WIFI_COUNTRY failed"
+	wait_for 10 "consys_run 5 $RESERVE iw reg get | grep -q '^country $WIFI_COUNTRY:'" || fail "country $WIFI_COUNTRY not in effect"
 	case "$WIFI_MODE" in sta) c=1 i=wlan0 ;; ap) c=A i=ap0 ;; esac
 	install -d -m 755 "$RUN"; rm -f "$RUN"/mode-*; : > "$RUN/mode-$WIFI_MODE"
+	consys_user_add wifi on || fail "cannot record the Wi-Fi CONSYS user"
 	RADIO_ON_ATTEMPTED=1
-	timeout 90 sh -c "printf $c > /dev/wmtWifi" || fail "printf $c > /dev/wmtWifi failed"
-	wait_for 30 "[ -d /sys/class/net/$i ]" || fail "$i did not appear"
+	# shellcheck disable=SC2016  # expanded by the child shell
+	consys_run 90 "$RESERVE" sh -c 'printf "$1" > "$2"' sh "$c" "$WMTWIFI" || fail "printf $c > $WMTWIFI failed"
+	wait_for 30 "[ -d \"\$NET/$i\" ]" || fail "$i did not appear"
 	if [ "$WIFI_MODE" = sta ]; then
 		case "$WIFI_POWER_SAVE" in
-		on | off) timeout 15 iw dev "$i" set power_save "$WIFI_POWER_SAVE" || say "note: iw power_save $WIFI_POWER_SAVE ignored" ;;
+		on | off) consys_run 15 "$RESERVE" iw dev "$i" set power_save "$WIFI_POWER_SAVE" || say "note: iw power_save $WIFI_POWER_SAVE ignored" ;;
 		esac
 	fi
 	if [ -n "$WIFI_LOG_LEVEL" ] && [ "$WIFI_LOG_LEVEL" != keep ] && [ -w /proc/net/wlan/dbgLevel ]; then
 		printf '%s\n' "$WIFI_LOG_LEVEL" > /proc/net/wlan/dbgLevel 2>/dev/null || true
 	fi
-	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
+	bad_lines "$mark" || fail "kernel: $BAD_LINE"
+	[ "$(consys_budget "$WIFI_SETTLE_SECS" "$RESERVE")" -ge "$WIFI_SETTLE_SECS" ] ||
+		fail "no time left for the $WIFI_SETTLE_SECS s settle time"
 	sleep "$WIFI_SETTLE_SECS"
-	l=$(bad_lines "$mark" | head -n1); [ -z "$l" ] || fail "kernel: $l"
-	unstamp
+	bad_lines "$mark" || fail "kernel: $BAD_LINE"
+	consys_rails_match "$(consys_users)" || say "note: CONN/rails not as expected with Wi-Fi up ($CONSYS_RAILS)"
+	unstamp || fail "Wi-Fi up, but the attempt stamp cannot be removed"
 	rm -f "$STATE/last-failure"
 	led wifi_red 0
 	led wifi_white 64
-	say "up: $i, country $WIFI_COUNTRY, $(uptime_s)s uptime"
+	say "up: $i, country $WIFI_COUNTRY, $CONSYS_RAILS, $(uptime_s)s uptime"
 }
 
+# unload_leaves: the Wi-Fi leaves one at a time (rmmod never removes a
+# dependency), each positively gone, else a durable disable (1)
+unload_leaves() {
+	for m in wlan_drv_gen2 wmt_chrdev_wifi; do
+		if ! consys_rmmod "$m" "$(consys_budget 20)"; then
+			disable "unloading the Wi-Fi stack failed during down ($m still loaded)"
+			return 1
+		fi
+	done
+}
+# unload_base: the CONSYS base only when nothing at all can be on
+# (consys_base_unload decides; a failed removal is a durable disable, 1)
+unload_base() {
+	consys_base_unload
+	case $? in
+	0) say "CONSYS base modules unloaded" ;;
+	1) say "CONSYS base modules kept: $CONSYS_WHY" ;;
+	*) disable "unloading the Wi-Fi stack failed during down: $CONSYS_WHY"; return 1 ;;
+	esac
+}
+
+# down <yes|no>: yes ("down --unload"): unload the Wi-Fi leaves whatever
+# WIFI_UNLOAD says (/etc/solis/wifi.conf is never changed); no: WIFI_UNLOAD
+# decides, as before
 down() {
+	dn_unload=$WIFI_UNLOAD
+	[ "$1" = yes ] && dn_unload=yes
+	consys_deadline "$WIFI_DOWN_BUDGET"
+	consys_lock "$(consys_budget 40 75)" || { say "FAILED: CONSYS lock not taken within 40 s (Wi-Fi left as it is)"; exit 1; }
 	rm -f "$RUN"/mode-*
-	if [ ! -c /dev/wmtWifi ]; then
-		if ! wait_for 5 conn_rails_off; then
-			disable "CONN/rails still active with /dev/wmtWifi absent"
+	if [ ! -c "$WMTWIFI" ]; then
+		if consys_is_unconfirmed wifi; then
+			say "an earlier Wi-Fi power-off is unconfirmed: the record stays until reboot or solis-wifi reconcile"
 			exit 1
 		fi
+		# no control node: Wi-Fi is off only with its modules positively
+		# gone and CONN/rails as the other users need; the record is
+		# cleared after that evidence, never before
+		for m in wlan_drv_gen2 wmt_chrdev_wifi; do
+			consys_module_loaded "$m"
+			case $? in
+			0) latch "$WMTWIFI absent with $m loaded during down: Wi-Fi state unknown"; exit 1 ;;
+			2) latch "the module list ($CONSYS_MODULES) cannot be read during down: Wi-Fi state unknown"; exit 1 ;;
+			esac
+		done
+		if ! wait_for 5 conn_rails_others; then
+			latch "CONN/rails not as the other CONSYS users need with $WMTWIFI absent ($CONSYS_RAILS)"
+			exit 1
+		fi
+		consys_user_del wifi || { disable "cannot clear the Wi-Fi CONSYS record"; exit 1; }
+		if [ "$dn_unload" = yes ]; then
+			unload_base || exit 1
+		fi
+		exit 0
+	fi
+	# "down --unload" with the radio already off: no Wi-Fi record, no Wi-Fi
+	# interface (the service's stop ran a plain down). The leaves go only
+	# after a stable reading of CONN/rails as the other users need; never
+	# with an unconfirmed Wi-Fi off, never while the rails disagree.
+	if [ "$1" = yes ] && [ ! -e "$CONSYS_USERS/wifi" ] && [ ! -d "$NET/wlan0" ] &&
+		[ ! -d "$NET/ap0" ] && [ ! -d "$NET/p2p0" ]; then
+		if consys_is_unconfirmed wifi; then
+			say "an earlier Wi-Fi power-off is unconfirmed: nothing unloaded (reboot, or solis-wifi reconcile)"
+			exit 1
+		fi
+		stamp down
+		if ! consys_rails_stable wifi 5; then
+			latch "CONN/rails not as the other CONSYS users need before unloading the Wi-Fi stack ($CONSYS_RAILS)"
+			exit 1
+		fi
+		unload_leaves || exit 1
+		unload_base || exit 1
+		unstamp || { say "FAILED: Wi-Fi down, but the attempt stamp cannot be removed"; exit 1; }
+		led wifi_white 0
+		led wifi_red 0
+		say "down (unloaded)"
 		exit 0
 	fi
 	stamp down
 	off_mark="solis-wifi-off-$(cat /proc/sys/kernel/random/uuid)"
 	if ! power_off_clean "$off_mark" yes; then
-		disable "power-off unconfirmed during down (radio/CONN/rail state unknown)"
+		latch "power-off unconfirmed during down (radio/CONN/rail state unknown; $CONSYS_RAILS)"
 		exit 1
 	fi
-	if [ "$WIFI_UNLOAD" = yes ]; then
-		if ! timeout 60 modprobe -d "$MODROOT" -r $MODS; then
-			disable "unloading the Wi-Fi stack failed during down"
-			exit 1
-		fi
-		modprobe -d "$MODROOT" -r zlib_deflate 2>/dev/null || true
+	consys_user_del wifi || { disable "cannot clear the Wi-Fi CONSYS record during down"; exit 1; }
+	if [ "$dn_unload" = yes ]; then
+		unload_leaves || exit 1
+		unload_base || exit 1
 	fi
-	unstamp
+	unstamp || { say "FAILED: Wi-Fi down, but the attempt stamp cannot be removed"; exit 1; }
 	led wifi_white 0
 	led wifi_red 0
 	say "down"
 }
 
+# reconcile: an unconfirmed Wi-Fi power-off is confirmed after all when the
+# Wi-Fi modules are gone and CONN/rails stably show no Wi-Fi user. An
+# attempt stamp left by an earlier run is converted first (stale_attempt);
+# one that could not be is removed only with the latches, once confirmed.
+# The result is checked: no unconfirmed Wi-Fi off left (also none from a
+# directory that cannot be looked up).
+reconcile() {
+	consys_deadline 60
+	consys_lock "$(consys_budget 40)" || { echo "no: CONSYS lock not taken within 40 s"; exit 1; }
+	stale_attempt || true
+	consys_is_unconfirmed wifi || { echo "ok: nothing to reconcile"; exit 0; }
+	for m in wlan_drv_gen2 wmt_chrdev_wifi; do
+		consys_module_loaded "$m"
+		case $? in
+		0) echo "no: $m is loaded (solis-wifi down with WIFI_UNLOAD=yes first)"; exit 1 ;;
+		2) echo "no: the module list ($CONSYS_MODULES) cannot be read"; exit 1 ;;
+		esac
+	done
+	consys_rails_stable wifi 5 || { echo "no: CONN/rails do not show Wi-Fi off ($CONSYS_RAILS)"; exit 1; }
+	consys_unconfirmed_clear wifi || { echo "no: cannot clear the record"; exit 1; }
+	consys_path_state "$STATE/attempt"
+	if [ "$CS_PATH" != absent ]; then
+		if ! { rm -f "$STATE/attempt" && consys_absent "$STATE/attempt" && sync -f "$STATE"; }; then
+			echo "no: cannot remove the attempt stamp"
+			exit 1
+		fi
+	fi
+	if consys_is_unconfirmed wifi; then
+		echo "no: a Wi-Fi power-off is still unconfirmed this boot${CS_UNREAD:+ (cannot be looked up: $CS_UNREAD)}"
+		exit 1
+	fi
+	say "reconciled: the earlier Wi-Fi power-off is confirmed now ($CONSYS_RAILS)"
+	echo "ok: Wi-Fi off confirmed; solis-wifi enable allows it again"
+}
+
 case "${1:-}" in
 check) check ;;
 up) up ;;
-down) down ;;
-firmware) firmware && echo "ok: $RUN/firmware" || { echo "no: $WHY"; exit 1; } ;;
-enable) rm -f "$STATE/disabled" /etc/solis/wifi-disable; sync -f /etc
-	echo "Wi-Fi allowed again; start it now with: systemctl start solis-wifi" ;;
-disable) touch /etc/solis/wifi-disable; sync -f /etc; systemctl stop solis-wifi ;;
+down)	# down [--unload]; anything else is refused (nothing done)
+	case "$#:${2:-}" in
+	1:) down no ;;
+	2:--unload) down yes ;;
+	*) echo "usage: solis-wifi down [--unload]" >&2; exit 2 ;;
+	esac ;;
+reconcile) reconcile ;;
+firmware) consys_deadline 150
+	consys_lock "$(consys_budget 120)" || { echo "no: CONSYS lock not taken within 120 s"; exit 1; }
+	firmware && echo "ok: $RUN/firmware" || { echo "no: $WHY"; exit 1; } ;;
+preflight) # preflight <first|always|never>: the CONSYS pre-flight for solis-bt
+	consys_deadline 230
+	consys_lock "$(consys_budget 120 100)" || { echo "no: CONSYS lock not taken within 120 s"; exit 1; }
+	install -d -m 700 "$STATE" || { echo "no: no $STATE"; exit 1; }
+	[ -f "$FW/WMT_SOC.cfg" ] || firmware || { echo "no: no usable firmware: $WHY"; exit 1; }
+	printf %s "$RUN/firmware" > /sys/module/firmware_class/parameters/path ||
+		{ echo "no: cannot set firmware_class.path"; exit 1; }
+	consys_run 30 100 depmod -b "$MODROOT" "$REL" || { echo "no: depmod -b $MODROOT failed"; exit 1; }
+	RESERVE=0
+	preflight_gate "${2:-first}"
+	case $? in
+	0) echo ok ;;
+	1) echo "no: $WHY"; exit 1 ;;
+	*) disable "$WHY"; echo "no: $WHY (Wi-Fi disabled as well)"; exit 2 ;;
+	esac ;;
+enable) rm -f "$STATE/disabled" "$SWITCH"; sync -f "${SWITCH%/*}"
+	if latched; then
+		echo "Wi-Fi allowed again; start it now with: systemctl start solis-wifi"
+	else
+		echo "Wi-Fi allowed again, but blocked this boot: $WHY"
+	fi ;;
+disable) touch "$SWITCH"; sync -f "${SWITCH%/*}"; systemctl stop solis-wifi ;;
 status) systemctl --no-pager status solis-wifi solis-wifi.timer | head -n 20
 	for f in attempt disabled preflight-ok; do [ -e "$STATE/$f" ] && echo "$f: $(cat "$STATE/$f")"; done
-	ls /sys/class/net | grep -E '^(wlan0|ap0|p2p0)$' || true; iw reg get 2>/dev/null | sed -n '1,3p' ;;
-*) sed -n '2,9p' "$0"; exit 2 ;;
+	echo "CONSYS users: $(consys_users); unconfirmed off this boot: $(consys_unconfirmed); kernel Bluetooth state: $(consys_bt_state)"
+	ls "$NET" | grep -E '^(wlan0|ap0|p2p0)$' || true; iw reg get 2>/dev/null | sed -n '1,3p' ;;
+*) sed -n '2,15p' "$0"; exit 2 ;;
 esac

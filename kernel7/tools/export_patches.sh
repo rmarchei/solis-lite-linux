@@ -11,7 +11,7 @@ W7P="$K7/../wifi7/patches"
 G="git -C $KSRC"
 
 BASE_REF=${1:-solis-base-r21}
-WIFI_REF=${2:-solis-wifi-r21}
+WIFI_REF=${2:-solis-wifi-r22}
 
 $G rev-parse --verify -q v7.3.6-pristine >/dev/null || { echo "missing tag v7.3.6-pristine in $KSRC" >&2; exit 1; }
 $G rev-parse --verify -q "$BASE_REF" >/dev/null || { echo "missing ref $BASE_REF in $KSRC" >&2; exit 1; }

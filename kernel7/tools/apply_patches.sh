@@ -51,7 +51,7 @@ got=$($G rev-parse 'HEAD^{tree}')
 while IFS= read -r rel; do
 	$G am -q --3way "$P/$rel"
 done < "$P/wifi.series"
-$G tag solis-wifi-r21
+$G tag solis-wifi-r22
 got=$($G rev-parse 'HEAD^{tree}')
 [ "$got" = "$want_wifi" ] || { echo "wifi tree mismatch: $got != $want_wifi" >&2; exit 1; }
 

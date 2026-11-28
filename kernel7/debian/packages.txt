@@ -26,6 +26,9 @@ wpasupplicant
 wireless-regdb
 hostapd
 rfkill
+# Bluetooth (solis-bt.service; nothing is loaded until /etc/solis/bt.conf says so):
+# bluetoothd, bluetoothctl, btmgmt, btmon
+bluez
 
 # storage
 e2fsprogs

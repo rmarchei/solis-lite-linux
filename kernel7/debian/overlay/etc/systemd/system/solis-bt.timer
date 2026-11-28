@@ -1,0 +1,9 @@
+[Unit]
+Description=Solis: Bluetooth bring-up well after boot (after the Wi-Fi bring-up at 90 s)
+
+[Timer]
+OnBootSec=150s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

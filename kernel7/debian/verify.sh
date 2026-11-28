@@ -447,7 +447,7 @@ echo "== configuration"
 en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
 for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
 	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-charge.service solis-failsafe.service solis-rtc-clock.service \
-	solis-boot-report.timer solis-sshd-keygen.service solis-wifi.timer; do
+	solis-boot-report.timer solis-sshd-keygen.service solis-wifi.timer solis-bt.timer; do
 	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
 done
 for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer \
@@ -479,6 +479,10 @@ c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED policy,
 	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && [ -x usr/local/sbin/solis-charge ] && [ -x usr/local/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
+c "Bluetooth off by default (BT_MODE=off), bt.conf 0600 root, state directory empty, mode 700" \
+	"grep -qx 'BT_MODE=off *#.*' etc/solis/bt.conf && [ \"\$(stat -c '%a %u %g' etc/solis/bt.conf)\" = '600 0 0' ] && [ -z \"\$(ls -A var/lib/solis/bt)\" ] && [ \"\$(stat -c %a var/lib/solis/bt)\" = 700 ]"
+c "bluetooth.service disabled, btmtkstp blacklisted, no Bluetooth address record outside RAM" \
+	"[ \"\$(readlink etc/systemd/system/dbus-org.bluez.service 2>/dev/null)\" = '' ] && ! ls etc/systemd/system/*.wants/bluetooth.service 2>/dev/null | grep -q . && grep -qx 'blacklist btmtkstp' etc/modprobe.d/solis-bt.conf && ! find . -xdev -path '*nvram/BT_Addr' | grep -q ."
 c "modprobe.d blacklists the five vendor modules" \
 	"[ \"\$(grep -c '^blacklist \\(mtk_wcn_mainline\\|btif\\|wmt_drv\\|wmt_chrdev_wifi\\|wlan_drv_gen2\\)\$' etc/modprobe.d/solis-wifi.conf)\" = 5 ]"
 if grep -q '^wifi firmware: none' "$out/release.txt"; then

@@ -1,0 +1,1076 @@
+#!/bin/sh
+# solis-bt: the MediaTek CONSYS Bluetooth function (btmtkstp + BlueZ), up and down, fail-safe.
+#   check      (ExecCondition) exit 0 = go, 1 = skip (reason in the kernel log)
+#   up         (ExecStart)  lock; the check's gate again; stamp; address record; firmware; [pre-flight];
+#                           load; wait for the management index; [daemon]; power on; settle; verify; unstamp
+#   down       (ExecStop)   lock; stamp; daemon off; rmmod btmtkstp; confirm BT off and rails;
+#                           retire the address record from RAM; [CONSYS base off]; unstamp
+#   reconcile  clear an unconfirmed Bluetooth off once the kernel and the rails show it off
+#   status | enable | disable   (by hand)
+# Everything it does goes to the kernel log as "solis-debian: bt: ..." (pstore).
+# It never prints or stores the unit's Bluetooth address: the NVRAM record is
+# copied into /run (RAM, 0600), classified without being shown, read by the
+# kernel only, and removed from RAM again whenever Bluetooth is not up.
+# Installed as /usr/local/lib/solis/bt (CLI: solis-bt). The SOLIS_* variables
+# below are test hooks; the service sets none of them.
+SOLIS_LIB=${SOLIS_LIB:-/usr/local/lib/solis}
+# shellcheck disable=SC1091  # installed files, sourced on the device
+. "$SOLIS_LIB/functions"
+# shellcheck disable=SC1091
+. "$SOLIS_LIB/consys"
+CONF=${SOLIS_BT_CONF:-/etc/solis/bt.conf}
+CONF_OWNER=${SOLIS_BT_CONF_OWNER:-0} CONF_GROUP=${SOLIS_BT_CONF_GROUP:-0}
+STATE=${SOLIS_BT_STATE_DIR:-/var/lib/solis/bt}   # persistent: attempt stamp, disabled and retire-pending markers
+RUN=${CONSYS_BT_REC%/*}                          # RAM: the staged address record
+MODROOT=${SOLIS_MODROOT:-/run/solis-modules}     # modules handed over by the stage 3 initramfs
+WIFI=${SOLIS_BT_WIFI:-$SOLIS_LIB/wifi}           # builds the shared firmware tree, runs the CONSYS pre-flight
+SWITCH=${SOLIS_BT_SWITCH:-/etc/solis/bt-disable}
+UD_SWITCH=${SOLIS_BT_UD_SWITCH:-/mnt/userdata/.disable-debian-bt}
+CMDLINE=${SOLIS_BT_CMDLINE:-/proc/cmdline}
+SYS_WMT=${SOLIS_BT_SYS_WMT:-/sys/bus/platform/drivers/mtk_wmt}
+SYS_HCI=${SOLIS_BT_SYS_HCI:-/sys/class/bluetooth}
+FWPATH=${SOLIS_BT_FWPATH:-/sys/module/firmware_class/parameters/path}
+PREFLIGHT_ONLY=${SOLIS_BT_PREFLIGHT_ONLY:-/sys/module/mtk_wcn_mainline/parameters/preflight_only}
+# the kernel's own firmware directories (searched after firmware_class.path):
+# the address record must never be there
+FWDIRS=${SOLIS_BT_FWDIRS:-/lib/firmware/updates/$(uname -r) /lib/firmware/updates /lib/firmware/$(uname -r) /lib/firmware}
+BTD_MARK=$RUN/started-bluetoothd                 # bluetooth.service was started by solis-bt
+REL=$(uname -r)
+# time budgets (s; one monotonic deadline per command, see consys) and the
+# part of the up budget always kept for a rollback; the unit timeouts are set
+# above them (solis-bt.service, SUMMARY "timing budget"). The SOLIS_BT_*
+# budget hooks exist for the tests only.
+BT_CHECK_BUDGET=300 BT_UP_BUDGET=${SOLIS_BT_UP_BUDGET:-900} BT_DOWN_BUDGET=210 RESERVE=${SOLIS_BT_RESERVE:-120}
+# the reserve the queries of the step running now keep (up: RESERVE; the
+# rollback and down: none)
+QRES=0
+# this run could not retire the address record from RAM: 0 no; 1 yes, the
+# retire-pending marker is on the eMMC; 2 yes, and not even the marker
+# could be written (retire, retire_if_down; disable keeps the stamp then)
+RETIRE_FAILED=0
+# kernel lines that stop a bring-up: latched or terminal conditions only
+# (a retryable "no winspace" from STP backpressure is not one of them; a
+# frame STP did not take after all its retries is: "STP send failed")
+BAD='NOT confirmed|fault latched|deliberately leaked|still busy after|Maybe has a consys power on issue|MISMATCH|Kernel panic|Oops|BUG:|WARNING:|Unable to handle|function type = 0 is inactive|mtk_wcn_sys_if_rx is NULL|quarantined until module reload|function state unknown|address mismatch|no usable address on reopen|address refused|BT function on failed|STP not ready|BT function off FAILED|whole-chip reset|recovery event not delivered|STP send failed|STP transport restarted|configuration not completed|stale session'
+BAD_OFF='BT function off FAILED|function state unknown|NOT confirmed|fault latched|deliberately leaked|still busy after|Kernel panic|Oops|BUG:|WARNING:|Unable to handle'
+
+say() { log "bt: $*"; }
+skip() { say "skipped: $*"; exit 1; }
+bootid() { cat /proc/sys/kernel/random/boot_id; }
+uuid() { cat /proc/sys/kernel/random/uuid; }
+
+# --- the configuration: a regular file (not a link), owner and group root,
+# mode exactly 0600 (BT_ADDRESS is a per-unit identifier); anything else is
+# not read, and check/up refuse
+BT_MODE=off BT_ADDRESS='' BT_PREFLIGHT=first BT_SETTLE_SECS=30 BT_UNLOAD_STACK=no
+CONF_BAD=
+if [ -e "$CONF" ] || [ -L "$CONF" ]; then
+	if [ ! -f "$CONF" ] || [ -L "$CONF" ]; then
+		CONF_BAD="$CONF is not a regular file; not read"
+	else
+		cf_st=$(stat -c '%u %g %a' "$CONF" 2>/dev/null) || cf_st=
+		case "$cf_st" in
+		"$CONF_OWNER $CONF_GROUP 600")
+			# shellcheck source=/dev/null
+			. "$CONF" || CONF_BAD="$CONF could not be read" ;;
+		'') CONF_BAD="$CONF cannot be inspected" ;;
+		*) CONF_BAD="$CONF must be mode 0600, owner and group root (is uid/gid/mode ${cf_st}); not read" ;;
+		esac
+	fi
+fi
+if [ -z "$CONF_BAD" ]; then
+	case "$BT_MODE" in off | on | mgmt) ;; *) CONF_BAD="BT_MODE=$BT_MODE unknown (off | on | mgmt)" ;; esac
+	case "$BT_PREFLIGHT" in first | always | never) ;; *) CONF_BAD="BT_PREFLIGHT=$BT_PREFLIGHT unknown (first | always | never)" ;; esac
+	case "$BT_UNLOAD_STACK" in yes | no) ;; *) CONF_BAD="BT_UNLOAD_STACK=$BT_UNLOAD_STACK unknown (yes | no)" ;; esac
+	case "$BT_SETTLE_SECS" in
+	'' | *[!0-9]*) CONF_BAD="BT_SETTLE_SECS=$BT_SETTLE_SECS is not a number of seconds (0..120)" ;;
+	*) [ "$BT_SETTLE_SECS" -le 120 ] || CONF_BAD="BT_SETTLE_SECS=$BT_SETTLE_SECS above the 120 s limit" ;;
+	esac
+fi
+
+# --- the attempt stamp: on the eMMC before the step it guards; only ever
+# read, written or converted under the CONSYS lock. While it is this run's
+# (consys_stamped) the shared checks do not take it for an interrupted one;
+# solis-wifi's (preflight, firmware, under this lock) inherit that.
+stamp_write() {
+	install -d -m 700 "$STATE" &&
+		printf 'phase=%s boot=%s uptime=%s kernel=%s mode=%s\n' "$1" "$(bootid)" "$(uptime_s)" "$REL" "$BT_MODE" \
+			> "$STATE/attempt.tmp" && sync "$STATE/attempt.tmp" &&
+		mv -f "$STATE/attempt.tmp" "$STATE/attempt" && sync -f "$STATE/attempt" || return 1
+	consys_stamped bt
+}
+stamp() {
+	if ! stamp_write "$1"; then
+		say "FAILED: cannot write the attempt stamp"
+		addr_retire || true
+		exit 2
+	fi
+}
+# unstamp: 0 removed (and synced); 1 not (reported): the caller fails
+unstamp() {
+	if ! { rm -f "$STATE/attempt" && consys_absent "$STATE/attempt" && sync -f "$STATE"; }; then
+		say "FAILED: cannot remove the attempt stamp"
+		return 1
+	fi
+	consys_unstamped
+}
+# disable <reason> [keep]: sticky until "solis-bt enable"; the attempt stamp
+# stays if the marker cannot be written, with "keep", and whenever this run
+# could not retire the address record (RETIRE_FAILED: the stamp is then a
+# retry record too, or the only one)
+disable() {
+	if install -d -m 700 "$STATE" &&
+		printf '%s; boot=%s uptime=%s\n' "$1" "$(bootid)" "$(uptime_s)" > "$STATE/disabled.tmp" &&
+		sync "$STATE/disabled.tmp" &&
+		mv -f "$STATE/disabled.tmp" "$STATE/disabled" &&
+		sync -f "$STATE/disabled"; then
+		if [ "${2:-}" != keep ] && [ "$RETIRE_FAILED" = 0 ]; then rm -f "$STATE/attempt" && sync -f "$STATE" || true; fi
+		say "DISABLED: $1 (solis-bt enable to try again)"
+		return 0
+	fi
+	rm -f "$STATE/disabled.tmp" 2>/dev/null || true
+	say "FAILED: cannot durably write $STATE/disabled for: $1 (retaining attempt stamp)"
+	return 1
+}
+# an off that could not be confirmed: an unconfirmed record until reboot or
+# "solis-bt reconcile" (the CONSYS base stays loaded), and a durable disable.
+# When the RAM record cannot be written, the same-boot latch goes to the
+# eMMC instead (consys_unconfirmed_durable; "enable" does not clear it); when
+# that fails as well, the attempt stamp stays too.
+latch() {
+	lt_keep=
+	if ! consys_user_add bt unconfirmed; then
+		say "FAILED: cannot write the unconfirmed Bluetooth record"
+		if consys_unconfirmed_durable bt "unconfirmed-record write failed: $1"; then
+			say "unconfirmed Bluetooth off latched on the eMMC for this boot ($CONSYS_DURABLE)"
+		else
+			say "FAILED: cannot write the eMMC latch either: keeping the attempt stamp"
+			lt_keep=keep
+		fi
+	fi
+	disable "$1" $lt_keep
+}
+# a stamp found under the lock is never another invocation's live stamp: an
+# earlier run was cut off (power loss, crash, unit kill), or kept it as its
+# retry record. Unless it is positively of an earlier boot (a complete stamp
+# with a valid boot id other than this one, consys_record_other_boot: the
+# reboot reset CONSYS), it left CONSYS in an unknown state this boot: the
+# eMMC latch goes first (both services' gates read it; enable keeps it,
+# reconcile or another boot clears it), and if that cannot be written the
+# stamp stays (both gates read it too; the next run tries again). Then the
+# durable disable, consuming the stamp. Runs before any stamp of this run.
+# A stamp that cannot be looked up counts as one of this boot. The reason
+# names the stamp's step only (consys_record_phase), never its other bytes.
+stale_attempt() {
+	consys_path_state "$STATE/attempt"
+	sa_at=$CS_PATH
+	[ "$sa_at" != absent ] || return 1
+	consys_record_phase "$STATE/attempt"
+	sa_why="the $CS_PHASE step of an earlier run never finished"
+	[ "$sa_at" = present ] || sa_why="$STATE/attempt cannot be looked up: an earlier run may have been cut off"
+	if [ "$sa_at" != present ] || ! consys_record_other_boot "$STATE/attempt" attempt; then
+		if ! consys_unconfirmed_durable bt "$sa_why"; then
+			say "FAILED: cannot latch on the eMMC that a run cut off this boot left CONSYS unknown: keeping the attempt stamp"
+			disable "$sa_why" keep
+			return 0
+		fi
+		say "a run cut off this boot left CONSYS unknown: latched on the eMMC ($CONSYS_DURABLE)"
+	fi
+	disable "$sa_why"
+	return 0
+}
+
+# kmsg_since <mark>: the kernel log after the line holding <mark>, read once
+# (dmesg bounded by the time left: the deadline, the step's reserve QRES and
+# the current poll); fails if the log cannot be read in time or no longer
+# holds the mark (the ring rotated past it): nothing can be said about that
+# interval then (124: no time left to read it)
+kmsg_since() {
+	ks_log=$(consys_run 10 "$QRES" dmesg 2>/dev/null) || { [ $? = 124 ] && return 124; return 1; }
+	printf '%s\n' "$ks_log" | awk -v m="$1" 'f; index($0, m) { f = 1 } END { exit !f }'
+}
+# bad_lines <mark> [pattern]: 0 no bad kernel line (BAD, or <pattern>) after
+# <mark>; 1 one found (BAD_LINE); 2 the interval cannot be read (BAD_LINE)
+bad_lines() {
+	BAD_LINE=
+	bl_k=$(kmsg_since "$1")
+	case $? in
+	0) ;;
+	124) BAD_LINE="kernel log not read within the time left"; return 2 ;;
+	*) BAD_LINE="kernel log unreadable, or the mark $1 rotated out of it"; return 2 ;;
+	esac
+	BAD_LINE=$(printf '%s\n' "$bl_k" | grep -E "${2:-$BAD}" | grep -v 'solis-debian: ' | head -n1)
+	[ -z "$BAD_LINE" ]
+}
+# wait_for <seconds> <reserve> <shell test>: poll until an end time (at most
+# <seconds>, keeping <reserve> of the deadline); the queries inside are
+# bounded by it (CONSYS_POLL_END), and so is every sleep
+wait_for() {
+	wf_end=$(consys_until "$1" "$2")
+	shift 2
+	wf_outer=$CONSYS_POLL_END
+	CONSYS_POLL_END=$wf_end
+	while ! eval "$*"; do
+		if [ "$(consys_left "$wf_end")" -le 0 ]; then
+			CONSYS_POLL_END=$wf_outer
+			return 1
+		fi
+		consys_nap "$wf_end" 20
+	done
+	CONSYS_POLL_END=$wf_outer
+}
+
+# --- partitions of the eMMC by GPT name (unique, as solis-wifi)
+part() {
+	eval "pt_o=\${SOLIS_BT_PART_$1:-}"
+	if [ -n "$pt_o" ]; then		# test hook: a file standing in for the partition
+		[ -f "$pt_o" ] && echo "$pt_o"
+		return
+	fi
+	pt_hit='' pt_n=0
+	for pt_u in /sys/class/block/mmcblk0p*/uevent; do
+		grep -qx "PARTNAME=$1" "$pt_u" 2>/dev/null || continue
+		pt_n=$((pt_n + 1))
+		pt_d=${pt_u%/uevent}
+		pt_hit=/dev/${pt_d##*/}
+	done
+	[ "$pt_n" = 1 ] && [ -b "$pt_hit" ] && echo "$pt_hit"
+}
+psize() { if [ -b "$1" ]; then blockdev --getsize64 "$1"; else stat -c %s "$1"; fi; }
+u32() { od -An -tu4 -j "$2" -N4 "$1" | tr -d ' '; }
+
+# --- this unit's Bluetooth NVRAM record (MediaTek BT_Addr: 64 bytes, the
+# address in bytes 0-5, most significant byte first; the BinRegion copy has
+# a 2-byte trailer). Never shown.
+rec_class() { # usable | zero | broadcast | group | vendor-default | size
+	case "$(stat -c %s "$1" 2>/dev/null)" in 64 | 66) ;; *) echo size; return ;; esac
+	rc_a=$(od -An -tx1 -N6 "$1" | tr -d ' \n')
+	case "$rc_a" in
+	000000000000) rc_c=zero ;;
+	ffffffffffff) rc_c=broadcast ;;
+	?[13579bdf]*) rc_c=group ;;                    # I/G bit of the company ID
+	000046????01) rc_c=vendor-default ;;          # 00:00:46:xx:xx:01, the library defaults
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) rc_c=usable ;;
+	*) rc_c=size ;;
+	esac
+	rc_a=
+	echo "$rc_c"
+}
+
+# rec_from_nvdata <out>: the live file on the nvdata ext4, read-only (debugfs
+# opens read-only). The inode is inspected first: only a regular file of 64
+# or 66 bytes is exported at all; the export must then succeed and have
+# exactly that size. (debugfs exits 0 whatever happened: its output is
+# checked; the stat output holds metadata only, never the record's bytes.)
+rec_from_nvdata() {
+	nv_p=$(part nvdata) || { WHY="no unique partition 'nvdata'"; return 1; }
+	rm -f "$1.nv"
+	nv_st=$(consys_run 20 "$RESERVE" debugfs -R "stat /APCFG/APRDEB/BT_Addr" "$nv_p" 2>&1) ||
+		{ WHY="cannot inspect /APCFG/APRDEB/BT_Addr on $nv_p (debugfs)"; return 1; }
+	nv_t=$(printf '%s\n' "$nv_st" | sed -n 's/^Inode: *[0-9][0-9]* *Type: *\([a-z]*\).*$/\1/p')
+	nv_s=$(printf '%s\n' "$nv_st" | sed -n 's/^User:.*[[:space:]]Size: *\([0-9][0-9]*\)[[:space:]]*$/\1/p')
+	nv_st=
+	case "$nv_t" in
+	'') WHY="no /APCFG/APRDEB/BT_Addr on $nv_p"; return 1 ;;
+	regular) ;;
+	*) WHY="/APCFG/APRDEB/BT_Addr on $nv_p is a $nv_t, not a regular file"; return 1 ;;
+	esac
+	case "$nv_s" in
+	64 | 66) ;;
+	0) WHY="empty /APCFG/APRDEB/BT_Addr on $nv_p"; return 1 ;;
+	*) WHY="/APCFG/APRDEB/BT_Addr on $nv_p has ${nv_s:-an unknown number of} bytes, not 64 or 66 (wrong size)"; return 1 ;;
+	esac
+	if ! (umask 077 && consys_run 20 "$RESERVE" debugfs -R "dump /APCFG/APRDEB/BT_Addr $1.nv" "$nv_p" > /dev/null 2>&1); then
+		rm -f "$1.nv"
+		WHY="cannot export /APCFG/APRDEB/BT_Addr from $nv_p (debugfs)"
+		return 1
+	fi
+	nv_g=$(stat -c %s "$1.nv" 2>/dev/null) || nv_g=
+	if [ "$nv_g" != "$nv_s" ]; then
+		rm -f "$1.nv"
+		WHY="short export of /APCFG/APRDEB/BT_Addr from $nv_p (${nv_g:-no} of $nv_s bytes)"
+		return 1
+	fi
+	mv -f "$1.nv" "$1" && return 0
+	rm -f "$1.nv"
+	WHY="cannot move the nvdata record"
+	return 1
+}
+
+# rec_from_binregion <out>: the 66-byte BinRegion copy in the raw nvram
+# partition (MediaTek BinRegion: table end at 0, 140-byte entries from 52,
+# path at +24, offset at +16 and size at +20, data from 128 KiB). Every read is
+# checked by its byte count, not only by dd's status.
+rec_from_binregion() {
+	br_p=$(part nvram) || { WHY="no unique partition 'nvram'"; return 1; }
+	br_size=$(psize "$br_p" 2>/dev/null) || br_size=
+	case "$br_size" in '' | *[!0-9]*) WHY="cannot size $br_p"; return 1 ;; esac
+	br_tbl=$RUN/bin.table
+	rm -f "$br_tbl" "$1.br"
+	if ! (umask 077 && consys_run 20 "$RESERVE" dd if="$br_p" of="$br_tbl" bs=4096 count=8 2> /dev/null); then
+		rm -f "$br_tbl"
+		WHY="cannot read $br_p"
+		return 1
+	fi
+	br_got=$(stat -c %s "$br_tbl" 2>/dev/null) || br_got=0
+	br_end=$(u32 "$br_tbl" 0)
+	case "$br_end" in '' | *[!0-9]*) rm -f "$br_tbl"; WHY="no BinRegion on $br_p"; return 1 ;; esac
+	if [ "$br_end" -le 52 ] || [ "$br_end" -gt 32768 ]; then
+		rm -f "$br_tbl"
+		WHY="implausible BinRegion table end $br_end"
+		return 1
+	fi
+	if [ "$br_got" -lt "$br_end" ]; then
+		rm -f "$br_tbl"
+		WHY="short read of the BinRegion table ($br_got of $br_end bytes)"
+		return 1
+	fi
+	br_e=52 br_hits=0 br_off='' br_sz=''
+	while [ $((br_e + 140)) -le "$br_end" ]; do
+		# the C string up to its NUL (factory entries carry padding after it)
+		br_path=$(dd if="$br_tbl" bs=1 skip=$((br_e + 24)) count=116 2>/dev/null | head -z -n 1 | tr -d '\000')
+		if [ "$br_path" = /vendor/nvdata/APCFG/APRDEB/BT_Addr ]; then
+			br_hits=$((br_hits + 1))
+			br_off=$(u32 "$br_tbl" $((br_e + 16)))
+			br_sz=$(u32 "$br_tbl" $((br_e + 20)))
+		fi
+		br_e=$((br_e + 140))
+	done
+	rm -f "$br_tbl"
+	[ "$br_hits" = 1 ] || { WHY="$br_hits BT_Addr records in the BinRegion of $br_p"; return 1; }
+	case "$br_off" in '' | *[!0-9]*) WHY="invalid BT_Addr record offset"; return 1 ;; esac
+	[ "$br_sz" = 66 ] || { WHY="BT_Addr record has size $br_sz, expected 66"; return 1; }
+	[ "$br_off" -le 4194304 ] || { WHY="implausible BT_Addr record offset $br_off"; return 1; }
+	if [ $((131072 + br_off + 66)) -gt "$br_size" ]; then
+		WHY="BT_Addr record beyond the end of $br_p"
+		return 1
+	fi
+	if ! (umask 077 && consys_run 20 "$RESERVE" dd if="$br_p" of="$1.br" iflag=skip_bytes,count_bytes \
+		skip=$((131072 + br_off)) count=66 bs=4096 2> /dev/null); then
+		rm -f "$1.br"
+		WHY="cannot read the BT_Addr record from $br_p"
+		return 1
+	fi
+	br_got=$(stat -c %s "$1.br" 2>/dev/null) || br_got=0
+	if [ "$br_got" != 66 ]; then
+		rm -f "$1.br"
+		WHY="short read of the BT_Addr record ($br_got of 66 bytes)"
+		return 1
+	fi
+	mv -f "$1.br" "$1" || { rm -f "$1.br"; WHY="cannot move the BinRegion record"; return 1; }
+}
+
+# rec_from_conf <out>: BT_ADDRESS from bt.conf as a 64-byte record (bytes
+# 6-63 zero), built in RAM with shell builtins (the address is never an
+# argument of an external command)
+rec_from_conf() {
+	rf_x='[0-9A-Fa-f][0-9A-Fa-f]'
+	# shellcheck disable=SC2254  # $rf_x is a pattern on purpose
+	case "$BT_ADDRESS" in
+	$rf_x:$rf_x:$rf_x:$rf_x:$rf_x:$rf_x) ;;
+	*) WHY="BT_ADDRESS is not of the form XX:XX:XX:XX:XX:XX"; return 1 ;;
+	esac
+	rf_r=$BT_ADDRESS:
+	if ! { while [ -n "$rf_r" ]; do
+		printf '%b' "\\0$(printf %o "0x${rf_r%%:*}")"
+		rf_r=${rf_r#*:}
+	done > "$1" && head -c 58 /dev/zero >> "$1"; }; then
+		rf_r=
+		WHY="cannot build the record"
+		return 1
+	fi
+	rf_r=
+}
+
+# addr_retire: no copy of the record left in RAM: the temporary files of the
+# address chain, the staged record, every firmware tree generation, each tried
+# whatever happened to the others (each positively gone: consys_absent). A
+# failure leaves the durable marker $STATE/retire-pending (disable, latch and
+# enable keep it; check, up, down and reconcile retry; the gate refuses
+# meanwhile); only a complete retirement removes it, and that removal must
+# be seen and synced. A removal seen but not synced is not kept: the marker
+# goes back (retire_mark), so that the next run still sees it.
+# 0: retired, no marker left; 1: not (a copy may be left, or the marker could
+# not be removed, or its removal not synced, or it cannot be looked up), the
+# marker is on the eMMC; 2: no marker (a copy may be left and the marker
+# could not be written, or its unsynced removal not undone): the callers keep
+# another record
+addr_retire() {
+	ar_rc=0
+	for ar_f in "$RUN/rec.tmp" "$RUN/rec.tmp.nv" "$RUN/rec.tmp.br" "$RUN/bin.table"; do
+		rm -f "$ar_f" 2>/dev/null
+		consys_absent "$ar_f" || ar_rc=1
+	done
+	consys_bt_retire || ar_rc=1
+	if [ "$ar_rc" = 0 ]; then
+		consys_path_state "$STATE/retire-pending"
+		case $CS_PATH in
+		absent) return 0 ;;
+		unreadable)
+			say "FAILED: address record retired, but $STATE/retire-pending cannot be looked up"
+			return 1 ;;
+		esac
+		if ! rm -f "$STATE/retire-pending" 2>/dev/null || ! consys_absent "$STATE/retire-pending"; then
+			say "FAILED: address record retired, but $STATE/retire-pending cannot be removed"
+			return 1
+		fi
+		if sync -f "$STATE" 2>/dev/null; then
+			say "the pending retirement of the address record from RAM is done"
+			return 0
+		fi
+		if retire_mark unlink-sync-failed; then
+			say "FAILED: address record retired, but the removal of $STATE/retire-pending could not be synced: the marker is back (the next run retries)"
+			return 1
+		fi
+		say "FAILED: address record retired, but the removal of $STATE/retire-pending could not be synced, nor the marker put back"
+		return 2
+	fi
+	retire_mark && return 1
+	consys_path_state "$STATE/retire-pending"
+	if [ "$CS_PATH" = present ]; then
+		say "FAILED: cannot rewrite $STATE/retire-pending (the earlier one stays)"
+		return 1
+	fi
+	say "FAILED: cannot write $STATE/retire-pending"
+	return 2
+}
+# retire_mark [reason]: write $STATE/retire-pending, "boot=<id> uptime=<s>"
+# [reason=<reason>]: a temporary file, synced, renamed, synced. With a reason
+# (it is put back after a removal whose sync failed) the marker seen in
+# place is what counts: written directly if the temporary file cannot be,
+# the syncs tried (one of them has just failed).
+retire_mark() {
+	rk_l="boot=$(bootid) uptime=$(uptime_s)${1:+ reason=$1}"
+	if [ -z "${1:-}" ]; then
+		if install -d -m 700 "$STATE" 2>/dev/null &&
+			printf '%s\n' "$rk_l" > "$STATE/retire-pending.tmp" 2>/dev/null &&
+			sync "$STATE/retire-pending.tmp" 2>/dev/null &&
+			mv -f "$STATE/retire-pending.tmp" "$STATE/retire-pending" 2>/dev/null &&
+			sync -f "$STATE/retire-pending" 2>/dev/null; then
+			return 0
+		fi
+		rm -f "$STATE/retire-pending.tmp" 2>/dev/null
+		return 1
+	fi
+	if ! { printf '%s\n' "$rk_l" > "$STATE/retire-pending.tmp" &&
+		mv -f "$STATE/retire-pending.tmp" "$STATE/retire-pending"; } 2>/dev/null; then
+		rm -f "$STATE/retire-pending.tmp" 2>/dev/null
+		{ printf '%s\n' "$rk_l" > "$STATE/retire-pending"; } 2>/dev/null
+	fi
+	sync -f "$STATE/retire-pending" 2>/dev/null
+	[ -f "$STATE/retire-pending" ] && consys_get "$STATE/retire-pending" && [ "$CS_GOT" = "$rk_l" ]
+}
+# a record left behind by an interrupted run, or a retirement still pending,
+# goes when btmtkstp is positively absent; with btmtkstp loaded or an
+# unreadable module list nothing is touched (a live controller reads its
+# record at every open; the gate refuses then). Any failure is kept for the
+# gate (RETIRE_FAILED 1 or 2); one without a marker (2) also as an
+# unconfirmed Bluetooth record in RAM unless one is there already, so that a
+# later run without the marker is blocked too.
+retire_if_down() {
+	consys_module_loaded btmtkstp
+	case $? in 0 | 2) return 0 ;; esac
+	addr_retire
+	ri_st=$?
+	[ "$ri_st" = 0 ] && return 0
+	[ "$RETIRE_FAILED" = 2 ] || RETIRE_FAILED=$ri_st
+	say "FAILED: cannot retire a stale address record from RAM"
+	if [ "$ri_st" = 2 ] && ! consys_is_unconfirmed bt; then
+		consys_user_add bt unconfirmed || say "FAILED: cannot write the unconfirmed Bluetooth record either"
+	fi
+	return 0
+}
+
+# addr_stage: leave $CONSYS_BT_REC (0600) only for a usable address; sets
+# ADDR_SRC and ADDR_CLASS. Sources in order: BT_ADDRESS (bt.conf), the nvdata
+# file, the BinRegion copy. No usable record is not an error: the controller
+# then registers unconfigured. A bad BT_ADDRESS is (WHY, 1).
+addr_stage() {
+	ADDR_SRC='' ADDR_CLASS=''
+	install -d -m 700 "$RUN" || { WHY="cannot create $RUN"; return 1; }
+	as_t=$RUN/rec.tmp
+	addr_retire || { WHY="cannot clear an earlier address record"; return 1; }
+	(umask 077 && : > "$as_t") || { WHY="cannot create $as_t"; return 1; }
+	if [ -n "$BT_ADDRESS" ]; then
+		rec_from_conf "$as_t" || { rm -f "$as_t"; return 1; }
+		ADDR_SRC=bt.conf
+	elif rec_from_nvdata "$as_t"; then
+		ADDR_SRC=nvdata
+	else
+		as_why=$WHY
+		if rec_from_binregion "$as_t"; then
+			ADDR_SRC="nvram BinRegion (nvdata: $as_why)"
+		else
+			rm -f "$as_t"
+			ADDR_SRC="none (nvdata: $as_why; BinRegion: $WHY)" ADDR_CLASS=missing
+			return 0
+		fi
+	fi
+	ADDR_CLASS=$(rec_class "$as_t")
+	if [ "$ADDR_CLASS" = usable ]; then
+		if ! { chmod 600 "$as_t" && mv -f "$as_t" "$CONSYS_BT_REC"; }; then
+			rm -f "$as_t" "$CONSYS_BT_REC"
+			WHY="cannot stage the address record"
+			return 1
+		fi
+		return 0
+	fi
+	rm -f "$as_t"
+	[ -z "$BT_ADDRESS" ] || { WHY="BT_ADDRESS is not a usable public address ($ADDR_CLASS)"; return 1; }
+	return 0
+}
+
+# firmware_tree [stage]: the shared CONSYS tree from solis-wifi, with the
+# record only while staging it (WHY on failure)
+firmware_tree() {
+	ft_st=0
+	[ "${1:-}" = stage ] && ft_st=1
+	ft_out=$(consys_run 150 "$RESERVE" env SOLIS_BT_STAGING="$ft_st" "$WIFI" firmware 2>&1) ||
+		{ WHY="no usable CONSYS firmware: ${ft_out#no: }"; return 1; }
+	[ -f "$CONSYS_FW/mediatek/mt6739/WMT_SOC.cfg" ] || { WHY="no CONSYS firmware tree at $CONSYS_FW"; return 1; }
+	if [ "$ft_st" = 1 ] && [ -f "$CONSYS_BT_REC" ] && [ ! -f "$CONSYS_FW/$CONSYS_BT_FWREC" ]; then
+		WHY="the address record is not in the firmware tree"
+		return 1
+	fi
+	if [ "$ft_st" = 0 ] && [ -e "$CONSYS_FW/$CONSYS_BT_FWREC" ]; then
+		WHY="an address record is in the firmware tree while Bluetooth is down"
+		return 1
+	fi
+}
+
+# gate: every reason not to bring Bluetooth up, for the service and the CLI
+# alike (WHY); called under the lock
+gate() {
+	[ -z "$CONF_BAD" ] || { WHY=$CONF_BAD; return 1; }
+	if grep -qw solis.nobt "$CMDLINE" 2>/dev/null; then WHY="solis.nobt on the kernel command line"; return 1; fi
+	[ ! -e "$SWITCH" ] || { WHY="switch $SWITCH present"; return 1; }
+	[ ! -e "$UD_SWITCH" ] || { WHY="switch $UD_SWITCH present"; return 1; }
+	# the markers in $STATE: present, or not positively absent (a lookup error)
+	consys_path_state "$STATE/disabled"
+	case $CS_PATH in
+	present) WHY="disabled marker present ($STATE/disabled; solis-bt enable)"; return 1 ;;
+	unreadable) WHY="$STATE/disabled cannot be looked up (a disabled marker may be there)"; return 1 ;;
+	esac
+	consys_path_state "$STATE/retire-pending"
+	case $CS_PATH in
+	present) WHY="a retirement of the address record from RAM is still pending ($STATE/retire-pending)"; return 1 ;;
+	unreadable) WHY="$STATE/retire-pending cannot be looked up (a retirement of the address record from RAM may be pending)"; return 1 ;;
+	esac
+	case $RETIRE_FAILED in
+	0) ;;
+	1) WHY="the address record, or its retire-pending marker, could not be retired from RAM (the next run retries)"; return 1 ;;
+	*) WHY="the address record could not be retired from RAM (and $STATE/retire-pending not written)"; return 1 ;;
+	esac
+	case "$BT_MODE" in on | mgmt) ;; *) WHY="BT_MODE=${BT_MODE:-off} ($CONF)"; return 1 ;; esac
+	# both services' latches, and an attempt stamp of either that is not of
+	# an earlier boot (an interrupted Wi-Fi step blocks Bluetooth at once);
+	# a directory of them that cannot be looked up counts
+	consys_unconfirmed_set
+	if [ -n "$CS_UNCONFIRMED" ]; then
+		WHY="unconfirmed off of $CS_UNCONFIRMED this boot (reboot, or the service's reconcile command)"
+		[ -z "$CS_UNREAD" ] || WHY="$WHY; cannot be looked up: $CS_UNREAD"
+		return 1
+	fi
+	gt_st=$(consys_bt_state)
+	case "$gt_st" in off | absent) ;; *) WHY="kernel Bluetooth function state is $gt_st (a reboot clears unknown)"; return 1 ;; esac
+	consys_module_loaded btmtkstp
+	case $? in
+	0) WHY="btmtkstp is already loaded (solis-bt down first)"; return 1 ;;
+	2) WHY="the module list ($CONSYS_MODULES) cannot be read"; return 1 ;;
+	esac
+	for gt_d in $FWDIRS; do
+		if [ -e "$gt_d/$CONSYS_BT_FWREC" ]; then
+			WHY="a persistent address record exists at $gt_d/$CONSYS_BT_FWREC (remove it: the record lives in RAM only)"
+			return 1
+		fi
+	done
+	[ -n "$(find "$MODROOT/lib/modules/$REL" -name btmtkstp.ko 2>/dev/null)" ] ||
+		{ WHY="this boot image brought no Bluetooth modules for $REL"; return 1; }
+	command -v btmgmt > /dev/null 2>&1 || { WHY="btmgmt (package bluez) is not installed"; return 1; }
+	if [ "$BT_MODE" = on ] && ! systemctl cat bluetooth.service > /dev/null 2>&1; then
+		WHY="bluetooth.service (package bluez) is not installed"
+		return 1
+	fi
+	return 0
+}
+
+check() {
+	consys_deadline "$BT_CHECK_BUDGET"
+	consys_lock "$(consys_budget 240 30)" || skip "CONSYS lock not taken within 240 s"
+	retire_if_down
+	install -d -m 700 "$STATE" || skip "no $STATE"
+	stale_attempt && exit 1
+	gate || skip "$WHY"
+	if [ -n "$BT_ADDRESS" ]; then		# an explicit address must be usable; nothing staged here
+		(umask 077 && : > "$RUN/rec.tmp") 2>/dev/null || install -d -m 700 "$RUN" || skip "cannot create $RUN"
+		if ! rec_from_conf "$RUN/rec.tmp"; then addr_retire; skip "address: $WHY"; fi
+		ck_c=$(rec_class "$RUN/rec.tmp")
+		addr_retire || skip "cannot remove the probe record"
+		[ "$ck_c" = usable ] || skip "BT_ADDRESS is not a usable public address ($ck_c)"
+	fi
+	firmware_tree || { addr_retire; skip "$WHY"; }
+	exit 0
+}
+
+# --- the controller of this transport and its management index
+# bt_find_hci: the one hciN whose parent is the CONSYS device bound to mtk_wmt
+bt_find_hci() {
+	fh_dev='' fh_nd=0
+	for fh_l in "$SYS_WMT"/*; do
+		[ -L "$fh_l" ] || continue
+		case "${fh_l##*/}" in module | bind | unbind | uevent) continue ;; esac
+		fh_dev=$(readlink -f "$fh_l") || continue
+		fh_nd=$((fh_nd + 1))
+	done
+	[ "$fh_nd" = 1 ] || return 1
+	fh_hit='' fh_n=0
+	for fh_h in "$SYS_HCI"/hci*; do
+		case "${fh_h##*/}" in *:* | hci) continue ;; hci*[!0-9]*) continue ;; esac
+		[ "$(readlink -f "$fh_h/device" 2>/dev/null)" = "$fh_dev" ] || continue
+		fh_n=$((fh_n + 1))
+		fh_hit=${fh_h##*/}
+	done
+	[ "$fh_n" = 1 ] && echo "$fh_hit"
+}
+bt_index() { echo "${HCI#hci}"; }
+# bt_mgmt <seconds> <btmgmt arguments...>: btmgmt, bounded by <seconds>, the
+# reserve of the step (QRES) and the current poll (consys_run). Its stdin is a
+# private FIFO (mode 0600, in RAM) opened read-write: never readable, never at
+# EOF, and pollable. BlueZ 5.82 btmgmt registers stdin with its epoll loop
+# before it sends anything; with /dev/null (the unit's stdin) that fails and
+# it exits without a single management request. The FIFO is removed again
+# when btmgmt returns. The output (it shows the address) goes to grep -q only.
+bt_mgmt() {
+	bm_t=$1
+	shift
+	install -d -m 700 "$RUN" || return 125
+	bm_f=$(mktemp -u "$RUN/.btmgmt.XXXXXX") || return 125
+	(umask 077 && mkfifo "$bm_f") || return 125
+	bm_rc=0
+	consys_run "$bm_t" "$QRES" btmgmt "$@" <> "$bm_f" 2> /dev/null || bm_rc=$?
+	rm -f "$bm_f"
+	return "$bm_rc"
+}
+bt_configured() {
+	bt_mgmt 10 --index "$(bt_index)" info | grep -qE '^[[:space:]]*current settings:'
+}
+bt_unconfigured() {
+	bt_mgmt 10 --index "$(bt_index)" config |
+		grep -qE '^[[:space:]]*missing options:.*public-address' && ! bt_configured
+}
+bt_powered() {
+	bt_mgmt 10 --index "$(bt_index)" info |
+		grep -qE '^[[:space:]]*current settings:.*[[:space:]]powered([[:space:]]|$)'
+}
+# bt_wait_index <seconds>: setup finished and the index published by mgmt,
+# configured (BT_KIND=configured) or positively unconfigured
+# (BT_KIND=unconfigured), before an end time (at most <seconds>, keeping
+# QRES of the deadline) that bounds every query and sleep in between; an
+# index that does not appear is a failure (WHY)
+bt_wait_index() {
+	wi_end=$(consys_until "$1" "$QRES")
+	wi_outer=$CONSYS_POLL_END
+	CONSYS_POLL_END=$wi_end
+	HCI='' BT_KIND=''
+	while :; do
+		bad_lines "$mark"
+		case $? in
+		0) ;;
+		1) WHY="kernel during setup: $BAD_LINE"; break ;;
+		# a read cut short by the end of the poll: the poll ends below
+		*) [ "$(consys_left "$wi_end")" -le 0 ] || { WHY="kernel during setup: $BAD_LINE"; break; } ;;
+		esac
+		HCI=$(bt_find_hci) || HCI=''
+		if [ -n "$HCI" ]; then
+			if bt_configured; then BT_KIND=configured; break; fi
+			if bt_unconfigured; then BT_KIND=unconfigured; break; fi
+		fi
+		if [ "$(consys_left "$wi_end")" -le 0 ]; then
+			WHY="no management index from btmtkstp within $1 s (${HCI:-no controller}: setup failed or not finished)"
+			break
+		fi
+		consys_nap "$wi_end" 50
+	done
+	CONSYS_POLL_END=$wi_outer
+	[ -n "$BT_KIND" ]
+}
+# bt_expected: the state the bring-up left is still there (WHY if not)
+bt_expected() {
+	ex_s=$(consys_bt_state)
+	if [ "$BT_KIND" = configured ]; then
+		bt_configured || { WHY="$HCI is no longer a configured index"; return 1; }
+		bt_powered || { WHY="$HCI is no longer powered"; return 1; }
+		[ "$ex_s" = on ] || { WHY="kernel Bluetooth state is $ex_s with $HCI powered"; return 1; }
+	else
+		bt_unconfigured || { WHY="$HCI is no longer an unconfigured index"; return 1; }
+		[ "$ex_s" = off ] || { WHY="kernel Bluetooth state is $ex_s with $HCI unconfigured"; return 1; }
+	fi
+}
+
+# bluetooth.service: stopped if solis-bt started it or it runs at all,
+# whatever BT_MODE says now; a stop that fails is reported (BTD_WHY)
+bt_daemon_stop() {
+	BTD_WHY=''
+	if [ -e "$BTD_MARK" ] || systemctl -q is-active bluetooth.service 2>/dev/null; then
+		if ! consys_run 30 0 systemctl stop bluetooth.service > /dev/null 2>&1; then
+			BTD_WHY="systemctl stop bluetooth.service failed"
+			return 1
+		fi
+		if systemctl -q is-active bluetooth.service 2>/dev/null; then
+			BTD_WHY="bluetooth.service still active after the stop"
+			return 1
+		fi
+	fi
+	rm -f "$BTD_MARK"
+}
+
+# switch Bluetooth off and confirm it: daemon stopped (or reported), btmtkstp
+# removed by itself (rmmod) and positively gone from /proc/modules, its exit
+# line in a readable log interval, the kernel state "off", no bad line,
+# rails/CONN stably as the other users need
+STOP_FAILED=0
+bt_off_clean() {
+	oc_m=$1
+	say "off ($oc_m)"
+	bt_daemon_stop || STOP_FAILED=1
+	consys_module_loaded btmtkstp
+	case $? in
+	0)
+		consys_rmmod btmtkstp 60 || return 1
+		kmsg_since "$oc_m" | grep -qE 'btmtkstp: unloaded; BT function (off confirmed|was never switched on)' || return 1 ;;
+	2) return 1 ;;
+	esac
+	oc_s=$(consys_bt_state)
+	[ "$oc_s" = off ] || [ "$oc_s" = absent ] || return 1
+	bad_lines "$oc_m" "$BAD_OFF" || return 1
+	consys_rails_stable bt 5 || return 1
+	return 0
+}
+
+# base_unload: the CONSYS base modules, only with BT_UNLOAD_STACK=yes and
+# when consys_base_unload finds nothing that can be on
+base_unload() {
+	[ "$BT_UNLOAD_STACK" = yes ] || return 0
+	consys_base_unload
+	case $? in
+	0) say "CONSYS base modules unloaded" ;;
+	1) say "CONSYS base modules kept: $CONSYS_WHY" ;;
+	*) disable "unloading the CONSYS base modules failed: $CONSYS_WHY"; return 1 ;;
+	esac
+}
+
+LOADED=0
+# retire: addr_retire, reported; RETIRE_FAILED 1 or 2 (see there) when a
+# copy may be left or the marker could not be removed
+retire() {
+	addr_retire
+	case $? in
+	0) return 0 ;;
+	1) [ "$RETIRE_FAILED" = 2 ] || RETIRE_FAILED=1 ;;
+	*) RETIRE_FAILED=2 ;;
+	esac
+	say "FAILED: cannot retire the address record from RAM"
+	return 1
+}
+# retire_unresolved: the retirement failed and not even its marker could be
+# written (RETIRE_FAILED=2): another record of it stays, or nothing would
+# make the next run retry. An attempt stamp there is already (this run's, or
+# an earlier one's) stays (disable and latch keep it). Without one: a stamp
+# when $STATE takes it (the next run converts it), and an unconfirmed
+# Bluetooth record in RAM in any case. Both gates refuse until reboot or
+# solis-bt reconcile (which retires first).
+retire_unresolved() {
+	[ "$RETIRE_FAILED" = 2 ] || return 0
+	consys_path_state "$STATE/attempt"
+	if [ "$CS_PATH" = present ]; then
+		say "FAILED: the address record may be left in RAM and no retry marker could be written: the attempt stamp stays as the retry record"
+		return 0
+	fi
+	if stamp_write down; then
+		consys_unstamped	# a record for the next run, not a step of this one
+	else
+		say "FAILED: cannot write the attempt stamp either"
+	fi
+	consys_user_add bt unconfirmed || say "FAILED: cannot write the unconfirmed Bluetooth record either"
+	say "FAILED: the address record may be left in RAM and no retry marker could be written: Bluetooth stays blocked (reboot, or solis-bt reconcile)"
+}
+# fail: a clean failure if Bluetooth is confirmed off; latch + durable
+# disable if not. The address record is retired on every path; a stamp stays
+# while it cannot be (the next run retries)
+fail() {
+	fl_reason=$*
+	QRES=0
+	say "FAILED: $fl_reason; rolling back"
+	if [ "$LOADED" = 1 ]; then
+		if ! bt_off_clean "solis-bt-off-$(uuid)"; then
+			retire
+			latch "unconfirmed Bluetooth off during rollback after: $fl_reason ($CONSYS_RAILS)"
+			exit 2
+		fi
+	elif ! consys_rails_stable bt 5; then
+		retire
+		disable "CONN/rails not as expected during rollback after: $fl_reason ($CONSYS_RAILS)" keep
+		exit 2
+	fi
+	retire
+	if ! consys_user_del bt; then
+		disable "cannot clear the Bluetooth CONSYS record after: $fl_reason" keep
+		exit 2
+	fi
+	[ "$RETIRE_FAILED" = 0 ] && unstamp
+	[ "$STOP_FAILED" = 0 ] || say "FAILED: $BTD_WHY"
+	exit 2
+}
+
+up() {
+	consys_deadline "$BT_UP_BUDGET"
+	LOADED=0
+	QRES=$RESERVE
+	consys_lock "$(consys_budget 240 "$RESERVE")" || { say "FAILED: CONSYS lock not taken within 240 s"; exit 2; }
+	retire_if_down
+	install -d -m 700 "$STATE" || { say "FAILED: no $STATE"; exit 2; }
+	stale_attempt && exit 2
+	# the CLI goes through the same gate as the service (mode, switches, latches)
+	gate || { say "FAILED: not starting: $WHY"; exit 2; }
+	if ! consys_rails_stable bt 5 "$RESERVE"; then
+		disable "CONN domain or VCN rails not as expected before bring-up (other CONSYS users: $(consys_users bt); $CONSYS_RAILS)"
+		exit 2
+	fi
+	say "before: $CONSYS_RAILS"
+	stamp up
+	mark="solis-bt-$(uuid)"
+	say "bring-up: mode $BT_MODE ($mark)"
+	addr_stage || fail "address record: $WHY"
+	say "address record from $ADDR_SRC: $ADDR_CLASS (never shown)"
+	firmware_tree stage || fail "$WHY"
+	printf %s "$CONSYS_FW" > "$FWPATH" || fail "cannot set firmware_class.path"
+	consys_run 30 "$RESERVE" depmod -b "$MODROOT" "$REL" || fail "depmod -b $MODROOT failed"
+	pf=$(consys_run 230 "$RESERVE" "$WIFI" preflight "$BT_PREFLIGHT" 2>&1)
+	case $? in
+	0) ;;
+	1) fail "CONSYS pre-flight: ${pf#no: }" ;;
+	# CONSYS left in an unknown state: the stamp stays (the next run latches it)
+	124) retire; disable "CONSYS pre-flight did not finish within its time (module state unknown)" keep; exit 2 ;;
+	*) retire; disable "CONSYS pre-flight: ${pf#no: }" keep; exit 2 ;;
+	esac
+	# loading registers the controller and the core powers it on at once
+	consys_user_add bt on || fail "cannot record the Bluetooth CONSYS user"
+	LOADED=1
+	consys_run 60 "$RESERVE" modprobe -d "$MODROOT" btmtkstp || fail "modprobe btmtkstp failed"
+	if [ "$(cat "$PREFLIGHT_ONLY" 2>/dev/null)" != N ]; then
+		fail "mtk_wcn_mainline preflight_only is not N during normal load"
+	fi
+	bt_wait_index "$(consys_budget "${SOLIS_BT_INDEX_WAIT:-60}" "$RESERVE")" || fail "$WHY"
+	if [ "$BT_KIND" = configured ]; then
+		say "address: programmed and verified (never shown)"
+		if [ "$BT_MODE" = on ]; then
+			: > "$BTD_MARK" || fail "cannot write $BTD_MARK"
+			consys_run 30 "$RESERVE" systemctl start bluetooth.service || fail "bluetooth.service did not start"
+		fi
+		# bluetoothd powers the controller itself (AutoEnable); asking again is harmless
+		bt_mgmt 15 --index "$(bt_index)" power on > /dev/null || true
+		wait_for 30 "$RESERVE" bt_powered || fail "$HCI not powered"
+	else
+		say "controller unconfigured: no usable address ($ADDR_CLASS); set BT_ADDRESS in $CONF (mode 0600), then solis-bt down + up"
+		# shellcheck disable=SC2016  # evaluated by wait_for
+		wait_for 10 "$RESERVE" '[ "$(consys_bt_state)" = off ]' ||
+			fail "kernel Bluetooth state is $(consys_bt_state) with $HCI unconfigured"
+	fi
+	bt_expected || fail "$WHY"
+	bad_lines "$mark" || fail "kernel: $BAD_LINE"
+	[ "$(consys_budget "$BT_SETTLE_SECS" "$RESERVE")" -ge "$BT_SETTLE_SECS" ] ||
+		fail "no time left for the $BT_SETTLE_SECS s settle time"
+	sleep "$BT_SETTLE_SECS"
+	bad_lines "$mark" || fail "kernel: $BAD_LINE"
+	bt_expected || fail "after the settle time: $WHY"
+	consys_rails_stable - 5 "$RESERVE" || fail "CONN/rails not as expected with Bluetooth up ($CONSYS_RAILS)"
+	unstamp || fail "Bluetooth up, but the attempt stamp cannot be removed"
+	rm -f "$STATE/last-failure"
+	st=unconfigured
+	[ "$BT_KIND" = configured ] && st=powered
+	say "up: $HCI, $st, $CONSYS_RAILS, $(uptime_s)s uptime"
+}
+
+down() {
+	consys_deadline "$BT_DOWN_BUDGET"
+	STOP_FAILED=0 QRES=0
+	consys_lock "$(consys_budget 40 60)" || { say "FAILED: CONSYS lock not taken within 40 s (Bluetooth left as it is)"; exit 1; }
+	consys_module_loaded btmtkstp
+	dn_m=$?
+	if [ "$dn_m" = 2 ]; then
+		retire
+		latch "the module list ($CONSYS_MODULES) cannot be read during down: Bluetooth state unknown"
+		retire_unresolved
+		exit 1
+	fi
+	# (no stamp of this run on this path: a stamp found here is an earlier
+	# run's, kept as its retry record or cut off: never removed here, and it
+	# counts as unconfirmed unless it is positively of an earlier boot)
+	if [ "$dn_m" = 1 ]; then
+		bt_daemon_stop || STOP_FAILED=1
+		if ! retire && [ "$RETIRE_FAILED" = 2 ]; then
+			retire_unresolved
+			exit 1
+		fi
+		if consys_is_unconfirmed bt; then
+			say "an earlier Bluetooth off is unconfirmed: the record stays until reboot or solis-bt reconcile"
+			exit 1
+		fi
+		dn_s=$(consys_bt_state)
+		case "$dn_s" in
+		off | absent) ;;
+		*) latch "kernel Bluetooth state is $dn_s with btmtkstp absent"; exit 1 ;;
+		esac
+		consys_user_del bt || { disable "cannot clear the Bluetooth CONSYS record"; exit 1; }
+		if ! consys_rails_stable bt 5; then
+			disable "CONN/rails not as expected with btmtkstp absent ($CONSYS_RAILS)"
+			exit 1
+		fi
+		base_unload || exit 1
+		[ "$RETIRE_FAILED" = 0 ] || exit 1
+		[ "$STOP_FAILED" = 0 ] || { say "FAILED: $BTD_WHY"; exit 1; }
+		exit 0
+	fi
+	stamp down
+	if ! bt_off_clean "solis-bt-off-$(uuid)"; then
+		retire
+		latch "Bluetooth off unconfirmed during down ($CONSYS_RAILS)"
+		retire_unresolved
+		exit 1
+	fi
+	# the record goes first, whatever the bookkeeping below does
+	retire
+	consys_user_del bt || { disable "cannot clear the Bluetooth CONSYS record during down" keep; exit 1; }
+	if [ "$RETIRE_FAILED" != 0 ]; then
+		say "FAILED: Bluetooth off, but the address record could not be retired from RAM (the attempt stamp stays; the next run retries)"
+		retire_unresolved
+		exit 1
+	fi
+	base_unload || exit 1
+	unstamp || exit 1
+	[ "$STOP_FAILED" = 0 ] || { say "FAILED: Bluetooth off, but $BTD_WHY"; exit 1; }
+	say "down ($CONSYS_RAILS)"
+}
+
+# reconcile: an unconfirmed Bluetooth off is confirmed after all. The record
+# in RAM is only retired once there is a latch to reconcile and btmtkstp is
+# positively absent (a live controller's record is never touched); without a
+# latch, a pending retirement is retried under the same condition. An attempt
+# stamp left by an earlier run is converted first (stale_attempt: the eMMC
+# latch, the disable); one that could not be is removed only with the latches,
+# once the off is confirmed. Nothing is cleared while $STATE cannot be synced
+# (the bookkeeping of the retirement could not be committed), and the result
+# is checked: no unconfirmed Bluetooth off left (also none from a directory
+# that cannot be looked up).
+reconcile() {
+	consys_deadline 60
+	consys_lock "$(consys_budget 40)" || { echo "no: CONSYS lock not taken within 40 s"; exit 1; }
+	stale_attempt || true
+	consys_module_loaded btmtkstp
+	rn_m=$?
+	if ! consys_is_unconfirmed bt; then
+		consys_path_state "$STATE/retire-pending"
+		if [ "$CS_PATH" != absent ] && [ "$rn_m" = 1 ] && ! addr_retire; then
+			echo "no: nothing to reconcile, but the address record cannot be retired from RAM (or $STATE/retire-pending not removed)"
+			exit 1
+		fi
+		consys_path_state "$STATE/retire-pending"
+		if [ "$CS_PATH" != absent ]; then
+			echo "ok: nothing to reconcile (the pending retirement of the address record waits until btmtkstp is positively down)"
+		else
+			echo "ok: nothing to reconcile"
+		fi
+		exit 0
+	fi
+	case $rn_m in
+	0) echo "no: btmtkstp is loaded (solis-bt down first)"; exit 1 ;;
+	2) echo "no: the module list ($CONSYS_MODULES) cannot be read"; exit 1 ;;
+	esac
+	rn_s=$(consys_bt_state)
+	case "$rn_s" in
+	off | absent) ;;
+	*) echo "no: the kernel Bluetooth state is $rn_s; only a reboot clears it"; exit 1 ;;
+	esac
+	consys_rails_stable bt 5 || { echo "no: CONN/rails do not show Bluetooth off ($CONSYS_RAILS)"; exit 1; }
+	addr_retire || { echo "no: the address record cannot be retired from RAM (or $STATE/retire-pending not removed)"; exit 1; }
+	consys_path_state "$STATE"
+	if [ "$CS_PATH" != absent ] && ! sync -f "$STATE" 2>/dev/null; then
+		echo "no: $STATE cannot be synced (its records cannot be committed): nothing cleared"
+		exit 1
+	fi
+	consys_unconfirmed_clear bt || { echo "no: cannot clear the record"; exit 1; }
+	consys_path_state "$STATE/attempt"
+	if [ "$CS_PATH" != absent ]; then
+		if ! { rm -f "$STATE/attempt" && consys_absent "$STATE/attempt" && sync -f "$STATE"; }; then
+			echo "no: cannot remove the attempt stamp"
+			exit 1
+		fi
+	fi
+	if consys_is_unconfirmed bt; then
+		echo "no: a Bluetooth off is still unconfirmed this boot${CS_UNREAD:+ (cannot be looked up: $CS_UNREAD)}"
+		exit 1
+	fi
+	say "reconciled: the earlier Bluetooth off is confirmed now (kernel state $rn_s; $CONSYS_RAILS)"
+	echo "ok: Bluetooth off confirmed; solis-bt enable allows it again"
+}
+
+# test hook: sourced for its functions only
+[ "${SOLIS_BT_FUNCTIONS_ONLY:-}" = 1 ] && return 0
+
+case "${1:-}" in
+check) check ;;
+up) up ;;
+down) down ;;
+reconcile) reconcile ;;
+enable)
+	consys_lock 40 || { echo "no: CONSYS lock not taken within 40 s"; exit 1; }
+	rm -f "$STATE/disabled" "$SWITCH" || { echo "no: cannot remove the disabled markers"; exit 1; }
+	sync -f "${SWITCH%/*}" 2>/dev/null || true
+	# (the attempt stamp, the retire-pending marker and the latches stay)
+	en_un=$(consys_unconfirmed) en_s=$(consys_bt_state)
+	consys_path_state "$STATE/retire-pending"
+	en_rp=$CS_PATH
+	consys_path_state "$STATE/attempt"
+	if [ "$en_rp" != absent ]; then
+		echo "allowed again, but blocked: a retirement of the address record from RAM is pending, or $STATE cannot be looked up (solis-bt down or reconcile retries it)"
+	elif [ "$CS_PATH" != absent ] && ! consys_record_other_boot "$STATE/attempt" attempt; then
+		echo "allowed again, but blocked this boot: an attempt stamp of an earlier run is left ($STATE/attempt; the next check converts it, solis-bt reconcile clears it)"
+	elif [ -n "$en_un" ]; then
+		echo "allowed again, but blocked this boot: unconfirmed off of $en_un (reboot, or solis-bt reconcile)"
+	elif [ "$en_s" != off ] && [ "$en_s" != absent ]; then
+		echo "allowed again, but blocked: kernel Bluetooth state is $en_s (a reboot clears unknown)"
+	else
+		echo "Bluetooth allowed again; start it now with: systemctl start solis-bt"
+	fi ;;
+disable) touch "$SWITCH" && sync -f "${SWITCH%/*}"; systemctl stop solis-bt ;;
+# status: exit 1 when a record cannot be looked up (the state is not known
+# then: "unconfirmed off this boot" names every service it may hold)
+status) systemctl --no-pager status solis-bt solis-bt.timer | head -n 20
+	st_rc=0
+	for f in attempt disabled retire-pending; do
+		consys_path_state "$STATE/$f"
+		case $CS_PATH in
+		present) echo "$f: $(head -c 1024 "$STATE/$f" 2>/dev/null | LC_ALL=C tr -c ' -~\n' '[?*]')" ;;
+		unreadable) echo "$f: cannot be looked up ($STATE)"; st_rc=1 ;;
+		esac
+	done
+	echo "kernel Bluetooth function state: $(consys_bt_state)"
+	consys_unconfirmed_set
+	echo "unconfirmed off this boot: $CS_UNCONFIRMED"
+	[ -z "$CS_UNREAD" ] || { echo "records that cannot be looked up: $CS_UNREAD"; st_rc=1; }
+	echo "bluetooth.service started by solis-bt: $([ -e "$BTD_MARK" ] && echo yes || echo no)"
+	consys_path_state "$CONSYS_BT_REC"
+	st_r=$CS_PATH
+	consys_path_state "$CONSYS_FW/$CONSYS_BT_FWREC"
+	case "$st_r $CS_PATH" in
+	*present*) st_r=yes ;;
+	*unreadable*) st_r=unknown st_rc=1 ;;
+	*) st_r=no ;;
+	esac
+	echo "address record in RAM: $st_r (never shown)"
+	[ -z "$CONF_BAD" ] || echo "configuration: $CONF_BAD"
+	echo "CONSYS users: $(consys_users)"
+	consys_rails_match "$(consys_users)"; echo "rails: $CONSYS_RAILS"
+	exit "$st_rc" ;;
+*) sed -n '2,12p' "$0"; exit 2 ;;
+esac

@@ -1028,7 +1028,7 @@ echo "$*" >> /run/standin-modprobe.calls
 exit 0
 EOF
 chmod +x /usr/local/sbin/modprobe
-printf 'phase=up boot=x uptime=95 kernel=k mode=sta\\n' > /var/lib/solis/wifi/attempt
+printf 'phase=up boot=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d uptime=95 kernel=k mode=sta\\n' > /var/lib/solis/wifi/attempt
 sync
 systemctl start solis-wifi.service || true
 echo RES=$(systemctl show -P Result solis-wifi.service)
@@ -1043,7 +1043,7 @@ echo AFTER_EN=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
 rm -f /usr/local/sbin/modprobe
 """)
         check("W8: pre-seeded attempt stamp converts to disabled, modprobe not called, enable clears it",
-              "RES=exec-condition" in o and "DIS_EXISTS=yes" in o and "the up step of an earlier boot never finished" in o
+              "RES=exec-condition" in o and "DIS_EXISTS=yes" in o and "the up step of an earlier run never finished" in o
               and "ATT_EXISTS=no" in o and "CALLED=no" in o and "NEXT_COND=no" in o and "AFTER_EN=no" in o, o)
 
         m.send("dmesg -n 7; systemctl reboot\n")
@@ -1167,7 +1167,7 @@ echo STARTED""")
                           "echo FAILED=$(systemctl --failed --no-legend --plain | wc -l); "
                           "dmesg | grep 'wifi: DISABLED:' | tail -n1")
             check("W9g: post-crash boot auto-disables Wi-Fi, does NOT re-call modprobe, 0 failed units",
-                  "RES=exec-condition" in o and "the up step of an earlier boot never finished" in o
+                  "RES=exec-condition" in o and "the up step of an earlier run never finished" in o
                   and "ATT=no" in o and f"CALLS={calls_before}" in o and "STATE=running" in o
                   and "FAILED=0" in o and "wifi: DISABLED:" in o, o)
             m2.send("dmesg -n 7; systemctl reboot\n")
@@ -1364,6 +1364,9 @@ def main():
         test_debian()
     if what in ("wifi", "all"):
         test_wifi()
+    if what in ("bt", "all"):
+        from test_bt import test_bt
+        test_bt(check)
     if what in ("charger", "all"):
         from test_rev21 import test_charger
         test_charger(check)
