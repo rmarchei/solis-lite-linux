@@ -160,3 +160,4 @@
 0176-wlan_gen2-demote-idle-TX-queue-and-stats-init-logs-from-WARN-to-INFO.patch
 0177-misc-mediatek-connectivity-RCU-STP-callbacks-persist.patch
 0178-Bluetooth-mediatek-add-btmtkstp-HCI-driver-over-CONS.patch
+0179-ARM-configs-solis_wifi-enable-MTK_LK_CCCI_RECLAIM.patch

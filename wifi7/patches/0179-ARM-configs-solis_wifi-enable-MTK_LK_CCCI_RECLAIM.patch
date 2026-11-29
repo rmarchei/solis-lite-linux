@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:00:00 +0100
+Subject: [PATCH] ARM: configs: solis_wifi: enable MTK_LK_CCCI_RECLAIM
+
+Give the modem padding LK leaves to the kernel on a normal boot, 191.875
+MiB on the Solis Lite, back to the page allocator in the Wi-Fi kernel,
+the one for the normal-boot cutover. The board-port, stage 2 and base
+Debian kernels (solis_defconfig alone) keep it off; on a recovery boot it
+does nothing either way.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+---
+ arch/arm/configs/solis_wifi.config | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/arch/arm/configs/solis_wifi.config b/arch/arm/configs/solis_wifi.config
+index d82387f8aa90fdb5efca89021a85acc928e28365..43aeda2dba69371f8e98f5a955552779c2c0fe47 100644
+--- a/arch/arm/configs/solis_wifi.config
++++ b/arch/arm/configs/solis_wifi.config
+@@ -114,3 +114,10 @@ CONFIG_MTK_COMBO_BT_HCI=m
+ # bluetoothd: AF_ALG "ecb(aes)" and "cmac(aes)" (LE privacy and signing).
+ CONFIG_CRYPTO_USER_API_SKCIPHER=m
+ CONFIG_CRYPTO_CMAC=m
++
++#
++# Normal boot: give the modem padding LK leaves to the kernel (191.875 MiB on
++# the Solis Lite) back to the page allocator.  A no-op on recovery boots; the
++# board-port and base Debian kernels (solis_defconfig) keep it off.
++#
++CONFIG_MTK_LK_CCCI_RECLAIM=y

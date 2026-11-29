@@ -29,9 +29,9 @@ This repository contains the full lab notes, rooting tools, reproducible patch s
 
 Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) runs via **Option B** (flashed to the `recovery` partition, leaving Stock Android 8.1 untouched on `boot` as a safety net, with Debian stored in `/data/debian.img` behind a kernel eMMC write-window guard):
 
-| Subsystem | Status (Rev 23) | Notes |
+| Subsystem | Status (Rev 24) | Notes |
 | :--- | :--- | :--- |
-| **Mainline kernel** | Working (`7.3.6-solis-wifi7`) | Reproducible 71-patch base stack (`0001`-`0071`) + 150 Wi-Fi/BT patches, 0 taint, 0 warnings |
+| **Mainline kernel** | Working (`7.3.6-solis-wifi7`) | Reproducible 73-patch base stack (`0001`-`0073`) + 151 Wi-Fi/BT patches, 0 taint, 0 warnings |
 | **Rootfs & storage guard** | Working (Debian 13.8 `armhf`) | 3 GiB ext4 `/data/debian.img` on `userdata`; kernel `write_window` locks all other 35 eMMC partitions read-only |
 | **Dual-band Wi-Fi (STA & AP)** | Working (`MT6625LN`) | Blob-free repo/image; runtime extraction from read-only `vendor` + `nvram`, `iw power_save`, LED indicators |
 | **Bluetooth** | Working (`btmtkstp` + BlueZ 5.82) | Native HCI over shared CONSYS WMT/STP, BR/EDR discovery and Wi-Fi coexistence tested on hardware |
@@ -39,7 +39,7 @@ Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) runs via **Option B** (flashed to
 | **RTC & power button** | Working (`MT6397` + `mt6357-pwrc`) | Native persistent 32-bit RTC across battery power-off (`<= 1 s` drift), short-press LED gauge, 3 s hold reboot |
 | **USB-C gadget & cold-boot hotplug** | Working (Rev 23) | VBUS-gated RNDIS (`172.16.42.1/24`, SSH) + CDC ACM console; battery cold-boot first attach and unplug/replug tested on hardware (`0` spurious IRQs while unplugged) |
 | **LEDs & watchdog** | Working (`ET6034A` + `mtk-wdt`) | All 15 PWM LEDs controllable; hardware watchdog active across boot and shutdown |
-| **LTE modem (`MD1`)** | Off by default | No physical SIM slot (Skyroam cloud-vSIM only); kept powered off for maximum battery life and RAM |
+| **LTE modem (`MD1`) & RAM reclaim** | Off + Rev 24 reclaim ready | No physical SIM slot (Skyroam cloud-vSIM only); kept powered off; Rev 24 adds fail-closed `+191.875 MiB` LK normal-boot padding RAM reclaim (QEMU verified, silent recovery no-op verified on hardware) |
 
 See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) and [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md) for the complete revision-by-revision engineering log, QEMU suites (371/371 checks), and hardware verification notes.
 
@@ -271,23 +271,24 @@ sudo ./venv/bin/python mtkclient/mtk.py w seccfg dump/seccfg.img
 
 ---
 
-## 7. Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) Build & Deliverables (Rev 23)
+## 7. Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) Build & Deliverables (Rev 24)
 
 All boot images and the Debian root filesystem image build deterministically from scratch without root privileges via `kernel7/tools/bootstrap.sh`, `kernel7/build.sh`, and `kernel7/debian/build.sh`.
 
-| Deliverable | Status (Rev 23) | Artifact & Reproducible SHA-256 |
+| Deliverable | Status (Rev 24) | Artifact & Reproducible SHA-256 |
 | :--- | :--- | :--- |
-| **Stage 1 rescue** (`7.3.6-solis`) | Rebuilt Rev 23 (Stage 1 DTS untouched) | `kernel7/boot_mainline7.img` (`aa4ef8e13b55f40f07fe032aa9be6a458e95ec0fd2b9d53a6534240967029cb9`) |
-| **Stage 2 rescue** (`7.3.6-solis`) | Rebuilt Rev 23 (VBUS-gated USB2) | `kernel7/boot_mainline7_stage2.img` (`681418a7026d77b577f74fa49be67e078a563385e6fdf44a7ba82c41069ddcc4`) |
-| **Stage 3 Debian** (`7.3.6-solis`) | Rebuilt Rev 23 (VBUS-gated USB2) | `kernel7/boot_mainline7_debian.img` (`ac103c6b090327fa438c291e80cc7e4f0178594dc1b0ef01f4c8f5bc56d7ff05`) |
-| **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Tested on hardware (Rev 23: battery cold-boot attach, unplug/replug, Wi-Fi, BT, charging) | `kernel7/boot_mainline7_debian_wifi.img` (`f83ca0422bb24f0b462d1a844afa7c9cb85994fb5f556a7e309d2aa4bbb5a913`) |
+| **Stage 1 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (Stage 1 DTS untouched, reclaim off) | `kernel7/boot_mainline7.img` (`a9f4b0247a38132a5f35559260bc30314531b66719248842f591ef640e5b4c68`) |
+| **Stage 2 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_stage2.img` (`56691c50b26dfa881107042ab807e20a60005443935a010042b1d897fdce361a`) |
+| **Stage 3 Debian** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_debian.img` (`5a74ad10953a8ef3e20b974991571d535c50ad19522a646ddcf877e1481348bc`) |
+| **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Tested on hardware (Rev 23 USB/Wi-Fi/BT/charging + Rev 24 recovery no-op) | `kernel7/boot_mainline7_debian_wifi.img` (`8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) |
 | **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 193 pkgs) | Tested on hardware + 371/371 QEMU checks | `kernel7/out/debian/debian.img` (`562121d8f43177e0e517c80d8c145d60325ec8ebc56d4513bb3f877fbc9afaac`) |
 
-### Key Engineering Milestones (Rev 15 through Rev 23)
-- **Clean-clone bootstrap & reproducible builds:** `kernel7/tools/bootstrap.sh` reproduces the toolchain, Alpine initramfs, and patched Linux `7.3.6` tree (`kernel7/patches/` `0001`-`0071` + `150` Wi-Fi/BT patches in `wifi.series`, `TREE_SHA`: `base=1f1406ff…`, `wifi=6a1dcdca…`) from scratch. All 4 boot images build byte-for-byte identically across clean rebuilds, differing host umasks, `TZ`, and `LANG`, with zero vendor blobs, personal SSH keys, or real MAC addresses embedded.
+### Key Engineering Milestones (Rev 15 through Rev 24)
+- **Clean-clone bootstrap & reproducible builds:** `kernel7/tools/bootstrap.sh` reproduces the toolchain, Alpine initramfs, and patched Linux `7.3.6` tree (`kernel7/patches/` `0001`-`0073` + `151` Wi-Fi/BT patches in `wifi.series`, `TREE_SHA`: `base=2049ad96…`, `wifi=5f1b4e49…`) from scratch. All 4 boot images build byte-for-byte identically across clean rebuilds, differing host umasks, `TZ`, and `LANG`, with zero vendor blobs, personal SSH keys, or real MAC addresses embedded.
 - **CPUfreq, thermal, managed charging & RTC (Rev 16-21):** Full 16-OPP `schedutil` scaling (`403..1495 MHz`), supervised TI `BQ25601` charging guard (`4352 mV / 480 mA / 500 mA` with NTC temperature window, deadline latch, and `solis-charge`), native persistent `MT6397` 32-bit RTC (`solis-rtc`), power-button daemon (`solis-powerbtn`), off-mode charger supervisor, and atomic `solis-flash` partition/BCB promotion tooling.
 - **Native Linux Bluetooth over shared CONSYS WMT/STP (Rev 22):** `btmtkstp` HCI driver + BlueZ 5.82 (`solis-bt`), sharing `MT6625LN` cleanly with `solis-wifi` under coordinated CONSYS rail reference counting and privacy-preserving runtime BT address staging.
 - **VBUS-gated USB2 peripheral hotplug (Rev 23):** Solves battery cold-boot USB gadget enumeration on Solis Lite hardware (where VBUS is routed to the `BQ25601` / `MT6357` `CHRDET` rather than the MT6739 USB2 PHY analog comparator). Gates `musb` pull-up and `mtk-tphy` UTMI session directly on `bq256xx-charger` VBUS state (`0067`-`0071`), tested across pure battery cold-boot first attach (`DTM1` `forced=0x0` -> `480 Mbps` attach) and 65 s unplug/replug (`SOFTCONN=0`, `0` spurious IRQs while unplugged).
+- **LK CCCI modem padding RAM reclaim (Rev 24):** Fixes ARM32 `initial_boot_params_pa` (`0072`) and adds a fail-closed, built-in `mtk-lk-ccci-reclaim` helper (`0073`, enabled in `solis_wifi.config` via `0179` with `mtk_lk_ccci_reclaim=off` kill-switch) that returns LK's `191.875 MiB` (`0xbfe0000` B) of unused normal-boot modem padding across LowMem and HighMem back to the page allocator after validating exclusive early reservation, boot-FDT ownership, SMEM `no-map` RAM, `CHECK_HEADER` v6 layout parity, MPU permissions/image extents, and per-PFN state. Verified across 17 ARM32 HighMem QEMU boots (`+196,480 KiB`, 262/262 mutants killed) and as a silent no-op on live Option-B `recovery` hardware (`MemTotal: 1,014,872 kB`, 0 reclaim log lines).
 - **Default credentials & safety note:** Debian ships with default admin user `solis` (password `solis`, SSH password login restricted strictly to USB RNDIS `172.16.42.0/24`), passwordless root on USB CDC ACM `/dev/ttyACM0`, and a 600 s auto-reboot failsafe back to Android (`touch /run/stay-up` or `touch /etc/solis/disable-failsafe`).
 
 ---
@@ -302,8 +303,8 @@ All boot images and the Debian root filesystem image build deterministically fro
 | `patch_solis.py` | Yes | Reproducible Stock Android root patcher (`boot.img` + 3 ext4 blocks in `system.img`) |
 | `solis_adb.py` | Yes | Standalone zero-dependency Linux USBDEVFS ADB client (`shell`, `push`, `pull`) |
 | `tools/verify-repro.sh` | Yes | Cross-umask / cross-TZ end-to-end reproducibility checker for `kernel7` + `debian` |
-| `kernel7/` | Sources/patches/notes only | Mainline Linux `7.3.6` port (`PORT_NOTES.md`, `SOURCES.{sha256,urls}`, `patches/` `0001`-`0071` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/`, `SHA256SUMS`) |
-| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi & BT port (`WIFI_PORT_NOTES.md`, `patches/` `0017`-`0178`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST,RELEASE,SHA256SUMS}`) |
+| `kernel7/` | Sources/patches/notes only | Mainline Linux `7.3.6` port (`PORT_NOTES.md`, `SOURCES.{sha256,urls}`, `patches/` `0001`-`0073` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/`, `SHA256SUMS`) |
+| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi & BT port (`WIFI_PORT_NOTES.md`, `patches/` `0017`-`0179`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST,RELEASE,SHA256SUMS}`) |
 | `dump/` | **No (private)** | Untouched factory partition backups (`boot`, `lk`, `seccfg`, `proinfo`, `nvram`, `odmdtbo`, `vendor`, `system`, `recovery`, `para`, `tee1`, `tee2`, `SHA256SUMS`) |
 | `work/` & `ramdisk/` | **No (generated/vendor)** | Generated root-patch artifacts and unpacked vendor ramdisk |
 | `mtkclient/` & `venv/` | **No (external/venv)** | Local `bkerler/mtkclient` checkout (`a1e1b4d8c68e`) and Python dependencies |

@@ -1902,5 +1902,52 @@ Revision 23 resolves the `T-G3-5` battery cold-boot USB gadget attach bug by dri
   - Verified normal Stock Android 8.1 (`4.4.95+`, `ro.bootmode=normal`, `sys.boot_completed=1`, `para` sector 0 all zeros, `boot` `mmcblk0p25` untouched `408592b4…`, clean `console-ramoops-2`).
 - *(Optional nice-to-have soak checks from `LIVE_TEST_PLAN.md` — wall-charger/host-suspend sub-checks B4b and 20-minute unplugged idle C4 — can be run anytime if desired; core battery cold-boot attach and electrical detach/replug are fully verified on real silicon.)*
 
+---
+
+## 20. Revision 24 — LK CCCI Modem Padding RAM Reclaim (+191.875 MiB on Normal Boot) (GATE 1 GO + LIVE RECOVERY NO-OP VERIFIED)
+
+Revision 24 recovers the **191.875 MiB (`0xbfe0000` bytes = `196,480 KiB`, 49,120 pages)** of unused modem padding memory that MediaTek's Little Kernel (LK) reserves inside the 256 MiB `mediatek,ccci` block (`0x62000000`–`0x71ffffff`) on a normal `boot` (`mmcblk0p25`) and marks `free_in_kernel=1` for Linux to release (`solis-base-r24` `fd21be162`, 2 new base patches `0072`–`0073` -> 73 base patches total; `solis-wifi-r24` `052388af8`, 1 new Wi-Fi config patch `0179` -> 151 Wi-Fi/BT patches total).
+
+### 20.1 Motivation & Scope
+
+- On Option-B `recovery` (`mmcblk0p2`) boots, LK does not load `md1img`, leaving `~991 MiB` usable (`MemTotal: 1,014,872 kB`).
+- On a normal `boot` (`mmcblk0p25`) cutover, LK reserves 256 MiB (`0x62000000..0x71ffffff`) plus 1 MiB SMEM (`0x72000000`) and 12 MiB CCB (`0x76000000`), leaving mainline with only `~736 MiB` unless LK's `retrieve0..retrieve6` padding ranges are returned to the page allocator (the remaining `~64 MiB` stays locked RO/protected by ATF EMI MPU regions).
+- Because this device has no physical SIM card slot (cloud-vSIM only), the LTE modem remains off; releasing LK's `free_in_kernel=1` ranges at `subsys_initcall` restores normal-boot RAM to `~932 MiB` (matching Stock Android's `927 MiB`) without loading any modem driver.
+- `CONFIG_MTK_LK_CCCI_RECLAIM` defaults to `n` (off in Stage 1, Stage 2, and base Debian `solis_defconfig`) and is enabled only in `arch/arm/configs/solis_wifi.config` (`0179`), with a `mtk_lk_ccci_reclaim=off` kernel command-line kill-switch. On recovery boots (absent or all-zero `/chosen/ccci,modem_info_v2`) and non-`mediatek,mt6739` machines it is a completely silent no-op.
+
+### 20.2 Architecture (`0072`–`0073` Base + `0179` Wi-Fi Config)
+
+- **`0072` (`ARM: devtree: pass actual DTB physical address to early_init_dt_verify()`):** Fixes an upstream ARM32 bug where `setup_machine_fdt()` passed `__pa(FDT_VIRT_BASE(__atags_pointer))` (wrong linear translation of the `0xff800000` fixmap address, e.g., `0x7f802000` instead of `0x48002000` on QEMU) into `early_init_dt_verify()`. Passing `__atags_pointer` makes `initial_boot_params_pa` match the true physical DTB span reserved by `setup_arch()`.
+- **`0073` (`soc: mediatek: add LK CCCI modem padding memory reclaim`):** Built-in `drivers/soc/mediatek/mtk-lk-ccci-reclaim.c` (`__init`/`__initdata`/`__initconst` throughout; 0 bytes runtime `.text`/`.data`/`.rodata`/`.bss`). Releases pages via a single `memblock_phys_free()` call per range (which in Linux 7.3.6 `mm/memblock.c:988-1005` both removes the range from `memblock.reserved` and calls `__free_reserved_area(..., -1)` / `free_reserved_page()` safely across LowMem and HighMem with no double-free), strictly after fail-closed all-or-nothing validation:
+  - **Pre-merge exclusive BLOCK reservation (`RESERVEDMEM_OF_DECLARE`):** `node_validate()`/`node_fixup()`/`node_init()` (all returning `-ENODEV` so normal `of_reserved_mem` behavior is unchanged) capture `!memblock_is_region_reserved(base, size)` strictly on Pass 1 before `early_init_dt_reserve_memory()` merges BLOCK into `memblock.reserved`, catching any overlapping earlier reservation (kernel image, `swapper_pg_dir`, DTB, initrd, `elfcorehdr`, `mdesc->reserve()`).
+  - **Boot-FDT `/reserved-memory` & SMEM validation:** Scans `initial_boot_params` directly via `libfdt` (immune to `CONFIG_OF_KOBJ=n` dropping disabled nodes), validates `#address-cells`/`#size-cells`/`ranges`, exact single-tuple `reg` on `mediatek,ccci` nodes, all sibling `reg` tuples (including disabled nodes), plus dynamic regions via `of_reserved_mem_lookup()`, `/memreserve/`, DTB (`initial_boot_params_pa`), and initrd. Proves the SMEM tag block lies in `memblock.memory` with `MEMBLOCK_NOMAP` before `memremap(MEMREMAP_WB)` -> `kmemdup()` -> `memunmap()` (read-once copy, never written).
+  - **Tag walker, `CHECK_HEADER` v6 layout parity & MPU/image cross-checks:** Enforces LK's exact packed tag layout (`tag_num <= 64`, 76-byte headers, 8-byte alignment, no duplicate required tags, `free_in_kernel == 1`), verifies `hdr_tbl_inf` (`BLOCK.start` + `mem_size` + `md1rom` load size + `md_img_size`), validates unique MPU region IDs (`0..23`), APC mask (`0x04ffffff`, domain codes `0..6`), whole-BLOCK AP domain 0 R/W access (`0`), full `md1rom`, `md1dsp` (`0xb8`/`0xbc`), and optional `drdi` (`0x16c`/`0x170`) / `ext_region` (`0x174`/`0x178`) containment in locked MPU regions with zero reclaim overlap, and recomputes all ranges using LK's exact 32-bit split algorithm and 4-split MPU budget.
+  - **Two-pass PFN ownership check:** Verifies `CONFIG_ARCH_KEEP_MEMBLOCK`, `slab_is_available()`, `memblock_is_region_memory()`, `pfn_valid()`, `memblock_is_map_memory()`, `memblock_is_reserved()`, `PageReserved()`, `!folio_mapped()`, and `page_count() == 1` across every PFN of every range before releasing a single page.
+- **`0179` (`ARM: configs: solis_wifi: enable MTK_LK_CCCI_RECLAIM`):** Enables `CONFIG_MTK_LK_CCCI_RECLAIM=y` in `arch/arm/configs/solis_wifi.config` only.
+
+### 20.3 Offline Verification & Independent Gate 1 Audit (`GO`)
+
+- **Multi-round independent audit (Codex Round 1 -> Round 2/3 fixes -> isolated Gate 1 `GO`):** Resolved Round 1 blockers `B1` (ARM32 `initial_boot_params_pa`), `B2` (pre-merge exclusive BLOCK reservation), majors `M1`–`M4` (SMEM `MEMBLOCK_NOMAP` proof, MPU permissions/IDs/full image extents including `md1dsp`/`drdi`/`ext_region`, boot-FDT `libfdt` scan for `CONFIG_OF_KOBJ=n`, scoped `W=1 -Werror`), and QEMU assertions; final Gate 1 audit reported **0 Blocker / 0 Major / 0 actionable Minor**.
+- **Style & multi-config builds:** `checkpatch.pl --strict --show-types` **0 errors / 0 warnings / 0 checks** on `0072`, `0073`, and `0179`; `W=1 KCFLAGS=-Werror` clean on all added/changed objects (`mtk-lk-ccci-reclaim.o`, `devtree.o`, `setup.o`) across 7 configs (`build-arm-wifi`, `no-highmem`, `lpae`, `compile-test`, `of-kobj-n`, `no-keep-memblock`, `arm64`) + `solis_defconfig` invariance control (`0073` changes 0 objects when disabled); **0 section mismatches** across all 6 `vmlinux` and 3 `zImage` links.
+- **Host, differential & mutation suites (ASan + UBSan + LSan, `-Werror`, kernel `libfdt`):** **102 tests, 3,119 checks, 0 failures** in each of 4 modes (32-/64-bit `phys_addr_t`, exact/slack allocations), **20,029/20,029** differential LK layout vectors matching `parse_md1_layout.py`, **67/67** Phase 0 reference tests, and **262/262 mutants killed by named assertions** (**0** signals, **0** survived, **0** invalid).
+- **Dedicated ARM32 HighMem QEMU reclaim suite (`-M virt,highmem=off`, 1 GiB, LowMem boundary `0x70000000`):** **17 boots, 303 checks, 0 failures** — normal boot (`1` and `6` with `init_on_free=1`) reclaims exact **`+196,480 KiB`** (`Normal +40,928` pages, `HighMem +8,192` pages) with 872 MB fill/verify RAM stress (`0` bad words), untouched SMEM/CCB/CONSYS (`0x77800000+0x200000`), exact `initial_boot_params_pa == QEMU DTB` on every boot, silent recovery/other-machine no-ops, and live ARM32 refusals for `B1` (DTB in range, case `8a`/`8b`) and `B2` (kernel image in BLOCK, case `9a`/`9b`).
+- **Pristine tarball replay:** `./kernel7/tools/apply_patches.sh` reproduced `base=2049ad9602483a292e375bf4227438f66852e073` and `wifi=5f1b4e4971961f045f79ebac3ad71ad8e4ca3e5e` cleanly from `linux-7.3.6.tar.xz`.
+- **2× clean byte-reproducible builds (`./kernel7/build.sh`):** 4/4 boot images byte-for-byte identical across clean rebuilds (`mkbootimg_solis.py check --dtbo` passed on all 4; `CONFIG_MTK_LK_CCCI_RECLAIM` verified off in `build-arm` and `=y` in `build-arm-wifi`):
+  - `boot_mainline7.img`: `a9f4b0247a38132a5f35559260bc30314531b66719248842f591ef640e5b4c68`
+  - `boot_mainline7_stage2.img`: `56691c50b26dfa881107042ab807e20a60005443935a010042b1d897fdce361a`
+  - `boot_mainline7_debian.img`: `5a74ad10953a8ef3e20b974991571d535c50ad19522a646ddcf877e1481348bc`
+  - `boot_mainline7_debian_wifi.img`: `8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da` (`12,025,856` B = `11.47 MiB`)
+- **QEMU non-regression (rebuilt `-M virt` Rev 24 kernel):** **371/371** checks passed (`rescue` 36/36, `debian` 99/99, `charger` 35/35, `wifi` 73/73, `bt` 128/128).
+
+### 20.4 Live Option-B `recovery` No-Op Sanity Boot (`mmcblk0p2`; `boot` `mmcblk0p25` Untouched — PASS)
+
+- Flashed Rev 24 `boot_mainline7_debian_wifi.img` (`12,025,856` B) to **`recovery` (`mmcblk0p2`) only** with exact SHA-256 readback (`8fbe02c0…`); Stock Android `boot` (`mmcblk0p25`) remained untouched (`408592b4…`).
+- Booted `7.3.6-solis-wifi7` (`CONFIG_MTK_LK_CCCI_RECLAIM=y`, `mtk_lk_ccci_reclaim_init` and `__of_table_mtk_lk_ccci` verified in `/proc/kallsyms`, `/sys/firmware/fdt` 85,983 B CRC-valid, USB `1d6b:0104` at `480 Mbps`):
+  - `/proc/device-tree/chosen/ccci,modem_info_v2`: 48 zero bytes -> **`0` `mtk-lk-ccci-reclaim` log lines in `dmesg`** (silent recovery no-op).
+  - `MemTotal: 1,014,872 kB` (unchanged full recovery RAM), `tainted=0`, `write_window_refused=0`, `systemd=running`, `0` kernel `WARNING`/`BUG`/`Oops` lines.
+- Clean return via `systemctl reboot` (`solis-shutdown` unmounted Debian root, released `/dev/loop0`, cleanly unmounted `mmcblk0p33`, re-engaged `force_ro=1`, parked `cpu0` at `962 MHz`, stopped charge guard) to completed Stock Android 8.1 (`4.4.95+`, `ro.bootmode=normal`, `sys.boot_completed=1`, `para` sector 0 all zeros, `boot` untouched `408592b4…`, clean `console-ramoops-2`).
+- **Gate 2 (Normal-Boot Hardware Reclaim):** Pending future pre-cutover trial on `boot` (`mmcblk0p25`) whenever switching the device from Stock Android to permanent Debian.
+
+
 
 

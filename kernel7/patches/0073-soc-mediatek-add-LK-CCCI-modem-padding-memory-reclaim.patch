@@ -1,0 +1,1291 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:00:00 +0100
+Subject: [PATCH] soc: mediatek: add LK CCCI modem padding memory reclaim
+
+On a normal boot the LK bootloader of the MT6739 reserves 256 MiB at
+0x62000000 for the modem, as a reserved-memory node compatible with
+"mediatek,ccci" and without no-map, of which the modem image keeps about
+64 MiB. LK lists the 64 KiB units it leaves unprotected as the tags
+"retrieve0" to "retrieve<n-1>" of its tag block, which
+/chosen/ccci,modem_info_v2 points to, and sets the tag "free_in_kernel"
+to 1 for the kernel to release them. The vendor kernel does so from its
+modem driver. Mainline keeps the whole block reserved: on the Skyroam
+Solis Lite that is 191.875 MiB (seven ranges, 0xbfe0000 bytes) of its
+1 GiB lost on every normal boot.
+
+Add a built-in helper that releases them once, at subsys_initcall time,
+whether or not a modem driver ever runs, and only if all of this holds:
+
+- the property is version 2, LK loaded the modem without error, and the
+  tag block lies in a no-map mediatek,ccci node and is all RAM that
+  memblock marked no-map: it is read through a cached mapping, copied
+  and unmapped, never written;
+- /reserved-memory in the boot FDT has one or two address and size
+  cells and an empty ranges; every mediatek,ccci node in it is
+  available and has exactly one reg entry; exactly one has no no-map:
+  the block. The FDT, not the unflattened tree, which drops disabled
+  nodes without OF_KOBJ;
+- the tags are laid out exactly as LK writes them (the data right after
+  a 76-byte header, the next tag at the next 8-byte boundary, the block
+  ending where the last tag does), with no needed tag twice;
+- free_in_kernel is 1; the ranges are whole 64 KiB units inside the
+  block, below 4 GiB, and do not overlap each other;
+- hdr_tbl_inf gives the block's base and the check header's mem_size
+  (LK stores the modem's requirement there, not the block size), the
+  size LK loaded of md1rom (at least 0x8000 bytes, within mem_size) and
+  the check header's md_img_size;
+- the parts of the modem image are md1rom as LK loaded it, md1dsp (the
+  check header's dsp_img_offset, 64 KiB aligned, and dsp_img_size, not
+  0) and, where their size is not 0, drdi and ext_region (an unused one
+  may have any offset, such as 0xcdcdcdaa). Each lies within mem_size,
+  overlaps no range and lies whole in one locked EMI MPU region that LK
+  programmed (md_mpu_inf), other than the one that covers exactly the
+  block;
+- no range overlaps an MPU region other than the one that covers
+  exactly the block, which must give the AP (domain 0) full access; the
+  regions have distinct numbers below 24, valid permissions, and lie in
+  mediatek,ccci nodes;
+- the ranges add up to no more than LK can hand out (the tail past
+  mem_size and the check header's padding), and are, in count, order
+  and value, those LK's own algorithm gives for its copy of the md1rom
+  check header (md1_chk, version 6): the same 32-bit arithmetic, splits
+  of a region, budget of MPU regions and tail;
+- no other reserved-memory node of the FDT (every reg entry of every
+  node, disabled ones included, each reg a whole number of entries), no
+  node of_reserved_mem placed dynamically, no /memreserve/ entry,
+  neither the DTB nor the initrd overlaps a range;
+- every page is RAM, mapped, reserved in memblock, PageReserved, not
+  mapped into user space and referenced once;
+- nothing else had reserved any of the block when of_reserved_mem
+  reserved it. memblock merges overlapping reservations, so a page of
+  the kernel image or of an earlier reservation inside a range passes
+  every page check above. A reserved-memory hook for "mediatek,ccci"
+  notes, right before the block is reserved, whether any of it already
+  was, and that the block was then reserved; it returns -ENODEV
+  throughout, so of_reserved_mem handles every node as before.
+
+The named checks come first, so that a refusal names the owner it can;
+the last one catches what has no name.
+
+Otherwise the block stays reserved, with one warning that says why, and
+nothing is freed before everything has been checked. The release is
+memblock_phys_free() alone: with slab up it both drops the range from
+memblock.reserved and frees each page with free_reserved_page(), HighMem
+included (the last range crosses into it), without writing to it. A
+kernel that discards memblock after boot (no ARCH_KEEP_MEMBLOCK)
+refuses: the checks need memblock.
+
+On a recovery boot LK does not load the modem and the property is absent
+or all zero: nothing is done and nothing is printed, as on any other
+machine. mtk_lk_ccci_reclaim=off keeps the block reserved.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 782389bd5cd3d9e0117ebdfae707e1f61cb3e772..dfa9e608887af5f04d357def14f5a4b2419ccb95 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -16674,6 +16674,11 @@ S:	Supported
+ F:	Documentation/devicetree/bindings/input/mediatek,mt6779-keypad.yaml
+ F:	drivers/input/keyboard/mt6779-keypad.c
+ 
++MEDIATEK LK MODEM PADDING RECLAIM
++M:	Ruggero Marchei <ruggero.marchei@daemonzone.net>
++S:	Maintained
++F:	drivers/soc/mediatek/mtk-lk-ccci-reclaim.c
++
+ MEDIATEK MDP DRIVER
+ M:	Minghsiu Tsai <minghsiu.tsai@mediatek.com>
+ M:	Houlong Wei <houlong.wei@mediatek.com>
+diff --git a/drivers/soc/mediatek/Kconfig b/drivers/soc/mediatek/Kconfig
+index d7293977f06e80c98b482a1398afb83b7de7c2c7..de475f87df752c3246cfcb028658c6a34da064ae 100644
+--- a/drivers/soc/mediatek/Kconfig
++++ b/drivers/soc/mediatek/Kconfig
+@@ -45,6 +45,26 @@ config MTK_INFRACFG
+ 	  INFRACFG controller contains various infrastructure registers not
+ 	  directly associated to any device.
+ 
++config MTK_LK_CCCI_RECLAIM
++	bool "MediaTek LK modem padding reclaim"
++	depends on ARCH_MEDIATEK || COMPILE_TEST
++	depends on OF_EARLY_FLATTREE && HAS_IOMEM
++	help
++	  On a normal boot the LK bootloader of MT6739 phones reserves a
++	  256 MiB block for the modem and lists the parts of it the modem
++	  image does not use, for the kernel to give back to the page
++	  allocator. Say Y to release them once at boot (on the Skyroam
++	  Solis Lite 191.875 MiB), after checking LK's list against LK's own
++	  layout rules, the memory regions LK protects for the modem, the
++	  reserved-memory nodes and every page in it. If anything does not
++	  match, the whole block stays reserved.
++
++	  On a recovery boot, where LK does not load the modem, and on
++	  other machines this does nothing and prints nothing. Boot with
++	  mtk_lk_ccci_reclaim=off to keep the block reserved.
++
++	  If unsure, say N.
++
+ config MTK_PMIC_WRAP
+ 	tristate "MediaTek PMIC Wrapper Support"
+ 	depends on RESET_CONTROLLER
+diff --git a/drivers/soc/mediatek/Makefile b/drivers/soc/mediatek/Makefile
+index 0665573e3c4b3bf96595b884b0620ffc411dc0eb..72004f9dec802371ea4b6cd013fb90f9ef877cf4 100644
+--- a/drivers/soc/mediatek/Makefile
++++ b/drivers/soc/mediatek/Makefile
+@@ -3,6 +3,7 @@ obj-$(CONFIG_MTK_CMDQ) += mtk-cmdq-helper.o
+ obj-$(CONFIG_MTK_DEVAPC) += mtk-devapc.o
+ obj-$(CONFIG_MTK_DVFSRC) += mtk-dvfsrc.o
+ obj-$(CONFIG_MTK_INFRACFG) += mtk-infracfg.o
++obj-$(CONFIG_MTK_LK_CCCI_RECLAIM) += mtk-lk-ccci-reclaim.o
+ obj-$(CONFIG_MTK_PMIC_WRAP) += mtk-pmic-wrap.o
+ obj-$(CONFIG_MTK_REGULATOR_COUPLER) += mtk-regulator-coupler.o
+ obj-$(CONFIG_MTK_MMSYS) += mtk-mmsys.o
+diff --git a/drivers/soc/mediatek/mtk-lk-ccci-reclaim.c b/drivers/soc/mediatek/mtk-lk-ccci-reclaim.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..37fcd4704c819241ddd108646078b1178bb20005
+--- /dev/null
++++ b/drivers/soc/mediatek/mtk-lk-ccci-reclaim.c
+@@ -0,0 +1,1142 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Hand the MT6739 modem padding that MediaTek's LK leaves to the kernel back
++ * to the page allocator.
++ *
++ * On a normal boot LK reserves a 256 MiB block for the modem (a reserved-memory
++ * node compatible with "mediatek,ccci" and without no-map), of which the modem
++ * image uses only part.  LK lists the 64 KiB units it does not protect as the
++ * tags "retrieve0".."retrieve<n-1>" of a tag block that /chosen/ccci,modem_info_v2
++ * points to, and sets the tag "free_in_kernel" to 1: the kernel is to release
++ * them.  The vendor kernel does so from its modem driver.
++ *
++ * They are released once, at subsys_initcall time, and only if all of this
++ * holds; otherwise all of the block stays reserved:
++ *  - the tag block is no-map RAM, laid out exactly as LK writes it;
++ *  - the ranges are, in count, order and value, the ones LK's own algorithm
++ *    gives for LK's copy of the modem check header (tag "md1_chk");
++ *  - they are whole 64 KiB units inside the block and overlap neither the
++ *    parts of the modem image (md1rom, md1dsp, drdi, ext_region) nor any
++ *    region LK programmed in the EMI MPU but the one over the whole block,
++ *    which lets the AP write; each part lies in a locked region;
++ *  - they overlap no other reserved-memory node of the boot FDT (disabled ones
++ *    and where a dynamically placed one landed included), no /memreserve/
++ *    entry, neither the DTB nor the initrd;
++ *  - every page in them is mapped RAM, reserved in memblock, PageReserved,
++ *    not mapped into user space and referenced once;
++ *  - nothing else had reserved any of the block when the block was reserved:
++ *    memblock merges reservations, and the page checks alone cannot tell a
++ *    page of the kernel image from one of the block.
++ *
++ * LK does not load the modem on a recovery boot and leaves no tag block: then
++ * nothing is done and nothing is printed.  mtk_lk_ccci_reclaim=off (or 0, n,
++ * no) on the kernel command line turns the release off; a value kstrtobool()
++ * does not accept turns it off too.
++ */
++
++#define pr_fmt(fmt) "mtk-lk-ccci-reclaim: " fmt
++
++#include <linux/align.h>
++#include <linux/bits.h>
++#include <linux/cleanup.h>
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/initrd.h>
++#include <linux/io.h>
++#include <linux/kstrtox.h>
++#include <linux/libfdt.h>
++#include <linux/limits.h>
++#include <linux/memblock.h>
++#include <linux/minmax.h>
++#include <linux/mm.h>
++#include <linux/of.h>
++#include <linux/of_fdt.h>
++#include <linux/of_reserved_mem.h>
++#include <linux/overflow.h>
++#include <linux/printk.h>
++#include <linux/sizes.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#include <linux/unaligned.h>
++
++/* struct _ccci_lk_info_v2 without its tail padding */
++#define LK_INFO_LEN		44
++#define LK_INFO_VERSION		2
++#define LK_TAGS_MIN		0x100
++#define LK_TAGS_MAX		SZ_64K
++#define LK_TAG_NUM_MAX		64
++/* char name[64]; u32 data_offset, data_size, next_tag_offset */
++#define LK_TAG_NAME_LEN		64
++#define LK_TAG_HDR_LEN		76
++#define LK_TAG_ALIGN		8
++#define LK_RANGES_MAX		16
++/* EMI MPU regions, also the most entries md_mpu_inf has */
++#define LK_MPU_MAX		24
++/* u32 start, end (inclusive), region, -; u64 apc; u32 tag, - */
++#define LK_MPU_LEN		0x20
++/* apc: 3 bits of permission for each of 8 domains, 7 not a code; LK 0x4601af72 */
++#define LK_APC_DOMAINS		8
++#define LK_APC_LOCK		BIT_ULL(26)
++#define LK_APC_MASK		(GENMASK_ULL(3 * LK_APC_DOMAINS - 1, 0) | LK_APC_LOCK)
++/*
++ * struct _modem_info: u64 base_addr; u32 size (the check header's mem_size);
++ * u8 x 4; u32 what LK loaded of md1rom; u32 md_img_size (LK 0x4603bcde,
++ * 0x46039a3a, 0x46039a42)
++ */
++#define LK_MODEM_LEN		24
++#define LK_MIN_IMAGE		0x8000
++#define LK_UNIT			SZ_64K
++/* EMI MPU regions the MT6739 LK keeps for padding splits, plus one */
++#define LK_FREE_MPU		5
++#define LK_NOMAP_MAX		4
++#define LK_PHYS_END		min_t(u64, SZ_4G, PHYS_ADDR_MAX)
++
++/* the md1rom check header, version 6 */
++#define CHK_LEN			0x200
++#define CHK_VERNO		0x0c
++#define CHK_MEM_SIZE		0xac
++#define CHK_IMG_SIZE		0xb0
++#define CHK_REGION_NUM		0xc0
++#define CHK_REGION		0xc4
++#define CHK_ARM7_SIZE		0x118
++#define CHK_PADDING		0x11c
++#define CHK_SIZE_WORD		0x1fc
++#define CHK_SLOTS		8
++/* u32 offset, u32 size */
++#define CHK_DSP			0xb8
++#define CHK_DRDI		0x16c
++#define CHK_EXT_REGION		0x174
++
++/* md1rom as LK loaded it, and the parts md1_chk places in the block */
++#define LK_PARTS		4
++
++struct mtk_lk_chk_part {
++	const char *name;
++	u32 chk;
++	u32 align;
++	bool optional;
++};
++
++/*
++ * md1dsp is always there, at a 64 KiB boundary; drdi and ext_region only with
++ * a size: MTK leaves any offset in an unused one (0xcdcdcdaa)
++ */
++static const struct mtk_lk_chk_part mtk_lk_chk_parts[LK_PARTS - 1] __initconst = {
++	{ "md1dsp",	CHK_DSP,	LK_UNIT,	false },
++	{ "drdi",	CHK_DRDI,	1,		true },
++	{ "ext_region",	CHK_EXT_REGION,	1,		true },
++};
++
++enum {
++	LK_FREE_IN_KERNEL,
++	LK_RETRIEVE_NUM,
++	LK_HDR_COUNT,
++	LK_HDR_TBL_INF,
++	LK_MPU_NUM,
++	LK_MPU_INF,
++	LK_MD1_CHK,
++	LK_RETRIEVE0,
++	LK_NR_TAGS = LK_RETRIEVE0 + LK_RANGES_MAX
++};
++
++static const char *const mtk_lk_tag_names[LK_RETRIEVE0] __initconst = {
++	[LK_FREE_IN_KERNEL]	= "free_in_kernel",
++	[LK_RETRIEVE_NUM]	= "retrieve_num",
++	[LK_HDR_COUNT]		= "hdr_count",
++	[LK_HDR_TBL_INF]	= "hdr_tbl_inf",
++	[LK_MPU_NUM]		= "md_mpu_num",
++	[LK_MPU_INF]		= "md_mpu_inf",
++	[LK_MD1_CHK]		= "md1_chk",
++};
++
++/* [start, end) */
++struct mtk_lk_span {
++	u64 start;
++	u64 end;
++};
++
++struct mtk_lk_part {
++	const char *name;
++	struct mtk_lk_span span;
++};
++
++struct mtk_lk_tag {
++	const u8 *data;
++	u32 len;
++};
++
++/* LK's region table: the check header's regions, then the split-off parts */
++struct mtk_lk_regions {
++	u32 off[2 * CHK_SLOTS];
++	u32 size[2 * CHK_SLOTS];
++	unsigned int count;
++};
++
++struct mtk_lk_reclaim {
++	u64 info_base;
++	u32 info_size;
++	u32 tag_num;
++	int rmem;
++	u32 na;
++	u32 ns;
++	int tuple;
++	int block_node;
++	struct mtk_lk_span block;
++	struct mtk_lk_span nomap[LK_NOMAP_MAX];
++	unsigned int nr_nomap;
++	struct mtk_lk_tag tag[LK_NR_TAGS];
++	struct mtk_lk_span range[LK_RANGES_MAX];
++	unsigned int nr_range;
++	struct mtk_lk_span calc[LK_RANGES_MAX];
++	unsigned int nr_calc;
++	u32 mpu_num;
++	u32 mem_size;
++	u64 padding;
++	struct mtk_lk_part part[LK_PARTS];
++	unsigned int nr_part;
++};
++
++static bool mtk_lk_enabled __initdata = true;
++static bool mtk_lk_done __initdata;
++
++/* what of_reserved_mem showed of the block before it reserved it */
++static struct {
++	unsigned long node;
++	unsigned int seen;
++	bool reserved;
++	bool exclusive;
++	u64 base;
++	u64 size;
++} mtk_lk_early __initdata;
++
++static int __init mtk_lk_ccci_reclaim_setup(char *arg)
++{
++	if (kstrtobool(arg, &mtk_lk_enabled)) {
++		mtk_lk_enabled = false;
++		return -EINVAL;
++	}
++	return 0;
++}
++early_param("mtk_lk_ccci_reclaim", mtk_lk_ccci_reclaim_setup);
++
++/*
++ * of_reserved_mem calls this for each available mediatek,ccci node with reg
++ * right before it reserves the node, and once more after paging_init(); with
++ * @align for one it places itself.  The first call for a node without no-map
++ * notes whether any of it was reserved already.
++ */
++static int __init mtk_lk_rmem_validate(unsigned long node, phys_addr_t *align)
++{
++	if (align || of_get_flat_dt_prop(node, "no-map", NULL))
++		return -ENODEV;
++	if (mtk_lk_early.seen && node == mtk_lk_early.node)
++		return -ENODEV;
++	if (mtk_lk_early.seen++)
++		return -ENODEV;
++	mtk_lk_early.node = node;
++	if (of_flat_dt_get_addr_size(node, "reg", &mtk_lk_early.base, &mtk_lk_early.size) &&
++	    IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK))
++		mtk_lk_early.exclusive = !memblock_is_region_reserved(mtk_lk_early.base,
++								      mtk_lk_early.size);
++	return -ENODEV;
++}
++
++/* called right after of_reserved_mem reserved a node */
++static int __init mtk_lk_rmem_fixup(unsigned long node, phys_addr_t base,
++				    phys_addr_t size)
++{
++	if (mtk_lk_early.seen && node == mtk_lk_early.node)
++		mtk_lk_early.reserved = true;
++	return -ENODEV;
++}
++
++static int __init mtk_lk_rmem_init(unsigned long node, struct reserved_mem *rmem)
++{
++	return -ENODEV;
++}
++
++static const struct reserved_mem_ops mtk_lk_rmem_ops __initconst = {
++	.node_validate	= mtk_lk_rmem_validate,
++	.node_fixup	= mtk_lk_rmem_fixup,
++	.node_init	= mtk_lk_rmem_init,
++};
++
++RESERVEDMEM_OF_DECLARE(mtk_lk_ccci, "mediatek,ccci", &mtk_lk_rmem_ops);
++
++static __printf(1, 2) int __init mtk_lk_reject(const char *fmt, ...)
++{
++	struct va_format vaf;
++	va_list args;
++
++	va_start(args, fmt);
++	vaf.fmt = fmt;
++	vaf.va = &args;
++	pr_warn("%pV: nothing reclaimed\n", &vaf);
++	va_end(args);
++	return -EINVAL;
++}
++
++static bool __init mtk_lk_span_ok(u64 start, u64 size)
++{
++	return size && size <= LK_PHYS_END && start <= LK_PHYS_END - size;
++}
++
++static bool __init mtk_lk_inside(const struct mtk_lk_span *s,
++				 const struct mtk_lk_span *in)
++{
++	return s->start >= in->start && s->end <= in->end;
++}
++
++static bool __init mtk_lk_overlap(const struct mtk_lk_span *a,
++				  const struct mtk_lk_span *b)
++{
++	return a->start < b->end && b->start < a->end;
++}
++
++static bool __init mtk_lk_in_modem_nodes(const struct mtk_lk_reclaim *rc,
++					 const struct mtk_lk_span *s)
++{
++	unsigned int i;
++
++	if (mtk_lk_inside(s, &rc->block))
++		return true;
++	for (i = 0; i < rc->nr_nomap; i++)
++		if (mtk_lk_inside(s, &rc->nomap[i]))
++			return true;
++	return false;
++}
++
++static bool __init mtk_lk_hits_range(const struct mtk_lk_reclaim *rc,
++				     u64 start, u64 size)
++{
++	unsigned int i;
++	u64 end;
++
++	if (!size)
++		return false;
++	if (check_add_overflow(start, size, &end))
++		end = U64_MAX;
++	for (i = 0; i < rc->nr_range; i++)
++		if (start < rc->range[i].end && rc->range[i].start < end)
++			return true;
++	return false;
++}
++
++/* 1: no tag block (a recovery boot), 0: a tag block, < 0: rejected */
++static int __init mtk_lk_read_info(struct mtk_lk_reclaim *rc)
++{
++	struct device_node *chosen __free(device_node) =
++		of_find_node_by_path("/chosen");
++	u32 size, err_no, version, tag_num, ld_flag, md1_errno;
++	const u8 *p = NULL;
++	u64 base;
++	int len;
++
++	if (chosen)
++		p = of_get_property(chosen, "ccci,modem_info_v2", &len);
++	if (!p)
++		return 1;
++	if (len < LK_INFO_LEN)
++		return mtk_lk_reject("ccci,modem_info_v2 is %d bytes", len);
++
++	base = get_unaligned_le64(p);
++	size = get_unaligned_le32(p + 8);
++	err_no = get_unaligned_le32(p + 12);
++	version = get_unaligned_le32(p + 16);
++	tag_num = get_unaligned_le32(p + 20);
++	ld_flag = get_unaligned_le32(p + 24);
++	md1_errno = get_unaligned_le32(p + 28);
++	if (!base && !size && !version && !tag_num && !ld_flag)
++		return 1;
++
++	if (version != LK_INFO_VERSION)
++		return mtk_lk_reject("tag block version %u", version);
++	if (err_no || md1_errno || !(ld_flag & BIT(0)))
++		return mtk_lk_reject("modem not loaded: err_no %d, md1 errno %d, ld_flag %#x",
++				     (s32)err_no, (s32)md1_errno, ld_flag);
++	if (!tag_num || tag_num > LK_TAG_NUM_MAX)
++		return mtk_lk_reject("%u tags", tag_num);
++	if (size < LK_TAGS_MIN || size > LK_TAGS_MAX)
++		return mtk_lk_reject("tag block size %#x", size);
++	if (!base || !PAGE_ALIGNED(base) || !mtk_lk_span_ok(base, size))
++		return mtk_lk_reject("tag block at %#llx", base);
++
++	rc->info_base = base;
++	rc->info_size = size;
++	rc->tag_num = tag_num;
++	return 0;
++}
++
++/* "okay" or "ok", or no status: what of_fdt_device_is_available() accepts */
++static bool __init mtk_lk_fdt_available(const void *fdt, int node)
++{
++	const char *status;
++	int len;
++
++	status = fdt_getprop(fdt, node, "status", &len);
++	if (!status)
++		return true;
++	return len > 0 && !status[len - 1] &&
++	       (!strcmp(status, "okay") || !strcmp(status, "ok"));
++}
++
++static void __init mtk_lk_read_reg(const struct mtk_lk_reclaim *rc,
++				   const __be32 *reg, int i, u64 *base, u64 *size)
++{
++	reg += i * (rc->na + rc->ns);
++	*base = of_read_number(reg, rc->na);
++	*size = of_read_number(reg + rc->na, rc->ns);
++}
++
++/*
++ * /reserved-memory as the boot FDT has it: unflattening drops disabled nodes
++ * without OF_KOBJ, and of_reserved_mem reads the FDT too.
++ */
++static int __init mtk_lk_rmem_root(struct mtk_lk_reclaim *rc)
++{
++	const void *fdt = initial_boot_params;
++	const int cell = sizeof(__be32);
++	const __be32 *cells;
++	int len;
++
++	if (!fdt)
++		return mtk_lk_reject("no flattened device tree");
++	rc->rmem = fdt_path_offset(fdt, "/reserved-memory");
++	if (rc->rmem < 0)
++		return mtk_lk_reject("no /reserved-memory");
++	cells = fdt_getprop(fdt, rc->rmem, "#address-cells", &len);
++	rc->na = cells && len == cell ? of_read_number(cells, 1) : 0;
++	cells = fdt_getprop(fdt, rc->rmem, "#size-cells", &len);
++	rc->ns = cells && len == cell ? of_read_number(cells, 1) : 0;
++	if (!rc->na || rc->na > 2 || !rc->ns || rc->ns > 2)
++		return mtk_lk_reject("/reserved-memory: #address-cells %u, #size-cells %u",
++				     rc->na, rc->ns);
++	if (!fdt_getprop(fdt, rc->rmem, "ranges", &len) || len)
++		return mtk_lk_reject("/reserved-memory: no empty ranges");
++	rc->tuple = cell * (rc->na + rc->ns);
++	return 0;
++}
++
++static int __init mtk_lk_find_nodes(struct mtk_lk_reclaim *rc)
++{
++	const void *fdt = initial_boot_params;
++	struct mtk_lk_span s;
++	const __be32 *reg;
++	const char *name;
++	bool smem = false;
++	int node, len, ret;
++
++	ret = mtk_lk_rmem_root(rc);
++	if (ret)
++		return ret;
++	fdt_for_each_subnode(node, fdt, rc->rmem) {
++		if (fdt_node_check_compatible(fdt, node, "mediatek,ccci"))
++			continue;
++		name = fdt_get_name(fdt, node, NULL);
++		if (!mtk_lk_fdt_available(fdt, node))
++			return mtk_lk_reject("/reserved-memory/%s is disabled", name);
++		reg = fdt_getprop(fdt, node, "reg", &len);
++		if (!reg || len != rc->tuple)
++			return mtk_lk_reject("/reserved-memory/%s: not exactly one reg entry",
++					     name);
++		mtk_lk_read_reg(rc, reg, 0, &s.start, &s.end);
++		if (!mtk_lk_span_ok(s.start, s.end))
++			return mtk_lk_reject("/reserved-memory/%s: reg %#llx+%#llx",
++					     name, s.start, s.end);
++		s.end += s.start;
++		if (fdt_getprop(fdt, node, "no-map", NULL)) {
++			if (rc->nr_nomap == ARRAY_SIZE(rc->nomap))
++				return mtk_lk_reject("more than %zu no-map mediatek,ccci nodes",
++						     ARRAY_SIZE(rc->nomap));
++			rc->nomap[rc->nr_nomap++] = s;
++			if (s.start <= rc->info_base &&
++			    rc->info_base + rc->info_size <= s.end)
++				smem = true;
++			continue;
++		}
++		if (rc->block.end)
++			return mtk_lk_reject("/reserved-memory/%s: a second node without no-map",
++					     name);
++		rc->block = s;
++		rc->block_node = node;
++	}
++	if (!rc->block.end)
++		return mtk_lk_reject("no mediatek,ccci node without no-map");
++	if (!smem)
++		return mtk_lk_reject("the tag block is in no no-map mediatek,ccci node");
++	return 0;
++}
++
++/* read through a cached mapping, the tag block must be RAM out of the linear map */
++static int __init mtk_lk_check_smem(const struct mtk_lk_reclaim *rc)
++{
++	u64 pa;
++
++	if (!memblock_is_region_memory(rc->info_base, rc->info_size))
++		return mtk_lk_reject("the tag block is not all memory");
++	for (pa = rc->info_base; pa < rc->info_base + rc->info_size; pa += PAGE_SIZE)
++		if (memblock_is_map_memory(pa))
++			return mtk_lk_reject("the tag block at %#llx is not no-map", pa);
++	return 0;
++}
++
++static int __init mtk_lk_copy_tags(const struct mtk_lk_reclaim *rc, u8 **buf)
++{
++	void *map;
++
++	map = memremap(rc->info_base, rc->info_size, MEMREMAP_WB);
++	if (!map)
++		return mtk_lk_reject("cannot map the tag block");
++	*buf = kmemdup(map, rc->info_size, GFP_KERNEL);
++	memunmap(map);
++	return *buf ? 0 : -ENOMEM;
++}
++
++static int __init mtk_lk_note_tag(struct mtk_lk_reclaim *rc, const char *name,
++				  const u8 *data, u32 len)
++{
++	struct mtk_lk_tag *tag = NULL;
++	char want[24];
++	unsigned int i;
++
++	for (i = 0; i < LK_RETRIEVE0 && !tag; i++)
++		if (!strcmp(name, mtk_lk_tag_names[i]))
++			tag = &rc->tag[i];
++	for (i = 0; i < LK_RANGES_MAX && !tag; i++) {
++		snprintf(want, sizeof(want), "retrieve%u", i);
++		if (!strcmp(name, want))
++			tag = &rc->tag[LK_RETRIEVE0 + i];
++	}
++	if (!tag)
++		return 0;
++	if (tag->data)
++		return mtk_lk_reject("a second %s tag", name);
++	tag->data = data;
++	tag->len = len;
++	return 0;
++}
++
++/*
++ * LK (0x4603afbc) writes the tags back to back from offset 0: the data right
++ * after its header, the next tag at the next 8-byte boundary, and the block
++ * size is where the last tag ends.
++ */
++static int __init mtk_lk_walk_tags(struct mtk_lk_reclaim *rc, const u8 *buf)
++{
++	u32 off = 0, i, data, len, next;
++	const char *name;
++	size_t name_len;
++	int ret;
++
++	for (i = 0; i < rc->tag_num; i++) {
++		if (off > rc->info_size - LK_TAG_HDR_LEN)
++			return mtk_lk_reject("tag %u at %#x is past the end", i, off);
++		name = (const char *)buf + off;
++		name_len = strnlen(name, LK_TAG_NAME_LEN);
++		if (!name_len || name_len == LK_TAG_NAME_LEN)
++			return mtk_lk_reject("tag %u at %#x has no name", i, off);
++		data = get_unaligned_le32(buf + off + LK_TAG_NAME_LEN);
++		len = get_unaligned_le32(buf + off + LK_TAG_NAME_LEN + 4);
++		next = get_unaligned_le32(buf + off + LK_TAG_NAME_LEN + 8);
++		if (data != off + LK_TAG_HDR_LEN || !len ||
++		    len > rc->info_size - data)
++			return mtk_lk_reject("tag %s: data at %#x+%#x", name, data, len);
++		if (next != ALIGN(data + len, LK_TAG_ALIGN))
++			return mtk_lk_reject("tag %s: next tag at %#x", name, next);
++		ret = mtk_lk_note_tag(rc, name, buf + data, len);
++		if (ret)
++			return ret;
++		off = next;
++	}
++	if (off != rc->info_size)
++		return mtk_lk_reject("the tags end at %#x, the tag block at %#x",
++				     off, rc->info_size);
++	return 0;
++}
++
++static const struct mtk_lk_tag *__init mtk_lk_tag(const struct mtk_lk_reclaim *rc,
++						  unsigned int idx, u32 len)
++{
++	const struct mtk_lk_tag *tag = &rc->tag[idx];
++
++	if (tag->data && tag->len == len)
++		return tag;
++	if (idx >= LK_RETRIEVE0)
++		mtk_lk_reject("tag retrieve%u: %u bytes", idx - LK_RETRIEVE0,
++			      tag->data ? tag->len : 0);
++	else
++		mtk_lk_reject("tag %s: %u bytes", mtk_lk_tag_names[idx],
++			      tag->data ? tag->len : 0);
++	return NULL;
++}
++
++/* 1: LK keeps the padding itself, 0: the tags are read, < 0: rejected */
++static int __init mtk_lk_read_tags(struct mtk_lk_reclaim *rc)
++{
++	const struct mtk_lk_tag *tag;
++	u32 val, n, i;
++	u64 base, size;
++
++	tag = mtk_lk_tag(rc, LK_FREE_IN_KERNEL, sizeof(u32));
++	if (!tag)
++		return -EINVAL;
++	val = get_unaligned_le32(tag->data);
++	if (val != 1) {
++		pr_info("free_in_kernel is %u: nothing to reclaim\n", val);
++		return 1;
++	}
++
++	tag = mtk_lk_tag(rc, LK_RETRIEVE_NUM, sizeof(u32));
++	if (!tag)
++		return -EINVAL;
++	n = get_unaligned_le32(tag->data);
++	if (!n || n > LK_RANGES_MAX)
++		return mtk_lk_reject("retrieve_num %u", n);
++	for (i = 0; i < LK_RANGES_MAX; i++) {
++		if (i >= n) {
++			if (rc->tag[LK_RETRIEVE0 + i].data)
++				return mtk_lk_reject("tag retrieve%u, retrieve_num %u", i, n);
++			continue;
++		}
++		tag = mtk_lk_tag(rc, LK_RETRIEVE0 + i, 2 * sizeof(u64));
++		if (!tag)
++			return -EINVAL;
++		base = get_unaligned_le64(tag->data);
++		size = get_unaligned_le64(tag->data + 8);
++		if (!mtk_lk_span_ok(base, size) || !IS_ALIGNED(base, LK_UNIT) ||
++		    !IS_ALIGNED(size, LK_UNIT))
++			return mtk_lk_reject("retrieve%u is %#llx+%#llx", i, base, size);
++		rc->range[i].start = base;
++		rc->range[i].end = base + size;
++	}
++	rc->nr_range = n;
++
++	tag = mtk_lk_tag(rc, LK_HDR_COUNT, sizeof(u32));
++	if (!tag)
++		return -EINVAL;
++	val = get_unaligned_le32(tag->data);
++	if (val != 1)
++		return mtk_lk_reject("hdr_count %u", val);
++	if (!mtk_lk_tag(rc, LK_HDR_TBL_INF, LK_MODEM_LEN))
++		return -EINVAL;
++
++	tag = mtk_lk_tag(rc, LK_MPU_NUM, sizeof(u32));
++	if (!tag)
++		return -EINVAL;
++	rc->mpu_num = get_unaligned_le32(tag->data);
++	if (!rc->mpu_num || rc->mpu_num > LK_MPU_MAX)
++		return mtk_lk_reject("md_mpu_num %u", rc->mpu_num);
++	if (!mtk_lk_tag(rc, LK_MPU_INF, rc->mpu_num * LK_MPU_LEN) ||
++	    !mtk_lk_tag(rc, LK_MD1_CHK, CHK_LEN))
++		return -EINVAL;
++	return 0;
++}
++
++static int __init mtk_lk_check_chk(struct mtk_lk_reclaim *rc)
++{
++	const u8 *chk = rc->tag[LK_MD1_CHK].data;
++	u32 nr, i, j, off, size, end = 0, poff, plen;
++	bool home;
++
++	if (memcmp(chk, "CHECK_HEADER", 12))
++		return mtk_lk_reject("md1_chk: no CHECK_HEADER");
++	if (get_unaligned_le32(chk + CHK_VERNO) != 6 ||
++	    get_unaligned_le32(chk + CHK_SIZE_WORD) != CHK_LEN)
++		return mtk_lk_reject("md1_chk: not version 6");
++	rc->mem_size = get_unaligned_le32(chk + CHK_MEM_SIZE);
++	if (!rc->mem_size || !IS_ALIGNED(rc->mem_size, LK_UNIT) ||
++	    rc->mem_size > rc->block.end - rc->block.start)
++		return mtk_lk_reject("md1_chk: mem_size %#x", rc->mem_size);
++	if (get_unaligned_le32(chk + CHK_ARM7_SIZE))
++		return mtk_lk_reject("md1_chk: an arm7 image");
++
++	nr = get_unaligned_le32(chk + CHK_REGION_NUM);
++	if (nr > CHK_SLOTS)
++		return mtk_lk_reject("md1_chk: %u regions", nr);
++	for (i = 0; i < CHK_SLOTS; i++) {
++		off = get_unaligned_le32(chk + CHK_REGION + 8 * i);
++		size = get_unaligned_le32(chk + CHK_REGION + 8 * i + 4);
++		if (i >= nr) {
++			if (off || size)
++				return mtk_lk_reject("md1_chk: region %u beyond region_num %u",
++						     i, nr);
++			continue;
++		}
++		if (!size || !IS_ALIGNED(off, LK_UNIT) ||
++		    !IS_ALIGNED(size, LK_UNIT) || off < end ||
++		    off > rc->mem_size || size > rc->mem_size - off)
++			return mtk_lk_reject("md1_chk: region %u is %#x+%#x", i, off, size);
++		end = off + size;
++	}
++
++	rc->padding = 0;
++	for (i = 0; i < CHK_SLOTS; i++) {
++		off = get_unaligned_le32(chk + CHK_PADDING + 8 * i);
++		size = get_unaligned_le32(chk + CHK_PADDING + 8 * i + 4);
++		if (!off && !size)
++			continue;
++		home = false;
++		for (j = 0; j < nr && !home; j++) {
++			poff = get_unaligned_le32(chk + CHK_REGION + 8 * j);
++			plen = get_unaligned_le32(chk + CHK_REGION + 8 * j + 4);
++			home = off >= poff && size <= plen && off - poff <= plen - size;
++		}
++		if (!IS_ALIGNED(off, LK_UNIT) || !IS_ALIGNED(size, LK_UNIT) || !home)
++			return mtk_lk_reject("md1_chk: padding %u is %#x+%#x", i, off, size);
++		for (j = 0; j < i; j++) {
++			poff = get_unaligned_le32(chk + CHK_PADDING + 8 * j);
++			plen = get_unaligned_le32(chk + CHK_PADDING + 8 * j + 4);
++			if (off < poff + plen && poff < off + size)
++				return mtk_lk_reject("md1_chk: paddings %u and %u overlap", j, i);
++		}
++		rc->padding += size;
++	}
++	return 0;
++}
++
++/*
++ * LK 0x46038a28: split one padding block off the region it starts in, in whole
++ * 64 KiB units, and record what the AP gets.  The u32 arithmetic, the order of
++ * the checks and the two early returns of the middle case are LK's.  Returns
++ * 1 when LK counts a new table entry, even where it wrote none.
++ */
++static int __init mtk_lk_split(struct mtk_lk_regions *t, struct mtk_lk_span *out,
++			       unsigned int *n, u32 base, u32 boff, u32 blen)
++{
++	u32 roff, rend, bend, up, dn;
++	unsigned int i;
++
++	if (blen < LK_UNIT)
++		return -EINVAL;
++	for (i = 0; i < t->count; i++)
++		if (t->off[i] <= boff && boff <= t->off[i] + t->size[i] - 1)
++			break;
++	if (i == t->count)
++		return -EINVAL;
++
++	roff = t->off[i];
++	rend = roff + t->size[i];
++	bend = boff + blen;
++	up = ALIGN(boff, LK_UNIT);
++	dn = ALIGN_DOWN(bend, LK_UNIT);
++	if (boff == roff) {
++		if (blen > t->size[i])
++			return -EINVAL;
++		t->off[i] = dn;
++		t->size[i] = rend - dn;
++		out[*n].start = (u32)(base + boff);
++		out[*n].end = out[*n].start + (u32)(dn - boff);
++		(*n)++;
++		return 0;
++	}
++	if (bend < rend) {
++		t->size[i] = up - roff;
++		if (up - 2 * roff + 1 < LK_UNIT || rend - dn < LK_UNIT)
++			return 1;
++		out[*n].start = (u32)(base + up);
++		out[*n].end = out[*n].start + (u32)(dn - up);
++		(*n)++;
++		t->off[t->count] = dn;
++		t->size[t->count] = rend - dn;
++		return 1;
++	}
++	if (bend == rend) {
++		t->size[i] = up - roff;
++		out[*n].start = (u32)(base + up);
++		out[*n].end = out[*n].start + (u32)(bend - up);
++		(*n)++;
++		return 0;
++	}
++	return -EINVAL;
++}
++
++/*
++ * LK 0x460390cc and 0x4603b314: the free ranges LK computes from a check
++ * header for a block of @reserved bytes at @base, in LK's order: the padding
++ * blocks in header order, then the tail past mem_size.
++ */
++static int __init mtk_lk_layout(const u8 *chk, u32 base, u32 reserved,
++				struct mtk_lk_span *out, unsigned int *n)
++{
++	u32 boff[CHK_SLOTS], blen[CHK_SLOTS], mem_size;
++	bool split[CHK_SLOTS] = { }, skip[CHK_SLOTS] = { };
++	struct mtk_lk_regions t = { };
++	unsigned int nb = 0, extra = 0, i, j, count;
++
++	*n = 0;
++	for (i = 0; i < CHK_SLOTS; i++) {
++		t.off[i] = get_unaligned_le32(chk + CHK_REGION + 8 * i);
++		t.size[i] = get_unaligned_le32(chk + CHK_REGION + 8 * i + 4);
++		boff[nb] = get_unaligned_le32(chk + CHK_PADDING + 8 * i);
++		blen[nb] = get_unaligned_le32(chk + CHK_PADDING + 8 * i + 4);
++		if (boff[nb] || blen[nb])
++			nb++;
++	}
++	if (!nb)
++		return -EINVAL;
++	for (count = 0; count < CHK_SLOTS; count++)
++		if (!t.off[count] && !t.size[count])
++			break;
++	t.count = count;
++
++	for (i = 0; i < nb; i++) {
++		for (j = 0; j < count; j++) {
++			if (t.off[j] <= boff[i] && boff[i] < t.off[j] + t.size[j]) {
++				split[i] = boff[i] != t.off[j] &&
++					   boff[i] + blen[i] < t.off[j] + t.size[j];
++				break;
++			}
++		}
++		extra += split[i];
++	}
++	/* too few MPU regions for every split: LK drops the first splits */
++	for (i = 0; i < nb && extra > LK_FREE_MPU - 1; i++) {
++		if (split[i]) {
++			skip[i] = true;
++			extra--;
++		}
++	}
++
++	for (i = 0; i < nb; i++)
++		if (!skip[i] && mtk_lk_split(&t, out, n, base, boff[i], blen[i]) > 0)
++			t.count++;
++
++	mem_size = get_unaligned_le32(chk + CHK_MEM_SIZE);
++	if (mem_size < reserved) {
++		out[*n].start = (u32)(base + mem_size);
++		out[*n].end = out[*n].start + (u32)(reserved - mem_size);
++		(*n)++;
++	}
++	return 0;
++}
++
++static bool __init mtk_lk_apc_ok(u64 apc)
++{
++	unsigned int d;
++
++	if (apc & ~LK_APC_MASK)
++		return false;
++	for (d = 0; d < LK_APC_DOMAINS; d++)
++		if (((apc >> (3 * d)) & 7) == 7)
++			return false;
++	return true;
++}
++
++static void __init mtk_lk_add_part(struct mtk_lk_reclaim *rc, const char *name,
++				   u32 off, u32 size)
++{
++	struct mtk_lk_part *p = &rc->part[rc->nr_part++];
++
++	p->name = name;
++	p->span.start = rc->block.start + off;
++	p->span.end = p->span.start + size;
++}
++
++static int __init mtk_lk_read_parts(struct mtk_lk_reclaim *rc)
++{
++	const u8 *modem = rc->tag[LK_HDR_TBL_INF].data;
++	const u8 *chk = rc->tag[LK_MD1_CHK].data;
++	const struct mtk_lk_chk_part *cp;
++	u32 load, off, size;
++	unsigned int i;
++
++	if (get_unaligned_le64(modem) != rc->block.start ||
++	    get_unaligned_le32(modem + 8) != rc->mem_size)
++		return mtk_lk_reject("hdr_tbl_inf is %#llx+%#x, not %#llx+%#x",
++				     get_unaligned_le64(modem),
++				     get_unaligned_le32(modem + 8),
++				     rc->block.start, rc->mem_size);
++	load = get_unaligned_le32(modem + 16);
++	if (load < LK_MIN_IMAGE || load > rc->mem_size ||
++	    get_unaligned_le32(modem + 20) != get_unaligned_le32(chk + CHK_IMG_SIZE))
++		return mtk_lk_reject("hdr_tbl_inf: md1rom of %#x bytes, md_img_size %#x",
++				     load, get_unaligned_le32(modem + 20));
++	mtk_lk_add_part(rc, "md1rom", 0, load);
++
++	for (i = 0; i < ARRAY_SIZE(mtk_lk_chk_parts); i++) {
++		cp = &mtk_lk_chk_parts[i];
++		off = get_unaligned_le32(chk + cp->chk);
++		size = get_unaligned_le32(chk + cp->chk + 4);
++		if (!size && cp->optional)
++			continue;
++		if (!size || !IS_ALIGNED(off, cp->align) || off >= rc->mem_size ||
++		    size > rc->mem_size - off)
++			return mtk_lk_reject("md1_chk: %s at %#x+%#x", cp->name, off, size);
++		mtk_lk_add_part(rc, cp->name, off, size);
++	}
++	return 0;
++}
++
++static int __init mtk_lk_check_ranges(struct mtk_lk_reclaim *rc)
++{
++	const u8 *chk = rc->tag[LK_MD1_CHK].data;
++	const u8 *p = rc->tag[LK_MPU_INF].data;
++	bool locked[LK_PARTS] = { };
++	struct mtk_lk_span mpu;
++	unsigned int i, j, k, whole = 0;
++	u32 region, regions = 0;
++	u64 sum = 0, start, last, apc;
++
++	for (i = 0; i < rc->nr_range; i++) {
++		if (!mtk_lk_inside(&rc->range[i], &rc->block))
++			return mtk_lk_reject("retrieve%u is outside the block %#llx-%#llx",
++					     i, rc->block.start, rc->block.end);
++		for (j = 0; j < i; j++)
++			if (mtk_lk_overlap(&rc->range[i], &rc->range[j]))
++				return mtk_lk_reject("retrieve%u and retrieve%u overlap", j, i);
++		for (k = 0; k < rc->nr_part; k++)
++			if (mtk_lk_overlap(&rc->range[i], &rc->part[k].span))
++				return mtk_lk_reject("retrieve%u overlaps %s",
++						     i, rc->part[k].name);
++		sum += rc->range[i].end - rc->range[i].start;
++	}
++
++	for (i = 0; i < rc->mpu_num; i++, p += LK_MPU_LEN) {
++		start = get_unaligned_le32(p);
++		last = get_unaligned_le32(p + 4);
++		region = get_unaligned_le32(p + 8);
++		apc = get_unaligned_le64(p + 16);
++		mpu.start = start;
++		mpu.end = last + 1;
++		if (region >= LK_MPU_MAX || regions & BIT(region))
++			return mtk_lk_reject("md_mpu_inf %u: region %u", i, region);
++		regions |= BIT(region);
++		if (!mtk_lk_apc_ok(apc))
++			return mtk_lk_reject("MPU region %u: apc %#llx", region, apc);
++		if (start > last || !IS_ALIGNED(start, LK_UNIT) ||
++		    !IS_ALIGNED(mpu.end, LK_UNIT))
++			return mtk_lk_reject("MPU region %u is %#llx-%#llx", region, start, last);
++		if (!mtk_lk_in_modem_nodes(rc, &mpu))
++			return mtk_lk_reject("MPU region %u is outside the modem nodes", region);
++		if (mpu.start == rc->block.start && mpu.end == rc->block.end) {
++			/* domain 0 is the AP: 0, no protection */
++			if (apc & 7)
++				return mtk_lk_reject("MPU region %u over the block: AP access %llu",
++						     region, apc & 7);
++			whole++;
++			continue;
++		}
++		for (j = 0; j < rc->nr_range; j++)
++			if (mtk_lk_overlap(&mpu, &rc->range[j]))
++				return mtk_lk_reject("retrieve%u overlaps MPU region %u",
++						     j, region);
++		if (!(apc & LK_APC_LOCK))
++			continue;
++		for (k = 0; k < rc->nr_part; k++)
++			locked[k] |= mtk_lk_inside(&rc->part[k].span, &mpu);
++	}
++	if (whole != 1)
++		return mtk_lk_reject("%u md_mpu_inf entries cover the whole block", whole);
++	for (k = 0; k < rc->nr_part; k++)
++		if (!locked[k])
++			return mtk_lk_reject("%s is in no locked MPU region", rc->part[k].name);
++
++	if (sum > rc->block.end - rc->block.start - rc->mem_size + rc->padding)
++		return mtk_lk_reject("the ranges add up to %#llx, more than LK hands out", sum);
++
++	if (mtk_lk_layout(chk, rc->block.start, rc->block.end - rc->block.start,
++			  rc->calc, &rc->nr_calc))
++		return mtk_lk_reject("md1_chk: LK's layout does not apply");
++	if (rc->nr_calc != rc->nr_range)
++		return mtk_lk_reject("%u ranges, md1_chk gives %u", rc->nr_range, rc->nr_calc);
++	for (i = 0; i < rc->nr_range; i++)
++		if (rc->calc[i].start != rc->range[i].start ||
++		    rc->calc[i].end != rc->range[i].end)
++			return mtk_lk_reject("retrieve%u is %#llx-%#llx, md1_chk gives %#llx-%#llx",
++					     i, rc->range[i].start, rc->range[i].end,
++					     rc->calc[i].start, rc->calc[i].end);
++	return 0;
++}
++
++static int __init mtk_lk_check_owners(const struct mtk_lk_reclaim *rc)
++{
++	struct device_node *parent __free(device_node) =
++		of_find_node_by_path("/reserved-memory");
++	const void *fdt = initial_boot_params;
++	struct reserved_mem *rmem;
++	const __be32 *reg;
++	const char *name;
++	int node, len, i;
++	u64 base, size;
++
++	fdt_for_each_subnode(node, fdt, rc->rmem) {
++		if (node == rc->block_node)
++			continue;
++		reg = fdt_getprop(fdt, node, "reg", &len);
++		if (!reg)
++			continue;
++		name = fdt_get_name(fdt, node, NULL);
++		if (!len || len % rc->tuple)
++			return mtk_lk_reject("/reserved-memory/%s: reg is %d bytes", name, len);
++		for (i = 0; i < len / rc->tuple; i++) {
++			mtk_lk_read_reg(rc, reg, i, &base, &size);
++			if (mtk_lk_hits_range(rc, base, size))
++				return mtk_lk_reject("/reserved-memory/%s overlaps the ranges",
++						     name);
++		}
++	}
++	/* where of_reserved_mem placed the nodes without reg */
++	for_each_child_of_node_scoped(parent, np) {
++		if (of_property_present(np, "reg"))
++			continue;
++		rmem = of_reserved_mem_lookup(np);
++		if (rmem && mtk_lk_hits_range(rc, rmem->base, rmem->size))
++			return mtk_lk_reject("%pOF, placed at %pa, overlaps the ranges",
++					     np, &rmem->base);
++	}
++
++	if (mtk_lk_hits_range(rc, initial_boot_params_pa, fdt_totalsize(fdt)))
++		return mtk_lk_reject("the DTB at %pa overlaps the ranges",
++				     &initial_boot_params_pa);
++	for (i = 0; ; i++) {
++		if (fdt_get_mem_rsv(fdt, i, &base, &size))
++			return mtk_lk_reject("/memreserve/ %d is unreadable", i);
++		if (!size)
++			break;
++		if (mtk_lk_hits_range(rc, base, size))
++			return mtk_lk_reject("/memreserve/ %#llx+%#llx overlaps the ranges",
++					     base, size);
++	}
++	if (IS_ENABLED(CONFIG_BLK_DEV_INITRD) &&
++	    mtk_lk_hits_range(rc, phys_initrd_start, phys_initrd_size))
++		return mtk_lk_reject("the initrd overlaps the ranges");
++	return 0;
++}
++
++static const char *__init mtk_lk_page_state(unsigned long pfn)
++{
++	struct page *page;
++
++	if (!pfn_valid(pfn))
++		return "no struct page";
++	if (!memblock_is_map_memory(PFN_PHYS(pfn)))
++		return "no-map";
++	if (!memblock_is_reserved(PFN_PHYS(pfn)))
++		return "not reserved in memblock";
++	page = pfn_to_page(pfn);
++	if (!PageReserved(page))
++		return "not PageReserved";
++	if (folio_mapped(page_folio(page)))
++		return "mapped";
++	if (page_count(page) != 1)
++		return "referenced";
++	return NULL;
++}
++
++static int __init mtk_lk_check_pages(const struct mtk_lk_reclaim *rc)
++{
++	const struct mtk_lk_span *r;
++	unsigned long pfn;
++	const char *state;
++	unsigned int i;
++
++	if (!slab_is_available())
++		return mtk_lk_reject("the page allocator is not up");
++	for (i = 0; i < rc->nr_range; i++) {
++		r = &rc->range[i];
++		if (!memblock_is_region_memory(r->start, r->end - r->start))
++			return mtk_lk_reject("retrieve%u is not all memory", i);
++		for (pfn = PHYS_PFN(r->start); pfn < PHYS_PFN(r->end); pfn++) {
++			state = mtk_lk_page_state(pfn);
++			if (state)
++				return mtk_lk_reject("retrieve%u, pfn %#lx: %s", i, pfn, state);
++		}
++	}
++	return 0;
++}
++
++/* what mtk_lk_rmem_validate() and mtk_lk_rmem_fixup() saw at boot */
++static int __init mtk_lk_check_early(const struct mtk_lk_reclaim *rc)
++{
++	if (mtk_lk_early.seen > 1)
++		return mtk_lk_reject("more than one mediatek,ccci node without no-map at boot");
++	if (!mtk_lk_early.reserved)
++		return mtk_lk_reject("the block was not reserved at boot");
++	if (mtk_lk_early.base != rc->block.start ||
++	    mtk_lk_early.size != rc->block.end - rc->block.start)
++		return mtk_lk_reject("the block was reserved at boot as %#llx+%#llx",
++				     mtk_lk_early.base, mtk_lk_early.size);
++	if (!mtk_lk_early.exclusive)
++		return mtk_lk_reject("some of the block was reserved before it");
++	return 0;
++}
++
++/*
++ * memblock_phys_free() both drops the range from memblock.reserved and, with
++ * slab up, gives its pages to the buddy allocator (any page: HighMem included,
++ * no page is written): no free_reserved_page() of its own.
++ */
++static void __init mtk_lk_release(const struct mtk_lk_reclaim *rc)
++{
++	unsigned long before = totalram_pages(), want = 0, got;
++	const struct mtk_lk_span *r;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < rc->nr_range; i++) {
++		r = &rc->range[i];
++		want += PHYS_PFN(r->end) - PHYS_PFN(r->start);
++		ret = memblock_phys_free(r->start, r->end - r->start);
++		if (ret)
++			pr_warn("retrieve%u: freed, but memblock still lists it as reserved (%d)\n",
++				i, ret);
++	}
++	got = totalram_pages() - before;
++	if (got != want)
++		pr_warn("%lu pages released, %lu expected\n", got, want);
++	pr_info("reclaimed %u ranges (%lu KiB) of LK modem padding\n",
++		rc->nr_range, got << (PAGE_SHIFT - 10));
++}
++
++static int __init mtk_lk_ccci_reclaim_init(void)
++{
++	struct mtk_lk_reclaim *rc __free(kfree) = NULL;
++	u8 *buf __free(kfree) = NULL;
++	int ret;
++
++	if (mtk_lk_done || !of_machine_is_compatible("mediatek,mt6739"))
++		return 0;
++	mtk_lk_done = true;
++	if (!mtk_lk_enabled) {
++		pr_info("disabled on the kernel command line\n");
++		return 0;
++	}
++
++	rc = kzalloc(sizeof(*rc), GFP_KERNEL);
++	if (!rc)
++		return -ENOMEM;
++	ret = mtk_lk_read_info(rc);
++	if (ret)
++		return min(ret, 0);
++	if (!IS_ENABLED(CONFIG_ARCH_KEEP_MEMBLOCK))
++		return mtk_lk_reject("memblock is discarded after boot on this kernel");
++
++	ret = mtk_lk_find_nodes(rc);
++	if (!ret)
++		ret = mtk_lk_check_smem(rc);
++	if (!ret)
++		ret = mtk_lk_copy_tags(rc, &buf);
++	if (!ret)
++		ret = mtk_lk_walk_tags(rc, buf);
++	if (!ret)
++		ret = mtk_lk_read_tags(rc);
++	if (!ret)
++		ret = mtk_lk_check_chk(rc);
++	if (!ret)
++		ret = mtk_lk_read_parts(rc);
++	if (!ret)
++		ret = mtk_lk_check_ranges(rc);
++	if (!ret)
++		ret = mtk_lk_check_owners(rc);
++	if (!ret)
++		ret = mtk_lk_check_pages(rc);
++	if (!ret)
++		ret = mtk_lk_check_early(rc);
++	if (ret)
++		return min(ret, 0);
++
++	mtk_lk_release(rc);
++	return 0;
++}
++subsys_initcall(mtk_lk_ccci_reclaim_init);

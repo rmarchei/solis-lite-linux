@@ -69,3 +69,5 @@
 0069-phy-mediatek-tphy-add-mediatek-force-vbus-for-externally-gated-ports.patch
 0070-usb-musb-gate-the-peripheral-pull-up-on-VBUS-reported-by-the-glue.patch
 0071-ARM-dts-mediatek-solis-lite-gate-USB2-VBUS-on-the-BQ25601.patch
+0072-ARM-devtree-pass-actual-DTB-physical-address-to-early_init_dt_verify.patch
+0073-soc-mediatek-add-LK-CCCI-modem-padding-memory-reclaim.patch

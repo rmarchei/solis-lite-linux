@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:00:00 +0100
+Subject: [PATCH] ARM: devtree: pass actual DTB physical address to
+ early_init_dt_verify()
+
+setup_arch() maps the DTB the boot loader passes in r2 at FDT_FIXED_BASE
+in the fixmap and gives setup_machine_fdt() that virtual address. Since
+early_init_dt_verify() also takes the DTB's physical address (the change
+"of/fdt: add dt_phys arg to early_init_dt_scan and
+early_init_dt_verify"), setup_machine_fdt() derives it with __pa(),
+which only translates linear map addresses. initial_boot_params_pa is
+then wrong: 0x7f802000 on a QEMU virt machine (PHYS_OFFSET 0x40000000,
+3G/1G split) whose DTB is at 0x48002000. Code that needs to know where
+the DTB is in physical memory, such as a check that memory about to be
+freed does not hold it, looks at the wrong place.
+
+Pass __atags_pointer, the physical address setup_arch() reserves the DTB
+at, down to early_init_dt_verify() instead.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/arch/arm/include/asm/prom.h b/arch/arm/include/asm/prom.h
+index 402e3f34c7ed886dda7f8b2fc7d398ef755f0a2d..2f2c4cef7cae770dd4670688b9fd087c739b73d4 100644
+--- a/arch/arm/include/asm/prom.h
++++ b/arch/arm/include/asm/prom.h
+@@ -9,12 +9,14 @@
+ 
+ #ifdef CONFIG_OF
+ 
+-extern const struct machine_desc *setup_machine_fdt(void *dt_virt);
++const struct machine_desc *setup_machine_fdt(void *dt_virt,
++					     phys_addr_t dt_phys);
+ extern void __init arm_dt_init_cpu_maps(void);
+ 
+ #else /* CONFIG_OF */
+ 
+-static inline const struct machine_desc *setup_machine_fdt(void *dt_virt)
++static inline const struct machine_desc *setup_machine_fdt(void *dt_virt,
++							   phys_addr_t dt_phys)
+ {
+ 	return NULL;
+ }
+diff --git a/arch/arm/kernel/devtree.c b/arch/arm/kernel/devtree.c
+index 3b78966e750a2df2064c9d19f828b4559480c787..df23e38980002f2356a06fb43c2eb0b998b5591e 100644
+--- a/arch/arm/kernel/devtree.c
++++ b/arch/arm/kernel/devtree.c
+@@ -185,11 +185,13 @@ static const void * __init arch_get_next_mach(const char *const **match)
+ /**
+  * setup_machine_fdt - Machine setup when an dtb was passed to the kernel
+  * @dt_virt: virtual address of dt blob
++ * @dt_phys: physical address of dt blob
+  *
+  * If a dtb was passed to the kernel in r2, then use it to choose the
+  * correct machine_desc and to setup the system.
+  */
+-const struct machine_desc * __init setup_machine_fdt(void *dt_virt)
++const struct machine_desc * __init setup_machine_fdt(void *dt_virt,
++						     phys_addr_t dt_phys)
+ {
+ 	const struct machine_desc *mdesc, *mdesc_best = NULL;
+ 
+@@ -200,7 +202,7 @@ const struct machine_desc * __init setup_machine_fdt(void *dt_virt)
+ 
+ 	mdesc_best = &__mach_desc_GENERIC_DT;
+ 
+-	if (!dt_virt || !early_init_dt_verify(dt_virt, __pa(dt_virt)))
++	if (!dt_virt || !early_init_dt_verify(dt_virt, dt_phys))
+ 		return NULL;
+ 
+ 	mdesc = of_flat_dt_match_machine(mdesc_best, arch_get_next_mach);
+diff --git a/arch/arm/kernel/setup.c b/arch/arm/kernel/setup.c
+index 0bfd66c7ada052f682d12ed11c9f1a10520ee722..5a520e38c10aac7b941f9a9b1c5898fdb6250f16 100644
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -1103,7 +1103,7 @@ void __init setup_arch(char **cmdline_p)
+ 
+ 	setup_processor();
+ 	if (atags_vaddr) {
+-		mdesc = setup_machine_fdt(atags_vaddr);
++		mdesc = setup_machine_fdt(atags_vaddr, __atags_pointer);
+ 		if (mdesc)
+ 			memblock_reserve(__atags_pointer,
+ 					 fdt_totalsize(atags_vaddr));
