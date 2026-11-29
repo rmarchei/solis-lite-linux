@@ -1,0 +1,396 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Pure perl-base Android boot image packer, LK validator, and deterministic
+# newc cpio module packer for the Skyroam Solis Lite (MT6739 / Debian 13).
+#
+# Depends ONLY on Debian Essential packages (perl-base, coreutils, gzip).
+# Output of `pack` is byte-for-byte identical to kernel7/tools/mkbootimg_solis.py.
+#
+# Usage:
+#   mkbootimg_solis pack --zimage Z --dtb D --ramdisk R -o OUT [--cmdline CMD]
+#   mkbootimg_solis check IMG
+#   mkbootimg_solis pack-modules --modules-dir DIR --krel KREL \
+#       --notes-sha256 FILE --variant FILE -o OUT.cpio.gz [--mtime EPOCH]
+
+use strict;
+use warnings;
+use File::Find qw(find);
+
+my $PAGE            = 2048;
+my $KERNEL_ADDR     = 0x40008000;
+my $RAMDISK_ADDR    = 0x45000000;
+my $SECOND_ADDR     = 0x40F00000;
+my $TAGS_ADDR       = 0x44000000;
+my $OS_VERSION      = 0x10040142;
+my $DEFAULT_CMDLINE = "bootopt=64S3,32S1,32S1 buildvariant=user";
+my $PART_SIZE       = 24 * 1024 * 1024;
+my $DTB_MAX         = 0x80000;
+my $LK_BASE         = 0x46000000;
+my $FDT_MAGIC       = 0xD00DFEED;
+my $ZIMAGE_MAGIC    = 0x016F2818;
+my $MTK_MAGIC       = 0x58881688;
+
+sub die_msg {
+    my ($msg) = @_;
+    print STDERR "mkbootimg_solis: $msg\n";
+    exit 1;
+}
+
+sub slurp {
+    my ($path) = @_;
+    open(my $fh, '<:raw', $path) or die_msg("cannot open $path: $!");
+    local $/;
+    my $data = <$fh>;
+    close($fh);
+    return defined($data) ? $data : '';
+}
+
+sub run_hash_bytes {
+    my ($tool, @chunks) = @_;
+    my $pid = open(my $out, '-|');
+    die_msg("fork failed: $!") unless defined $pid;
+    if ($pid == 0) {
+        # Child: fork writer so we never need temp files or IPC::Open2
+        my $wpid = open(my $in, '|-');
+        die "fork failed: $!\n" unless defined $wpid;
+        if ($wpid == 0) {
+            exec($tool) or die "exec $tool failed: $!\n";
+        }
+        binmode($in);
+        for my $c (@chunks) {
+            print {$in} $c or die "write to $tool failed: $!\n";
+        }
+        close($in) or exit 1;
+        exit 0;
+    }
+    my $line = <$out>;
+    close($out) or die_msg("$tool failed");
+    die_msg("unexpected $tool output") unless defined $line && $line =~ /^([0-9a-f]+)/;
+    return $1;
+}
+
+sub sha1_raw {
+    my $hex = run_hash_bytes('sha1sum', @_);
+    return pack('H*', $hex);
+}
+
+sub sha256_hex {
+    return run_hash_bytes('sha256sum', @_);
+}
+
+sub pad_page {
+    my ($b) = @_;
+    my $rem = length($b) % $PAGE;
+    return $rem ? ($b . ("\0" x ($PAGE - $rem))) : $b;
+}
+
+sub pg_round {
+    my ($n, $page) = @_;
+    return int(($n + $page - 1) / $page) * $page;
+}
+
+sub zimage_span {
+    my ($z) = @_;
+    die_msg("zImage too small") if length($z) < 0x30;
+    my ($magic, $start, $end) = unpack('V3', substr($z, 0x24, 12));
+    die_msg("not an ARM zImage (magic at 0x24)") if $magic != $ZIMAGE_MAGIC;
+    die_msg("invalid zImage span") if $end < $start;
+    return $end - $start;
+}
+
+sub cmd_pack {
+    my %opt = (cmdline => $DEFAULT_CMDLINE);
+    while (@_) {
+        my $k = shift @_;
+        if    ($k eq '--zimage')  { $opt{zimage}  = shift @_; }
+        elsif ($k eq '--dtb')     { $opt{dtb}     = shift @_; }
+        elsif ($k eq '--ramdisk') { $opt{ramdisk} = shift @_; }
+        elsif ($k eq '--cmdline') { $opt{cmdline} = shift @_; }
+        elsif ($k eq '-o' || $k eq '--output') { $opt{output} = shift @_; }
+        else { die_msg("unknown pack option: $k"); }
+    }
+    for my $req (qw(zimage dtb ramdisk output)) {
+        die_msg("missing --$req") unless defined $opt{$req};
+    }
+
+    my $z = slurp($opt{zimage});
+    my $d = slurp($opt{dtb});
+    my $r = slurp($opt{ramdisk});
+
+    my $span = zimage_span($z);
+    die_msg(sprintf("zImage file (0x%x) larger than header says (0x%x)", length($z), $span))
+        if length($z) > $span;
+    $z .= "\0" x ($span - length($z));
+
+    die_msg("DTB too small") if length($d) < 8;
+    my ($fdt_magic) = unpack('N', substr($d, 0, 4));
+    die_msg("DTB magic missing") if $fdt_magic != $FDT_MAGIC;
+
+    my $kernel = $z . $d;
+    my $cmd    = $opt{cmdline};
+    die_msg("cmdline too long") if length($cmd) >= 512;
+
+    my $digest = sha1_raw(
+        $kernel, pack('V', length($kernel)),
+        $r,      pack('V', length($r)),
+        '',      pack('V', 0),
+    );
+    die_msg("unexpected SHA-1 length") if length($digest) != 20;
+
+    my $hdr = "ANDROID!"
+        . pack('V10',
+            length($kernel), $KERNEL_ADDR,
+            length($r),      $RAMDISK_ADDR,
+            0,               $SECOND_ADDR,
+            $TAGS_ADDR,      $PAGE,
+            0,               $OS_VERSION)
+        . ("\0" x 16)
+        . $cmd . ("\0" x (512 - length($cmd)))
+        . $digest . ("\0" x (32 - length($digest)))
+        . ("\0" x 1024);
+
+    my $img = pad_page($hdr) . pad_page($kernel) . pad_page($r);
+    die_msg(sprintf("image %d bytes does not fit the 24 MiB partition", length($img)))
+        if length($img) > $PART_SIZE;
+
+    my $tmp = "$opt{output}.tmp.$$";
+    open(my $fh, '>:raw', $tmp) or die_msg("cannot write $tmp: $!");
+    print {$fh} $img or die_msg("write failed: $!");
+    close($fh) or die_msg("close failed: $!");
+    chmod(0644, $tmp);
+    rename($tmp, $opt{output}) or die_msg("rename to $opt{output} failed: $!");
+
+    my $h256 = sha256_hex($img);
+    printf("wrote %s: %d bytes, sha256 %s\n", $opt{output}, length($img), $h256);
+}
+
+sub test_gzip_stream {
+    my ($bytes) = @_;
+    my $pid = open(my $fh, '|-');
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        open(STDOUT, '>', '/dev/null');
+        open(STDERR, '>', '/dev/null');
+        exec('gzip', '-t') or exit 127;
+    }
+    binmode($fh);
+    print {$fh} $bytes;
+    return close($fh) ? 1 : 0;
+}
+
+sub cmd_check {
+    my ($img_path) = @_;
+    die_msg("usage: mkbootimg_solis check IMG") unless defined $img_path;
+    my $b  = slurp($img_path);
+    my $ok = 1;
+
+    my $rule = sub {
+        my ($cond, $msg) = @_;
+        print(($cond ? "  ok   " : "  FAIL ") . "$msg\n");
+        $ok = 0 unless $cond;
+    };
+
+    printf("%s: %d bytes, sha256 %s\n", $img_path, length($b), sha256_hex($b));
+    if (length($b) < $PAGE) {
+        $rule->(0, "image smaller than one 2048-byte header page");
+        exit 1;
+    }
+
+    $rule->(substr($b, 0, 8) eq "ANDROID!", "Android boot magic");
+    my ($ks, $ka, $rs, $ra, $ss, $sa, $tags, $page, $hv, $osv) = unpack('V10', substr($b, 8, 40));
+    my $cmd_raw = substr($b, 64, 512);
+    my ($cmd) = split(/\0/, $cmd_raw, 2);
+    $cmd = '' unless defined $cmd;
+
+    printf("  header: kernel 0x%x\@0x%x ramdisk 0x%x\@0x%x second 0x%x\@0x%x tags\@0x%x page %u hdr_ver %u os_version 0x%x\n",
+           $ks, $ka, $rs, $ra, $ss, $sa, $tags, $page, $hv, $osv);
+    printf("  cmdline: '%s'\n", $cmd);
+
+    $rule->(length($b) <= $PART_SIZE,
+            sprintf("fits the 24 MiB boot/recovery partition (%.2f MiB)", length($b) / (1024 * 1024)));
+    $rule->($ka == $KERNEL_ADDR && $ra == $RAMDISK_ADDR && $tags == $TAGS_ADDR,
+            "load addresses equal LK's defaults (no mblock re-reservation path)");
+    $rule->($page == $PAGE && $hv == 0 && $ss == 0,
+            "header v0, 2048-byte pages, no second stage");
+
+    my $idx = index($cmd, "bootopt=");
+    $rule->($idx >= 0 && $idx <= 0x1E9, "'bootopt=' present within the scanned part of the cmdline");
+    my $field = ($idx >= 0 && length($cmd) >= $idx + 20) ? substr($cmd, $idx + 18, 2) : '';
+    $rule->($field eq '32', "bootopt third field is '$field' -> LK takes the 32-bit kernel path");
+
+    if ($page == 0 || ($page & ($page - 1)) != 0 || $page < 2048) {
+        $rule->(0, "valid page size");
+        exit 1;
+    }
+    my $need_len = $page + pg_round($ks, $page) + pg_round($rs, $page);
+    $rule->(length($b) >= $need_len, "image contains full kernel and ramdisk payloads");
+    if (length($b) < $need_len || $ks < 0x30 || $rs < 4) {
+        print "RESULT: FAILED\n";
+        exit 1;
+    }
+
+    my $k = substr($b, $page, $ks);
+    my $r = substr($b, $page + pg_round($ks, $page), $rs);
+    my ($km0) = unpack('V', substr($k, 0, 4));
+    my ($rm0) = unpack('V', substr($r, 0, 4));
+    $rule->($km0 != $MTK_MAGIC && $rm0 != $MTK_MAGIC,
+            "no MediaTek mkimage sub-headers (as in the factory image)");
+
+    my ($zmagic, $zs, $ze) = unpack('V3', substr($k, 0x24, 12));
+    $rule->($zmagic == $ZIMAGE_MAGIC, "ARM zImage magic at +0x24");
+    my $zsize = ($ze >= $zs) ? ($ze - $zs) : 0;
+
+    my $dtb_ok = 0;
+    my $dtb_sz = 0;
+    if ($zsize > 0 && $zsize + 8 <= $ks) {
+        my ($dmagic, $dsz) = unpack('N2', substr($k, $zsize, 8));
+        $dtb_ok = ($dmagic == $FDT_MAGIC);
+        $dtb_sz = $dsz;
+    }
+    $rule->($dtb_ok, sprintf("FDT magic exactly at kernel+0x%x (zImage end - start)", $zsize));
+    $rule->($dtb_ok && $dtb_sz > 0 && $zsize + $dtb_sz == $ks,
+            sprintf("appended DTB (%u bytes) ends the kernel blob", $dtb_sz));
+    $rule->($dtb_ok && $dtb_sz <= $DTB_MAX, "DTB <= 512 KiB");
+
+    my $gz_magic = (length($r) >= 2 && substr($r, 0, 2) eq "\x1f\x8b");
+    $rule->($gz_magic && test_gzip_stream($r), "ramdisk is valid gzip");
+    $rule->($ra + $rs <= $LK_BASE,
+            sprintf("ramdisk end 0x%x below LK at 0x%x", $ra + $rs, $LK_BASE));
+    $rule->($ka + $ks <= $tags,
+            sprintf("loaded kernel blob end 0x%x below the FDT area 0x%x", $ka + $ks, $tags));
+
+    my $want_sha = substr($b, 576, 20);
+    my $got_sha  = sha1_raw(
+        $k, pack('V', length($k)),
+        $r, pack('V', length($r)),
+        '', pack('V', 0),
+    );
+    $rule->($want_sha eq $got_sha, "header SHA-1 id matches kernel+ramdisk");
+
+    if (!$ok) {
+        print "RESULT: FAILED\n";
+        exit 1;
+    }
+    print "RESULT: all checks passed\n";
+}
+
+sub cpio_pad4 {
+    my ($n) = @_;
+    my $rem = $n % 4;
+    return $rem ? ("\0" x (4 - $rem)) : '';
+}
+
+sub cpio_entry {
+    my ($ino, $mode, $mtime, $name, $data) = @_;
+    my $namesize = length($name) + 1;
+    my $filesize = length($data);
+    my $hdr = sprintf(
+        "070701%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X%08X",
+        $ino, $mode, 0, 0, ($mode & 0040000) ? 2 : 1,
+        $mtime, $filesize, 0, 0, 0, 0, $namesize, 0
+    );
+    return $hdr . $name . "\0" . cpio_pad4(length($hdr) + $namesize)
+         . $data . cpio_pad4($filesize);
+}
+
+sub cmd_pack_modules {
+    my %opt = (mtime => 1795478400);
+    while (@_) {
+        my $k = shift @_;
+        if    ($k eq '--modules-dir')  { $opt{moddir}  = shift @_; }
+        elsif ($k eq '--krel')         { $opt{krel}    = shift @_; }
+        elsif ($k eq '--notes-sha256') { $opt{notes}   = shift @_; }
+        elsif ($k eq '--variant')      { $opt{variant} = shift @_; }
+        elsif ($k eq '--mtime')        { $opt{mtime}   = int(shift @_); }
+        elsif ($k eq '-o' || $k eq '--output') { $opt{output} = shift @_; }
+        else { die_msg("unknown pack-modules option: $k"); }
+    }
+    for my $req (qw(moddir krel notes variant output)) {
+        die_msg("missing --$req") unless defined $opt{$req};
+    }
+    die_msg("modules dir missing: $opt{moddir}") unless -d $opt{moddir};
+
+    my %dirs;
+    my %files;
+    my $add_parent_dirs = sub {
+        my ($rel) = @_;
+        my @parts = split(m{/}, $rel);
+        pop @parts;
+        my $cur = '';
+        for my $p (@parts) {
+            $cur = $cur eq '' ? $p : "$cur/$p";
+            $dirs{$cur} = 1;
+        }
+    };
+
+    # Always include etc/solis attestation files
+    for my $pair (
+        ["etc/solis/kernel-notes.sha256", slurp($opt{notes})],
+        ["etc/solis/initramfs-variant",   slurp($opt{variant})],
+    ) {
+        $add_parent_dirs->($pair->[0]);
+        $files{$pair->[0]} = $pair->[1];
+    }
+
+    # Include *.ko under kernel/, updates/, extra/ plus module metadata files
+    my $modroot = $opt{moddir};
+    $modroot =~ s{/\z}{};
+    for my $sub (qw(kernel updates extra)) {
+        my $sd = "$modroot/$sub";
+        next unless -d $sd;
+        find({
+            wanted => sub {
+                return unless -f $_ && /\.ko\z/;
+                my $rel = substr($File::Find::name, length($modroot) + 1);
+                my $arc = "lib/modules/$opt{krel}/$rel";
+                $add_parent_dirs->($arc);
+                $files{$arc} = slurp($File::Find::name);
+            },
+            no_chdir => 1,
+        }, $sd);
+    }
+    for my $meta (qw(modules.order modules.builtin modules.builtin.modinfo)) {
+        my $mf = "$modroot/$meta";
+        next unless -f $mf;
+        my $arc = "lib/modules/$opt{krel}/$meta";
+        $add_parent_dirs->($arc);
+        $files{$arc} = slurp($mf);
+    }
+
+    my @entries;
+    my $ino = 1;
+    for my $d (sort keys %dirs) {
+        push @entries, cpio_entry($ino++, 0040755, $opt{mtime}, $d, '');
+    }
+    for my $f (sort keys %files) {
+        push @entries, cpio_entry($ino++, 0100644, $opt{mtime}, $f, $files{$f});
+    }
+    push @entries, cpio_entry(0, 0, 0, "TRAILER!!!", '');
+    my $cpio = join('', @entries);
+    # Pad archive to 512-byte boundary as gen_init_cpio does
+    my $rem = length($cpio) % 512;
+    $cpio .= "\0" x (512 - $rem) if $rem;
+
+    my $tmp = "$opt{output}.tmp.$$";
+    open(my $out_fh, '>:raw', $tmp) or die_msg("cannot write $tmp: $!");
+    my $pid = open(my $gz, '|-');
+    die_msg("fork failed: $!") unless defined $pid;
+    if ($pid == 0) {
+        open(STDOUT, '>&', $out_fh) or die "dup stdout failed: $!\n";
+        exec('gzip', '-9', '-n') or die "exec gzip failed: $!\n";
+    }
+    binmode($gz);
+    print {$gz} $cpio or die_msg("write to gzip failed: $!");
+    close($gz) or die_msg("gzip failed");
+    close($out_fh) or die_msg("close failed: $!");
+    chmod(0644, $tmp);
+    rename($tmp, $opt{output}) or die_msg("rename to $opt{output} failed: $!");
+}
+
+my $subcmd = shift @ARGV;
+die_msg("usage: mkbootimg_solis {pack|check|pack-modules} ...") unless defined $subcmd;
+if    ($subcmd eq 'pack')         { cmd_pack(@ARGV); }
+elsif ($subcmd eq 'check')        { cmd_check(@ARGV); }
+elsif ($subcmd eq 'pack-modules') { cmd_pack_modules(@ARGV); }
+else { die_msg("unknown subcommand: $subcmd"); }

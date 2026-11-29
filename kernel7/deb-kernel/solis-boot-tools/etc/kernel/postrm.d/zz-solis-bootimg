@@ -1,0 +1,17 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Debian /etc/kernel/postrm.d/zz-solis-bootimg
+# Removes generated /boot/solis-boot-<krel>.img when a Solis kernel is purged.
+set -eu
+
+krel=${1:-}
+[ -n "$krel" ] || exit 0
+
+R=${SOLIS_ROOT:-}
+tool="${SOLIS_BOOTIMG:-$R/usr/sbin/solis-bootimg}"
+img="$R/boot/solis-boot-$krel.img"
+
+[ -e "$img" ] || exit 0
+[ -x "$tool" ] || exit 0
+exec "$tool" clean "$krel"

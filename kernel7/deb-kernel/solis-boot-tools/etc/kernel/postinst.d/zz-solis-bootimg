@@ -1,0 +1,26 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Debian /etc/kernel/postinst.d/zz-solis-bootimg
+# Invoked automatically by dpkg/apt when a linux-image-* package is installed
+# or upgraded (after any DKMS postinst.d hooks, which sort before "zz-").
+set -eu
+
+krel=${1:-}
+[ -n "$krel" ] || exit 0
+
+R=${SOLIS_ROOT:-}
+dtb="$R/usr/lib/solis-kernel/$krel/mt6739-skyroam-solis-lite-wifi.dtb"
+tool="${SOLIS_BOOTIMG:-$R/usr/sbin/solis-bootimg}"
+
+if [ ! -r "$dtb" ]; then
+	echo "zz-solis-bootimg: skipping non-Solis kernel '$krel' (no $dtb)"
+	exit 0
+fi
+
+[ -x "$tool" ] || {
+	echo "zz-solis-bootimg: ERROR: $tool missing or not executable" >&2
+	exit 1
+}
+
+exec "$tool" build "$krel"

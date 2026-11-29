@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Build Solis Lite Debian Kernel Packages
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: "Kernel source (local 7.3.6 or Debian trixie-backports linux-source-7.3)"
+        type: choice
+        default: debian-backports
+        options:
+          - debian-backports
+          - local
+      backports_pkg:
+        description: "Debian backports linux-source package name (debian-backports mode)"
+        type: string
+        default: linux-source-7.3
+      backports_version:
+        description: "Optional exact Debian package version (blank = latest)"
+        type: string
+        default: ""
+      rev:
+        description: "Solis revision suffix"
+        type: string
+        default: "24"
+
+permissions:
+  contents: read
+
+jobs:
+  build-deb:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev python3 curl xz-utils \
+            gzip cpio binutils git perl
+
+      - name: Bootstrap toolchain, initramfs, and patched kernel7 source
+        run: ./kernel7/tools/bootstrap.sh
+
+      - name: Build Debian kernel and boot-tools .deb packages
+        run: |
+          args="--source ${{ inputs.source }} --rev ${{ inputs.rev }} --make-repo"
+          if [ "${{ inputs.source }}" = "debian-backports" ]; then
+            args="$args --backports-pkg ${{ inputs.backports_pkg }}"
+            if [ -n "${{ inputs.backports_version }}" ]; then
+              args="$args --backports-version ${{ inputs.backports_version }}"
+            fi
+          fi
+          # shellcheck disable=SC2086
+          ./kernel7/deb-kernel/build-deb.sh $args
+
+      - name: Run offline deb-kernel verification (local mode)
+        if: ${{ inputs.source == 'local' }}
+        run: ./kernel7/deb-kernel/test-deb-kernel.sh
+
+      - name: Upload .deb packages and apt index
+        uses: actions/upload-artifact@v4
+        with:
+          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          path: |
+            kernel7/out/deb/*.deb
+            kernel7/out/deb/SHA256SUMS
+            kernel7/out/deb/Packages
+            kernel7/out/deb/Packages.gz
+          if-no-files-found: error

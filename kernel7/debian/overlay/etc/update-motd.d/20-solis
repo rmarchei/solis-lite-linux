@@ -1,0 +1,38 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Dynamic login banner for Debian on the Skyroam Solis Lite.
+R=${SOLIS_ROOT:-}
+mode="unknown"
+if [ -r "$R/proc/device-tree/firmware/android/mode" ]; then
+	mode=$(tr -d '\0' < "$R/proc/device-tree/firmware/android/mode" 2>/dev/null || echo unknown)
+fi
+
+printf '\nDebian on the Skyroam Solis Lite (mainline Linux, boot mode: %s)\n\n' "$mode"
+
+if [ ! -e "$R/etc/solis/disable-failsafe" ] && [ ! -e "$R/run/stay-up" ]; then
+	cat <<'EOF'
+  FAILSAFE ARMED: system reboots at 600 s uptime unless you run:
+      touch /run/stay-up                 (this boot)
+      touch /etc/solis/disable-failsafe  (persistent)
+
+EOF
+fi
+
+if [ -r "$R/var/lib/solis/pending-boot/candidate.meta" ]; then
+	cand_krel=$(sed -n 's/^KREL=//p' "$R/var/lib/solis/pending-boot/candidate.meta" 2>/dev/null | head -n 1)
+	run_krel=$(uname -r 2>/dev/null || true)
+	if [ -n "$cand_krel" ] && [ "$cand_krel" != "$run_krel" ]; then
+		printf "  Pending boot image staged: %s (run 'solis-bootimg status')\n\n" "$cand_krel"
+	fi
+fi
+
+cat <<'EOF'
+  solis-battery           battery, charger, thermal, CPU freq, and Wi-Fi PS summary
+  solis-charge status     supervised BQ25601 charging (on|off|enable|disable|wall|profile usb|longevity)
+  solis-rtc               read/sync MT6357 hardware RTC (native 32-bit, RTC_SYSTOHC enabled)
+  solis-wifi status       Wi-Fi STA/AP (/etc/solis/wifi.conf; solis-wifi enable|disable)
+  solis-bt status         Bluetooth HCI/BlueZ (/etc/solis/bt.conf; solis-bt enable|disable)
+  solis-bootimg status    installed Solis kernels and staged LK boot image
+  solis-uplink            route through the USB host (NAT 172.16.42.0/24)
+  journalctl -b           in-RAM system log (/etc/solis/power.conf sets idle LED policy)
+EOF

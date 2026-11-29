@@ -1,0 +1,228 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# On-device Debian boot-image builder, validator, and staging CLI for the
+# Skyroam Solis Lite (MT6739 / Little Kernel ANDROID! boot format).
+#
+# Never writes to raw eMMC partitions directly: packs & validates the LK boot
+# image into /boot/solis-boot-<krel>.img and stages it atomically under
+# /var/lib/solis/pending-boot/ for safe A/B promotion via solis-flash.
+#
+# Usage:
+#   solis-bootimg build <krel> [--output PATH] [--no-stage] [--force-repack-modules]
+#   solis-bootimg verify <imgpath>
+#   solis-bootimg status
+#   solis-bootimg clean <krel>
+
+set -eu
+
+R=${SOLIS_ROOT:-}
+MKBOOT="${SOLIS_MKBOOT:-$R/usr/lib/solis-boot/mkbootimg_solis}"
+BASE_INITRD="${SOLIS_BASE_INITRD:-$R/usr/lib/solis-boot/initramfs_debian.cpio.gz}"
+KMETA_BASE="$R/usr/lib/solis-kernel"
+BOOT_DIR="$R/boot"
+MOD_BASE="$R/lib/modules"
+STAGE_DIR="$R/var/lib/solis/pending-boot"
+
+usage() {
+	cat >&2 <<'EOF'
+Usage:
+  solis-bootimg build <krel> [--output PATH] [--no-stage] [--force-repack-modules]
+  solis-bootimg verify <imgpath>
+  solis-bootimg status
+  solis-bootimg clean <krel>
+EOF
+	exit 2
+}
+
+die() {
+	echo "solis-bootimg: ERROR: $*" >&2
+	exit 1
+}
+
+krel_valid() {
+	case "$1" in
+	"" | *..* | */* | *[!\.A-Za-z0-9_+~-]*) return 1 ;;
+	esac
+	return 0
+}
+
+has_extra_modules() {
+	moddir=$1
+	for sub in updates extra; do
+		[ -d "$moddir/$sub" ] || continue
+		found=$(find "$moddir/$sub" -type f -name '*.ko' 2>/dev/null | head -n 1 || true)
+		[ -n "$found" ] && return 0
+	done
+	return 1
+}
+
+cmd_build() {
+	[ $# -ge 1 ] || usage
+	krel=$1
+	shift
+	krel_valid "$krel" || die "invalid kernel release name: $krel"
+
+	out_path="$BOOT_DIR/solis-boot-$krel.img"
+	do_stage=1
+	force_repack=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--output)
+			[ $# -ge 2 ] || usage
+			out_path=$2
+			shift 2
+			;;
+		--no-stage)
+			do_stage=0
+			shift
+			;;
+		--force-repack-modules)
+			force_repack=1
+			shift
+			;;
+		*) usage ;;
+		esac
+	done
+
+	kmeta="$KMETA_BASE/$krel"
+	vmlinuz="$BOOT_DIR/vmlinuz-$krel"
+	dtb="$kmeta/mt6739-skyroam-solis-lite-wifi.dtb"
+	notes_sha_file="$kmeta/kernel-notes.sha256"
+	variant_file="$kmeta/initramfs-variant"
+	prebuilt_mods="$kmeta/modules_wifi.cpio.gz"
+	moddir="$MOD_BASE/$krel"
+
+	[ -x "$MKBOOT" ] || die "missing executable $MKBOOT"
+	[ -r "$vmlinuz" ] || die "missing kernel image $vmlinuz"
+	[ -r "$dtb" ] || die "missing Solis DTB $dtb (not a Solis kernel package?)"
+	[ -r "$BASE_INITRD" ] || die "missing stage-3 base initramfs $BASE_INITRD"
+	[ -r "$notes_sha_file" ] || die "missing kernel notes attestation $notes_sha_file"
+	[ -r "$variant_file" ] || die "missing initramfs variant file $variant_file"
+
+	tmp=$(mktemp -d "${TMPDIR:-/tmp}/solis-bootimg.XXXXXX")
+	trap 'rm -rf "$tmp"' EXIT
+
+	if [ "$force_repack" = 0 ] && [ -r "$prebuilt_mods" ] && ! has_extra_modules "$moddir"; then
+		mod_cpio=$prebuilt_mods
+		mod_source="prebuilt"
+	else
+		[ -d "$moddir" ] || die "missing modules directory $moddir"
+		mod_cpio="$tmp/modules.cpio.gz"
+		"$MKBOOT" pack-modules \
+			--modules-dir "$moddir" \
+			--krel "$krel" \
+			--notes-sha256 "$notes_sha_file" \
+			--variant "$variant_file" \
+			-o "$mod_cpio"
+		mod_source="repacked"
+	fi
+
+	ramdisk="$tmp/initramfs_full.cpio.gz"
+	cat "$BASE_INITRD" "$mod_cpio" > "$ramdisk"
+
+	cand="$tmp/boot.img"
+	"$MKBOOT" pack --zimage "$vmlinuz" --dtb "$dtb" --ramdisk "$ramdisk" -o "$cand"
+	"$MKBOOT" check "$cand"
+
+	sha=$(sha256sum "$cand" | cut -c1-64)
+	bytes=$(wc -c < "$cand" | tr -d ' ')
+	notes_sha=$(tr -d ' \n\r' < "$notes_sha_file")
+
+	mkdir -p "$(dirname "$out_path")"
+	cp "$cand" "$out_path.tmp.$$"
+	chmod 0644 "$out_path.tmp.$$"
+	mv -f "$out_path.tmp.$$" "$out_path"
+
+	if [ "$do_stage" = 1 ]; then
+		mkdir -p "$STAGE_DIR"
+		cp "$out_path" "$STAGE_DIR/candidate.img.tmp.$$"
+		chmod 0644 "$STAGE_DIR/candidate.img.tmp.$$"
+		mv -f "$STAGE_DIR/candidate.img.tmp.$$" "$STAGE_DIR/candidate.img"
+
+		printf '%s  candidate.img\n' "$sha" > "$STAGE_DIR/candidate.sha256.tmp.$$"
+		chmod 0644 "$STAGE_DIR/candidate.sha256.tmp.$$"
+		mv -f "$STAGE_DIR/candidate.sha256.tmp.$$" "$STAGE_DIR/candidate.sha256"
+
+		cat > "$STAGE_DIR/candidate.meta.tmp.$$" <<EOF
+KREL=$krel
+IMAGE=$out_path
+SHA256=$sha
+BYTES=$bytes
+NOTES_SHA256=$notes_sha
+MODULES_SOURCE=$mod_source
+EOF
+		chmod 0644 "$STAGE_DIR/candidate.meta.tmp.$$"
+		mv -f "$STAGE_DIR/candidate.meta.tmp.$$" "$STAGE_DIR/candidate.meta"
+	fi
+
+	echo "solis-bootimg: built & verified $out_path ($bytes bytes, sha256 $sha, modules=$mod_source)"
+	if [ "$do_stage" = 1 ]; then
+		echo "solis-bootimg: staged at $STAGE_DIR/candidate.img"
+		echo "solis-bootimg: raw eMMC boot/recovery was NOT modified automatically."
+		echo "solis-bootimg: inspect with 'solis-bootimg status' and promote safely via solis-flash."
+	fi
+}
+
+cmd_verify() {
+	[ $# -eq 1 ] || usage
+	[ -x "$MKBOOT" ] || die "missing executable $MKBOOT"
+	exec "$MKBOOT" check "$1"
+}
+
+cmd_status() {
+	echo "Running kernel: $(uname -r)"
+	if [ -r /sys/kernel/notes ]; then
+		echo "Running .notes: $(sha256sum /sys/kernel/notes | cut -c1-64)"
+	fi
+	echo "Installed Solis kernels:"
+	if [ -d "$KMETA_BASE" ]; then
+		found=0
+		for d in "$KMETA_BASE"/*; do
+			[ -d "$d" ] || continue
+			k=$(basename "$d")
+			img="$BOOT_DIR/solis-boot-$k.img"
+			if [ -f "$img" ]; then
+				ish=$(sha256sum "$img" | cut -c1-64)
+				isz=$(wc -c < "$img" | tr -d ' ')
+				printf '  %-28s bootimg=%s (%s B, sha256 %.16s...)\n' "$k" "$img" "$isz" "$ish"
+			else
+				printf '  %-28s bootimg=(not built)\n' "$k"
+			fi
+			found=1
+		done
+		[ "$found" = 1 ] || echo "  (none)"
+	else
+		echo "  (none)"
+	fi
+	echo "Staged pending boot image:"
+	if [ -r "$STAGE_DIR/candidate.meta" ] && [ -r "$STAGE_DIR/candidate.img" ]; then
+		sed 's/^/  /' "$STAGE_DIR/candidate.meta"
+		if (cd "$STAGE_DIR" && sha256sum -c --quiet candidate.sha256); then
+			echo "  INTEGRITY=OK"
+		else
+			echo "  INTEGRITY=MISMATCH"
+		fi
+	else
+		echo "  (none)"
+	fi
+}
+
+cmd_clean() {
+	[ $# -eq 1 ] || usage
+	krel=$1
+	krel_valid "$krel" || die "invalid kernel release name: $krel"
+	rm -f "$BOOT_DIR/solis-boot-$krel.img"
+	echo "solis-bootimg: removed $BOOT_DIR/solis-boot-$krel.img"
+}
+
+[ $# -ge 1 ] || usage
+sub=$1
+shift
+case "$sub" in
+build)  cmd_build "$@" ;;
+verify) cmd_verify "$@" ;;
+status) cmd_status "$@" ;;
+clean)  cmd_clean "$@" ;;
+*)      usage ;;
+esac

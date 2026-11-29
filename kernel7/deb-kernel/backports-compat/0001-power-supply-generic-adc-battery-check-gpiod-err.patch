@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 00:00:00 +0000
+Subject: [PATCH] power: supply: generic-adc-battery: check devm_gpiod_get_optional error
+
+Backport the Linux 7.3.5/7.3.6 upstream error check on
+devm_gpiod_get_optional() for Debian trixie-backports linux-source-7.3
+releases earlier than 7.3.5 (e.g. 7.3.4-1~bpo13+1), so the canonical
+Solis Lite patch 0034 applies cleanly without fuzzy hunks.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+---
+ drivers/power/supply/generic-adc-battery.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/drivers/power/supply/generic-adc-battery.c b/drivers/power/supply/generic-adc-battery.c
+--- a/drivers/power/supply/generic-adc-battery.c
++++ b/drivers/power/supply/generic-adc-battery.c
+@@ -243,6 +243,9 @@ static int gab_probe(struct platform_device *pdev)
+ 		return dev_err_probe(&pdev->dev, ret, "Failed to register delayed work\n");
+ 
+ 	adc_bat->charge_finished = devm_gpiod_get_optional(&pdev->dev, "charged", GPIOD_IN);
++	if (IS_ERR(adc_bat->charge_finished))
++		return dev_err_probe(&pdev->dev, PTR_ERR(adc_bat->charge_finished),
++				     "failed to get charged GPIO\n");
+ 	if (adc_bat->charge_finished) {
+ 		int irq;
+ 
+-- 
+2.47.0
