@@ -1844,4 +1844,54 @@ Revision 22 adds native Linux Bluetooth support on the `MT6625LN` CONSYS combo c
 - **Pre-cutover finding caught by `T-G3-5` (battery cold-boot USB gadget attach):**
   - When cold-booting **on battery with USB unplugged**, `solis-usb-gadget` bound `musb-hdrc.2.auto` at `3.66 s`, and `bq256xx-charger` detected USB plug-in (`31.2 s`), unplug (`266.3 s`), and replug (`278.5 s`), **but `udc` remained `not attached`** and never enumerated on the host (`mt6739.dtsi` `&usb`/`&u2phy` currently lack a `VUSB33` regulator supply / VBUS-driven attach path when Preloader/LK did not initialize USB on a battery cold-boot). Fixing battery cold-boot USB gadget attach is strongly recommended before Debian-only cutover.
 
+---
+
+## 19. Revision 23 — VBUS-Gated USB2 Peripheral Hotplug (Battery Cold-Boot Fix) (PART A LIVE VERIFIED; GATE 2 PHYSICAL PENDING)
+
+Revision 23 resolves the `T-G3-5` battery cold-boot USB gadget attach bug by driving MT6739 USB2 PHY UTMI session signalling and MUSB peripheral pull-up directly from real VBUS presence reported by the `BQ25601` charger (`solis-base-r23` `dfdf5e6dd`, 5 new base patches `0067`–`0071` on top of `solis-base-r21`, bringing the base series to 71 patches; `solis-wifi-r23` `8659f38a8` rebases the 150 Wi-Fi/BT patches unchanged).
+
+### 19.1 Root Cause (Confirmed on Real Silicon)
+
+- Live Part A1 telemetry on Rev 23 confirmed the board-level hardware wiring:
+  - At boot handover on a cable-in boot, `mtk-tphy` inherited `DTM1=0x00003f2f (forced 0xf)` with `ACR6=0x00000488 (vbuscmp 0)` and `DMON1=0x2a200000 (ad_vbusvalid 0)`.
+  - Even after enabling the analog VBUS comparator (`ACR6=0x00100482 vbuscmp_en 1`) with 5 V VBUS physically present, `DMON1` still read `0x2a20ff50 (ad_vbusvalid 0, ad_sessend 1, ad_bvalid 0, ad_avalid 0)`.
+- On the Solis Lite PCB, external VBUS is wired to the `TI BQ25601` charger and `MT6357` `CHRDET` interrupt, not to the MT6739 USB2 PHY analog VBUS comparator. Cable-in boots previously worked only because Preloader/LK left `DTM1` forced valid; on a battery cold-boot LK never forced `DTM1`, leaving MUSB permanently offline even after USB was plugged in.
+
+### 19.2 Architecture (5-Patch Base Series `0067`–`0071`)
+
+- **`0067` (`bq256xx_charger`):** Always emits `power_supply_changed()` on managed `MT6357_IRQ_CHRDET_EDGE` transitions even when the charge guard remains in `HOT`/`COLD`/`LATCHED`/`DEADLINE`, so VBUS consumers never miss plug/unplug edges.
+- **`0068` (`dt-bindings`):** Documents `mediatek,mt6739-tphy`, `mediatek,force-vbus`, `mediatek,mt6739-musb`, and `vbus-power-supply` (restricted to `dr_mode: peripheral`).
+- **`0069` (`phy-mtk-tphy`):** Adds opt-in `mediatek,force-vbus` mapping PHY `power_on`/`power_off` to atomic UTMI session `VALID`/`SESSEND` (`DTM1`), restores hardware control on exit, logs boot handover registers and exposes read-only debugfs state (`vbus`) torn down safely via LIFO `devm_add_action_or_reset`.
+- **`0070` (`musb` core + `mediatek` glue):**
+  - Gates `musb_pullup()` natively on `musb->softconnect && (!musb->vbus_gated || musb->vbus_active)` (avoiding `usb_udc_vbus_handler()`'s pre-bind `gadget->connected` lockout and `soft_connect` bypass).
+  - Registers the `vbus-power-supply` notifier and `device_link_add(DL_FLAG_AUTOREMOVE_CONSUMER)` before `musb_gadget_setup()` with a single serialized workqueue, bounded rechecks, fail-closed sampling (`ONLINE == 1 || 2`), and balanced teardown (`pre_exit` + `cancel_work_sync(&musb->vbus_detach_work)` before `musb_gadget_cleanup()`, `flush_delayed_work(&musb->gadget_work)` after `usb_del_gadget_udc()`).
+  - Publishes `musb->g.irq` (renaming `musb->nIrq` -> `musb->irq`), adds `.udc_async_callbacks` + `vbus_lock`/`synchronize_irq()` fencing in `musb_gadget_stop()`, caches gadget driver pointers across unlocked callbacks, serializes `musb_restore_context()` `POWER`/`INTRUSBE`/`DEVCTL` restores under `musb->lock`, publishes `pullup_pending` at request time, resyncs the glue via `vbus_resync` after deferred core detach recovery, and masks/ignores host/OTG-only `MUSB_INTR_SESSREQ` and `MUSB_INTR_CONNECT` throughout gated peripheral mode (preserving exact ungated behavior).
+- **`0071` (`mt6739-skyroam-solis-lite-stage2.dts`):** Opts Stage 2 / Debian / Wi-Fi into `mediatek,force-vbus` (`&u2port0`) and `vbus-power-supply = <&charger>` (`&usb`). **Stage 1 (`mt6739-skyroam-solis-lite.dts`) is completely untouched** (zero opt-in properties).
+
+### 19.3 Offline Verification & Independent Audit (Gate 1 `GO`)
+
+- **7-round adversarial code review (Codex):** Explicit **Gate 1 `GO`** with zero remaining defects.
+- **Style, schemas & builds:** `checkpatch.pl --strict --show-types` **0 errors / 0 warnings / 0 checks** on all 5 patches; `W=1 KCFLAGS=-Werror` clean across 7 configs (`build-arm`, `build-arm-wifi`, `nodbg`, `nopsy`, `hostonly`, `gadgetonly`, `tusb6010`); `dt_binding_check` and `dt-validate` clean on Stage 1, Stage 2, Wi-Fi, and pruned ODM-merged DTBs; zero new kernel-doc warnings.
+- **Host & mutation suites (ASan + UBSan):** T-PHY registers **63,579,473/63,579,473** + lifetime **35/35**, MUSB real-core/UDC/glue suite **640/640**, BQ25601 edges **23/23** + managed suite **30/30**, live verification scripts **161/161** (`ShellCheck 0.11.0` clean), and **128/128** mutants killed by named assertions (**0** signals).
+- **Pristine tarball replay:** `./kernel7/tools/apply_patches.sh` reproduced `base=1f1406ff6e4eb644c363b1df008de0844378cc6a` and `wifi=6a1dcdca6e8b250fca07fd4290546dc950960b7d` cleanly from `linux-7.3.6.tar.xz`.
+- **2× clean byte-reproducible builds (`./kernel7/build.sh`):** 4/4 boot images byte-for-byte identical across clean rebuilds (`mkbootimg_solis.py check --dtbo` passed on all 4):
+  - `boot_mainline7.img`: `aa4ef8e13b55f40f07fe032aa9be6a458e95ec0fd2b9d53a6534240967029cb9`
+  - `boot_mainline7_stage2.img`: `681418a7026d77b577f74fa49be67e078a563385e6fdf44a7ba82c41069ddcc4`
+  - `boot_mainline7_debian.img`: `ac103c6b090327fa438c291e80cc7e4f0178594dc1b0ef01f4c8f5bc56d7ff05`
+  - `boot_mainline7_debian_wifi.img`: `f83ca0422bb24f0b462d1a844afa7c9cb85994fb5f556a7e309d2aa4bbb5a913`
+- **QEMU non-regression (rebuilt `-M virt` Rev 23 kernel):** **371/371** checks passed (`rescue` 36/36, `debian` 99/99, `charger` 35/35, `wifi` 73/73, `bt` 128/128).
+
+### 19.4 Live Cable-Attached Option-B Verification (Part A PASS; Gate 2 Physical Pending)
+
+- Flashed Rev 23 `boot_mainline7_debian_wifi.img` (`12,019,712` B) to **`recovery` (`mmcblk0p2`) only** with exact SHA-256 readback (`f83ca042…`); Stock Android `boot` (`mmcblk0p25`) remained untouched (`408592b4…`).
+- **Part A1 (`A1-r23-plugged`, cable attached):**
+  - Fresh `1d6b:0104` high-speed enumeration on physical port, `rndis_host` + `cdc_acm` bound, DHCP lease + route + `ping 5/5`.
+  - Allowlisted device snapshot passed raw-register verification (`27/27` lines kept, `0` dropped): `force-vbus: valid`, `mode: device`, `powered: 1`, `DTM1 0x00003f2f`, `ACR6 0x00100482 (vbuscmp_en 1)`, `BC12C 0x00000000`, `Power 0xf0 (softconn=1)`, `DevCtl 0x99 (session=1 vbus=3)`, `udc state=configured speed=high-speed`, `gadget_suspended=0`, `bq256xx-charger online=1 Charging`.
+  - 50 MiB bulk transfer over USB gadget passed (`XFER_OK`); cleared `T-G3-5` Wi-Fi disabled marker (`solis-wifi enable`), brought up `solis-wifi` (`wlan0 operstate=up`, gateway ping `3/3`); `tainted=0`, `write_window_refused=0`, `0` kernel `WARNING`/`BUG`/`Oops` lines.
+- **Part A5 (clean return to Stock Android 8.1):**
+  - `systemctl reboot` cleanly executed `solis-shutdown` (`Debian root unmounted`, `/dev/loop0 released`, `mmcblk0p33 unmounted cleanly`, `mmcblk0 force_ro=1`, `cpu0 parked at 962 MHz`, `bq256xx CE inhibited`, `Restarting system`).
+  - Verified normal Stock Android 8.1 (`4.4.95+`, `ro.bootmode=normal`, `sys.boot_completed=1`, `para` sector 0 all zeros, `boot` `mmcblk0p25` untouched `408592b4…`, clean `console-ramoops-2`).
+- **Pending Gate 2 (Physical Acceptance):** Live electrical unplug/replug recording (Part A4), battery cold-boot with USB unplugged -> first plug -> unplug -> replug -> wall-charger / suspend checks (Part B), and 20-minute unplugged idle check (Part C).
+
+
 

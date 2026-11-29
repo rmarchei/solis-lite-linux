@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:00:00 +0000
+Subject: [PATCH] power: supply: bq256xx: notify listeners on every managed
+ VBUS edge
+
+In managed mode the CHRDET edge interrupt notifies power-supply
+listeners only when charging was not requested.  With charging
+requested it leaves the notification to the guard worker, which calls
+power_supply_changed() only when the guard state changes.  A guard that
+stays in a fault state (hot, cold, latched over-voltage, deadline, ...)
+across a plug or unplug therefore hides the VBUS edge, although ONLINE
+(REG08 PG_STAT) has changed.
+
+Call power_supply_changed() on every edge.  power_supply_changed()
+coalesces, so the extra call costs at most one more uevent when the
+guard state also changes.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/power/supply/bq256xx_charger.c b/drivers/power/supply/bq256xx_charger.c
+index 31a024ff8d9700131ae565fd1c1030c1530e8919..4bce71a83273528e6acfce11f568406fffd26ef9 100644
+--- a/drivers/power/supply/bq256xx_charger.c
++++ b/drivers/power/supply/bq256xx_charger.c
+@@ -2769,8 +2769,8 @@ static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
+ 	int ret;
+ 
+ 	if (bq->managed) {
++		struct power_supply *psy;
+ 		unsigned long flags;
+-		bool queue_now = false;
+ 		bool req;
+ 
+ 		/*
+@@ -2792,20 +2792,20 @@ static irqreturn_t bq256xx_irq_handler_thread(int irq, void *private)
+ 			bq->ce_enabled = false;
+ 			if (inh_ret)
+ 				bq->async_ce_error = true;
+-			if (req) {
++			if (req)
+ 				mod_delayed_work(bq256xx_guard_wq(bq),
+ 						 &bq->guard_work, 0);
+-				queue_now = true;
+-			}
+ 		}
+ 		spin_unlock_irqrestore(&bq->ce_lock, flags);
+ 
+-		if (!queue_now) {
+-			struct power_supply *psy = READ_ONCE(bq->charger);
+-
+-			if (psy)
+-				power_supply_changed(psy);
+-		}
++		/*
++		 * Every VBUS edge is a change of ONLINE, whatever the guard
++		 * worker decides: it only notifies when the guard state moves,
++		 * and a guard that stays in a fault state would hide the edge.
++		 */
++		psy = READ_ONCE(bq->charger);
++		if (psy)
++			power_supply_changed(psy);
+ 		return IRQ_HANDLED;
+ 	}
+ 

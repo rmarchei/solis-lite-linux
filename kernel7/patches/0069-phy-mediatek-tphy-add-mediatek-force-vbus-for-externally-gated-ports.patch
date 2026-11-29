@@ -1,0 +1,448 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:02:00 +0000
+Subject: [PATCH] phy: mediatek: tphy: add mediatek,force-vbus for externally
+ gated ports
+
+The U2 port's UTMI session inputs (VBUSVALID, AVALID, BVALID, SESSEND)
+come from its analog VBUS comparators unless the FORCE_* bits 13..10 of
+U2PHYDTM1 select the RG_* values instead.  The driver writes RG_* in
+power_on/power_off but never sets a FORCE_* bit, so those writes have
+no effect.  On the Skyroam Solis Lite (MT6739) the mainline gadget did
+not attach when the cable was plugged in after a battery cold boot,
+while the vendor kernel drives these four signals itself
+(set_usb_phy_mode()).
+
+Add an opt-in U2 port property, mediatek,force-vbus.  With it the driver
+owns those four FORCE_* bits and RG_BVALID:
+
+ - device mode, phy powered on:  session valid  (FORCE 0xf, RG 0x2c)
+ - device mode powered off, or no mode selected: session end
+   (FORCE 0xf, RG 0x10)
+ - host or OTG mode, and phy_exit(): released to the comparators
+
+Each change is a single U2PHYDTM1 write; a mode change writes the ID
+and session bits together.  phy_init() also clears the comparator
+enable a bootloader may have left set (power_on sets it again), and
+phy_exit() forgets the mode, so a later consumer starts from session
+end.  The property only maps phy power to a session: a controller using
+it has to power the phy on and off from a real VBUS indication, or the
+session stays valid with the cable out.
+
+For diagnosis, phy_init() logs once what it found (DTM0, DTM1, ACR6,
+BC12C, DMON1), and a read-only debugfs file "vbus" shows the forced
+state next to the comparator outputs.  The file is removed by a devm
+action on the port's phy device, which device_del() runs before that
+device releases its registers and clocks and before the parent frees
+the instance; debugfs_remove() drains readers and runs without
+phy->mutex, which the reader takes.
+
+Without the property the register accesses are unchanged.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/phy/mediatek/phy-mtk-tphy.c b/drivers/phy/mediatek/phy-mtk-tphy.c
+index acf5065295072c2d3c2ccf22151cb40bee200f52..a113e409763caffefffe895ff26861f05e578b4f 100644
+--- a/drivers/phy/mediatek/phy-mtk-tphy.c
++++ b/drivers/phy/mediatek/phy-mtk-tphy.c
+@@ -111,11 +111,26 @@
+ 
+ #define U3P_U2PHYDTM1		0x06C
+ #define P2C_RG_UART_EN			BIT(16)
++#define P2C_FORCE_VBUSVALID		BIT(13)
++#define P2C_FORCE_SESSEND		BIT(12)
++#define P2C_FORCE_BVALID		BIT(11)
++#define P2C_FORCE_AVALID		BIT(10)
+ #define P2C_FORCE_IDDIG		BIT(9)
+ #define P2C_RG_VBUSVALID		BIT(5)
+ #define P2C_RG_SESSEND			BIT(4)
++#define P2C_RG_BVALID			BIT(3)
+ #define P2C_RG_AVALID			BIT(2)
+ #define P2C_RG_IDDIG			BIT(1)
++#define P2C_FORCE_VBUS_MASK \
++		(P2C_FORCE_VBUSVALID | P2C_FORCE_SESSEND | \
++		P2C_FORCE_BVALID | P2C_FORCE_AVALID)
++
++/* read-only UTMI monitor: what the analog VBUS comparators report */
++#define U3P_U2PHYDMON1		0x074
++#define P2C_AD_USB20_BVALID		BIT(28)
++#define P2C_AD_USB20_VBUSVALID		BIT(26)
++#define P2C_AD_USB20_SESSEND		BIT(25)
++#define P2C_AD_USB20_AVALID		BIT(24)
+ 
+ #define U3P_U2PHYBC12C		0x080
+ #define P2C_RG_CHGDT_EN		BIT(0)
+@@ -309,6 +324,19 @@ struct u3phy_banks {
+ 	void __iomem *phya; /* include u3phya_da */
+ };
+ 
++/* what "mediatek,force-vbus" currently drives onto the UTMI VBUS signals */
++enum u2_vbus_force {
++	U2_VBUS_HW = 0,		/* not forced: the analog comparators decide */
++	U2_VBUS_SESSEND,	/* forced: no VBUS, B-session ended */
++	U2_VBUS_VALID,		/* forced: VBUS, A- and B-session valid */
++};
++
++static const char *const u2_vbus_force_names[] = {
++	[U2_VBUS_HW] = "hw",
++	[U2_VBUS_SESSEND] = "sessend",
++	[U2_VBUS_VALID] = "valid",
++};
++
+ struct mtk_phy_instance {
+ 	struct phy *phy;
+ 	void __iomem *port_base;
+@@ -334,6 +362,12 @@ struct mtk_phy_instance {
+ 	int pre_emphasis;
+ 	bool bc12_en;
+ 	bool type_force_mode;
++	/* USB2 only: "mediatek,force-vbus" and the state it drives */
++	bool force_vbus;
++	bool u2_powered;
++	enum phy_mode u2_mode;
++	enum u2_vbus_force u2_vbus;
++	struct dentry *vbus_dentry;
+ };
+ 
+ struct mtk_tphy {
+@@ -512,6 +546,68 @@ static void u2_phy_dbgfs_files_create(struct mtk_phy_instance *inst)
+ 				    inst, i,  &u2_phy_fops);
+ }
+ 
++/*
++ * Read-only view of the "mediatek,force-vbus" state: what the driver forces
++ * (DTM1) next to what the analog VBUS comparators report (DMON1), plus the
++ * comparator enable (ACR6) and the BC1.2 detect enable (BC12C).  Registers
++ * are only read while the phy is initialised (clocks on), under phy->mutex,
++ * which phy core holds around every phy op.  The file is removed by
++ * u2_phy_vbus_dbgfs_remove() before the port's registers and the instance
++ * go away.
++ */
++static int u2_phy_vbus_show(struct seq_file *sf, void *unused)
++{
++	struct mtk_phy_instance *inst = sf->private;
++	void __iomem *com = inst->u2_banks.com;
++	struct phy *phy = inst->phy;
++	u32 dtm1, dmon1, acr6, bc12c;
++	const char *mode;
++
++	mutex_lock(&phy->mutex);
++	switch (inst->u2_mode) {
++	case PHY_MODE_USB_HOST:
++		mode = "host";
++		break;
++	case PHY_MODE_USB_DEVICE:
++		mode = "device";
++		break;
++	case PHY_MODE_USB_OTG:
++		mode = "otg";
++		break;
++	default:
++		mode = "none";
++		break;
++	}
++	seq_printf(sf, "force-vbus: %s\nmode: %s\npowered: %d\n",
++		   u2_vbus_force_names[inst->u2_vbus], mode, inst->u2_powered);
++	if (!phy->init_count) {
++		mutex_unlock(&phy->mutex);
++		seq_puts(sf, "registers: not read, phy not initialised\n");
++		return 0;
++	}
++	dtm1 = readl(com + U3P_U2PHYDTM1);
++	dmon1 = readl(com + U3P_U2PHYDMON1);
++	acr6 = readl(com + U3P_USBPHYACR6);
++	bc12c = readl(com + U3P_U2PHYBC12C);
++	mutex_unlock(&phy->mutex);
++
++	seq_printf(sf, "DTM1: %#010x force %#x vbusvalid %d sessend %d bvalid %d avalid %d\n",
++		   dtm1, (u32)FIELD_GET(P2C_FORCE_VBUS_MASK, dtm1),
++		   !!(dtm1 & P2C_RG_VBUSVALID), !!(dtm1 & P2C_RG_SESSEND),
++		   !!(dtm1 & P2C_RG_BVALID), !!(dtm1 & P2C_RG_AVALID));
++	seq_printf(sf, "DMON1: %#010x ad_vbusvalid %d ad_sessend %d ad_bvalid %d ad_avalid %d\n",
++		   dmon1, !!(dmon1 & P2C_AD_USB20_VBUSVALID),
++		   !!(dmon1 & P2C_AD_USB20_SESSEND),
++		   !!(dmon1 & P2C_AD_USB20_BVALID),
++		   !!(dmon1 & P2C_AD_USB20_AVALID));
++	seq_printf(sf, "ACR6: %#010x vbuscmp_en %d\n",
++		   acr6, !!(acr6 & PA6_RG_U2_OTG_VBUSCMP_EN));
++	seq_printf(sf, "BC12C: %#010x chgdt_en %d\n",
++		   bc12c, !!(bc12c & P2C_RG_CHGDT_EN));
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(u2_phy_vbus);
++
+ static int u3_phy_params_show(struct seq_file *sf, void *unused)
+ {
+ 	struct mtk_phy_instance *inst = sf->private;
+@@ -661,6 +757,11 @@ static void phy_debugfs_init(struct mtk_phy_instance *inst)
+ 	switch (inst->type) {
+ 	case PHY_TYPE_USB2:
+ 		u2_phy_dbgfs_files_create(inst);
++		/* mtk_phy_xlate() runs once per phy_get(): create it once */
++		if (inst->force_vbus && !inst->vbus_dentry)
++			inst->vbus_dentry = debugfs_create_file("vbus", 0444,
++								inst->phy->debugfs, inst,
++								&u2_phy_vbus_fops);
+ 		break;
+ 	case PHY_TYPE_USB3:
+ 	case PHY_TYPE_PCIE:
+@@ -818,6 +919,105 @@ static void u2_phy_pll_26m_set(struct mtk_tphy *tphy,
+ 			 P2R_RG_U2PLL_FRA_EN | P2R_RG_U2PLL_REFCLK_SEL);
+ }
+ 
++/*
++ * "mediatek,force-vbus": drive the UTMI VBUSVALID/AVALID/BVALID/SESSEND
++ * signals from the phy state instead of the VBUS comparators.  In device
++ * mode the session is valid while the phy is powered on and ended while it
++ * is powered off or before a mode is selected; host and OTG mode, and
++ * phy_exit(), hand the signals back to the comparators.  The two forced
++ * patterns are the ones the vendor driver's set_usb_phy_mode() uses for the
++ * VBUS group.  Nothing here senses the cable: cable-out behaviour depends
++ * on the controller powering the phy on and off from a real VBUS
++ * indication, as the MediaTek MUSB glue does with "vbus-power-supply".
++ */
++static u32 u2_phy_vbus_force_bits(u32 tmp, enum u2_vbus_force state)
++{
++	switch (state) {
++	case U2_VBUS_VALID:
++		tmp &= ~P2C_RG_SESSEND;
++		tmp |= P2C_FORCE_VBUS_MASK | P2C_RG_VBUSVALID |
++		       P2C_RG_BVALID | P2C_RG_AVALID;
++		break;
++	case U2_VBUS_SESSEND:
++		tmp &= ~(P2C_RG_VBUSVALID | P2C_RG_BVALID | P2C_RG_AVALID);
++		tmp |= P2C_FORCE_VBUS_MASK | P2C_RG_SESSEND;
++		break;
++	default:
++		/* the RG_* values do not matter once the FORCE_* bits are clear */
++		tmp &= ~(P2C_FORCE_VBUS_MASK | P2C_RG_BVALID);
++		break;
++	}
++	return tmp;
++}
++
++static enum u2_vbus_force u2_phy_vbus_force_state(struct mtk_phy_instance *instance)
++{
++	switch (instance->u2_mode) {
++	case PHY_MODE_USB_HOST:
++	case PHY_MODE_USB_OTG:
++		return U2_VBUS_HW;
++	case PHY_MODE_USB_DEVICE:
++		return instance->u2_powered ? U2_VBUS_VALID : U2_VBUS_SESSEND;
++	default:
++		/* no mode chosen by the consumer yet: no session */
++		return U2_VBUS_SESSEND;
++	}
++}
++
++/* account for a state just written to DTM1 */
++static void u2_phy_vbus_force_note(struct mtk_tphy *tphy,
++				   struct mtk_phy_instance *instance,
++				   enum u2_vbus_force state, u32 dtm1)
++{
++	if (state == U2_VBUS_VALID && instance->u2_vbus != U2_VBUS_VALID)
++		dev_info(tphy->dev, "u2 port%u: force-vbus: session valid (DTM1 %#010x)\n",
++			 instance->index, dtm1);
++	else if (state != instance->u2_vbus)
++		dev_dbg(tphy->dev, "u2 port%u: force-vbus: %s -> %s (DTM1 %#010x)\n",
++			instance->index, u2_vbus_force_names[instance->u2_vbus],
++			u2_vbus_force_names[state], dtm1);
++	instance->u2_vbus = state;
++}
++
++static void u2_phy_vbus_force(struct mtk_tphy *tphy,
++			      struct mtk_phy_instance *instance,
++			      enum u2_vbus_force state)
++{
++	void __iomem *com = instance->u2_banks.com;
++	u32 tmp;
++
++	tmp = u2_phy_vbus_force_bits(readl(com + U3P_U2PHYDTM1), state);
++	writel(tmp, com + U3P_U2PHYDTM1);
++	u2_phy_vbus_force_note(tphy, instance, state, tmp);
++}
++
++static void u2_phy_vbus_force_update(struct mtk_tphy *tphy,
++				     struct mtk_phy_instance *instance)
++{
++	if (instance->force_vbus)
++		u2_phy_vbus_force(tphy, instance, u2_phy_vbus_force_state(instance));
++}
++
++/* one line per phy_init(): what the bootloader handed over (read only) */
++static void u2_phy_vbus_force_report(struct mtk_tphy *tphy,
++				     struct mtk_phy_instance *instance)
++{
++	void __iomem *com = instance->u2_banks.com;
++	u32 dtm0 = readl(com + U3P_U2PHYDTM0);
++	u32 dtm1 = readl(com + U3P_U2PHYDTM1);
++	u32 acr6 = readl(com + U3P_USBPHYACR6);
++	u32 bc12c = readl(com + U3P_U2PHYBC12C);
++	u32 dmon1 = readl(com + U3P_U2PHYDMON1);
++
++	dev_info(tphy->dev,
++		 "u2 port%u: force-vbus: inherited DTM0 %#010x DTM1 %#010x ACR6 %#010x BC12C %#010x DMON1 %#010x (forced %#x, vbuscmp %d, chgdt %d, ad_vbusvalid %d)\n",
++		 instance->index, dtm0, dtm1, acr6, bc12c, dmon1,
++		 (u32)FIELD_GET(P2C_FORCE_VBUS_MASK, dtm1),
++		 !!(acr6 & PA6_RG_U2_OTG_VBUSCMP_EN),
++		 !!(bc12c & P2C_RG_CHGDT_EN),
++		 !!(dmon1 & P2C_AD_USB20_VBUSVALID));
++}
++
+ static void u2_phy_instance_init(struct mtk_tphy *tphy,
+ 	struct mtk_phy_instance *instance)
+ {
+@@ -825,6 +1025,9 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
+ 	void __iomem *com = u2_banks->com;
+ 	u32 index = instance->index;
+ 
++	if (instance->force_vbus)
++		u2_phy_vbus_force_report(tphy, instance);
++
+ 	/* switch to USB function, and enable usb pll */
+ 	mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_UART_EN | P2C_FORCE_SUSPENDM);
+ 
+@@ -861,6 +1064,12 @@ static void u2_phy_instance_init(struct mtk_tphy *tphy,
+ 	/* Workaround only for mt8195, HW fix it for others (V3) */
+ 	u2_phy_pll_26m_set(tphy, instance);
+ 
++	/* drop whatever session and comparator state a bootloader left */
++	if (instance->force_vbus)
++		mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
++	instance->u2_powered = false;
++	u2_phy_vbus_force_update(tphy, instance);
++
+ 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
+ }
+ 
+@@ -874,15 +1083,22 @@ static void u2_phy_instance_power_on(struct mtk_tphy *tphy,
+ 	/* OTG Enable */
+ 	mtk_phy_set_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
+ 
+-	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
++	/* with force-vbus these change in one write, below */
++	if (!instance->force_vbus) {
++		mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+ 
+-	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
++		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
++	}
+ 
+ 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
+ 		mtk_phy_set_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
+ 
+ 		mtk_phy_set_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
+ 	}
++
++	instance->u2_powered = true;
++	u2_phy_vbus_force_update(tphy, instance);
++
+ 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
+ }
+ 
+@@ -896,9 +1112,11 @@ static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
+ 	/* OTG Disable */
+ 	mtk_phy_clear_bits(com + U3P_USBPHYACR6, PA6_RG_U2_OTG_VBUSCMP_EN);
+ 
+-	mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
++	if (!instance->force_vbus) {
++		mtk_phy_clear_bits(com + U3P_U2PHYDTM1, P2C_RG_VBUSVALID | P2C_RG_AVALID);
+ 
+-	mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
++		mtk_phy_set_bits(com + U3P_U2PHYDTM1, P2C_RG_SESSEND);
++	}
+ 
+ 	if (tphy->pdata->avoid_rx_sen_degradation && index) {
+ 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_RG_SUSPENDM | P2C_FORCE_SUSPENDM);
+@@ -906,6 +1124,9 @@ static void u2_phy_instance_power_off(struct mtk_tphy *tphy,
+ 		mtk_phy_clear_bits(com + U3D_U2PHYDCR0, P2C_RG_SIF_U2PLL_FORCE_ON);
+ 	}
+ 
++	instance->u2_powered = false;
++	u2_phy_vbus_force_update(tphy, instance);
++
+ 	dev_dbg(tphy->dev, "%s(%d)\n", __func__, index);
+ }
+ 
+@@ -921,6 +1142,13 @@ static void u2_phy_instance_exit(struct mtk_tphy *tphy,
+ 
+ 		mtk_phy_clear_bits(com + U3P_U2PHYDTM0, P2C_FORCE_SUSPENDM);
+ 	}
++
++	/* hand the session signals back; a new consumer picks a new mode */
++	if (instance->force_vbus) {
++		instance->u2_powered = false;
++		instance->u2_mode = PHY_MODE_INVALID;
++		u2_phy_vbus_force(tphy, instance, U2_VBUS_HW);
++	}
+ }
+ 
+ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+@@ -928,6 +1156,7 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 				     enum phy_mode mode)
+ {
+ 	struct u2phy_banks *u2_banks = &instance->u2_banks;
++	enum u2_vbus_force state = U2_VBUS_HW;
+ 	u32 tmp;
+ 
+ 	tmp = readl(u2_banks->com + U3P_U2PHYDTM1);
+@@ -945,7 +1174,17 @@ static void u2_phy_instance_set_mode(struct mtk_tphy *tphy,
+ 	default:
+ 		return;
+ 	}
++
++	/* ID and session bits change in the same write */
++	if (instance->force_vbus) {
++		instance->u2_mode = mode;
++		state = u2_phy_vbus_force_state(instance);
++		tmp = u2_phy_vbus_force_bits(tmp, state);
++	}
+ 	writel(tmp, u2_banks->com + U3P_U2PHYDTM1);
++
++	if (instance->force_vbus)
++		u2_phy_vbus_force_note(tphy, instance, state, tmp);
+ }
+ 
+ static void pcie_phy_instance_init(struct mtk_tphy *tphy,
+@@ -1133,6 +1372,7 @@ static void phy_parse_property(struct mtk_tphy *tphy,
+ 		return;
+ 
+ 	instance->bc12_en = device_property_read_bool(dev, "mediatek,bc12");
++	instance->force_vbus = device_property_read_bool(dev, "mediatek,force-vbus");
+ 	device_property_read_u32(dev, "mediatek,eye-src",
+ 				 &instance->eye_src);
+ 	device_property_read_u32(dev, "mediatek,eye-vrt",
+@@ -1509,6 +1749,21 @@ static struct phy *mtk_phy_xlate(struct device *dev,
+ 	return instance->phy;
+ }
+ 
++/*
++ * devm action on the port's phy device, registered after its register
++ * mapping and clocks: device_del() of that device runs it first, before it
++ * releases those, and before the parent device frees the instance - also
++ * when a consumer still holds a phy reference and delays phy_release().
++ * debugfs_remove() waits for readers that are inside the file; it is called
++ * without phy->mutex, which those readers take.
++ */
++static void u2_phy_vbus_dbgfs_remove(void *data)
++{
++	struct mtk_phy_instance *instance = data;
++
++	debugfs_remove(xchg(&instance->vbus_dentry, NULL));
++}
++
+ static const struct phy_ops mtk_tphy_ops = {
+ 	.init		= mtk_phy_init,
+ 	.exit		= mtk_phy_exit,
+@@ -1654,6 +1909,11 @@ static int mtk_tphy_probe(struct platform_device *pdev)
+ 		if (retval)
+ 			return retval;
+ 
++		retval = devm_add_action_or_reset(subdev, u2_phy_vbus_dbgfs_remove,
++						  instance);
++		if (retval)
++			return retval;
++
+ 		retval = phy_type_syscon_get(instance, child_np);
+ 		if (retval)
+ 			return retval;

@@ -1,0 +1,43 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:04:00 +0000
+Subject: [PATCH] ARM: dts: mediatek: solis-lite: gate USB2 VBUS on the BQ25601
+
+Let the BQ25601 charger report VBUS to the MUSB glue
+(vbus-power-supply) and have the T-PHY drive the UTMI session from phy
+power (mediatek,force-vbus).  The gadget then attaches when a powered
+cable is plugged in, also after a battery cold boot, and the D+ pull-up
+is off whenever the charger does not report VBUS.
+
+Only the stage 2 board file, which has the charger node, changes; stage
+2, Debian and the Wi-Fi board inherit it.  Stage 1 is unchanged.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+index ab74cb48bb4ecb3d95c78b8bd4808fe0f381966f..bbcd3fa49bf17b0f3851a8c08c48374285f40379 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dts
+@@ -166,6 +166,22 @@ &efuse {
+ 	status = "okay";
+ };
+ 
++/*
++ * USB peripheral session from the charger's view of VBUS: the stock kernel
++ * also decides attach and detach from the PMIC/charger, not from the USB2
++ * phy.  The MUSB glue powers the phy, and allows the D+ pull-up, only while
++ * the BQ25601 reports power good (ONLINE); force-vbus makes a powered phy
++ * signal a valid session.  Stage 1 has no charger node and keeps the
++ * Rev 22 behaviour.
++ */
++&u2port0 {
++	mediatek,force-vbus;
++};
++
++&usb {
++	vbus-power-supply = <&charger>;
++};
++
+ &thermal {
+ 	status = "okay";
+ };

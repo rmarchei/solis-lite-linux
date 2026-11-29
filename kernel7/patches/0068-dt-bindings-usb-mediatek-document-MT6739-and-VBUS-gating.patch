@@ -1,0 +1,99 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:01:00 +0000
+Subject: [PATCH] dt-bindings: usb: mediatek: document MT6739 and VBUS gating
+
+Document the MT6739 compatibles the Skyroam Solis Lite device tree
+already uses with the generic fallbacks: mediatek,mt6739-tphy with
+mediatek,generic-tphy-v1, and mediatek,mt6739-musb with
+mediatek,mtk-musb.
+
+Add two properties for a peripheral port whose VBUS is sensed outside
+the USB block:
+
+ - mediatek,force-vbus (T-PHY U2 port): drive the UTMI VBUSVALID,
+   AVALID, BVALID and SESSEND signals from the phy state in device
+   mode.  It does not sense the cable; the controller has to switch phy
+   power from a real VBUS indication.
+
+ - vbus-power-supply (MUSB): the power supply whose ONLINE property
+   reports VBUS.  Only meaningful with dr_mode = "peripheral", which the
+   schema enforces.  Like the Allwinner usb0_vbus_power-supply, it
+   carries no $ref: the core schema types *-supply properties.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/Documentation/devicetree/bindings/phy/mediatek,tphy.yaml b/Documentation/devicetree/bindings/phy/mediatek,tphy.yaml
+index ff5c77ef11765c6eb763425adbec5d3c43194bb7..1789eca3d6363f48a4bd106bdc783831e1961d5c 100644
+--- a/Documentation/devicetree/bindings/phy/mediatek,tphy.yaml
++++ b/Documentation/devicetree/bindings/phy/mediatek,tphy.yaml
+@@ -71,6 +71,7 @@ properties:
+       - items:
+           - enum:
+               - mediatek,mt2701-tphy
++              - mediatek,mt6739-tphy
+               - mediatek,mt7623-tphy
+               - mediatek,mt7622-tphy
+               - mediatek,mt8516-tphy
+@@ -247,6 +248,18 @@ patternProperties:
+           Specify the flag to enable BC1.2 if support it
+         type: boolean
+ 
++      mediatek,force-vbus:
++        description:
++          Drive the UTMI VBUSVALID, AVALID, BVALID and SESSEND signals of
++          the U2 port from the phy state instead of its VBUS comparators. In
++          device mode the session is valid while the phy is powered on, and
++          ended while it is powered off or no mode is selected. In host and
++          OTG mode the signals are left to the comparators. The property does
++          not sense the cable itself; it is meant for ports whose controller
++          powers the phy on and off from an external VBUS indication, such as
++          a charger. (U2 phy)
++        type: boolean
++
+       mediatek,force-mode:
+         description:
+           The force mode is used to manually switch the shared phy mode between
+diff --git a/Documentation/devicetree/bindings/usb/mediatek,musb.yaml b/Documentation/devicetree/bindings/usb/mediatek,musb.yaml
+index a39d38db7714719c110909fb424b5d43d2e66272..69f1eed76a350c2daa93e5614d43ec13e0063814 100644
+--- a/Documentation/devicetree/bindings/usb/mediatek,musb.yaml
++++ b/Documentation/devicetree/bindings/usb/mediatek,musb.yaml
+@@ -19,6 +19,7 @@ properties:
+       - enum:
+           - mediatek,mt8516-musb
+           - mediatek,mt2701-musb
++          - mediatek,mt6739-musb
+           - mediatek,mt7623-musb
+       - const: mediatek,mtk-musb
+ 
+@@ -62,6 +63,14 @@ properties:
+     description: A phandle to USB power domain node to control USB's MTCMOS
+     maxItems: 1
+ 
++  vbus-power-supply:
++    description:
++      Power supply, typically a charger, whose ONLINE property reports
++      whether VBUS is present. Peripheral mode only. The controller then
++      powers the phy and enables the D+ pull-up only while the supply
++      reports VBUS present, and keeps both off while it reports VBUS absent
++      or cannot be read.
++
+   connector:
+     $ref: /schemas/connector/usb-connector.yaml#
+     description: Connector for dual role switch
+@@ -70,6 +79,15 @@ properties:
+ dependencies:
+   usb-role-switch: [ connector ]
+   connector: [ usb-role-switch ]
++  vbus-power-supply: [ dr_mode ]
++
++if:
++  required:
++    - vbus-power-supply
++then:
++  properties:
++    dr_mode:
++      const: peripheral
+ 
+ required:
+   - compatible

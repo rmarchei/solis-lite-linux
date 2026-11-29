@@ -1,0 +1,1286 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sun, 29 Nov 2026 12:03:00 +0000
+Subject: [PATCH] usb: musb: gate the peripheral pull-up on VBUS reported by
+ the glue
+
+On a board whose USB2 phy does not sense VBUS, the MUSB peripheral
+pull-up follows only the gadget driver's request: a bound gadget keeps
+D+ pulled up with no cable.  The MediaTek glue powers the phy once at
+init, and the UDC core assumes VBUS present.
+
+Let a glue report VBUS to the MUSB core:
+
+ - The glue sets musb->vbus_gated in its init, before
+   musb_gadget_setup() publishes the gadget.  musb_gadget_work() then
+   sets SOFTCONN only while musb->vbus_active, whoever asked for the
+   pull-up (bind, an early bind during publication, soft_connect, queued
+   work).  The request is kept and applied by musb_vbus_set(musb, true).
+ - musb_vbus_set(musb, false) turns the pull-up off, ends the session as
+   a disconnect interrupt would (musb_g_disconnect()) and clears DEVCTL.
+   The UDC core's VBUS state and connection cache are left alone, so a
+   VBUS report before the gadget driver binds cannot leave the pull-up
+   off after the bind.
+ - VBUS is recorded, opening or closing the gate, before the controller
+   is resumed.  musb_restore_context() decides and writes the pull-up,
+   the interrupt enables and the session under the lock the gate
+   changes under, so that a resume never brings back a pull-up or a
+   session without VBUS, even one that began before the gate closed,
+   nor a pull-up the gadget no longer asks for.  With VBUS it sets the
+   pull-up the gadget asks for rather than the saved one: VBUS may have
+   come back, and the pull-up been applied, while a system resume ran.
+ - A pull-up change is marked pending with the request itself, and the
+   mark is cleared only where the pull-up is written: by the pull-up
+   work, musb_vbus_set() or the next system or runtime resume, whichever
+   comes first.  That resume also queues a work for the rest of a detach
+   the controller could not be resumed for; once that is done, a new
+   optional platform op, vbus_resync, lets the glue sample VBUS again.
+   Reporting the same state again retries at once; VBUS absent reported
+   again once the detach is done changes nothing.
+ - While the gate is closed, musb_restore_context() restores neither
+   SOFTCONN nor a session request, musb_start() and
+   musb_gadget_wakeup() request no session (SRP), and remote wakeup is
+   refused.  The session request and connect interrupts stay masked
+   while gated, also after a context restore, and one still latched is
+   ignored, with VBUS or without, so that neither can make the
+   peripheral an A-device or a host, hide another latched interrupt or
+   turn the next bus reset into a host one.
+
+Disconnects now also come from process context, outside the UDC core's
+connect_lock, so implement udc_async_callbacks: once the core has
+disabled them, before it calls ->unbind(), no ->disconnect, ->reset,
+->setup, ->suspend or ->resume starts, and one from musb_vbus_set() or
+the detach work that is running is waited for through vbus_lock.
+Rename nIrq to irq and publish it in gadget->irq before the gadget is
+published, so that the core also waits for the interrupt handler.
+soft_connect stops the UDC without disabling async callbacks:
+musb_gadget_stop() waits for both itself.  The callbacks read the
+gadget driver once, under the lock.
+
+musb_gadget_cleanup() cancelled the pull-up work before deleting the
+UDC, whose unbind can queue it again; drain it afterwards.
+
+MediaTek glue, with the optional "vbus-power-supply" (peripheral only):
+
+ - probe takes a reference to the supply, deferring until it exists, and
+   a device link to its parent.  The device tree's dr_mode and the role
+   in use must both be peripheral.  Without CONFIG_POWER_SUPPLY the
+   property is refused, not ignored.
+ - init leaves the phy powered off and registers the power-supply
+   notifier, the last step that can fail, before the gadget exists.
+ - One delayed work samples ONLINE (1 or 2 is VBUS; any other value or a
+   read error is none) and applies it: at start right away and three
+   more times 300 ms apart, and 100 ms after each supply event and again
+   three times, since power good can follow the charger's VBUS edge.
+ - VBUS present: phy_power_on(), then musb_vbus_set(true), on every
+   such sample.  Absent: musb_vbus_set(false), then phy_power_off(),
+   retried if it failed.  A detach that could not resume the controller
+   stays pending: it is retried up to ten more times, and completed
+   before a later attach.  A resync from the MUSB core queues the work
+   at once, unless removal has begun; a spinlock orders the two.
+ - Removal stops the notifier and the work in a new pre_exit op, which
+   musb_remove() calls before the gadget is torn down; it then forgets
+   a pending detach and drains the detach work.
+
+The glue's clocks and runtime PM reference are taken by the parent's
+probe but were released in the child's exit: a child rebind ran with the
+clocks off, the child's runtime PM was put and disabled twice, and the
+parent's never.  Release them in mtk_musb_remove().
+
+Without "vbus-power-supply" the MediaTek glue behaves as before; for
+other MUSB glues the async callback gating, the gadget IRQ, the stop
+fence and the cleanup order change, and a pull-up change that could not
+resume the controller is made on its next resume.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/usb/musb/mediatek.c b/drivers/usb/musb/mediatek.c
+index c6cbe718b1da2f8525b08d123f2dce1718d68572..c48ca14c41b1dea27ccbd074a650bff854723c3e 100644
+--- a/drivers/usb/musb/mediatek.c
++++ b/drivers/usb/musb/mediatek.c
+@@ -7,13 +7,18 @@
+  *  Yonglong Wu <yonglong.wu@mediatek.com>
+  */
+ 
++#include <linux/atomic.h>
+ #include <linux/clk.h>
+ #include <linux/dma-mapping.h>
+ #include <linux/module.h>
++#include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
++#include <linux/power_supply.h>
++#include <linux/spinlock.h>
+ #include <linux/usb/role.h>
++#include <linux/workqueue.h>
+ #include <linux/usb/usb_phy_generic.h>
+ #include "musb_core.h"
+ #include "musb_dma.h"
+@@ -39,6 +44,16 @@
+ 
+ #define MTK_MUSB_CLKS_NUM	3
+ 
++/*
++ * "vbus-power-supply": debounce, then a few more looks after each event
++ * and at start, since power good can follow the charger's VBUS edge
++ */
++#define MTK_MUSB_VBUS_DEBOUNCE_MS	100
++#define MTK_MUSB_VBUS_RECHECK_MS	300
++#define MTK_MUSB_VBUS_RECHECKS		3
++/* a controller detach that could not run (runtime PM): retry this often */
++#define MTK_MUSB_VBUS_DETACH_RETRIES	10
++
+ struct mtk_glue {
+ 	struct device *dev;
+ 	struct musb *musb;
+@@ -50,6 +65,19 @@ struct mtk_glue {
+ 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
+ 	enum usb_role role;
+ 	struct usb_role_switch *role_sw;
++	/* peripheral VBUS gating, only with "vbus-power-supply" */
++	struct power_supply *vbus_psy;
++	struct notifier_block vbus_nb;
++	struct delayed_work vbus_work;
++	atomic_t vbus_rechecks;
++	atomic_t vbus_detach_retries;
++	atomic_t vbus_ready;		/* events may queue vbus_work */
++	spinlock_t vbus_state_lock;	/* vbus_ready vs. a resync queueing vbus_work */
++	struct mutex vbus_lock;		/* vbus_online, detach_pending, phy_powered */
++	bool vbus_registered;
++	bool vbus_online;
++	bool detach_pending;		/* VBUS gone, controller not yet detached */
++	bool phy_powered;
+ };
+ 
+ static int mtk_musb_clks_get(struct mtk_glue *glue)
+@@ -215,6 +243,280 @@ static u16 mtk_musb_clearw(void __iomem *addr, unsigned int offset)
+ 	return data;
+ }
+ 
++#if IS_REACHABLE(CONFIG_POWER_SUPPLY)
++/*
++ * Peripheral VBUS gating: a power supply, typically the charger, reports
++ * VBUS instead of the phy's comparators.  While it reports VBUS present
++ * the phy is powered on (with "mediatek,force-vbus" that makes it signal
++ * a valid session) and the MUSB core may enable the D+ pull-up.  Any other
++ * answer, including a failed read, counts as "no VBUS": pull-up off,
++ * session ended, phy powered off.  All of it runs in vbus_work only.
++ */
++static bool mtk_musb_vbus_sample(struct mtk_glue *glue)
++{
++	union power_supply_propval val;
++	int ret;
++
++	ret = power_supply_get_property(glue->vbus_psy,
++					POWER_SUPPLY_PROP_ONLINE, &val);
++	/* 1: online, fixed; 2: online, programmable */
++	return !ret && (val.intval == 1 || val.intval == 2);
++}
++
++static void mtk_musb_vbus_phy_off(struct mtk_glue *glue)
++{
++	int ret;
++
++	if (!glue->phy_powered)
++		return;
++	ret = phy_power_off(glue->phy);
++	if (ret)
++		dev_err(glue->dev, "vbus offline, phy power off failed: %d\n",
++			ret);
++	else
++		glue->phy_powered = false;
++}
++
++/*
++ * Detach the controller: pull-up off, session ended, gadget disconnected.
++ * musb_vbus_set() closes the gate even when it cannot resume the
++ * controller; the rest is then still pending and retried.
++ */
++static int mtk_musb_vbus_detach(struct mtk_glue *glue)
++{
++	int ret;
++
++	if (!glue->detach_pending)
++		atomic_set(&glue->vbus_detach_retries, MTK_MUSB_VBUS_DETACH_RETRIES);
++	glue->detach_pending = true;
++	ret = musb_vbus_set(glue->musb, false);
++	if (!ret)
++		glue->detach_pending = false;
++	return ret;
++}
++
++static void mtk_musb_vbus_apply(struct mtk_glue *glue, bool online)
++{
++	struct musb *musb = glue->musb;
++	int ret;
++
++	lockdep_assert_held(&glue->vbus_lock);
++	if (!online) {
++		if (glue->vbus_online || glue->detach_pending) {
++			/* pull-up off and session ended first, then the phy */
++			if (glue->vbus_online)
++				dev_info(glue->dev, "vbus offline: disconnecting peripheral session\n");
++			glue->vbus_online = false;
++			mtk_musb_vbus_detach(glue);
++		}
++		/* also retries a power-off that failed */
++		mtk_musb_vbus_phy_off(glue);
++		return;
++	}
++
++	/* VBUS came back before a detach could finish: finish it first */
++	if (glue->detach_pending && mtk_musb_vbus_detach(glue))
++		return;
++	/* session first, then the pull-up */
++	if (!glue->phy_powered) {
++		ret = phy_power_on(glue->phy);
++		if (ret) {
++			dev_err(glue->dev, "vbus online, phy power on failed: %d\n",
++				ret);
++			return;
++		}
++		glue->phy_powered = true;
++	}
++	/*
++	 * Also when already online: that retries a pull-up change the
++	 * controller could not be resumed for.  VBUS is recorded even then,
++	 * and the MUSB core makes the change on its next resume.
++	 */
++	musb_vbus_set(musb, true);
++	if (glue->vbus_online)
++		return;
++	glue->vbus_online = true;
++	dev_info(glue->dev, "vbus online: enabling peripheral session\n");
++}
++
++static void mtk_musb_vbus_work(struct work_struct *work)
++{
++	struct mtk_glue *glue = container_of(to_delayed_work(work),
++					     struct mtk_glue, vbus_work);
++	bool online = mtk_musb_vbus_sample(glue);
++	bool pending;
++
++	mutex_lock(&glue->vbus_lock);
++	mtk_musb_vbus_apply(glue, online);
++	pending = glue->detach_pending;
++	mutex_unlock(&glue->vbus_lock);
++
++	/*
++	 * Power good can come after the charger's VBUS edge, or after the
++	 * first sample at start: look again a few times.  A pending detach
++	 * is retried a bounded number of times more.
++	 */
++	if (atomic_dec_if_positive(&glue->vbus_rechecks) >= 0 ||
++	    (pending && atomic_dec_if_positive(&glue->vbus_detach_retries) >= 0))
++		mod_delayed_work(system_power_efficient_wq, &glue->vbus_work,
++				 msecs_to_jiffies(MTK_MUSB_VBUS_RECHECK_MS));
++}
++
++static int mtk_musb_vbus_notify(struct notifier_block *nb,
++				unsigned long event, void *data)
++{
++	struct mtk_glue *glue = container_of(nb, struct mtk_glue, vbus_nb);
++
++	if (event != PSY_EVENT_PROP_CHANGED || data != glue->vbus_psy ||
++	    !atomic_read(&glue->vbus_ready))
++		return NOTIFY_DONE;
++
++	atomic_set(&glue->vbus_rechecks, MTK_MUSB_VBUS_RECHECKS);
++	mod_delayed_work(system_power_efficient_wq, &glue->vbus_work,
++			 msecs_to_jiffies(MTK_MUSB_VBUS_DEBOUNCE_MS));
++	return NOTIFY_OK;
++}
++
++/* from mtk_musb_init(): before the gadget is published, the only step that can fail */
++static int mtk_musb_vbus_register(struct mtk_glue *glue)
++{
++	struct musb *musb = glue->musb;
++	int ret;
++
++	if (!glue->vbus_psy)
++		return 0;
++
++	/* no pull-up until the first sample says VBUS */
++	musb->vbus_gated = true;
++	musb->vbus_active = false;
++
++	ret = power_supply_reg_notifier(&glue->vbus_nb);
++	if (ret)
++		return ret;
++	glue->vbus_registered = true;
++	return 0;
++}
++
++/* right after musb_gadget_setup(): start sampling, cannot fail */
++static void mtk_musb_vbus_start(struct mtk_glue *glue)
++{
++	if (!glue->vbus_psy || atomic_xchg(&glue->vbus_ready, 1))
++		return;
++
++	/* sample now and a few times more, even if no event ever comes */
++	atomic_set(&glue->vbus_rechecks, MTK_MUSB_VBUS_RECHECKS);
++	mod_delayed_work(system_power_efficient_wq, &glue->vbus_work, 0);
++}
++
++/*
++ * The MUSB core completed a detach it had kept pending (runtime PM): VBUS
++ * may have come back meanwhile, a replug the work saw only as a failed
++ * detach.  Sample again now.
++ */
++static void mtk_musb_vbus_resync(struct musb *musb)
++{
++	struct mtk_glue *glue = dev_get_drvdata(musb->controller->parent);
++	unsigned long flags;
++
++	if (!glue->vbus_psy)
++		return;
++	spin_lock_irqsave(&glue->vbus_state_lock, flags);
++	if (atomic_read(&glue->vbus_ready))
++		mod_delayed_work(system_power_efficient_wq, &glue->vbus_work, 0);
++	spin_unlock_irqrestore(&glue->vbus_state_lock, flags);
++}
++
++/* before musb_gadget_cleanup(), and again (no-op) in mtk_musb_exit() */
++static void mtk_musb_vbus_stop(struct mtk_glue *glue)
++{
++	unsigned long flags;
++
++	if (!glue->vbus_psy)
++		return;
++
++	/* no resync queues the work once this is done */
++	spin_lock_irqsave(&glue->vbus_state_lock, flags);
++	atomic_set(&glue->vbus_ready, 0);
++	spin_unlock_irqrestore(&glue->vbus_state_lock, flags);
++	/* unregister first: the notifier re-arms the work */
++	if (glue->vbus_registered) {
++		power_supply_unreg_notifier(&glue->vbus_nb);
++		glue->vbus_registered = false;
++	}
++	cancel_delayed_work_sync(&glue->vbus_work);
++}
++
++static int mtk_musb_vbus_get(struct mtk_glue *glue, enum usb_dr_mode dt_mode,
++			     enum usb_dr_mode mode)
++{
++	struct device *dev = glue->dev;
++	struct power_supply *psy;
++
++	if (!of_property_present(dev->of_node, "vbus-power-supply"))
++		return 0;
++
++	/* the device tree and the role actually used must both be peripheral */
++	if (dt_mode != USB_DR_MODE_PERIPHERAL || mode != USB_DR_MODE_PERIPHERAL)
++		return dev_err_probe(dev, -EINVAL,
++				     "vbus-power-supply needs dr_mode peripheral\n");
++
++	psy = devm_power_supply_get_by_reference(dev, "vbus-power-supply");
++	if (IS_ERR(psy))
++		return dev_err_probe(dev, PTR_ERR(psy),
++				     "cannot get the VBUS power supply\n");
++	if (!psy)
++		return dev_err_probe(dev, -EPROBE_DEFER,
++				     "VBUS power supply not registered yet\n");
++
++	/* unbinding the charger unbinds this driver first */
++	if (psy->dev.parent &&
++	    !device_link_add(dev, psy->dev.parent, DL_FLAG_AUTOREMOVE_CONSUMER))
++		return dev_err_probe(dev, -EINVAL,
++				     "cannot link to the VBUS power supply\n");
++
++	glue->vbus_psy = psy;
++	glue->vbus_nb.notifier_call = mtk_musb_vbus_notify;
++	INIT_DELAYED_WORK(&glue->vbus_work, mtk_musb_vbus_work);
++	atomic_set(&glue->vbus_rechecks, 0);
++	atomic_set(&glue->vbus_detach_retries, 0);
++	atomic_set(&glue->vbus_ready, 0);
++	spin_lock_init(&glue->vbus_state_lock);
++	mutex_init(&glue->vbus_lock);
++	return 0;
++}
++#else
++static void mtk_musb_vbus_phy_off(struct mtk_glue *glue)
++{
++}
++
++static void mtk_musb_vbus_resync(struct musb *musb)
++{
++}
++
++static int mtk_musb_vbus_register(struct mtk_glue *glue)
++{
++	return 0;
++}
++
++static void mtk_musb_vbus_start(struct mtk_glue *glue)
++{
++}
++
++static void mtk_musb_vbus_stop(struct mtk_glue *glue)
++{
++}
++
++static int mtk_musb_vbus_get(struct mtk_glue *glue, enum usb_dr_mode dt_mode,
++			     enum usb_dr_mode mode)
++{
++	/* never fall back to an ungated pull-up */
++	if (of_property_present(glue->dev->of_node, "vbus-power-supply"))
++		return dev_err_probe(glue->dev, -EOPNOTSUPP,
++				     "vbus-power-supply needs CONFIG_POWER_SUPPLY\n");
++	return 0;
++}
++#endif
++
+ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
+ {
+ 	struct device *dev = musb->controller;
+@@ -240,6 +542,10 @@ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
+ 		return -EINVAL;
+ 	}
+ 
++	/* called right after musb_gadget_setup() in peripheral mode */
++	if (mode == MUSB_PERIPHERAL)
++		mtk_musb_vbus_start(glue);
++
+ 	if (glue->phy_mode == new_mode)
+ 		return 0;
+ 
+@@ -278,12 +584,19 @@ static int mtk_musb_init(struct musb *musb)
+ 	if (ret)
+ 		goto err_phy_init;
+ 
+-	ret = phy_power_on(glue->phy);
+-	if (ret)
+-		goto err_phy_power_on;
++	/* with vbus-power-supply, phy power follows VBUS: mtk_musb_vbus_work() */
++	if (!glue->vbus_psy) {
++		ret = phy_power_on(glue->phy);
++		if (ret)
++			goto err_phy_power_on;
++	}
+ 
+ 	phy_set_mode(glue->phy, glue->phy_mode);
+ 
++	ret = mtk_musb_vbus_register(glue);
++	if (ret)
++		goto err_phy_power_on;
++
+ #if defined(CONFIG_USB_INVENTRA_DMA)
+ 	musb_writel(musb->mregs, MUSB_HSDMA_INTR,
+ 		    DMA_INTR_STATUS_MSK | DMA_INTR_UNMASK_SET_MSK);
+@@ -337,18 +650,31 @@ static int mtk_musb_exit(struct musb *musb)
+ 	struct mtk_glue *glue = dev_get_drvdata(dev->parent);
+ 
+ 	mtk_otg_switch_exit(glue);
+-	phy_power_off(glue->phy);
++	mtk_musb_vbus_stop(glue);
++	if (glue->vbus_psy)
++		mtk_musb_vbus_phy_off(glue);
++	else
++		phy_power_off(glue->phy);
++	glue->vbus_online = false;
++	glue->detach_pending = false;
+ 	phy_exit(glue->phy);
+-	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
+-
+-	pm_runtime_put_sync(dev);
+-	pm_runtime_disable(dev);
++	/* the clocks and runtime PM of the parent stay until mtk_musb_remove() */
+ 	return 0;
+ }
+ 
++static void mtk_musb_pre_exit(struct musb *musb)
++{
++	struct mtk_glue *glue = dev_get_drvdata(musb->controller->parent);
++
++	/* no VBUS event may reach the gadget once it starts going away */
++	mtk_musb_vbus_stop(glue);
++}
++
+ static const struct musb_platform_ops mtk_musb_ops = {
+ 	.quirks = MUSB_DMA_INVENTRA,
+ 	.init = mtk_musb_init,
++	.pre_exit = mtk_musb_pre_exit,
++	.vbus_resync = mtk_musb_vbus_resync,
+ 	.get_toggle = mtk_musb_get_toggle,
+ 	.set_toggle = mtk_musb_set_toggle,
+ 	.exit = mtk_musb_exit,
+@@ -404,6 +730,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
+ 	struct platform_device_info pinfo;
+ 	struct device *dev = &pdev->dev;
+ 	struct device_node *np = dev->of_node;
++	enum usb_dr_mode dt_mode;
+ 	int ret;
+ 
+ 	glue = devm_kzalloc(dev, sizeof(*glue), GFP_KERNEL);
+@@ -426,7 +753,8 @@ static int mtk_musb_probe(struct platform_device *pdev)
+ 
+ 	pdata->config = &mtk_musb_hdrc_config;
+ 	pdata->platform_ops = &mtk_musb_ops;
+-	pdata->mode = usb_get_dr_mode(dev);
++	dt_mode = usb_get_dr_mode(dev);
++	pdata->mode = dt_mode;
+ 
+ 	if (IS_ENABLED(CONFIG_USB_MUSB_HOST))
+ 		pdata->mode = USB_DR_MODE_HOST;
+@@ -451,6 +779,10 @@ static int mtk_musb_probe(struct platform_device *pdev)
+ 				"Error 'dr_mode' property\n");
+ 	}
+ 
++	ret = mtk_musb_vbus_get(glue, dt_mode, pdata->mode);
++	if (ret)
++		return ret;
++
+ 	glue->phy = devm_of_phy_get_by_index(dev, np, 0);
+ 	if (IS_ERR(glue->phy))
+ 		return dev_err_probe(dev, PTR_ERR(glue->phy),
+@@ -470,7 +802,9 @@ static int mtk_musb_probe(struct platform_device *pdev)
+ 
+ 	platform_set_drvdata(pdev, glue);
+ 	pm_runtime_enable(dev);
+-	pm_runtime_get_sync(dev);
++	ret = pm_runtime_resume_and_get(dev);
++	if (ret)
++		goto err_pm;
+ 
+ 	ret = clk_bulk_prepare_enable(MTK_MUSB_CLKS_NUM, glue->clks);
+ 	if (ret)
+@@ -498,6 +832,7 @@ static int mtk_musb_probe(struct platform_device *pdev)
+ 	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
+ err_enable_clk:
+ 	pm_runtime_put_sync(dev);
++err_pm:
+ 	pm_runtime_disable(dev);
+ err_unregister_usb_phy:
+ 	usb_phy_generic_unregister(glue->usb_phy);
+@@ -510,6 +845,10 @@ static void mtk_musb_remove(struct platform_device *pdev)
+ 	struct platform_device *usb_phy = glue->usb_phy;
+ 
+ 	platform_device_unregister(glue->musb_pdev);
++	/* acquired by mtk_musb_probe(), so released here, not by the child */
++	clk_bulk_disable_unprepare(MTK_MUSB_CLKS_NUM, glue->clks);
++	pm_runtime_put_sync(&pdev->dev);
++	pm_runtime_disable(&pdev->dev);
+ 	usb_phy_generic_unregister(usb_phy);
+ }
+ 
+diff --git a/drivers/usb/musb/musb_core.c b/drivers/usb/musb/musb_core.c
+index 73ac25f53698f491c6f5a0a8b14e7c99193c8367..0cef0fc232b9c9a1ef4414239dded934427c2e22 100644
+--- a/drivers/usb/musb/musb_core.c
++++ b/drivers/usb/musb/musb_core.c
+@@ -730,6 +730,15 @@ static irqreturn_t musb_handle_intr_sessreq(struct musb *musb, u8 devctl)
+ {
+ 	void __iomem *mbase = musb->mregs;
+ 
++	/*
++	 * VBUS from the glue: a fixed peripheral, never an A-device.  Ignore
++	 * the request; the other latched interrupts are still handled.
++	 */
++	if (musb->vbus_gated) {
++		musb_dbg(musb, "SessReq ignored: VBUS comes from the glue");
++		return IRQ_NONE;
++	}
++
+ 	if ((devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS
+ 			&& (devctl & MUSB_DEVCTL_BDEVICE)) {
+ 		musb_dbg(musb, "SessReq while on B state");
+@@ -882,10 +891,29 @@ static void musb_handle_intr_suspend(struct musb *musb, u8 devctl)
+ 	}
+ }
+ 
++/*
++ * The USB interrupts to enable: with VBUS from the glue the controller is
++ * a fixed peripheral, so neither a session request nor a connection.
++ */
++static inline u8 musb_intrusbe_mask(struct musb *musb)
++{
++	return musb->vbus_gated ?
++		0xf7 & ~(MUSB_INTR_SESSREQ | MUSB_INTR_CONNECT) : 0xf7;
++}
++
+ static void musb_handle_intr_connect(struct musb *musb, u8 devctl, u8 int_usb)
+ {
+ 	struct usb_hcd *hcd = musb->hcd;
+ 
++	/*
++	 * VBUS from the glue: a fixed peripheral, never a host.  Ignore the
++	 * connection, so that the next bus reset is a peripheral one.
++	 */
++	if (musb->vbus_gated) {
++		musb_dbg(musb, "CONNECT ignored: VBUS comes from the glue");
++		return;
++	}
++
+ 	musb->is_active = 1;
+ 	musb->ep0_stage = MUSB_EP0_START;
+ 
+@@ -1174,7 +1202,7 @@ static void musb_enable_interrupts(struct musb *musb)
+ 	musb_writew(regs, MUSB_INTRTXE, musb->intrtxe);
+ 	musb->intrrxe = musb->epmask & 0xfffe;
+ 	musb_writew(regs, MUSB_INTRRXE, musb->intrrxe);
+-	musb_writeb(regs, MUSB_INTRUSBE, 0xf7);
++	musb_writeb(regs, MUSB_INTRUSBE, musb_intrusbe_mask(musb));
+ 
+ }
+ 
+@@ -1215,7 +1243,8 @@ void musb_start(struct musb *musb)
+ 	    musb_get_state(musb) != OTG_STATE_A_WAIT_BCON &&
+ 	    (devctl & MUSB_DEVCTL_VBUS) == MUSB_DEVCTL_VBUS) {
+ 		musb->is_active = 1;
+-	} else {
++	} else if (!musb->vbus_gated) {
++		/* no SRP when the glue reports VBUS: it starts the session */
+ 		devctl |= MUSB_DEVCTL_SESSION;
+ 	}
+ 
+@@ -2157,7 +2186,7 @@ static struct musb *allocate_instance(struct device *dev,
+ 	musb->a_wait_bcon = OTG_TIME_A_WAIT_BCON;
+ 	musb->mregs = mbase;
+ 	musb->ctrl_base = mbase;
+-	musb->nIrq = -ENODEV;
++	musb->irq = -ENODEV;
+ 	musb->config = config;
+ 	BUG_ON(musb->config->num_eps > MUSB_C_NUM_EPS);
+ 	for (epnum = 0, ep = musb->endpoints;
+@@ -2188,10 +2217,10 @@ static void musb_free(struct musb *musb)
+ 	 * cleanup after everything's been de-activated.
+ 	 */
+ 
+-	if (musb->nIrq >= 0) {
++	if (musb->irq >= 0) {
+ 		if (musb->irq_wake)
+-			disable_irq_wake(musb->nIrq);
+-		free_irq(musb->nIrq, musb);
++			disable_irq_wake(musb->irq);
++		free_irq(musb->irq, musb);
+ 	}
+ 
+ 	musb_host_free(musb);
+@@ -2299,12 +2328,12 @@ static void musb_deassert_reset(struct work_struct *work)
+  * Perform generic per-controller initialization.
+  *
+  * @dev: the controller (already clocked, etc)
+- * @nIrq: IRQ number
++ * @irq: IRQ number
+  * @ctrl: virtual address of controller registers,
+  *	not yet corrected for platform-specific offsets
+  */
+ static int
+-musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
++musb_init_controller(struct device *dev, int irq, void __iomem *ctrl)
+ {
+ 	int			status;
+ 	struct musb		*musb;
+@@ -2328,6 +2357,7 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
+ 
+ 	spin_lock_init(&musb->lock);
+ 	spin_lock_init(&musb->list_lock);
++	mutex_init(&musb->vbus_lock);
+ 	musb->min_power = plat->min_power;
+ 	musb->ops = plat->platform_ops;
+ 	musb->port_mode = plat->mode;
+@@ -2491,6 +2521,7 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
+ 	INIT_DELAYED_WORK(&musb->irq_work, musb_irq_work);
+ 	INIT_DELAYED_WORK(&musb->deassert_reset_work, musb_deassert_reset);
+ 	INIT_DELAYED_WORK(&musb->finish_resume_work, musb_host_finish_resume);
++	INIT_WORK(&musb->vbus_detach_work, musb_vbus_detach_work);
+ 
+ 	/* setup musb parts of the core (especially endpoints) */
+ 	status = musb_core_init(plat->config->multipoint
+@@ -2502,14 +2533,16 @@ musb_init_controller(struct device *dev, int nIrq, void __iomem *ctrl)
+ 	timer_setup(&musb->otg_timer, musb_otg_timer_func, 0);
+ 
+ 	/* attach to the IRQ */
+-	if (request_irq(nIrq, musb->isr, IRQF_SHARED, dev_name(dev), musb)) {
+-		dev_err(dev, "request_irq %d failed!\n", nIrq);
++	if (request_irq(irq, musb->isr, IRQF_SHARED, dev_name(dev), musb)) {
++		dev_err(dev, "request_irq %d failed!\n", irq);
+ 		status = -ENODEV;
+ 		goto fail3;
+ 	}
+-	musb->nIrq = nIrq;
++	musb->irq = irq;
++	/* before the gadget is published: the UDC core waits for its callbacks */
++	musb->g.irq = irq;
+ 	/* FIXME this handles wakeup irqs wrong */
+-	if (enable_irq_wake(nIrq) == 0) {
++	if (enable_irq_wake(irq) == 0) {
+ 		musb->irq_wake = 1;
+ 		device_init_wakeup(dev, 1);
+ 	} else {
+@@ -2628,6 +2661,18 @@ static void musb_remove(struct platform_device *pdev)
+ 	 *  - Peripheral mode: peripheral is deactivated (or never-activated)
+ 	 *  - OTG mode: both roles are deactivated (or never-activated)
+ 	 */
++	if (musb->ops->pre_exit)
++		musb->ops->pre_exit(musb);
++
++	/*
++	 * No VBUS report comes now, and deleting the UDC below ends any
++	 * session: forget a pending detach, so that no resume queues it
++	 */
++	spin_lock_irqsave(&musb->lock, flags);
++	musb->detach_pending = false;
++	spin_unlock_irqrestore(&musb->lock, flags);
++	cancel_work_sync(&musb->vbus_detach_work);
++
+ 	musb_exit_debugfs(musb);
+ 
+ 	cancel_delayed_work_sync(&musb->irq_work);
+@@ -2727,24 +2772,45 @@ static void musb_restore_context(struct musb *musb)
+ 	int i;
+ 	void __iomem *musb_base = musb->mregs;
+ 	void __iomem *epio;
++	unsigned long flags;
++	u8 intrusbe;
+ 	u8 power;
+ 
+ 	musb_writew(musb_base, MUSB_FRAME, musb->context.frame);
+ 	musb_writeb(musb_base, MUSB_TESTMODE, musb->context.testmode);
+ 	musb_writeb(musb_base, MUSB_ULPI_BUSCONTROL, musb->context.busctl);
+ 
++	/*
++	 * Decide and write the pull-up, the interrupt enables and the session
++	 * under the lock musb_vbus_set() changes the gate under: nothing from
++	 * before the gate closed lands after it, and a pull-up applied since
++	 * the context was saved is not undone.
++	 */
++	spin_lock_irqsave(&musb->lock, flags);
+ 	/* Don't affect SUSPENDM/RESUME bits in POWER reg */
+ 	power = musb_readb(musb_base, MUSB_POWER);
+ 	power &= MUSB_POWER_SUSPENDM | MUSB_POWER_RESUME;
+ 	musb->context.power &= ~(MUSB_POWER_SUSPENDM | MUSB_POWER_RESUME);
+ 	power |= musb->context.power;
++	intrusbe = musb->context.intrusbe;
++	if (musb->vbus_gated) {
++		/* the pull-up the gadget wants with VBUS, whatever was saved */
++		if (musb->vbus_active && musb->softconnect)
++			power |= MUSB_POWER_SOFTCONN;
++		else
++			power &= ~MUSB_POWER_SOFTCONN;
++		intrusbe &= musb_intrusbe_mask(musb);
++	}
+ 	musb_writeb(musb_base, MUSB_POWER, power);
+ 
+ 	musb_writew(musb_base, MUSB_INTRTXE, musb->intrtxe);
+ 	musb_writew(musb_base, MUSB_INTRRXE, musb->intrrxe);
+-	musb_writeb(musb_base, MUSB_INTRUSBE, musb->context.intrusbe);
+-	if (musb->context.devctl & MUSB_DEVCTL_SESSION)
++	musb_writeb(musb_base, MUSB_INTRUSBE, intrusbe);
++	/* ... and no session request without VBUS */
++	if ((musb->context.devctl & MUSB_DEVCTL_SESSION) &&
++	    !(musb->vbus_gated && !musb->vbus_active))
+ 		musb_writeb(musb_base, MUSB_DEVCTL, musb->context.devctl);
++	spin_unlock_irqrestore(&musb->lock, flags);
+ 
+ 	for (i = 0; i < musb->config->num_eps; ++i) {
+ 		epio = musb->endpoints[i].regs;
+@@ -2877,6 +2943,7 @@ static int musb_resume(struct device *dev)
+ 	}
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
++	musb_g_resume_pending(musb);
+ 	error = musb_run_resume_work(musb);
+ 	if (error)
+ 		dev_err(musb->controller, "resume work failed with %i\n",
+@@ -2919,6 +2986,7 @@ static int musb_runtime_resume(struct device *dev)
+ 	musb_restore_context(musb);
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
++	musb_g_resume_pending(musb);
+ 	error = musb_run_resume_work(musb);
+ 	if (error)
+ 		dev_err(musb->controller, "resume work failed with %i\n",
+diff --git a/drivers/usb/musb/musb_core.h b/drivers/usb/musb/musb_core.h
+index 91b5b6b66f963a2f42e766bfe62271620e3223b8..03bd092c3663c16a4d424150700c51bae0389995 100644
+--- a/drivers/usb/musb/musb_core.h
++++ b/drivers/usb/musb/musb_core.h
+@@ -132,6 +132,12 @@ struct musb_io;
+  * @dma_exit:	platform specific dma exit function
+  * @init:	turns on clocks, sets up platform-specific registers, etc
+  * @exit:	undoes @init
++ * @pre_exit:	optional, called first on removal, before the gadget and
++ *		host sides are torn down
++ * @vbus_resync: optional, for a glue that reports VBUS (musb_vbus_set()):
++ *		called when the core completed a VBUS-loss detach it had
++ *		kept pending, from process context; the glue samples VBUS
++ *		again
+  * @set_mode:	forcefully changes operating mode
+  * @try_idle:	tries to idle the IP
+  * @recover:	platform-specific babble recovery
+@@ -157,6 +163,8 @@ struct musb_platform_ops {
+ 
+ 	int	(*init)(struct musb *musb);
+ 	int	(*exit)(struct musb *musb);
++	void	(*pre_exit)(struct musb *musb);
++	void	(*vbus_resync)(struct musb *musb);
+ 
+ 	void	(*enable)(struct musb *musb);
+ 	void	(*disable)(struct musb *musb);
+@@ -341,7 +349,7 @@ struct musb {
+ 
+ 	enum usb_otg_state	otg_state;
+ 
+-	int nIrq;
++	int irq;
+ 	unsigned		irq_wake:1;
+ 
+ 	struct musb_hw_ep	 endpoints[MUSB_C_NUM_EPS];
+@@ -409,6 +417,24 @@ struct musb {
+ 	struct usb_gadget_driver *gadget_driver;	/* its driver */
+ 	struct usb_hcd		*hcd;			/* the usb hcd */
+ 
++	/*
++	 * Peripheral VBUS from the glue instead of the phy, see
++	 * musb_vbus_set(): vbus_gated is set by the glue's init, before the
++	 * gadget is published; the pull-up is then on only while
++	 * vbus_active.  pullup_pending, a POWER.SOFTCONN update, is set with
++	 * the request and cleared only when the pull-up is written, by the
++	 * pull-up work, musb_vbus_set() or the next resume; detach_pending,
++	 * the rest of a VBUS loss, is made by vbus_detach_work, which that
++	 * resume queues.  The bools change under @lock.
++	 */
++	bool			vbus_gated;
++	bool			vbus_active;
++	bool			pullup_pending;
++	bool			detach_pending;
++	bool			async_callbacks;
++	struct mutex		vbus_lock;	/* musb_vbus_set() vs. async callbacks */
++	struct work_struct	vbus_detach_work;
++
+ 	const struct musb_hdrc_config *config;
+ 
+ 	int			xceiv_old_state;
+@@ -542,6 +568,12 @@ static inline void musb_platform_try_idle(struct musb *musb,
+ 		musb->ops->try_idle(musb, timeout);
+ }
+ 
++static inline void musb_platform_vbus_resync(struct musb *musb)
++{
++	if (musb->ops->vbus_resync)
++		musb->ops->vbus_resync(musb);
++}
++
+ static inline int  musb_platform_recover(struct musb *musb)
+ {
+ 	if (!musb->ops->recover)
+diff --git a/drivers/usb/musb/musb_gadget.c b/drivers/usb/musb/musb_gadget.c
+index 016d3f3fc1e053e7318bd7324f84c9399f71bde5..766c02812ba43b2109169d8e1ecf0ea5614f7805 100644
+--- a/drivers/usb/musb/musb_gadget.c
++++ b/drivers/usb/musb/musb_gadget.c
+@@ -1521,6 +1521,12 @@ static int musb_gadget_wakeup(struct usb_gadget *gadget)
+ 
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 
++	/* with VBUS from the glue: no remote wakeup or SRP while it reports none */
++	if (musb->vbus_gated && !musb->vbus_active) {
++		status = -EOPNOTSUPP;
++		goto done;
++	}
++
+ 	switch (musb_get_state(musb)) {
+ 	case OTG_STATE_B_PERIPHERAL:
+ 		/* NOTE:  OTG state machine doesn't include B_SUSPENDED;
+@@ -1631,17 +1637,185 @@ static int musb_gadget_vbus_draw(struct usb_gadget *gadget, unsigned mA)
+ 	return usb_phy_set_power(musb->xceiv, mA);
+ }
+ 
++/*
++ * The pull-up the gadget driver asked for, unless the glue reports no
++ * VBUS; under musb->lock.  The only place a pending change is consumed.
++ */
++static void musb_g_apply_pullup(struct musb *musb)
++{
++	musb_pullup(musb, musb->softconnect &&
++		    (!musb->vbus_gated || musb->vbus_active));
++	musb->pullup_pending = false;
++}
++
+ static void musb_gadget_work(struct work_struct *work)
+ {
+ 	struct musb *musb;
+ 	unsigned long flags;
++	bool on;
+ 
+ 	musb = container_of(work, struct musb, gadget_work.work);
+-	pm_runtime_get_sync(musb->controller);
++	if (pm_runtime_resume_and_get(musb->controller) < 0) {
++		/* still pending: the next resume applies it, if none did yet */
++		spin_lock_irqsave(&musb->lock, flags);
++		on = musb->softconnect;
++		spin_unlock_irqrestore(&musb->lock, flags);
++		dev_err(musb->controller, "pull-up %s: cannot resume\n",
++			str_on_off(on));
++		return;
++	}
++	spin_lock_irqsave(&musb->lock, flags);
++	musb_g_apply_pullup(musb);
++	spin_unlock_irqrestore(&musb->lock, flags);
++	pm_runtime_put_autosuspend(musb->controller);
++}
++
++/*
++ * The controller side of a VBUS loss, once it is recorded: pull-up off,
++ * the session ended as a disconnect interrupt would end it, DEVCTL
++ * cleared.  With vbus_lock held; a no-op unless a detach is pending.
++ * Return: 1 if it detached, 0 if nothing was pending, or the errno of a
++ * failed resume: the detach stays pending.
++ */
++static int musb_vbus_detach(struct musb *musb)
++{
++	unsigned long flags;
++	bool pending;
++	int ret;
++
++	lockdep_assert_held(&musb->vbus_lock);
++	spin_lock_irqsave(&musb->lock, flags);
++	pending = musb->detach_pending && !musb->vbus_active;
++	spin_unlock_irqrestore(&musb->lock, flags);
++	if (!pending)
++		return 0;
++
++	ret = pm_runtime_resume_and_get(musb->controller);
++	if (ret < 0) {
++		dev_err(musb->controller, "vbus off: cannot resume: %d\n", ret);
++		return ret;
++	}
++
++	spin_lock_irqsave(&musb->lock, flags);
++	/* the gate is closed: the pull-up goes off */
++	musb_g_apply_pullup(musb);
++	musb->ep0_state = MUSB_EP0_STAGE_IDLE;
++	musb->ackpend = 0;
++	if (musb->gadget_driver) {
++		musb_g_disconnect(musb);
++	} else {
++		/* unbound: musb_gadget_stop() left only the speed */
++		musb->g.speed = USB_SPEED_UNKNOWN;
++		musb->is_active = 0;
++	}
++	/* end the session too: musb_g_disconnect() keeps SESSION */
++	musb_writeb(musb->mregs, MUSB_DEVCTL, 0);
++	musb->detach_pending = false;
++	spin_unlock_irqrestore(&musb->lock, flags);
++	pm_runtime_put_autosuspend(musb->controller);
++
++	/* a pull-up request may be in flight: let it see VBUS absent */
++	flush_delayed_work(&musb->gadget_work);
++	return 1;
++}
++
++/**
++ * musb_vbus_set - report peripheral VBUS from outside the controller
++ * @musb: the controller; its glue set musb->vbus_gated before
++ *	musb_gadget_setup()
++ * @active: VBUS present
++ *
++ * For a glue layer whose phy does not sense VBUS itself.  While VBUS is
++ * absent the D+ pull-up stays off, whatever the gadget driver requests;
++ * the request is kept and applied when VBUS returns.  Losing VBUS ends the
++ * session as a disconnect interrupt would.  The glue reports VBUS present
++ * after the phy signals a valid session, and absent before it ends it.
++ *
++ * VBUS is recorded before the controller is resumed, so that its context
++ * restore never brings back a pull-up or a session without VBUS.  What
++ * the controller cannot be resumed for stays pending: the next resume
++ * applies the pull-up and queues the rest of a detach, after which the
++ * glue's vbus_resync op lets it look at VBUS again.  Reporting the same
++ * state again retries it at once.  VBUS present is recorded only once a
++ * pending detach is complete.
++ *
++ * Context: process context, may sleep.
++ * Return: 0, or a negative errno if the controller could not be resumed.
++ */
++int musb_vbus_set(struct musb *musb, bool active)
++{
++	unsigned long flags;
++	bool todo;
++	int ret;
++
++	mutex_lock(&musb->vbus_lock);
++	if (!active) {
++		/* close the gate first */
++		spin_lock_irqsave(&musb->lock, flags);
++		if (musb->vbus_active)
++			musb->detach_pending = true;
++		musb->vbus_active = false;
++		spin_unlock_irqrestore(&musb->lock, flags);
++		ret = musb_vbus_detach(musb);
++		goto out;
++	}
++
++	/* VBUS came back before the last loss was handled: finish that */
++	ret = musb_vbus_detach(musb);
++	if (ret < 0)
++		goto out;
++
++	/* published before the resume, so that any resume can apply it */
++	spin_lock_irqsave(&musb->lock, flags);
++	if (!musb->vbus_active)
++		musb->pullup_pending = true;
++	todo = musb->pullup_pending;
++	musb->vbus_active = true;
++	spin_unlock_irqrestore(&musb->lock, flags);
++	if (!todo)
++		goto out;
++
++	ret = pm_runtime_resume_and_get(musb->controller);
++	if (ret < 0) {
++		dev_err(musb->controller, "vbus on: cannot resume: %d\n", ret);
++		goto out;
++	}
+ 	spin_lock_irqsave(&musb->lock, flags);
+-	musb_pullup(musb, musb->softconnect);
++	musb_g_apply_pullup(musb);
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+ 	pm_runtime_put_autosuspend(musb->controller);
++out:
++	mutex_unlock(&musb->vbus_lock);
++	return ret < 0 ? ret : 0;
++}
++EXPORT_SYMBOL_GPL(musb_vbus_set);
++
++/* queued by musb_g_resume_pending(): the rest of a VBUS loss */
++void musb_vbus_detach_work(struct work_struct *work)
++{
++	struct musb *musb = container_of(work, struct musb, vbus_detach_work);
++	int ret;
++
++	mutex_lock(&musb->vbus_lock);
++	ret = musb_vbus_detach(musb);
++	mutex_unlock(&musb->vbus_lock);
++
++	/* VBUS may have come back while the detach waited: the glue looks again */
++	if (ret > 0)
++		musb_platform_vbus_resync(musb);
++}
++
++/*
++ * From the controller's system and runtime resume, under musb->lock,
++ * after its context restore: make what the controller could not be
++ * resumed for, the pull-up now, the detach in process context.
++ */
++void musb_g_resume_pending(struct musb *musb)
++{
++	if (musb->pullup_pending)
++		musb_g_apply_pullup(musb);
++	if (musb->vbus_gated && !musb->vbus_active && musb->detach_pending)
++		schedule_work(&musb->vbus_detach_work);
+ }
+ 
+ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
+@@ -1657,6 +1831,8 @@ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
+ 	spin_lock_irqsave(&musb->lock, flags);
+ 	if (is_on != musb->softconnect) {
+ 		musb->softconnect = is_on;
++		/* applied by the work, or by a resume that comes first */
++		musb->pullup_pending = true;
+ 		schedule_delayed_work(&musb->gadget_work, 0);
+ 	}
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+@@ -1664,6 +1840,23 @@ static int musb_gadget_pullup(struct usb_gadget *gadget, int is_on)
+ 	return 0;
+ }
+ 
++/*
++ * Called by the UDC core around binding a gadget driver.  Once disabled,
++ * no ->disconnect, ->reset, ->setup, ->suspend or ->resume starts; one from
++ * musb_vbus_set() that is running is waited for (vbus_lock).
++ */
++static void musb_gadget_async_callbacks(struct usb_gadget *gadget, bool enable)
++{
++	struct musb	*musb = gadget_to_musb(gadget);
++	unsigned long	flags;
++
++	mutex_lock(&musb->vbus_lock);
++	spin_lock_irqsave(&musb->lock, flags);
++	musb->async_callbacks = enable;
++	spin_unlock_irqrestore(&musb->lock, flags);
++	mutex_unlock(&musb->vbus_lock);
++}
++
+ static int musb_gadget_start(struct usb_gadget *g,
+ 		struct usb_gadget_driver *driver);
+ static int musb_gadget_stop(struct usb_gadget *g);
+@@ -1677,6 +1870,7 @@ static const struct usb_gadget_ops musb_gadget_operations = {
+ 	.pullup			= musb_gadget_pullup,
+ 	.udc_start		= musb_gadget_start,
+ 	.udc_stop		= musb_gadget_stop,
++	.udc_async_callbacks	= musb_gadget_async_callbacks,
+ };
+ 
+ /* ----------------------------------------------------------------------- */
+@@ -1808,8 +2002,9 @@ void musb_gadget_cleanup(struct musb *musb)
+ 	if (musb->port_mode == MUSB_HOST)
+ 		return;
+ 
+-	cancel_delayed_work_sync(&musb->gadget_work);
+ 	usb_del_gadget_udc(&musb->g);
++	/* unbinding the gadget driver above may have queued a pull-up change */
++	flush_delayed_work(&musb->gadget_work);
+ }
+ 
+ /*
+@@ -1905,6 +2100,16 @@ static int musb_gadget_stop(struct usb_gadget *g)
+ 	musb_platform_try_idle(musb, 0);
+ 	spin_unlock_irqrestore(&musb->lock, flags);
+ 
++	/*
++	 * The driver may still be in a callback: from musb_vbus_set(), or
++	 * from the interrupt handler.  soft_connect stops the UDC without
++	 * disabling async callbacks first, so wait for both here.
++	 */
++	mutex_lock(&musb->vbus_lock);
++	mutex_unlock(&musb->vbus_lock);
++	if (musb->g.irq > 0)
++		synchronize_irq(musb->g.irq);
++
+ 	/*
+ 	 * FIXME we need to be able to register another
+ 	 * gadget driver here and have everything work;
+@@ -1924,6 +2129,8 @@ static int musb_gadget_stop(struct usb_gadget *g)
+ 
+ void musb_g_resume(struct musb *musb)
+ {
++	struct usb_gadget_driver *driver = musb->gadget_driver;
++
+ 	musb->is_suspended = 0;
+ 	switch (musb_get_state(musb)) {
+ 	case OTG_STATE_B_IDLE:
+@@ -1931,9 +2138,9 @@ void musb_g_resume(struct musb *musb)
+ 	case OTG_STATE_B_WAIT_ACON:
+ 	case OTG_STATE_B_PERIPHERAL:
+ 		musb->is_active = 1;
+-		if (musb->gadget_driver && musb->gadget_driver->resume) {
++		if (driver && driver->resume && musb->async_callbacks) {
+ 			spin_unlock(&musb->lock);
+-			musb->gadget_driver->resume(&musb->g);
++			driver->resume(&musb->g);
+ 			spin_lock(&musb->lock);
+ 		}
+ 		break;
+@@ -1946,6 +2153,7 @@ void musb_g_resume(struct musb *musb)
+ /* called when SOF packets stop for 3+ msec */
+ void musb_g_suspend(struct musb *musb)
+ {
++	struct usb_gadget_driver *driver = musb->gadget_driver;
+ 	u8	devctl;
+ 
+ 	devctl = musb_readb(musb->mregs, MUSB_DEVCTL);
+@@ -1958,9 +2166,9 @@ void musb_g_suspend(struct musb *musb)
+ 		break;
+ 	case OTG_STATE_B_PERIPHERAL:
+ 		musb->is_suspended = 1;
+-		if (musb->gadget_driver && musb->gadget_driver->suspend) {
++		if (driver && driver->suspend && musb->async_callbacks) {
+ 			spin_unlock(&musb->lock);
+-			musb->gadget_driver->suspend(&musb->g);
++			driver->suspend(&musb->g);
+ 			spin_lock(&musb->lock);
+ 		}
+ 		break;
+@@ -1982,6 +2190,7 @@ void musb_g_wakeup(struct musb *musb)
+ /* called when VBUS drops below session threshold, and in other cases */
+ void musb_g_disconnect(struct musb *musb)
+ {
++	struct usb_gadget_driver *driver = musb->gadget_driver;
+ 	void __iomem	*mregs = musb->mregs;
+ 	u8	devctl = musb_readb(mregs, MUSB_DEVCTL);
+ 
+@@ -1994,9 +2203,9 @@ void musb_g_disconnect(struct musb *musb)
+ 	(void) musb_gadget_vbus_draw(&musb->g, 0);
+ 
+ 	musb->g.speed = USB_SPEED_UNKNOWN;
+-	if (musb->gadget_driver && musb->gadget_driver->disconnect) {
++	if (driver && driver->disconnect && musb->async_callbacks) {
+ 		spin_unlock(&musb->lock);
+-		musb->gadget_driver->disconnect(&musb->g);
++		driver->disconnect(&musb->g);
+ 		spin_lock(&musb->lock);
+ 	}
+ 
+@@ -2043,9 +2252,13 @@ __acquires(musb->lock)
+ 
+ 	/* report reset, if we didn't already (flushing EP state) */
+ 	if (musb->gadget_driver && musb->g.speed != USB_SPEED_UNKNOWN) {
+-		spin_unlock(&musb->lock);
+-		usb_gadget_udc_reset(&musb->g, musb->gadget_driver);
+-		spin_lock(&musb->lock);
++		struct usb_gadget_driver *driver = musb->gadget_driver;
++
++		if (musb->async_callbacks) {
++			spin_unlock(&musb->lock);
++			usb_gadget_udc_reset(&musb->g, driver);
++			spin_lock(&musb->lock);
++		}
+ 	}
+ 
+ 	/* clear HR */
+diff --git a/drivers/usb/musb/musb_gadget.h b/drivers/usb/musb/musb_gadget.h
+index f49f25b3bf5614c88b580b0f356c875932e6806a..9aba210def6d90280d0a34180e4795d00a0f5e4a 100644
+--- a/drivers/usb/musb/musb_gadget.h
++++ b/drivers/usb/musb/musb_gadget.h
+@@ -23,6 +23,9 @@ extern void musb_g_wakeup(struct musb *);
+ extern void musb_g_disconnect(struct musb *);
+ extern void musb_gadget_cleanup(struct musb *);
+ extern int musb_gadget_setup(struct musb *);
++int musb_vbus_set(struct musb *musb, bool active);
++void musb_vbus_detach_work(struct work_struct *work);
++void musb_g_resume_pending(struct musb *musb);
+ 
+ #else
+ static inline irqreturn_t musb_g_ep0_irq(struct musb *musb)
+@@ -42,6 +45,19 @@ static inline int musb_gadget_setup(struct musb *musb)
+ {
+ 	return 0;
+ }
++
++static inline int musb_vbus_set(struct musb *musb, bool active)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void musb_vbus_detach_work(struct work_struct *work)
++{
++}
++
++static inline void musb_g_resume_pending(struct musb *musb)
++{
++}
+ #endif
+ 
+ enum buffer_map_state {
+diff --git a/drivers/usb/musb/musb_gadget_ep0.c b/drivers/usb/musb/musb_gadget_ep0.c
+index bf1dafd47ccfbf21d5acf60a5ddf4d846db4213a..612cb2d100e014e10da0fe593994e78255f63b5e 100644
+--- a/drivers/usb/musb/musb_gadget_ep0.c
++++ b/drivers/usb/musb/musb_gadget_ep0.c
+@@ -636,11 +636,13 @@ forward_to_driver(struct musb *musb, const struct usb_ctrlrequest *ctrlrequest)
+ __releases(musb->lock)
+ __acquires(musb->lock)
+ {
++	struct usb_gadget_driver *driver = musb->gadget_driver;
+ 	int retval;
+-	if (!musb->gadget_driver)
++
++	if (!driver || !musb->async_callbacks)
+ 		return -EOPNOTSUPP;
+ 	spin_unlock(&musb->lock);
+-	retval = musb->gadget_driver->setup(&musb->g, ctrlrequest);
++	retval = driver->setup(&musb->g, ctrlrequest);
+ 	spin_lock(&musb->lock);
+ 	return retval;
+ }
+diff --git a/drivers/usb/musb/tusb6010.c b/drivers/usb/musb/tusb6010.c
+index 1d9571f24a5667ac9a0da93ffadc462f4304276a..efe30551c5d9e842227e3986346f1461d7e8d57d 100644
+--- a/drivers/usb/musb/tusb6010.c
++++ b/drivers/usb/musb/tusb6010.c
+@@ -954,7 +954,7 @@ static void tusb_musb_enable(struct musb *musb)
+ 	musb_writel(tbase, TUSB_INT_CTRL_CONF,
+ 			TUSB_INT_CTRL_CONF_INT_RELCYC(0));
+ 
+-	irq_set_irq_type(musb->nIrq, IRQ_TYPE_LEVEL_LOW);
++	irq_set_irq_type(musb->irq, IRQ_TYPE_LEVEL_LOW);
+ 
+ 	/* maybe force into the Default-A OTG state machine */
+ 	if (!(musb_readl(tbase, TUSB_DEV_OTG_STAT)

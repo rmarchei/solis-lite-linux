@@ -64,3 +64,8 @@
 0064-i2c-mediatek-warn-ratelimited-on-transfer-timeout-and-arbitration-lo.patch
 0065-power-reset-mt6357-add-RTC_PDN1-next_boot-sysfs-and-reboot-notifier.patch
 0066-mmc-block-expose-monotonic-write_window_refused-counter.patch
+0067-power-supply-bq256xx-notify-listeners-on-every-managed-VBUS-edge.patch
+0068-dt-bindings-usb-mediatek-document-MT6739-and-VBUS-gating.patch
+0069-phy-mediatek-tphy-add-mediatek-force-vbus-for-externally-gated-ports.patch
+0070-usb-musb-gate-the-peripheral-pull-up-on-VBUS-reported-by-the-glue.patch
+0071-ARM-dts-mediatek-solis-lite-gate-USB2-VBUS-on-the-BQ25601.patch
