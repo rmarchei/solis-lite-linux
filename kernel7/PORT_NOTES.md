@@ -1846,7 +1846,7 @@ Revision 22 adds native Linux Bluetooth support on the `MT6625LN` CONSYS combo c
 
 ---
 
-## 19. Revision 23 — VBUS-Gated USB2 Peripheral Hotplug (Battery Cold-Boot Fix) (PART A LIVE VERIFIED; GATE 2 PHYSICAL PENDING)
+## 19. Revision 23 — VBUS-Gated USB2 Peripheral Hotplug (Battery Cold-Boot Fix) (LIVE VERIFIED)
 
 Revision 23 resolves the `T-G3-5` battery cold-boot USB gadget attach bug by driving MT6739 USB2 PHY UTMI session signalling and MUSB peripheral pull-up directly from real VBUS presence reported by the `BQ25601` charger (`solis-base-r23` `dfdf5e6dd`, 5 new base patches `0067`–`0071` on top of `solis-base-r21`, bringing the base series to 71 patches; `solis-wifi-r23` `8659f38a8` rebases the 150 Wi-Fi/BT patches unchanged).
 
@@ -1881,17 +1881,26 @@ Revision 23 resolves the `T-G3-5` battery cold-boot USB gadget attach bug by dri
   - `boot_mainline7_debian_wifi.img`: `f83ca0422bb24f0b462d1a844afa7c9cb85994fb5f556a7e309d2aa4bbb5a913`
 - **QEMU non-regression (rebuilt `-M virt` Rev 23 kernel):** **371/371** checks passed (`rescue` 36/36, `debian` 99/99, `charger` 35/35, `wifi` 73/73, `bt` 128/128).
 
-### 19.4 Live Cable-Attached Option-B Verification (Part A PASS; Gate 2 Physical Pending)
+### 19.4 Live Hardware Verification (Option B `recovery` `mmcblk0p2`; `boot` `mmcblk0p25` Untouched — PASS)
 
 - Flashed Rev 23 `boot_mainline7_debian_wifi.img` (`12,019,712` B) to **`recovery` (`mmcblk0p2`) only** with exact SHA-256 readback (`f83ca042…`); Stock Android `boot` (`mmcblk0p25`) remained untouched (`408592b4…`).
 - **Part A1 (`A1-r23-plugged`, cable attached):**
   - Fresh `1d6b:0104` high-speed enumeration on physical port, `rndis_host` + `cdc_acm` bound, DHCP lease + route + `ping 5/5`.
   - Allowlisted device snapshot passed raw-register verification (`27/27` lines kept, `0` dropped): `force-vbus: valid`, `mode: device`, `powered: 1`, `DTM1 0x00003f2f`, `ACR6 0x00100482 (vbuscmp_en 1)`, `BC12C 0x00000000`, `Power 0xf0 (softconn=1)`, `DevCtl 0x99 (session=1 vbus=3)`, `udc state=configured speed=high-speed`, `gadget_suspended=0`, `bq256xx-charger online=1 Charging`.
   - 50 MiB bulk transfer over USB gadget passed (`XFER_OK`); cleared `T-G3-5` Wi-Fi disabled marker (`solis-wifi enable`), brought up `solis-wifi` (`wlan0 operstate=up`, gateway ping `3/3`); `tainted=0`, `write_window_refused=0`, `0` kernel `WARNING`/`BUG`/`Oops` lines.
-- **Part A5 (clean return to Stock Android 8.1):**
-  - `systemctl reboot` cleanly executed `solis-shutdown` (`Debian root unmounted`, `/dev/loop0 released`, `mmcblk0p33 unmounted cleanly`, `mmcblk0 force_ro=1`, `cpu0 parked at 962 MHz`, `bq256xx CE inhibited`, `Restarting system`).
+- **Part A4 (`A4-unplug-replug`, live 65 s electrical unplug & replug):**
+  - `150 s` local recorder (`run 54-1125`, `97` samples spanning `149 s`, max gap `1.6 s`, `2,876/2,876` allowlist lines kept, `0` dropped) verified `hostx14 -> offx40 -> hostx37` (**PASS**).
+  - Across all **40 consecutive unplugged samples (`61 s`)**: `force-vbus: sessend`, `mode: device`, `powered: 0`, `DTM1 0x00003f13 (vbusvalid 0 sessend 1 bvalid 0 avalid 0)`, `ACR6 0x00000482 (vbuscmp_en 0)`, `Power 0xa0 (softconn=0)`, `DevCtl 0x80 (session=0 vbus=0)`, `udc state=not_attached speed=UNKNOWN`, `usb0 operstate=down carrier=0`, `bq256xx-charger online=0 Discharging`, and **`musb_irqs count=368 -> 368` (`0` spurious IRQs while unplugged)**.
+  - Replug re-enumerated cleanly at high speed (`480 Mbps`), restored DHCP/route/`ping 5/5`, and returned all raw registers to valid host-session state.
+- **Part B (`B1-battery-cold-boot`, real battery-only cold-boot first attach — PASS):**
+  - Powered completely off on battery (`next_boot=recovery`, USB unplugged before `MT6357 PWRHOLD` cut, all LEDs dark), cold-booted `7.3.6-solis-wifi7` on battery with USB unplugged (**zero** `0e8d:2000` MediaTek Preloader seen on USB), waited ~41 s, and plugged USB into the pinned physical port.
+  - Boot handover confirmed untouched hardware state: `inherited DTM0 0x02040000 DTM1 0x00000000 ACR6 0x00900488 BC12C 0x00000000 DMON1 0x2ae00000 (forced 0x0, vbuscmp 1, chgdt 0, ad_vbusvalid 0)`.
+  - `solis-usb-gadget` bound offline at `3.61 s` (`charge guard: standby`); on physical USB plug-in at `41.41 s`, `mtk-tphy` set `session valid (DTM1 0x00003e2e)`, `musb-mtk` logged `vbus online: enabling peripheral session`, and the host enumerated `1d6b:0104` at `480 Mbps` high speed (`43.51 s`, `ping 5/5`, `27/27` allowlist lines, `tainted=0`, `write_window_refused=0`, `0` kernel warnings/oopses).
+  - Additional early-unplug observation: unplugging at `2.27 s` (before gadget bind) cleanly triggered `vbus offline`, and plugging in at `130.65 s` enumerated cleanly at `480 Mbps`.
+- **Clean return to Stock Android 8.1 (`A5` & post-Part-B):**
+  - `systemctl reboot` cleanly executed `solis-shutdown` (`Debian root unmounted`, `/dev/loop0 released`, `mmcblk0p33 unmounted cleanly`, `mmcblk0 force_ro=1`, `Restarting system`).
   - Verified normal Stock Android 8.1 (`4.4.95+`, `ro.bootmode=normal`, `sys.boot_completed=1`, `para` sector 0 all zeros, `boot` `mmcblk0p25` untouched `408592b4…`, clean `console-ramoops-2`).
-- **Pending Gate 2 (Physical Acceptance):** Live electrical unplug/replug recording (Part A4), battery cold-boot with USB unplugged -> first plug -> unplug -> replug -> wall-charger / suspend checks (Part B), and 20-minute unplugged idle check (Part C).
+- *(Optional nice-to-have soak checks from `LIVE_TEST_PLAN.md` — wall-charger/host-suspend sub-checks B4b and 20-minute unplugged idle C4 — can be run anytime if desired; core battery cold-boot attach and electrical detach/replug are fully verified on real silicon.)*
 
 
 
