@@ -1,13 +1,17 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
-# Dynamic login banner for Debian on the Skyroam Solis Lite.
+# Dynamic login banner for the Skyroam Solis Lite.
 R=${SOLIS_ROOT:-}
-mode="unknown"
+mode=""
 if [ -r "$R/proc/device-tree/firmware/android/mode" ]; then
-	mode=$(tr -d '\0' < "$R/proc/device-tree/firmware/android/mode" 2>/dev/null || echo unknown)
+	mode=$(tr -d '\0' < "$R/proc/device-tree/firmware/android/mode" 2>/dev/null || true)
 fi
 
-printf '\nDebian on the Skyroam Solis Lite (mainline Linux, boot mode: %s)\n\n' "$mode"
+if [ -n "$mode" ] && [ "$mode" != "normal" ]; then
+	printf '\nSkyroam Solis Lite (MT6739, %s mode)\n\n' "$mode"
+else
+	printf '\nSkyroam Solis Lite (MT6739)\n\n'
+fi
 
 if [ ! -e "$R/etc/solis/disable-failsafe" ] && [ ! -e "$R/run/stay-up" ]; then
 	cat <<'EOF'
