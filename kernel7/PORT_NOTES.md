@@ -1,6 +1,6 @@
 # Mainline Linux 7.3.6 on the Skyroam Solis Lite (S018L / MT6739) — port notes
 
-> **Current Status (Revision 24):** See §19 (Rev 23 VBUS-gated USB2 peripheral hotplug, live hardware verified) and §20 (Rev 24 LK CCCI modem padding RAM reclaim, Gate 1 `GO` + live recovery no-op verified). Current reproducible boot image hashes are in [`SHA256SUMS`](SHA256SUMS) (`73` base patches `0001`–`0073` + `151` Wi-Fi/BT patches in `patches/wifi.series`). The top summary below preserves the historical Revision 18 milestone; §§18–20 document Revisions 19–24 chronologically.
+> **Current Status (Revision 24 — LIVE NORMAL-BOOT CUTOVER & GATE 2 PASS):** See §19 (Rev 23 VBUS-gated USB2 peripheral hotplug, live hardware verified) and §20 (Rev 24 LK CCCI modem padding RAM reclaim, Gate 1 `GO` + Gate 2 live normal-boot `+196,480 KiB` reclaim, `808 MiB` LowMem+HighMem RAM stress, and unattended normal reboot verified on `mmcblk0p25`). Current reproducible boot image hashes are in [`SHA256SUMS`](SHA256SUMS) (`73` base patches `0001`–`0073` + `151` Wi-Fi/BT patches in `patches/wifi.series`). The top summary below preserves the historical Revision 18 milestone; §§18–20 document Revisions 19–24 chronologically.
 
 **Status (Revision 18 — Real `MT6357` Hardware Power-Off + Off-State `K_EOSC` RTC Retention LIVE PASS).**
 Revision 18 builds on Rev 17A (`patches/0001`–`0053` + `patches/wifi.series` 148 patches, `TREE_SHA`: `base=da065632…`, `wifi=573ccd4e…`) to implement real hardware power-off through the `MT6357` PMIC without disturbing Android's RTC calendar or spare/boot registers:
@@ -1906,7 +1906,7 @@ Revision 23 resolves the `T-G3-5` battery cold-boot USB gadget attach bug by dri
 
 ---
 
-## 20. Revision 24 — LK CCCI Modem Padding RAM Reclaim (+191.875 MiB on Normal Boot) (GATE 1 GO + LIVE RECOVERY NO-OP VERIFIED)
+## 20. Revision 24 — LK CCCI Modem Padding RAM Reclaim (+191.875 MiB on Normal Boot) (GATE 1 GO + GATE 2 LIVE NORMAL-BOOT VERIFIED)
 
 Revision 24 recovers the **191.875 MiB (`0xbfe0000` bytes = `196,480 KiB`, 49,120 pages)** of unused modem padding memory that MediaTek's Little Kernel (LK) reserves inside the 256 MiB `mediatek,ccci` block (`0x62000000`–`0x71ffffff`) on a normal `boot` (`mmcblk0p25`) and marks `free_in_kernel=1` for Linux to release (`solis-base-r24` `fd21be162`, 2 new base patches `0072`–`0073` -> 73 base patches total; `solis-wifi-r24` `052388af8`, 1 new Wi-Fi config patch `0179` -> 151 Wi-Fi/BT patches total).
 
@@ -1948,7 +1948,22 @@ Revision 24 recovers the **191.875 MiB (`0xbfe0000` bytes = `196,480 KiB`, 49,12
   - `/proc/device-tree/chosen/ccci,modem_info_v2`: 48 zero bytes -> **`0` `mtk-lk-ccci-reclaim` log lines in `dmesg`** (silent recovery no-op).
   - `MemTotal: 1,014,872 kB` (unchanged full recovery RAM), `tainted=0`, `write_window_refused=0`, `systemd=running`, `0` kernel `WARNING`/`BUG`/`Oops` lines.
 - Clean return via `systemctl reboot` (`solis-shutdown` unmounted Debian root, released `/dev/loop0`, cleanly unmounted `mmcblk0p33`, re-engaged `force_ro=1`, parked `cpu0` at `962 MHz`, stopped charge guard) to completed Stock Android 8.1 (`4.4.95+`, `ro.bootmode=normal`, `sys.boot_completed=1`, `para` sector 0 all zeros, `boot` untouched `408592b4…`, clean `console-ramoops-2`).
-- **Gate 2 (Normal-Boot Hardware Reclaim):** Pending future pre-cutover trial on `boot` (`mmcblk0p25`) whenever switching the device from Stock Android to permanent Debian.
+
+### 20.5 Live Normal-Boot Cutover & Gate 2 Hardware Verification (`boot` `mmcblk0p25` — PASS)
+
+- Flashed Rev 24 `boot_mainline7_debian_wifi.img` (`12,025,856` B, `8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) to **`boot` (`mmcblk0p25`)** with exact 5,872-block SHA-256 readback (`recovery` `mmcblk0p2` also verified holding `8fbe02c0…`, factory backup safely preserved in `dump/boot.img`) and triggered a normal `reboot`.
+- **First live normal boot (`mode=normal`) with LK modem loaded & EMI MPU active:**
+  - `/proc/device-tree/chosen/ccci,modem_info_v2`: `base=0x72000000`, `size=0xd90`, `version=2`, `tag_num=29`, `ld_flag=1` (exact match to offline fixture).
+  - **`dmesg`:** `[    0.099385] mtk-lk-ccci-reclaim: reclaimed 7 ranges (196480 KiB) of LK modem padding` on the very first boot.
+  - **`/proc/meminfo` & `/proc/zoneinfo`:** `MemTotal: 935,888 kB` (`914.0 MiB` — 9 MiB above Stock Android's `905 MiB`), `MemAvailable: 854,588 kB` idle (`Normal: 173,828` pages from `start_pfn 0x40000`, `HighMem: 60,144` pages from `start_pfn 0x70000`).
+  - **`/sys/kernel/debug/memblock/reserved`:** Exactly the 7 protected LK MPU spans remained inside `0x62000000..0x71ffffff` (`0x62000000..0x6325ffff`, `0x63c00000..0x6400ffff`, `0x64800000..0x6650ffff`, `0x66520000..0x6652ffff`, `0x66540000..0x6656ffff`, `0x66600000..0x6660ffff`, `0x69000000..0x69c4ffff`), matching `lk_parity_check.txt` byte-for-byte.
+- **Full-RAM fill-and-verify stress under active MT6739 EMI MPU (`nolibc` static ARM32 binary in `/run`):**
+  - Allocated, wrote unique per-word patterns across, and verified **`847,249,408` B (`808 MiB`, `206,848` pages)** with **`unmapped=0`** and **`bad_words=0`**.
+  - `/proc/self/pagemap` verified **`34,276` reclaimed pages** directly exercised across all 7 ranges (`retrieve0..5`: `100%` = `15,408 / 15,408` pages; `retrieve6`: `18,868 / 33,712` pages including **`1,540` real HighMem pages above `0x70000000`**), confirming AP R/W access under active EMI MPU Region 18 with `tainted=0` and `0` kernel warnings/oopses/bus aborts.
+- **Normal-boot subsystems & unattended reboot:**
+  - `solis-wifi up` brought `wlan0` cleanly up (`operstate=up`, gateway ping `3/3`, `0%` loss, avg `22.7 ms`, `MemAvailable: 833,144 kB`); `solis-battery` (`94%`, `4.315 V`, `30.5 C`, `guard: ok`, `1495 MHz`); `solis-rtc` (`native-mtk-s32`, `+0 s` offset).
+  - Created `/etc/solis/disable-failsafe` and verified an unattended normal `systemctl reboot` cleanly executed `solis-shutdown` (`console-ramoops-2` clean) and returned straight into normal-mode Rev 24 Debian (`mode=normal`, `reclaimed 7 ranges (196480 KiB)`, `MemTotal: 935,888 kB`, `solis-failsafe` inactive, `tainted=0`, `write_window_refused=0`, `0` warnings/oopses).
+
 
 
 

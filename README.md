@@ -11,7 +11,7 @@ Originally, the Solis Lite (`model S018L` / `sr39_solis2_lite`, FCC ID [`GVQS018
 Inside that orange puck, though, is a surprisingly capable little battery-backed Linux computer:
 
 - **CPU:** MediaTek `MT6739V`, quad-core ARM Cortex-A53 up to 1.5 GHz (`armv7l`, NEON/AES/SHA1/SHA2/CRC32)
-- **RAM:** 1 GB LPDDR3 (`~991 MiB` usable on a Debian `recovery` boot)
+- **RAM:** 1 GB LPDDR3 (`~914 MiB` usable on a normal `boot` with Rev 24 reclaim; `~991 MiB` on a `recovery` boot)
 - **Storage:** 8 GB eMMC 5.1 flash (`~5.3 GiB` userdata partition)
 - **Wireless:** MediaTek `MT6625LN` dual-band 2.4 + 5 GHz 802.11a/b/g/n Wi-Fi + Bluetooth 4.2/BLE (+ GPS)
 - **Power:** 4,700 mAh Li-Ion battery, MediaTek `MT6357` PMIC/RTC/AUXADC, and TI `BQ25601` I2C charger
@@ -39,7 +39,7 @@ Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) runs via **Option B** (flashed to
 | **RTC & power button** | Working (`MT6397` + `mt6357-pwrc`) | Native persistent 32-bit RTC across battery power-off (`<= 1 s` drift), short-press LED gauge, 3 s hold reboot |
 | **USB-C gadget & cold-boot hotplug** | Working (Rev 23) | VBUS-gated RNDIS (`172.16.42.1/24`, SSH) + CDC ACM console; battery cold-boot first attach and unplug/replug tested on hardware (`0` spurious IRQs while unplugged) |
 | **LEDs & watchdog** | Working (`ET6034A` + `mtk-wdt`) | All 15 PWM LEDs controllable; hardware watchdog active across boot and shutdown |
-| **LTE modem (`MD1`) & RAM reclaim** | Off + Rev 24 reclaim ready | No physical SIM slot (Skyroam cloud-vSIM only); kept powered off; Rev 24 adds fail-closed `+191.875 MiB` LK normal-boot padding RAM reclaim (QEMU verified, silent recovery no-op verified on hardware) |
+| **LTE modem (`MD1`) & RAM reclaim** | Off + Rev 24 reclaim live | No physical SIM slot (Skyroam cloud-vSIM only); kept powered off; Rev 24 reclaims `+191.875 MiB` (`196,480 KiB`) of LK normal-boot padding (`914 MiB` usable RAM, `808 MiB` LowMem+HighMem stress verified on hardware) |
 
 See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) and [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md) for the complete revision-by-revision engineering log, QEMU suites (371/371 checks), and hardware verification notes.
 
@@ -280,7 +280,7 @@ All boot images and the Debian root filesystem image build deterministically fro
 | **Stage 1 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (Stage 1 DTS untouched, reclaim off) | `kernel7/boot_mainline7.img` (`a9f4b0247a38132a5f35559260bc30314531b66719248842f591ef640e5b4c68`) |
 | **Stage 2 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_stage2.img` (`56691c50b26dfa881107042ab807e20a60005443935a010042b1d897fdce361a`) |
 | **Stage 3 Debian** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_debian.img` (`5a74ad10953a8ef3e20b974991571d535c50ad19522a646ddcf877e1481348bc`) |
-| **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Tested on hardware (Rev 23 USB/Wi-Fi/BT/charging + Rev 24 recovery no-op) | `kernel7/boot_mainline7_debian_wifi.img` (`8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) |
+| **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Tested on hardware (normal `boot` cutover: Rev 24 `+191.875 MiB` reclaim + USB/Wi-Fi/BT/charging) | `kernel7/boot_mainline7_debian_wifi.img` (`8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) |
 | **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 193 pkgs) | Tested on hardware + 371/371 QEMU checks | `kernel7/out/debian/debian.img` (`562121d8f43177e0e517c80d8c145d60325ec8ebc56d4513bb3f877fbc9afaac`) |
 
 ### Key Engineering Milestones (Rev 15 through Rev 24)
@@ -288,7 +288,7 @@ All boot images and the Debian root filesystem image build deterministically fro
 - **CPUfreq, thermal, managed charging & RTC (Rev 16-21):** Full 16-OPP `schedutil` scaling (`403..1495 MHz`), supervised TI `BQ25601` charging guard (`4352 mV / 480 mA / 500 mA` with NTC temperature window, deadline latch, and `solis-charge`), native persistent `MT6397` 32-bit RTC (`solis-rtc`), power-button daemon (`solis-powerbtn`), off-mode charger supervisor, and atomic `solis-flash` partition/BCB promotion tooling.
 - **Native Linux Bluetooth over shared CONSYS WMT/STP (Rev 22):** `btmtkstp` HCI driver + BlueZ 5.82 (`solis-bt`), sharing `MT6625LN` cleanly with `solis-wifi` under coordinated CONSYS rail reference counting and privacy-preserving runtime BT address staging.
 - **VBUS-gated USB2 peripheral hotplug (Rev 23):** Solves battery cold-boot USB gadget enumeration on Solis Lite hardware (where VBUS is routed to the `BQ25601` / `MT6357` `CHRDET` rather than the MT6739 USB2 PHY analog comparator). Gates `musb` pull-up and `mtk-tphy` UTMI session directly on `bq256xx-charger` VBUS state (`0067`-`0071`), tested across pure battery cold-boot first attach (`DTM1` `forced=0x0` -> `480 Mbps` attach) and 65 s unplug/replug (`SOFTCONN=0`, `0` spurious IRQs while unplugged).
-- **LK CCCI modem padding RAM reclaim (Rev 24):** Fixes ARM32 `initial_boot_params_pa` (`0072`) and adds a fail-closed, built-in `mtk-lk-ccci-reclaim` helper (`0073`, enabled in `solis_wifi.config` via `0179` with `mtk_lk_ccci_reclaim=off` kill-switch) that returns LK's `191.875 MiB` (`0xbfe0000` B) of unused normal-boot modem padding across LowMem and HighMem back to the page allocator after validating exclusive early reservation, boot-FDT ownership, SMEM `no-map` RAM, `CHECK_HEADER` v6 layout parity, MPU permissions/image extents, and per-PFN state. Verified across 17 ARM32 HighMem QEMU boots (`+196,480 KiB`, 262/262 mutants killed) and as a silent no-op on live Option-B `recovery` hardware (`MemTotal: 1,014,872 kB`, 0 reclaim log lines).
+- **LK CCCI modem padding RAM reclaim (Rev 24):** Fixes ARM32 `initial_boot_params_pa` (`0072`) and adds a fail-closed, built-in `mtk-lk-ccci-reclaim` helper (`0073`, enabled in `solis_wifi.config` via `0179` with `mtk_lk_ccci_reclaim=off` kill-switch) that returns LK's `191.875 MiB` (`0xbfe0000` B) of unused normal-boot modem padding across LowMem and HighMem back to the page allocator after validating exclusive early reservation, boot-FDT ownership, SMEM `no-map` RAM, `CHECK_HEADER` v6 layout parity, MPU permissions/image extents, and per-PFN state. Verified across 17 ARM32 HighMem QEMU boots (`+196,480 KiB`, 262/262 mutants killed), as a silent no-op on Option-B `recovery`, and live on normal `boot` (`mmcblk0p25`: `reclaimed 7 ranges (196480 KiB)`, `MemTotal: 935,888 kB`, `808 MiB` word-for-word LowMem+HighMem RAM stress with `0` errors under active EMI MPU, live `wlan0` traffic, and unattended normal reboot).
 - **Default credentials & safety note:** Debian ships with default admin user `solis` (password `solis`, SSH password login restricted strictly to USB RNDIS `172.16.42.0/24`), passwordless root on USB CDC ACM `/dev/ttyACM0`, and a 600 s auto-reboot failsafe back to Android (`touch /run/stay-up` or `touch /etc/solis/disable-failsafe`).
 
 ---
