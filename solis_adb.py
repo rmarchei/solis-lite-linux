@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """
 Minimal zero-dependency USB ADB client for the rooted Skyroam Solis Lite (0e8d:2044).
 Talks directly to /dev/bus/usb via Linux usbdevfs ioctls (no android-tools required).

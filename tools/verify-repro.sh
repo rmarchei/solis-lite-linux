@@ -1,4 +1,5 @@
 #!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
 # Verify cross-umask, cross-TZ, cross-locale byte reproducibility of all
 # published kernel7 boot images and Debian 13.8 armhf rootfs image.
 set -eu

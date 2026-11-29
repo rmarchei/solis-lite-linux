@@ -1,5 +1,7 @@
 # Mainline Linux 7.3.6 on the Skyroam Solis Lite (S018L / MT6739) — port notes
 
+> **Current Status (Revision 24):** See §19 (Rev 23 VBUS-gated USB2 peripheral hotplug, live hardware verified) and §20 (Rev 24 LK CCCI modem padding RAM reclaim, Gate 1 `GO` + live recovery no-op verified). Current reproducible boot image hashes are in [`SHA256SUMS`](SHA256SUMS) (`73` base patches `0001`–`0073` + `151` Wi-Fi/BT patches in `patches/wifi.series`). The top summary below preserves the historical Revision 18 milestone; §§18–20 document Revisions 19–24 chronologically.
+
 **Status (Revision 18 — Real `MT6357` Hardware Power-Off + Off-State `K_EOSC` RTC Retention LIVE PASS).**
 Revision 18 builds on Rev 17A (`patches/0001`–`0053` + `patches/wifi.series` 148 patches, `TREE_SHA`: `base=da065632…`, `wifi=573ccd4e…`) to implement real hardware power-off through the `MT6357` PMIC without disturbing Android's RTC calendar or spare/boot registers:
 - **Shared MFD RTC mutex & shutdown IRQ drain (Patch `0050`):** moves the `mt6397-rtc` transaction mutex onto `struct mt6397_chip` (`rtc_lock`) so `mt6357-rtc` and `mt6357-pwrc` serialize staged RTC writes + `WRTGR` + `CBUSY`/`CLR` polls cleanly, and adds `mtk_rtc_shutdown()` calling `disable_irq()` to mask and synchronously drain any threaded alarm IRQ during `device_shutdown()` before `SYS_OFF_MODE_POWER_OFF_PREPARE`.

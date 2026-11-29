@@ -299,12 +299,12 @@ All boot images and the Debian root filesystem image build deterministically fro
 | :--- | :--- | :--- |
 | `README.md` | Yes | Overview, hardware teardown, root procedure, and mainline Linux summary |
 | `docs/solis-lite.jpg` | Yes | EXIF-stripped photo of the Skyroam Solis Lite |
-| `LICENSE` | Yes | Repository license (MIT for tooling/scripts, GPL-2.0 for kernel patches) |
+| `LICENSE` & `NOTICE` | Yes | GNU GPL-2.0-only license text (`LICENSE`) and license/provenance summary (`NOTICE`, noting dual GPL-2.0-only OR MIT on device tree files and zero vendor blobs) |
 | `patch_solis.py` | Yes | Reproducible Stock Android root patcher (`boot.img` + 3 ext4 blocks in `system.img`) |
 | `solis_adb.py` | Yes | Standalone zero-dependency Linux USBDEVFS ADB client (`shell`, `push`, `pull`) |
 | `tools/verify-repro.sh` | Yes | Cross-umask / cross-TZ end-to-end reproducibility checker for `kernel7` + `debian` |
 | `kernel7/` | Sources/patches/notes only | Mainline Linux `7.3.6` port (`PORT_NOTES.md`, `SOURCES.{sha256,urls}`, `patches/` `0001`-`0073` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/`, `SHA256SUMS`) |
-| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi & BT port (`WIFI_PORT_NOTES.md`, `patches/` `0017`-`0179`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST,RELEASE,SHA256SUMS}`) |
+| `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi & BT port (`WIFI_PORT_NOTES.md`, `patches/` `0017`-`0179`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST.txt,RELEASE.txt,SHA256SUMS,boot_mainline7_wifi.sha256}`) |
 | `dump/` | **No (private)** | Untouched factory partition backups (`boot`, `lk`, `seccfg`, `proinfo`, `nvram`, `odmdtbo`, `vendor`, `system`, `recovery`, `para`, `tee1`, `tee2`, `SHA256SUMS`) |
 | `work/` & `ramdisk/` | **No (generated/vendor)** | Generated root-patch artifacts and unpacked vendor ramdisk |
 | `mtkclient/` & `venv/` | **No (external/venv)** | Local `bkerler/mtkclient` checkout (`a1e1b4d8c68e`) and Python dependencies |

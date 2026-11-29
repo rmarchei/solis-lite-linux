@@ -1,4 +1,6 @@
-# Solis Lite MT6739 CONSYS / MT6625LN Wi-Fi port - patch series
+# Solis Lite MT6739 CONSYS / MT6625LN Wi-Fi & BT port - patch series
+
+> **Current series note (Rev 24):** `series` now contains **163 patches (`0017`–`0179`)** on top of the original standalone `wifi7` base (`0174`–`0179` add quiet EMI/TX logging, 802.11w MFP, RCU STP callbacks, native `btmtkstp` Bluetooth HCI, and `CONFIG_MTK_LK_CCCI_RECLAIM=y` in `solis_wifi.config`). For the unified Rev 24 Linux 7.3.6 kernel tree, use `kernel7/tools/apply_patches.sh` (which applies `kernel7/patches/series` `0001`–`0073` + `151` non-duplicate entries in `kernel7/patches/wifi.series`). The historical breakdown below documents the initial `0017`–`0173` Wi-Fi export.
 
 Mainline Linux 7.3.6, 32-bit ARM, Skyroam Solis Lite. These 157 patches (0017-0173) are
 `git format-patch solis-base-r7..wifi` of the integrated `wifi` branch.

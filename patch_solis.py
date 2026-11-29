@@ -1,4 +1,5 @@
 #!/usr/bin/env python3
+# SPDX-License-Identifier: GPL-2.0-only
 """
 Reproducible binary patcher for Skyroam Solis Lite (S018L / GVQS018L / MT6739V).
 Reads untouched factory dumps from ./dump/ and atomically generates patched images in ./work/:
