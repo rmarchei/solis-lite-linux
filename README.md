@@ -1,5 +1,9 @@
 # Hacking the Skyroam Solis Lite (`S018L`) — Root Shell Without Opening the Case
 
+<p align="center">
+  <img src="docs/solis-lite.jpg" alt="Skyroam Solis Lite running mainline Linux 7.3.6 Debian" width="420">
+</p>
+
 Complete lab notes, hardware findings, and reproducible tooling for unlocking a **Skyroam Solis Lite** 4G LTE virtual-SIM puck (`model S018L` / `sr39_solis2_lite`, FCC ID [`GVQS018L`](https://fccid.io/GVQS018L), later re-filed by SIMO Holdings Inc. as [`2A9UPS018L`](https://fccid.io/2A9UPS018L)) and getting a persistent, passwordless **`uid=0(root)`** ADB shell with **SELinux Permissive** over USB — **no case opening, no soldering, no UART/KCOL0 testpoints**.
 
 > **TL;DR (observed on this 2019 unit & Oct 2025 firmware build):** On this unit, the `MT6739V` Preloader reported **`Target config: 0x0` (`SBC`, `SLA`, `DAA` all `False`)**, exposed MediaTek Preloader (`0e8d:2000`) for ~2–3 seconds on cold USB plug-in, shipped with **`CONFIG_MTK_DM_VERITY_OFF=y`** (no `verify` flags in fstab, no `vbmeta`), and included an **unstripped** `/system/bin/adbd`. Patching **7 binary bytes** (2 in ramdisk `/init`, 5 in `/system/bin/adbd`) **+ 3 property-value bytes** (`/system/etc/prop.default`) — written as a patched `boot` image plus three 4 KiB ext4 blocks — yielded permanent root ADB on a battery-backed quad-core ARMv7 puck with 1 GB RAM, 5.2 GB free flash, and 15 controllable I2C LEDs. *(Other manufacturing batches or newer firmware revisions may differ — verify your own `printgpt` and dumps before flashing.)*
@@ -302,6 +306,7 @@ In addition to rooting stock Android `4.4.95+`, we built and **live-verified a r
 | Path | Tracked in Git? | Description |
 | :--- | :--- | :--- |
 | `README.md` | Yes | This write-up, deliverable hashes, and command reference |
+| `docs/solis-lite.jpg` | Yes | EXIF-stripped photo of the Skyroam Solis Lite puck |
 | `LICENSE` | Yes | Repository license (MIT for tooling/scripts, GPL-2.0 for kernel patches) |
 | `patch_solis.py` | Yes | Reproducible binary patcher (`boot.img` + 3 ext4 blocks in `system.img`) |
 | `solis_adb.py` | Yes | Standalone zero-dependency Linux USBDEVFS ADB client (`shell`, `push`, `pull`) |
