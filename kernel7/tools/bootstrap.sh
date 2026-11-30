@@ -36,7 +36,8 @@ if [ ! -x "$K7/toolchain/host/bin/bc" ]; then
 	tar -xJf "$K7/dl/bc-7.0.3.tar.xz" -C "$bctmp"
 	(
 		cd "$bctmp/bc-7.0.3"
-		CC=${HOSTCC:-gcc} ./configure.sh -G -O3 >/dev/null
+		# GCC 15+ defaults to C23 where true/false are keywords and break bc-7.0.3 UINT64_C(false)
+		CC=${HOSTCC:-gcc} CFLAGS="${CFLAGS:-} -std=gnu17" ./configure.sh -G -O3 >/dev/null
 		make -j"$(nproc)" >/dev/null
 		install -m 755 bin/bc "$K7/toolchain/host/bin/bc"
 	)

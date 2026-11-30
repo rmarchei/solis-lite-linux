@@ -43,7 +43,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev python3 curl xz-utils \
-            gzip cpio binutils git perl
+            gzip cpio binutils git perl rsync gnupg gpgv
 
       - name: Bootstrap toolchain, initramfs, and patched kernel7 source
         run: ./kernel7/tools/bootstrap.sh

@@ -62,7 +62,14 @@ fi
 find "$S" ! -type l ! -perm -1000 -perm /022 -exec chmod go-w {} +
 # the Alpine default inittab expects openrc, ours replaced it; drop apk caches
 rm -rf "$S/var/cache/apk"/* 2>/dev/null || true
-[ -x "$KOUT/usr/gen_init_cpio" ] || make -s -C "$KSRC" O="$KOUT" $KARGS usr/gen_init_cpio
+if [ ! -x "$KOUT/usr/gen_init_cpio" ]; then
+	mkdir -p "$KOUT/usr"
+	if [ -f "$KOUT/.config" ]; then
+		make -s -C "$KSRC" O="$KOUT" $KARGS usr/gen_init_cpio
+	else
+		"${HOSTCC:-gcc}" -O2 "$KSRC/usr/gen_init_cpio.c" -o "$KOUT/usr/gen_init_cpio"
+	fi
+fi
 cd "$KOUT"
 # fixed mtime (-d) and root ownership (-u squash -g squash) so the same inputs always give the same archive
 sh "$KSRC/usr/gen_initramfs.sh" -o "$O" -u squash -g squash \
