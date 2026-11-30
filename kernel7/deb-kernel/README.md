@@ -5,6 +5,7 @@ Automates building installable Debian packages (`.deb`) for the Skyroam Solis Li
 - **`linux-image-solis_<ver>_armhf.deb`**: Metapackage depending on the latest `linux-image-<krel>` and `solis-boot-tools` (like Debian's `linux-image-armmp`), so `sudo apt full-upgrade` automatically follows future kernel version bumps.
 - **`solis-boot-tools_<ver>_armhf.deb`**: On-device `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` LK boot-image packer/validator, stage-3 base initramfs, and `solis-bootimg` CLI.
 - **`solis-system_<ver>_all.deb`**: All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`, power button, USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults from `kernel7/debian/overlay/`, and the inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example`.
+- **`solis-archive-keyring_<ver>_all.deb`**: Public OpenPGP archive signing key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`, SHA-256 `20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6`) and DEB822 source `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals.
 
 The packages are published as a GPG-signed `apt` repository on GitHub Pages (see [Signed apt repository on GitHub Pages](#signed-apt-repository-on-github-pages)).
 
@@ -16,8 +17,8 @@ This pipeline solves that cleanly in the standard Debian way:
 
 1. **Host / CI builder (`build-deb.sh` + `mkdeb.py` + `make-apt-repo.py`):**
    - `--source local`: Packages the canonical `7.3.6-solis-wifi7` build alongside `solis-boot-tools` and `solis-system` into deterministic `.deb` archives (works on any Linux host without `dpkg-deb` or root privileges).
-   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`151` patches), cross-compiles `armhf` (`<ver>+deb13-solis`), validates the resulting LK boot image (including stock ODM overlay merge if present), and packages all four `.deb` archives (`linux-image-<krel>`, `linux-image-solis`, `solis-boot-tools`, `solis-system`).
-   - `--make-repo --gpg-key KEY` (or `--make-repo --unsigned` for a local dry run): Also writes a standard Debian archive of the four packages to `<out>/repo/` with `make-apt-repo.py`; `--repo-merge DIR` keeps the packages of an existing repository.
+   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`151` patches), cross-compiles `armhf` (`<ver>+deb13-solis`), validates the resulting LK boot image (including stock ODM overlay merge if present), and packages all five `.deb` archives (`linux-image-<krel>`, `linux-image-solis`, `solis-boot-tools`, `solis-system`, `solis-archive-keyring`).
+   - `--make-repo --gpg-key KEY` (or `--make-repo --unsigned` for a local dry run): Also writes a standard Debian archive of the five packages to `<out>/repo/` with `make-apt-repo.py`; `--repo-merge DIR` keeps the packages of an existing repository.
 
 2. **On-device automation (`solis-boot-tools` + `solis-system`):**
    - `solis-boot-tools` depends **only** on Debian Essential packages (`perl-base`, `gzip`, `coreutils`): zero extra dependencies on the lean Solis Lite Debian image.
@@ -43,6 +44,7 @@ This pipeline solves that cleanly in the standard Debian way:
 Outputs in `kernel7/out/deb/`:
 - `solis-boot-tools_1.0-solis24_armhf.deb`
 - `solis-system_1.0-solis24_all.deb`
+- `solis-archive-keyring_1.0-solis24_all.deb`
 - `linux-image-<krel>_<ver>_armhf.deb`
 - `linux-image-solis_<ver>_armhf.deb`
 - `SHA256SUMS`
@@ -149,15 +151,29 @@ gh run watch --repo rmarchei/solis-lite-linux
 
 ### Use it on the Solis Lite
 
+Option A (recommended, installs the keyring package so future key renewals arrive via `apt`):
+
 ```bash
-sudo curl -fsSLo /usr/share/keyrings/solis-archive-keyring.pgp \
-    https://rmarchei.github.io/solis-lite-linux/solis-archive-keyring.pgp
-sha256sum /usr/share/keyrings/solis-archive-keyring.pgp    # must match the recorded SHA-256
-sudo cp /usr/share/solis-system/solis-apt.sources.example /etc/apt/sources.list.d/solis.sources
+curl -fsSLo /tmp/solis-archive-keyring.deb \
+    https://rmarchei.github.io/solis-lite-linux/pool/main/solis-archive-keyring_1.0-solis24_all.deb
+sudo dpkg -i /tmp/solis-archive-keyring.deb
+rm -f /tmp/solis-archive-keyring.deb
+sha256sum /usr/share/keyrings/solis-archive-keyring.pgp    # expected: 20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6
 sudo apt update
 sudo apt install linux-image-solis solis-system
 # Later, to pull both package updates and new Debian kernel releases:
 sudo apt update && sudo apt full-upgrade
+```
+
+Option B (manual keyring + template from `solis-system`):
+
+```bash
+sudo curl -fsSLo /usr/share/keyrings/solis-archive-keyring.pgp \
+    https://rmarchei.github.io/solis-lite-linux/solis-archive-keyring.pgp
+sha256sum /usr/share/keyrings/solis-archive-keyring.pgp    # expected: 20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6
+sudo cp /usr/share/solis-system/solis-apt.sources.example /etc/apt/sources.list.d/solis.sources
+sudo apt update
+sudo apt install linux-image-solis solis-system
 ```
 
 The template is DEB822:

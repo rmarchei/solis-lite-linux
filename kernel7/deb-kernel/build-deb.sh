@@ -13,6 +13,7 @@
 # Outputs (in kernel7/out/deb/ by default, or --out DIR):
 #   - solis-boot-tools_<rev>_armhf.deb
 #   - solis-system_<rev>_all.deb
+#   - solis-archive-keyring_<rev>_all.deb
 #   - linux-image-<krel>_<pkgver>_armhf.deb
 #   - linux-image-solis_<pkgver>_armhf.deb
 #   - SHA256SUMS
@@ -441,6 +442,44 @@ SYS_DEB="$OUT_DIR/solis-system_${SYS_VER}_all.deb"
 python3 "$HERE/mkdeb.py" "$SYS_STAGE" "$SYS_DEB"
 
 # ---------------------------------------------------------------------------
+# 2c. Package solis-archive-keyring_<ver>_all.deb (APT signing key + source)
+# ---------------------------------------------------------------------------
+KR_VER="1.0-solis${REV}"
+KR_STAGE="$WORK/solis-archive-keyring"
+KR_SRC="$HERE/solis-archive-keyring"
+mkdir -p "$KR_STAGE/DEBIAN" \
+	"$KR_STAGE/usr/share/keyrings" \
+	"$KR_STAGE/etc/apt/sources.list.d"
+
+install -m 644 "$KR_SRC/usr/share/keyrings/solis-archive-keyring.pgp" \
+	"$KR_STAGE/usr/share/keyrings/solis-archive-keyring.pgp"
+install -m 644 "$KR_SRC/etc/apt/sources.list.d/solis.sources" \
+	"$KR_STAGE/etc/apt/sources.list.d/solis.sources"
+
+cat > "$KR_STAGE/DEBIAN/conffiles" <<'EOF'
+/etc/apt/sources.list.d/solis.sources
+EOF
+
+cat > "$KR_STAGE/DEBIAN/control" <<EOF
+Package: solis-archive-keyring
+Version: $KR_VER
+Architecture: all
+Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Section: misc
+Priority: optional
+Recommends: solis-boot-tools, solis-system
+Description: OpenPGP archive key and APT source for Skyroam Solis Lite Linux
+ Installs the public OpenPGP archive signing key at
+ /usr/share/keyrings/solis-archive-keyring.pgp and enables the signed
+ Solis Lite APT repository at /etc/apt/sources.list.d/solis.sources so
+ 'apt update' and 'apt full-upgrade' track Solis Lite kernel and system
+ packages automatically (including future archive key renewals).
+EOF
+
+KR_DEB="$OUT_DIR/solis-archive-keyring_${KR_VER}_all.deb"
+python3 "$HERE/mkdeb.py" "$KR_STAGE" "$KR_DEB"
+
+# ---------------------------------------------------------------------------
 # 3. Package linux-image-<krel>_<pkgver>_armhf.deb
 # ---------------------------------------------------------------------------
 KI_PKG="linux-image-${KREL}"
@@ -569,7 +608,7 @@ if [ "$MAKE_REPO" = 1 ]; then
 	else
 		set -- "$@" --gpg-key "$GPG_KEY" --require-sign --passphrase-env SOLIS_APT_GPG_PASSPHRASE
 	fi
-	python3 "$HERE/make-apt-repo.py" "$@" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"
+	python3 "$HERE/make-apt-repo.py" "$@" "$BT_DEB" "$SYS_DEB" "$KR_DEB" "$KI_DEB" "$META_DEB"
 fi
 
 echo "== Built Debian packages in $OUT_DIR:"

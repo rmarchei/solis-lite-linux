@@ -1,0 +1,6 @@
+Types: deb
+URIs: https://rmarchei.github.io/solis-lite-linux/
+Suites: trixie
+Components: main
+Architectures: armhf
+Signed-By: /usr/share/keyrings/solis-archive-keyring.pgp

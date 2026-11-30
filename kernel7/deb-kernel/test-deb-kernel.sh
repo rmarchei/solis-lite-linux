@@ -154,7 +154,7 @@ for deb in "$WORK/deb1"/*.deb; do
 		tar -xJf data.tar.xz -C "$SIM"
 	)
 done
-ok "all 4 .deb packages (solis-boot-tools, solis-system, linux-image, linux-image-solis) have valid ar/control/data layout"
+ok "all 5 .deb packages (solis-boot-tools, solis-system, solis-archive-keyring, linux-image, linux-image-solis) have valid ar/control/data layout"
 
 # Verify linux-image-solis metapackage pins the built linux-image-<krel> and solis-boot-tools
 KREL=$(cat "$KW/include/config/kernel.release")
@@ -167,6 +167,28 @@ KREL=$(cat "$KW/include/config/kernel.release")
 	grep -q "^Depends: linux-image-${KREL} (= .*), solis-boot-tools$" control
 )
 ok "linux-image-solis metapackage depends on exact linux-image-${KREL} version and solis-boot-tools"
+
+# Verify solis-archive-keyring ships public-only keyring, DEB822 source, and conffiles
+(
+	cd "$WORK"
+	rm -rf unpack_kr && mkdir unpack_kr && cd unpack_kr
+	ar x "$WORK/deb1"/solis-archive-keyring_*_all.deb
+	tar -xzf control.tar.gz
+	grep -qx "Package: solis-archive-keyring" control
+	grep -qx "/etc/apt/sources.list.d/solis.sources" conffiles
+)
+[ "$(stat -c '%a' "$SIM/usr/share/keyrings/solis-archive-keyring.pgp")" = 644 ]
+[ "$(stat -c '%a' "$SIM/etc/apt/sources.list.d/solis.sources")" = 644 ]
+cmp -s "$HERE/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp" \
+	"$SIM/usr/share/keyrings/solis-archive-keyring.pgp"
+install -d -m 700 "$WORK/kr-chk"
+GNUPGHOME="$WORK/kr-chk" gpg --show-keys --with-colons "$SIM/usr/share/keyrings/solis-archive-keyring.pgp" 2>/dev/null \
+	| grep -q '^fpr:::::::::95DCCB3AF5CB12B9D0DE368EDC021A8D5129999B:$'
+if GNUPGHOME="$WORK/kr-chk" gpg --list-packets "$SIM/usr/share/keyrings/solis-archive-keyring.pgp" 2>/dev/null \
+	| grep -q ':secret '; then
+	fail "solis-archive-keyring.pgp must not contain secret key packets"
+fi
+ok "solis-archive-keyring ships public-only keyring (95DC...999B), DEB822 solis.sources, and conffiles"
 
 # Verify solis-system postinst preserves user-edited configs and migrates only legacy MOTD
 mkdir -p "$SIM/etc/solis" "$SIM/etc"
@@ -192,8 +214,14 @@ for line in 'Types: deb' 'URIs: https://rmarchei.github.io/solis-lite-linux/' 'S
 	grep -qxF "$line" "$APT_T" || fail "solis-apt.sources.example lacks '$line'"
 done
 [ "$(stat -c '%a' "$APT_T")" = 644 ]
-[ ! -d "$SIM/etc/apt/sources.list.d" ] || [ -z "$(ls -A "$SIM/etc/apt/sources.list.d")" ]
-[ ! -e "$SIM/usr/share/keyrings/solis-archive-keyring.pgp" ]
+(
+	cd "$WORK"
+	rm -rf unpack_sys_list && mkdir unpack_sys_list && cd unpack_sys_list
+	ar x "$WORK/deb1"/solis-system_*_all.deb
+	if tar -tJf data.tar.xz | grep -qE 'etc/apt/sources\.list\.d/|usr/share/keyrings/'; then
+		fail "solis-system must not enable apt sources or install keyrings itself"
+	fi
+)
 ok "solis-system ships the inactive DEB822 template solis-apt.sources.example and enables nothing"
 
 # Dynamic MOTD shows warning when failsafe is armed and hides it when disabled
@@ -288,7 +316,7 @@ for f in dists/trixie/main/binary-armhf/Packages dists/trixie/main/binary-armhf/
 	solis-archive-keyring.pgp index.html; do
 	[ -f "$R/$f" ] || fail "signed repository lacks $f"
 done
-[ "$(find "$R/pool" -type f | wc -l)" = 4 ]
+[ "$(find "$R/pool" -type f | wc -l)" = 5 ]
 for deb in "$WORK"/deb1/*.deb; do
 	cmp -s "$deb" "$R/pool/main/$(basename "$deb")"
 done
@@ -321,8 +349,8 @@ for a in armhf all; do
 	awk '/^Filename:/ { f = $2 } /^MD5sum:/ { print $2 "  " f }' "$D/main/binary-$a/Packages" > "$WORK/pool-md5-$a.list"
 	(cd "$R" && sha256sum -c --quiet "$WORK/pool-$a.list" && md5sum -c --quiet "$WORK/pool-md5-$a.list")
 done
-[ "$(grep -c '^Package:' "$D/main/binary-armhf/Packages")" = 4 ]
-[ "$(grep -c '^Package:' "$D/main/binary-all/Packages")" = 1 ]
+[ "$(grep -c '^Package:' "$D/main/binary-armhf/Packages")" = 5 ]
+[ "$(grep -c '^Package:' "$D/main/binary-all/Packages")" = 2 ]
 grep -qx 'Architectures: all armhf' "$D/Release"
 grep -qx 'No-Support-for-Architecture-all: Packages' "$D/Release"
 ok "every Release MD5Sum/SHA256/size and every Packages MD5sum/SHA256 matches (checked with md5sum/sha256sum)"
@@ -357,7 +385,7 @@ mkold solis9
 )
 signed --repo "$WORK/r-merged" --merge "$WORK/r-old" "$WORK"/deb1/*.deb >/dev/null
 RM="$WORK/r-merged"
-[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
+[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 7 ]
 for deb in "$WORK"/old/*.deb "$WORK"/deb1/*.deb; do
 	cmp -s "$deb" "$RM/pool/main/$(basename "$deb")"
 done
@@ -369,7 +397,7 @@ ok "incremental merge keeps both older kernels byte-identical, sorts versions as
 REL_SHA=$(sha "$RM/dists/trixie/Release")
 signed --repo "$RM" --merge "$RM" "$WORK"/deb1/*.deb "$WORK"/old/*.deb >/dev/null
 [ "$(sha "$RM/dists/trixie/Release")" = "$REL_SHA" ]
-[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
+[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 7 ]
 ok "re-merging the same .deb files deduplicates exact filenames and leaves Release byte-identical"
 
 CS="$WORK/conflict-stage"
@@ -463,7 +491,7 @@ cmp -s "$RM/dists/trixie/Release" "$WORK/f-pub/dists/trixie/Release"
 signed --repo "$WORK/r-pub" --merge "$WORK/f-pub" "$WORK"/deb1/*.deb >/dev/null
 cmp -s "$RM/dists/trixie/Release" "$WORK/r-pub/dists/trixie/Release"
 repo verify --repo "$WORK/r-pub" --keyring "$WORK/expected.pgp" >/dev/null
-ok "fetch over loopback HTTP verifies InRelease and every pool file; the merged republish keeps all 6 packages"
+ok "fetch over loopback HTTP verifies InRelease and every pool file; the merged republish keeps all 7 packages"
 
 printf 'x' >> "$SITE/pool/main/linux-image-7.3.5-solis-wifi7_7.3.5-solis9_armhf.deb"
 if repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-bad" >/dev/null 2>&1; then

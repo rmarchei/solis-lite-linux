@@ -137,6 +137,11 @@ jobs:
           fi
           fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$keys")
           gpg --batch --export --export-options export-minimal "$fpr" > "$RUNNER_TEMP/archive-keyring.pgp"
+          if ! cmp -s "$RUNNER_TEMP/archive-keyring.pgp" \
+            kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp; then
+            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY does not match kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
+            exit 1
+          fi
           echo "SOLIS_APT_KEY=$fpr" >> "$GITHUB_ENV"
           echo "archive signing key: $fpr"
 

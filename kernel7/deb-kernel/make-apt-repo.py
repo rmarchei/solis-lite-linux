@@ -374,6 +374,21 @@ def index_html(debs: list[Deb], url: str, suite: str, arch: str, date: str, fpr:
         f"<td>{e(d.arch)}</td><td>{d.size}</td></tr>"
         for d in debs
     )
+    kr = [d for d in debs if d.package == "solis-archive-keyring"]
+    if kr:
+        latest_kr = kr[-1]
+        setup = (
+            f"curl -fsSLo /tmp/solis-archive-keyring.deb {e(url)}{e(latest_kr.filename)}\n"
+            f"sudo dpkg -i /tmp/solis-archive-keyring.deb\n"
+            f"rm -f /tmp/solis-archive-keyring.deb\n"
+            f"sudo apt update && sudo apt install linux-image-solis solis-system"
+        )
+    else:
+        setup = (
+            f"sudo curl -fsSLo /usr/share/keyrings/{KEYRING} {e(url)}{KEYRING}\n"
+            f"sudo cp /usr/share/solis-system/solis-apt.sources.example /etc/apt/sources.list.d/solis.sources\n"
+            f"sudo apt update"
+        )
     page = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -384,12 +399,10 @@ def index_html(debs: list[Deb], url: str, suite: str, arch: str, date: str, fpr:
 </head>
 <body>
 <h1>{e(ORIGIN)} apt repository</h1>
-<p>{e(DESCRIPTION)}: Debian {e(suite)} {e(arch)} kernels, solis-boot-tools and solis-system. Updated {e(date)}.</p>
+<p>{e(DESCRIPTION)}: Debian {e(suite)} {e(arch)} kernels, solis-boot-tools, solis-system and solis-archive-keyring. Updated {e(date)}.</p>
 {key}
 <h2>Use it on the Solis Lite</h2>
-<pre>sudo curl -fsSLo /usr/share/keyrings/{KEYRING} {e(url)}{KEYRING}
-sudo cp /usr/share/solis-system/solis-apt.sources.example /etc/apt/sources.list.d/solis.sources
-sudo apt update</pre>
+<pre>{setup}</pre>
 <h2>Packages</h2>
 <table>
 <tr><th>Package</th><th>Version</th><th>Architecture</th><th>Size</th></tr>
