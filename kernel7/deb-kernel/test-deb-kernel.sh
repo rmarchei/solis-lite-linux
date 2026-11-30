@@ -8,10 +8,14 @@
 #   3. Negative fail-closed tests for mkbootimg_solis check (corrupt magic,
 #      bad bootopt, bad SHA-1, bad gzip, bad DTB magic).
 #   4. Dynamic DKMS/updates module repacking (pack-modules + postinst.d hook).
-#   5. Reproducible 2x build-deb.sh (--source local --make-repo) proving
-#      byte-identical .deb archives and valid Debian ar/tar structure.
+#   5. Reproducible 2x build-deb.sh (--source local --make-repo --unsigned)
+#      proving byte-identical .deb archives and apt repository, and valid
+#      Debian ar/tar structure.
 #   6. Simulated on-device postinst.d + postrm.d hook execution via SOLIS_ROOT
 #      proving candidate.img matches boot_mainline7_debian_wifi.img byte-for-byte.
+#   7. Signed apt repository (make-apt-repo.py) with an ephemeral GPG key:
+#      gpgv on InRelease and Release.gpg, every Release and Packages hash,
+#      incremental merge, fetch over loopback HTTP, and fail-closed refusals.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -25,12 +29,28 @@ ok() {
 	echo "  ok   $*"
 }
 
+fail() {
+	echo "FAIL: $*" >&2
+	exit 1
+}
+
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/solis-deb-test.XXXXXX")
-trap 'rm -rf "$WORK"' EXIT
+SRV_PID=""
+cleanup() {
+	[ -z "$SRV_PID" ] || kill "$SRV_PID" 2>/dev/null || true
+	if [ -d "$WORK/gnupg" ]; then
+		GNUPGHOME="$WORK/gnupg" gpgconf --kill all 2>/dev/null || true
+		GNUPGHOME="$WORK/gnupg" gpgconf --remove-socketdir 2>/dev/null || true
+	fi
+	rm -rf "${WORK:?}"
+}
+trap cleanup EXIT
 
 echo "== 1. Syntax & static checks"
 python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$HERE/mkdeb.py" "$WORK/mkdeb.pyc"
 ok "mkdeb.py py_compile"
+python3 -c 'import py_compile, sys; py_compile.compile(sys.argv[1], cfile=sys.argv[2], doraise=True)' "$HERE/make-apt-repo.py" "$WORK/make-apt-repo.pyc"
+ok "make-apt-repo.py py_compile"
 perl -c "$HERE/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis" 2>/dev/null
 ok "mkbootimg_solis perl -c"
 for s in \
@@ -110,12 +130,17 @@ for neg in bad_magic bad_bootopt bad_sha1 bad_gzip bad_dtb; do
 	ok "mkbootimg_solis check rejected $neg.img"
 done
 
-echo "== 4. 2x Reproducible build-deb.sh (--source local --make-repo)"
-"$HERE/build-deb.sh" --source local --out "$WORK/deb1" --make-repo >/dev/null
-"$HERE/build-deb.sh" --source local --out "$WORK/deb2" --make-repo >/dev/null
+echo "== 4. 2x Reproducible build-deb.sh (--source local --make-repo --unsigned)"
+if "$HERE/build-deb.sh" --source local --out "$WORK/deb0" --make-repo >/dev/null 2>&1; then
+	fail "build-deb.sh --make-repo ran without --gpg-key or --unsigned"
+fi
+[ ! -e "$WORK/deb0" ]
+ok "build-deb.sh --make-repo refuses to run without --gpg-key or --unsigned"
+"$HERE/build-deb.sh" --source local --out "$WORK/deb1" --make-repo --unsigned >/dev/null
+"$HERE/build-deb.sh" --source local --out "$WORK/deb2" --make-repo --unsigned >/dev/null
 diff -u "$WORK/deb1/SHA256SUMS" "$WORK/deb2/SHA256SUMS"
-cmp -s "$WORK/deb1/Packages.gz" "$WORK/deb2/Packages.gz"
-ok "2x clean build-deb.sh produces byte-identical .deb archives and Packages.gz"
+diff -r "$WORK/deb1/repo" "$WORK/deb2/repo"
+ok "2x clean build-deb.sh produces byte-identical .deb archives and apt repository"
 
 echo "== 5. Simulate on-device dpkg install + postinst.d hook + DKMS extra module + postrm.d"
 SIM="$WORK/root"
@@ -129,7 +154,19 @@ for deb in "$WORK/deb1"/*.deb; do
 		tar -xJf data.tar.xz -C "$SIM"
 	)
 done
-ok "all 3 .deb packages (solis-boot-tools, solis-system, linux-image) have valid ar/control/data layout"
+ok "all 4 .deb packages (solis-boot-tools, solis-system, linux-image, linux-image-solis) have valid ar/control/data layout"
+
+# Verify linux-image-solis metapackage pins the built linux-image-<krel> and solis-boot-tools
+KREL=$(cat "$KW/include/config/kernel.release")
+(
+	cd "$WORK"
+	rm -rf unpack_meta && mkdir unpack_meta && cd unpack_meta
+	ar x "$WORK/deb1"/linux-image-solis_*_armhf.deb
+	tar -xzf control.tar.gz
+	grep -qx "Package: linux-image-solis" control
+	grep -q "^Depends: linux-image-${KREL} (= .*), solis-boot-tools$" control
+)
+ok "linux-image-solis metapackage depends on exact linux-image-${KREL} version and solis-boot-tools"
 
 # Verify solis-system postinst preserves user-edited configs and migrates only legacy MOTD
 mkdir -p "$SIM/etc/solis" "$SIM/etc"
@@ -148,6 +185,16 @@ grep -q '^CUSTOM_WIFI=keep$' "$SIM/etc/solis/wifi.conf"
 grep -q '^CUSTOM_MOTD$' "$SIM/etc/motd"
 [ -L "$SIM/usr/local/sbin/solis-wifi" ] && [ -L "$SIM/usr/local/sbin/solis-bt" ]
 ok "solis-system postinst preserved user wifi.conf + custom /etc/motd, seeded missing defaults, kept bt.conf 0600"
+
+APT_T="$SIM/usr/share/solis-system/solis-apt.sources.example"
+for line in 'Types: deb' 'URIs: https://rmarchei.github.io/solis-lite-linux/' 'Suites: trixie' \
+	'Components: main' 'Architectures: armhf' 'Signed-By: /usr/share/keyrings/solis-archive-keyring.pgp'; do
+	grep -qxF "$line" "$APT_T" || fail "solis-apt.sources.example lacks '$line'"
+done
+[ "$(stat -c '%a' "$APT_T")" = 644 ]
+[ ! -d "$SIM/etc/apt/sources.list.d" ] || [ -z "$(ls -A "$SIM/etc/apt/sources.list.d")" ]
+[ ! -e "$SIM/usr/share/keyrings/solis-archive-keyring.pgp" ]
+ok "solis-system ships the inactive DEB822 template solis-apt.sources.example and enables nothing"
 
 # Dynamic MOTD shows warning when failsafe is armed and hides it when disabled
 SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "FAILSAFE ARMED"
@@ -202,5 +249,235 @@ ok "dynamic DKMS repacking included updates/dkms/test_dkms.ko + attestation and 
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postrm.d/zz-solis-bootimg" "$KREL" "/boot/vmlinuz-$KREL" >/dev/null
 [ ! -e "$SIM/boot/solis-boot-$KREL.img" ]
 ok "postrm.d hook cleaned up /boot/solis-boot-$KREL.img"
+
+echo "== 6. Signed apt repository (make-apt-repo.py, ephemeral GPG key)"
+REPO_PY="$HERE/make-apt-repo.py"
+GH="$WORK/gnupg"
+install -d -m 700 "$GH"
+# never cache a passphrase and never ask for one: a missing passphrase must fail
+printf 'pinentry-program /usr/bin/false\ndefault-cache-ttl 0\nmax-cache-ttl 0\n' > "$GH/gpg-agent.conf"
+SOLIS_TEST_PASSPHRASE=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+export SOLIS_TEST_PASSPHRASE
+printf '%s\n' "$SOLIS_TEST_PASSPHRASE" | GNUPGHOME="$GH" gpg --batch --quiet --pinentry-mode loopback \
+	--passphrase-fd 0 --quick-gen-key 'Solis Lite test archive key <test@example.invalid>' ed25519 sign 1d 2>/dev/null
+FPR=$(GNUPGHOME="$GH" gpg --batch --with-colons --list-secret-keys 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+[ ${#FPR} = 40 ]
+GNUPGHOME="$GH" gpg --batch --export --export-options export-minimal "$FPR" > "$WORK/expected.pgp"
+repo() {
+	GNUPGHOME="$GH" python3 "$REPO_PY" "$@"
+}
+signed() {
+	repo build --gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE "$@"
+}
+sha() {
+	sha256sum "$1" | cut -c1-64
+}
+
+if repo build --repo "$WORK/r-none" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "make-apt-repo.py build ran without --gpg-key or --unsigned"
+fi
+[ ! -e "$WORK/r-none" ]
+ok "make-apt-repo.py build refuses to run without --gpg-key or --unsigned"
+
+R="$WORK/repo"
+D="$R/dists/trixie"
+signed --repo "$R" "$WORK"/deb1/*.deb >/dev/null
+for f in dists/trixie/main/binary-armhf/Packages dists/trixie/main/binary-armhf/Packages.gz \
+	dists/trixie/main/binary-all/Packages dists/trixie/main/binary-all/Packages.gz \
+	dists/trixie/Release dists/trixie/InRelease dists/trixie/Release.gpg \
+	solis-archive-keyring.pgp index.html; do
+	[ -f "$R/$f" ] || fail "signed repository lacks $f"
+done
+[ "$(find "$R/pool" -type f | wc -l)" = 4 ]
+for deb in "$WORK"/deb1/*.deb; do
+	cmp -s "$deb" "$R/pool/main/$(basename "$deb")"
+done
+grep -q "$(printf '%s' "$FPR" | cut -c1-4) $(printf '%s' "$FPR" | cut -c5-8)" "$R/index.html"
+ok "signed repository has pool/main, dists/trixie/main/binary-{armhf,all}/Packages{,.gz}, Release, InRelease, Release.gpg, keyring, index.html"
+
+gpgv --keyring "$WORK/expected.pgp" "$D/InRelease" 2>/dev/null
+gpgv --keyring "$WORK/expected.pgp" "$D/Release.gpg" "$D/Release" 2>/dev/null
+gpgv --keyring "$WORK/expected.pgp" --output - "$D/InRelease" 2>/dev/null | cmp -s - "$D/Release"
+cmp -s "$WORK/expected.pgp" "$R/solis-archive-keyring.pgp"
+grep -q -- '-----BEGIN PGP SIGNATURE-----' "$D/Release.gpg"
+ok "gpgv accepts InRelease (signing exactly Release) and Release.gpg with the independently exported keyring"
+
+INDICES='main/binary-all/Packages
+main/binary-all/Packages.gz
+main/binary-armhf/Packages
+main/binary-armhf/Packages.gz'
+for sec in MD5Sum SHA256; do
+	awk -v s="$sec:" '$0 == s { f = 1; next } /^[^ ]/ { f = 0 } f { print $1 "  " $3 }' "$D/Release" > "$WORK/$sec.list"
+	[ "$(awk '{ print $2 }' "$WORK/$sec.list")" = "$INDICES" ] || fail "Release $sec does not list the 4 indices"
+	awk -v s="$sec:" '$0 == s { f = 1; next } /^[^ ]/ { f = 0 } f { print $2, $3 }' "$D/Release" |
+		while read -r size path; do
+			[ "$(stat -c '%s' "$D/$path")" = "$size" ] || fail "Release size of $path"
+		done
+done
+(cd "$D" && md5sum -c --quiet "$WORK/MD5Sum.list" && sha256sum -c --quiet "$WORK/SHA256.list")
+for a in armhf all; do
+	gzip -dc "$D/main/binary-$a/Packages.gz" | cmp -s - "$D/main/binary-$a/Packages"
+	awk '/^Filename:/ { f = $2 } /^SHA256:/ { print $2 "  " f }' "$D/main/binary-$a/Packages" > "$WORK/pool-$a.list"
+	awk '/^Filename:/ { f = $2 } /^MD5sum:/ { print $2 "  " f }' "$D/main/binary-$a/Packages" > "$WORK/pool-md5-$a.list"
+	(cd "$R" && sha256sum -c --quiet "$WORK/pool-$a.list" && md5sum -c --quiet "$WORK/pool-md5-$a.list")
+done
+[ "$(grep -c '^Package:' "$D/main/binary-armhf/Packages")" = 4 ]
+[ "$(grep -c '^Package:' "$D/main/binary-all/Packages")" = 1 ]
+grep -qx 'Architectures: all armhf' "$D/Release"
+grep -qx 'No-Support-for-Architecture-all: Packages' "$D/Release"
+ok "every Release MD5Sum/SHA256/size and every Packages MD5sum/SHA256 matches (checked with md5sum/sha256sum)"
+
+repo verify --repo "$R" --keyring "$WORK/expected.pgp" >/dev/null
+cmp -s "$D/Release" "$WORK/deb1/repo/dists/trixie/Release"
+diff -r "$R/pool" "$WORK/deb1/repo/pool"
+ok "make-apt-repo.py verify passes; signing leaves Release byte-identical to the unsigned dry run"
+
+# an older kernel, two revisions of it, already published
+mkold() {
+	st="$WORK/old-stage-$1"
+	mkdir -p "$st/DEBIAN" "$st/boot"
+	printf 'older kernel %s\n' "$1" > "$st/boot/vmlinuz-7.3.5-solis-wifi7"
+	cat > "$st/DEBIAN/control" <<EOF
+Package: linux-image-7.3.5-solis-wifi7
+Version: 7.3.5-$1
+Architecture: armhf
+Maintainer: Solis test <test@example.invalid>
+Section: kernel
+Priority: optional
+Description: older Solis Lite test kernel
+ Kept in the pool across releases.
+EOF
+	python3 "$HERE/mkdeb.py" "$st" "$WORK/old/linux-image-7.3.5-solis-wifi7_7.3.5-$1_armhf.deb" >/dev/null
+}
+mkold solis10
+mkold solis9
+(
+	SOURCE_DATE_EPOCH=$((SOURCE_DATE_EPOCH + 86400))
+	signed --repo "$WORK/r-old" "$WORK"/old/*.deb >/dev/null
+)
+signed --repo "$WORK/r-merged" --merge "$WORK/r-old" "$WORK"/deb1/*.deb >/dev/null
+RM="$WORK/r-merged"
+[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
+for deb in "$WORK"/old/*.deb "$WORK"/deb1/*.deb; do
+	cmp -s "$deb" "$RM/pool/main/$(basename "$deb")"
+done
+[ "$(grep '^Version: 7.3.5-' "$RM/dists/trixie/main/binary-armhf/Packages" | tr '\n' ' ')" = "Version: 7.3.5-solis9 Version: 7.3.5-solis10 " ]
+[ "$(grep '^Date:' "$RM/dists/trixie/Release")" = "$(grep '^Date:' "$WORK/r-old/dists/trixie/Release")" ]
+repo verify --repo "$RM" --keyring "$WORK/expected.pgp" >/dev/null
+ok "incremental merge keeps both older kernels byte-identical, sorts versions as dpkg does, never moves Date back"
+
+REL_SHA=$(sha "$RM/dists/trixie/Release")
+signed --repo "$RM" --merge "$RM" "$WORK"/deb1/*.deb "$WORK"/old/*.deb >/dev/null
+[ "$(sha "$RM/dists/trixie/Release")" = "$REL_SHA" ]
+[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
+ok "re-merging the same .deb files deduplicates exact filenames and leaves Release byte-identical"
+
+CS="$WORK/conflict-stage"
+mkdir -p "$CS/DEBIAN" "$CS/usr/share/doc/solis-system"
+printf 'changed without a new version\n' > "$CS/usr/share/doc/solis-system/README"
+printf 'Package: solis-system\nVersion: 1.0-solis24\nArchitecture: all\nMaintainer: Solis test <test@example.invalid>\nDescription: conflicting rebuild\n' > "$CS/DEBIAN/control"
+python3 "$HERE/mkdeb.py" "$CS" "$WORK/conflict/solis-system_1.0-solis24_all.deb" >/dev/null
+IN_SHA=$(sha "$RM/dists/trixie/InRelease")
+if signed --repo "$RM" --merge "$RM" "$WORK/conflict/solis-system_1.0-solis24_all.deb" >/dev/null 2>&1; then
+	fail "make-apt-repo.py replaced a published package with different content under the same version"
+fi
+[ "$(sha "$RM/dists/trixie/InRelease")" = "$IN_SHA" ]
+cmp -s "$WORK/deb1/solis-system_1.0-solis24_all.deb" "$RM/pool/main/solis-system_1.0-solis24_all.deb"
+ok "same filename with different content is refused and the repository is left untouched"
+
+cp -r "$R" "$WORK/t-pkg"
+printf 'x' >> "$WORK/t-pkg/dists/trixie/main/binary-armhf/Packages.gz"
+if repo verify --repo "$WORK/t-pkg" --keyring "$WORK/expected.pgp" >/dev/null 2>&1; then
+	fail "verify accepted a tampered Packages.gz"
+fi
+if (cd "$WORK/t-pkg/dists/trixie" && sha256sum -c --quiet "$WORK/SHA256.list") >/dev/null 2>&1; then
+	fail "sha256sum accepted a tampered Packages.gz"
+fi
+ok "tampered Packages.gz is rejected (Release hash mismatch)"
+
+cp -r "$R" "$WORK/t-inrel"
+sed -i 's/^Label: Solis Lite Linux$/Label: Solis Lite Linux!/' "$WORK/t-inrel/dists/trixie/InRelease"
+if cmp -s "$R/dists/trixie/InRelease" "$WORK/t-inrel/dists/trixie/InRelease"; then
+	fail "InRelease was not changed for the tamper test"
+fi
+if gpgv --keyring "$WORK/expected.pgp" "$WORK/t-inrel/dists/trixie/InRelease" >/dev/null 2>&1; then
+	fail "gpgv accepted a tampered InRelease"
+fi
+if repo verify --repo "$WORK/t-inrel" --keyring "$WORK/expected.pgp" >/dev/null 2>&1; then
+	fail "verify accepted a tampered InRelease"
+fi
+ok "tampered InRelease is rejected by gpgv and verify"
+
+cp -r "$R" "$WORK/t-pool"
+printf 'x' >> "$WORK/t-pool/pool/main/solis-system_1.0-solis24_all.deb"
+if repo verify --repo "$WORK/t-pool" --keyring "$WORK/expected.pgp" >/dev/null 2>&1; then
+	fail "verify accepted a tampered pool .deb"
+fi
+ok "tampered pool .deb is rejected (Packages hash mismatch)"
+
+if repo build --repo "$WORK/r-nokey" --gpg-key "" --require-sign "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "--require-sign accepted an empty --gpg-key"
+fi
+if repo build --repo "$WORK/r-nokey" --require-sign "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "--require-sign ran without --gpg-key"
+fi
+if repo build --repo "$WORK/r-nokey" --gpg-key 0000000000000000000000000000000000000000 --require-sign \
+	"$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "build signed with a key that is not in the keyring"
+fi
+[ ! -e "$WORK/r-nokey" ]
+ok "--require-sign with a missing or unknown signing key fails closed and writes nothing"
+
+IN_SHA=$(sha "$D/InRelease")
+unset SOLIS_TEST_NO_PASSPHRASE
+if repo build --repo "$R" --merge "$R" --gpg-key "$FPR" --require-sign \
+	--passphrase-env SOLIS_TEST_NO_PASSPHRASE "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "build signed without the key passphrase"
+fi
+[ "$(sha "$D/InRelease")" = "$IN_SHA" ]
+[ -z "$(find "$WORK" -maxdepth 1 -name '.repo.*')" ]
+repo verify --repo "$R" --keyring "$WORK/expected.pgp" >/dev/null
+ok "a signing failure (no passphrase) fails closed and leaves the published repository intact"
+
+SITE="$WORK/site"
+mkdir -p "$SITE"
+python3 -I -u -m http.server --bind 127.0.0.1 --directory "$SITE" 0 > "$WORK/http.log" 2>&1 &
+SRV_PID=$!
+PORT=""
+i=0
+while [ -z "$PORT" ] && [ $i -lt 100 ]; do
+	sleep 0.1
+	PORT=$(sed -n 's/^Serving HTTP on 127\.0\.0\.1 port \([0-9][0-9]*\) .*/\1/p' "$WORK/http.log")
+	i=$((i + 1))
+done
+[ -n "$PORT" ] || fail "loopback http.server did not start"
+URL="http://127.0.0.1:$PORT/"
+repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-empty" >/dev/null
+[ -d "$WORK/f-empty/pool/main" ] && [ -z "$(ls -A "$WORK/f-empty/pool/main")" ]
+ok "fetch of a site with no repository yet (HTTP 404) yields an empty pool"
+
+cp -r "$RM/." "$SITE/"
+repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-pub" >/dev/null
+diff -r "$RM/pool" "$WORK/f-pub/pool"
+cmp -s "$RM/dists/trixie/Release" "$WORK/f-pub/dists/trixie/Release"
+signed --repo "$WORK/r-pub" --merge "$WORK/f-pub" "$WORK"/deb1/*.deb >/dev/null
+cmp -s "$RM/dists/trixie/Release" "$WORK/r-pub/dists/trixie/Release"
+repo verify --repo "$WORK/r-pub" --keyring "$WORK/expected.pgp" >/dev/null
+ok "fetch over loopback HTTP verifies InRelease and every pool file; the merged republish keeps all 6 packages"
+
+printf 'x' >> "$SITE/pool/main/linux-image-7.3.5-solis-wifi7_7.3.5-solis9_armhf.deb"
+if repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-bad" >/dev/null 2>&1; then
+	fail "fetch accepted a tampered published .deb"
+fi
+cp "$RM/pool/main/linux-image-7.3.5-solis-wifi7_7.3.5-solis9_armhf.deb" "$SITE/pool/main/"
+printf '%s\n' "$SOLIS_TEST_PASSPHRASE" | GNUPGHOME="$GH" gpg --batch --quiet --pinentry-mode loopback \
+	--passphrase-fd 0 --quick-gen-key 'Solis Lite other key <other@example.invalid>' ed25519 sign 1d 2>/dev/null
+OTHER=$(GNUPGHOME="$GH" gpg --batch --with-colons --list-secret-keys 'other@example.invalid' 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+GNUPGHOME="$GH" gpg --batch --export "$OTHER" > "$WORK/other.pgp"
+if repo fetch --url "$URL" --keyring "$WORK/other.pgp" --out "$WORK/f-other" >/dev/null 2>&1; then
+	fail "fetch accepted a repository signed by another key"
+fi
+repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-again" >/dev/null
+ok "fetch fails closed on a tampered published .deb and on a repository signed by another key"
 
 echo "ALL $PASS DEB-KERNEL TESTS PASSED"

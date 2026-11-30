@@ -1,9 +1,12 @@
 # Debian Kernel & System Packaging (`kernel7/deb-kernel/`)
 
 Automates building installable Debian packages (`.deb`) for the Skyroam Solis Lite (`MT6739`):
-- **`linux-image-<krel>_<ver>_armhf.deb`**: Patched kernel (`zImage`, DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation) built from either our pinned mainline Linux `7.3.6` tree **or** official Debian **`trixie-backports` `linux-source-7.3`**.
+- **`linux-image-<krel>_<ver>_armhf.deb`**: Patched kernel (`zImage`, DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation) built from official Debian **`trixie-backports` `linux-source-7.3`** (`<ver>+deb13-solis`, primary target) or our pinned mainline Linux `7.3.6` reference tree.
+- **`linux-image-solis_<ver>_armhf.deb`**: Metapackage depending on the latest `linux-image-<krel>` and `solis-boot-tools` (like Debian's `linux-image-armmp`), so `sudo apt full-upgrade` automatically follows future kernel version bumps.
 - **`solis-boot-tools_<ver>_armhf.deb`**: On-device `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` LK boot-image packer/validator, stage-3 base initramfs, and `solis-bootimg` CLI.
-- **`solis-system_<ver>_all.deb`**: All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`, power button, USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd profiles, and non-clobbering `/etc/solis/*.conf` defaults from `kernel7/debian/overlay/`.
+- **`solis-system_<ver>_all.deb`**: All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`, power button, USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults from `kernel7/debian/overlay/`, and the inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example`.
+
+The packages are published as a GPG-signed `apt` repository on GitHub Pages (see [Signed apt repository on GitHub Pages](#signed-apt-repository-on-github-pages)).
 
 ## Why a Patched Kernel Package (Not Stock `linux-image-armmp` + DKMS Only)?
 
@@ -11,16 +14,16 @@ Unmodified Debian `linux-image-armmp` binaries cannot boot the Solis Lite with D
 
 This pipeline solves that cleanly in the standard Debian way:
 
-1. **Host / CI builder (`build-deb.sh` + `mkdeb.py`):**
+1. **Host / CI builder (`build-deb.sh` + `mkdeb.py` + `make-apt-repo.py`):**
    - `--source local`: Packages the canonical `7.3.6-solis-wifi7` build alongside `solis-boot-tools` and `solis-system` into deterministic `.deb` archives (works on any Linux host without `dpkg-deb` or root privileges).
-   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`151` patches), cross-compiles `armhf`, validates the resulting LK boot image (including stock ODM overlay merge if present), and packages all three `.deb` archives.
-   - `--make-repo`: Also generates `Packages` and `Packages.gz` so the output directory can be hosted directly as an `apt` repository (e.g. GitHub Pages or local HTTP server).
+   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`151` patches), cross-compiles `armhf` (`<ver>+deb13-solis`), validates the resulting LK boot image (including stock ODM overlay merge if present), and packages all four `.deb` archives (`linux-image-<krel>`, `linux-image-solis`, `solis-boot-tools`, `solis-system`).
+   - `--make-repo --gpg-key KEY` (or `--make-repo --unsigned` for a local dry run): Also writes a standard Debian archive of the four packages to `<out>/repo/` with `make-apt-repo.py`; `--repo-merge DIR` keeps the packages of an existing repository.
 
 2. **On-device automation (`solis-boot-tools` + `solis-system`):**
    - `solis-boot-tools` depends **only** on Debian Essential packages (`perl-base`, `gzip`, `coreutils`): zero extra dependencies on the lean Solis Lite Debian image.
    - Installs `/etc/kernel/postinst.d/zz-solis-bootimg` (sorts after DKMS hooks so any out-of-tree `.ko` modules under `/lib/modules/<krel>/{updates,extra}` are automatically included), `/etc/kernel/postrm.d/zz-solis-bootimg`, `/usr/sbin/solis-bootimg`, `/usr/lib/solis-boot/mkbootimg_solis`, and the stage-3 base initramfs.
    - Whenever `apt upgrade` or `dpkg -i` installs a Solis kernel package, `zz-solis-bootimg` automatically packs `/boot/solis-boot-<krel>.img`, validates every MT6739 LK invariant (header v0, load addresses, `bootopt` 32-bit field, `zImage` + appended DTB magic & `<= 512 KiB`, gzip stream integrity, `<= 24 MiB`, SHA-1 digest), and atomically stages `/var/lib/solis/pending-boot/{candidate.img,candidate.sha256,candidate.meta}`.
-   - `solis-system` ships defaults under `/usr/share/solis-system/defaults/` and only copies missing files into `/etc/solis/` (preserving user edits and `0600` on `bt.conf`), installs the dynamic `/etc/update-motd.d/20-solis` banner, and silently migrates the legacy Option-B `/etc/motd` while leaving custom `/etc/motd` files untouched.
+   - `solis-system` ships defaults under `/usr/share/solis-system/defaults/` and only copies missing files into `/etc/solis/` (preserving user edits and `0600` on `bt.conf`), installs the dynamic `/etc/update-motd.d/20-solis` banner, and silently migrates the legacy Option-B `/etc/motd` while leaving custom `/etc/motd` files untouched. It never enables the `apt` repository by itself.
    - **Safety-first:** Never modifies raw eMMC `boot` or `recovery` partitions inside `apt` / `dpkg`. Inspect staged images with `solis-bootimg status` and promote safely via `solis-flash` or `mtkclient`.
 
 ## Quick Usage
@@ -28,25 +31,29 @@ This pipeline solves that cleanly in the standard Debian way:
 ### Build `.deb` packages locally (using `7.3.6-solis-wifi7`)
 
 ```bash
-./kernel7/deb-kernel/build-deb.sh --source local --make-repo
+./kernel7/deb-kernel/build-deb.sh --source local
 ```
 
 ### Build `.deb` packages from official Debian `trixie-backports` (`linux-source-7.3`)
 
 ```bash
-./kernel7/deb-kernel/build-deb.sh --source debian-backports --make-repo
+./kernel7/deb-kernel/build-deb.sh --source debian-backports
 ```
 
 Outputs in `kernel7/out/deb/`:
 - `solis-boot-tools_1.0-solis24_armhf.deb`
 - `solis-system_1.0-solis24_all.deb`
 - `linux-image-<krel>_<ver>_armhf.deb`
-- `SHA256SUMS`, `Packages`, `Packages.gz`
+- `linux-image-solis_<ver>_armhf.deb`
+- `SHA256SUMS`
+- with `--make-repo`: `repo/` (the `apt` repository below)
+
+Add `--make-repo --unsigned` for a local dry-run repository, or `--make-repo --gpg-key FPR` to sign it (the passphrase, if any, from `SOLIS_APT_GPG_PASSPHRASE` or the gpg agent); `--repo-dir DIR` and `--repo-merge DIR` choose where it goes and which repository to extend.
 
 ### Install or upgrade on the Solis Lite
 
 ```bash
-# Direct dpkg install (or via apt upgrade if hosting kernel7/out/deb as an apt repo):
+# Direct dpkg install (or apt, once the signed repository is configured):
 sudo dpkg -i solis-boot-tools_*_armhf.deb solis-system_*_all.deb linux-image-*_armhf.deb
 
 # Inspect the automatically generated & LK-validated boot image:
@@ -61,3 +68,107 @@ sudo solis-bootimg verify /var/lib/solis/pending-boot/candidate.img
 ```bash
 ./kernel7/deb-kernel/test-deb-kernel.sh
 ```
+
+The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port).
+
+## Signed apt repository on GitHub Pages
+
+`make-apt-repo.py` (Python 3 stdlib plus `gpg`/`gpgv`) writes a static Debian archive:
+
+```
+index.html                                     package list and setup steps
+solis-archive-keyring.pgp                      binary OpenPGP public key (apt Signed-By)
+pool/main/*.deb                                every package ever published
+dists/trixie/Release                           MD5Sum + SHA256 of every index
+dists/trixie/InRelease                         clearsigned Release
+dists/trixie/Release.gpg                       detached signature of Release
+dists/trixie/main/binary-armhf/Packages{,.gz}  armhf and all packages
+dists/trixie/main/binary-all/Packages{,.gz}    all packages
+```
+
+- **Deterministic:** stanzas are sorted by package, architecture, and Debian version (`dpkg` ordering); `Packages.gz` and the `Release` `Date` come from `SOURCE_DATE_EPOCH`. Only the signatures carry the signing time.
+- **Incremental:** `build --merge DIR` keeps every `pool/main/*.deb` of `DIR`, so older kernels stay installable. Pool file names are derived from the package control data; an identical file is stored once, and a file with the same name but different bytes is refused (a changed package needs a new version, for example a new `--rev`). `Date` never moves backwards, because `apt` ignores a `Release` older than the one it already has.
+- **Fail-closed signing:** `build` needs either `--gpg-key KEY` or an explicit `--unsigned`. With a key, any `gpg` failure (unknown, ambiguous, expired or non-signing key, missing passphrase) aborts, and so does a self-check with `gpgv` of `InRelease` and `Release.gpg`. `--require-sign` also fails when the key argument is empty. The new tree is written next to the old one and swapped in only after everything passed, so a failure leaves an existing repository untouched.
+- **apt policy:** signatures use SHA-512; `verify` and `fetch` accept only SHA-256/384/512 signatures, as `apt` 3.0 (`sqv`) on trixie does.
+- `Architectures: all armhf` plus `No-Support-for-Architecture-all: Packages`, as in the Debian archive: `solis-system` (`Architecture: all`) is listed in both indices.
+
+```bash
+# standalone use
+./kernel7/deb-kernel/make-apt-repo.py build --repo DIR [--merge OLD] --gpg-key FPR --require-sign FILE.deb...
+./kernel7/deb-kernel/make-apt-repo.py build --repo DIR --unsigned FILE.deb...
+./kernel7/deb-kernel/make-apt-repo.py verify --repo DIR --keyring solis-archive-keyring.pgp
+./kernel7/deb-kernel/make-apt-repo.py fetch --url https://rmarchei.github.io/solis-lite-linux/ \
+    --keyring solis-archive-keyring.pgp --out OLD
+```
+
+`verify` checks `InRelease` and `Release.gpg` with `gpgv`, that `InRelease` signs exactly `Release`, every `Release` size/MD5/SHA-256, `Packages.gz` against `Packages`, and every pool file against `Packages` (with no unlisted pool files). `fetch` downloads a published repository through its `InRelease`, verified against the given keyring, and checks every index and pool file against the signed hashes. A site that does not exist yet (HTTP 404) gives an empty pool; any other error fails.
+
+### Why a Pages artifact (not a `gh-pages` branch)
+
+The workflow deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, and `actions/deploy-pages`. Every deployment replaces the whole site, so the publish job first fetches the live site back with `make-apt-repo.py fetch`, verified against the signing key, and merges the new packages into it. A `gh-pages` branch would keep every kernel `.deb` in git history forever (and needs `contents: write`); here the site itself is the only copy of the pool, and nothing reaches it without passing the signed index. If the live site cannot be read, the job fails instead of deploying a pool without the older packages. Pages sites are limited to 1 GB, about 100 packages of the size of a kernel (10 MB).
+
+### One-time setup (repository owner)
+
+1. **Generate the archive signing key** on a trusted machine, in a keyring used only for it:
+
+   ```bash
+   export GNUPGHOME="$(mktemp -d)"
+   gpg --quick-gen-key 'Solis Lite Linux APT archive signing key' ed25519 sign 5y
+   FPR=$(gpg --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')
+   echo "$FPR"
+   gpg --armor --export-secret-keys "$FPR" > solis-apt-private.asc
+   gpg --export --export-options export-minimal "$FPR" > solis-archive-keyring.pgp
+   sha256sum solis-archive-keyring.pgp
+   ```
+
+   Record the fingerprint and the keyring SHA-256. Back up `solis-apt-private.asc` and the revocation certificate in `$GNUPGHOME/openpgp-revocs.d/` offline. Use `ed25519` (or `rsa4096`): `apt` on trixie verifies with `sqv`, which reads OpenPGP v4 keys; do not create a v5 or post-quantum key with GnuPG 2.5. Before the key expires, import the backup into a fresh `GNUPGHOME`, extend it with `gpg --quick-set-expire "$FPR" 5y`, and update the secret.
+
+2. **Store it as GitHub secrets** (the passphrase only if you set one):
+
+   ```bash
+   gh secret set SOLIS_APT_GPG_PRIVATE_KEY --repo rmarchei/solis-lite-linux < solis-apt-private.asc
+   gh secret set SOLIS_APT_GPG_PASSPHRASE --repo rmarchei/solis-lite-linux
+   shred -u solis-apt-private.asc
+   gpgconf --kill all
+   rm -rf "$GNUPGHOME"
+   ```
+
+   The publish job refuses to run if `SOLIS_APT_GPG_PRIVATE_KEY` is missing or holds more than one secret key.
+
+3. **Enable GitHub Pages with GitHub Actions as the source** (Settings -> Pages -> Build and deployment -> Source: GitHub Actions, or `gh api -X POST repos/rmarchei/solis-lite-linux/pages -f build_type=workflow`). Under Settings -> Environments -> `github-pages`, allow deployments from `main` only.
+
+### Publish a release
+
+```bash
+gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
+    -f source=debian-backports -f rev=24 -f publish_pages=true
+gh run watch --repo rmarchei/solis-lite-linux
+```
+
+`publish_pages` defaults to `false`, and the publish job runs only on `main`. It holds the only `pages: write` / `id-token: write` permissions (the workflow default stays `contents: read`) and runs one at a time. It checks the built packages against `SHA256SUMS`, imports the key into an ephemeral `0700` `GNUPGHOME`, fetches and verifies the published pool, merges the new packages (`SOURCE_DATE_EPOCH` = commit time), signs `InRelease` and `Release.gpg`, exports `solis-archive-keyring.pgp`, verifies both signatures with `gpgv` and every `Release` and `Packages` hash, deletes the key, and deploys.
+
+### Use it on the Solis Lite
+
+```bash
+sudo curl -fsSLo /usr/share/keyrings/solis-archive-keyring.pgp \
+    https://rmarchei.github.io/solis-lite-linux/solis-archive-keyring.pgp
+sha256sum /usr/share/keyrings/solis-archive-keyring.pgp    # must match the recorded SHA-256
+sudo cp /usr/share/solis-system/solis-apt.sources.example /etc/apt/sources.list.d/solis.sources
+sudo apt update
+sudo apt install linux-image-solis solis-system
+# Later, to pull both package updates and new Debian kernel releases:
+sudo apt update && sudo apt full-upgrade
+```
+
+The template is DEB822:
+
+```
+Types: deb
+URIs: https://rmarchei.github.io/solis-lite-linux/
+Suites: trixie
+Components: main
+Architectures: armhf
+Signed-By: /usr/share/keyrings/solis-archive-keyring.pgp
+```
+
+Once `linux-image-solis` and `solis-system` are installed, `sudo apt full-upgrade` automatically tracks newer versions of `solis-boot-tools`, `solis-system`, and new Debian kernel releases (via `linux-image-solis` pulling the latest `linux-image-<krel>`). Older kernels stay in the pool. As with `dpkg -i`, installing a kernel only stages `/var/lib/solis/pending-boot/candidate.img`; promote it with `solis-flash` or `mtkclient`.

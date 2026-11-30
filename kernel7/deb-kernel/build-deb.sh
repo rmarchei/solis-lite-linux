@@ -4,17 +4,20 @@
 # Reproducible Debian (.deb) kernel and boot-tools builder for the Skyroam Solis Lite.
 #
 # Modes:
-#   ./kernel7/deb-kernel/build-deb.sh [--source local] [--rev r24] [--make-repo]
+#   ./kernel7/deb-kernel/build-deb.sh [--source local] [--rev r24] \
+#       [--make-repo --gpg-key KEY | --make-repo --unsigned]
 #   ./kernel7/deb-kernel/build-deb.sh --source debian-backports \
 #       [--backports-suite trixie-backports] [--backports-pkg linux-source-7.3] \
-#       [--backports-version VER] [--rev r24] [--make-repo]
+#       [--backports-version VER] [--rev r24] [--make-repo ...]
 #
 # Outputs (in kernel7/out/deb/ by default, or --out DIR):
 #   - solis-boot-tools_<rev>_armhf.deb
 #   - solis-system_<rev>_all.deb
 #   - linux-image-<krel>_<pkgver>_armhf.deb
+#   - linux-image-solis_<pkgver>_armhf.deb
 #   - SHA256SUMS
-#   - (with --make-repo) Packages and Packages.gz for apt
+#   - (with --make-repo) repo/: the apt repository of make-apt-repo.py
+#     (pool/main/, dists/trixie/, InRelease, Release.gpg, archive keyring)
 
 set -eu
 
@@ -31,6 +34,10 @@ BP_PKG="linux-source-7.3"
 BP_VER=""
 BP_MIRROR="https://deb.debian.org/debian"
 MAKE_REPO=0
+REPO_DIR=""
+REPO_MERGE=""
+GPG_KEY=""
+UNSIGNED=0
 OFFLINE=0
 
 usage() {
@@ -44,7 +51,12 @@ Usage: build-deb.sh [options]
   --backports-version VER           Pin exact Debian package version (default: latest)
   --mirror URL                      Debian mirror URL (default: https://deb.debian.org/debian)
   --offline                         Use cached Packages.xz and .deb in kernel7/out/deb-backports/dl/
-  --make-repo                       Generate apt Packages and Packages.gz index in --out
+  --make-repo                       Also write the apt repository (needs --gpg-key or --unsigned)
+  --repo-dir DIR                    Repository directory (default: <out>/repo)
+  --repo-merge DIR                  Keep the packages of this existing repository
+  --gpg-key KEY                     Sign the repository with this secret key (passphrase,
+                                    if any, from SOLIS_APT_GPG_PASSPHRASE)
+  --unsigned                        Write an unsigned repository (local dry run)
 EOF
 	exit 2
 }
@@ -60,6 +72,10 @@ while [ $# -gt 0 ]; do
 	--mirror)            BP_MIRROR=$2; shift 2 ;;
 	--offline)           OFFLINE=1; shift ;;
 	--make-repo)         MAKE_REPO=1; shift ;;
+	--repo-dir)          REPO_DIR=$2; shift 2 ;;
+	--repo-merge)        REPO_MERGE=$2; shift 2 ;;
+	--gpg-key)           GPG_KEY=$2; shift 2 ;;
+	--unsigned)          UNSIGNED=1; shift ;;
 	-h|--help)           usage ;;
 	*)                   echo "unknown option: $1" >&2; usage ;;
 	esac
@@ -69,6 +85,17 @@ case "$SOURCE_MODE" in
 local|debian-backports) ;;
 *) echo "invalid --source: $SOURCE_MODE" >&2; exit 2 ;;
 esac
+
+if [ "$MAKE_REPO" = 1 ]; then
+	if [ -n "$GPG_KEY" ] && [ "$UNSIGNED" = 1 ]; then
+		echo "--gpg-key and --unsigned conflict" >&2; exit 2
+	fi
+	if [ -z "$GPG_KEY" ] && [ "$UNSIGNED" = 0 ]; then
+		echo "--make-repo needs --gpg-key KEY (signed) or --unsigned (local dry run)" >&2; exit 2
+	fi
+elif [ -n "$GPG_KEY$REPO_DIR$REPO_MERGE" ] || [ "$UNSIGNED" = 1 ]; then
+	echo "--gpg-key, --unsigned, --repo-dir and --repo-merge need --make-repo" >&2; exit 2
+fi
 
 mkdir -p "$OUT_DIR" "$K7/out"
 WORK=$(mktemp -d "$K7/out/.deb-build.XXXXXX")
@@ -346,6 +373,9 @@ mkdir -p "$SYS_STAGE/DEBIAN" \
 	done
 )
 
+install -m 644 "$HERE/solis-system/usr/share/solis-system/solis-apt.sources.example" \
+	"$SYS_STAGE/usr/share/solis-system/solis-apt.sources.example"
+
 ln -sf /usr/local/lib/solis/wifi "$SYS_STAGE/usr/local/sbin/solis-wifi"
 ln -sf /usr/local/lib/solis/bt "$SYS_STAGE/usr/local/sbin/solis-bt"
 
@@ -363,7 +393,8 @@ Description: Skyroam Solis Lite userspace tools, systemd units, and hardware con
  solis-charge, solis-rtc, solis-wifi, solis-bt, solis-uplink, powerbtn,
  USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd
  profiles, and modprobe rules. Preserves existing user-edited /etc/solis/*.conf
- files and custom /etc/motd banners across upgrades.
+ files and custom /etc/motd banners across upgrades. Ships an inactive apt
+ sources template for the signed Solis Lite repository.
 EOF
 
 cat > "$SYS_STAGE/DEBIAN/postinst" <<'EOF'
@@ -493,7 +524,37 @@ KI_DEB="$OUT_DIR/${KI_PKG}_${PKG_VER}_armhf.deb"
 python3 "$HERE/mkdeb.py" "$KI_STAGE" "$KI_DEB"
 
 # ---------------------------------------------------------------------------
-# 4. Write SHA256SUMS and optional static apt Packages.gz index
+# 3b. Package linux-image-solis_<pkgver>_armhf.deb (kernel metapackage)
+# ---------------------------------------------------------------------------
+META_STAGE="$WORK/linux-image-solis"
+mkdir -p "$META_STAGE/DEBIAN" "$META_STAGE/usr/share/doc/linux-image-solis"
+
+cat > "$META_STAGE/usr/share/doc/linux-image-solis/README.Debian" <<EOF
+linux-image-solis is a metapackage that depends on the latest Skyroam Solis Lite
+kernel package ($KI_PKG $PKG_VER) and solis-boot-tools, so 'apt full-upgrade'
+automatically pulls new kernel releases when published to the Solis apt archive.
+EOF
+chmod 644 "$META_STAGE/usr/share/doc/linux-image-solis/README.Debian"
+
+cat > "$META_STAGE/DEBIAN/control" <<EOF
+Package: linux-image-solis
+Version: $PKG_VER
+Architecture: armhf
+Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Section: kernel
+Priority: optional
+Depends: $KI_PKG (= $PKG_VER), solis-boot-tools
+Description: Linux kernel metapackage for Skyroam Solis Lite (MT6739)
+ This metapackage depends on the latest Solis Lite Linux kernel image
+ ($KI_PKG) and solis-boot-tools, allowing 'apt full-upgrade' to track
+ new kernel releases automatically.
+EOF
+
+META_DEB="$OUT_DIR/linux-image-solis_${PKG_VER}_armhf.deb"
+python3 "$HERE/mkdeb.py" "$META_STAGE" "$META_DEB"
+
+# ---------------------------------------------------------------------------
+# 4. Write SHA256SUMS and the optional apt repository
 # ---------------------------------------------------------------------------
 (
 	cd "$OUT_DIR"
@@ -501,44 +562,14 @@ python3 "$HERE/mkdeb.py" "$KI_STAGE" "$KI_DEB"
 )
 
 if [ "$MAKE_REPO" = 1 ]; then
-	python3 - "$OUT_DIR" <<'PY'
-import gzip, hashlib, io, os, sys, tarfile
-from pathlib import Path
-
-out_dir = Path(sys.argv[1])
-stanzas = []
-for deb in sorted(out_dir.glob("*.deb")):
-    raw = deb.read_bytes()
-    assert raw[:8] == b"!<arch>\n"
-    pos = 8
-    ctrl = None
-    while pos < len(raw):
-        hdr = raw[pos:pos + 60]
-        name = hdr[:16].decode("ascii").strip().rstrip("/")
-        size = int(hdr[48:58].decode("ascii").strip())
-        payload = raw[pos + 60:pos + 60 + size]
-        pos += 60 + size + (size & 1)
-        if name == "control.tar.gz":
-            with tarfile.open(fileobj=io.BytesIO(payload), mode="r:gz") as tf:
-                for m in tf.getmembers():
-                    if m.name in ("./control", "control"):
-                        ctrl = tf.extractfile(m).read().decode("utf-8").strip()
-    assert ctrl, f"missing control in {deb}"
-    stanzas.append(
-        ctrl
-        + f"\nFilename: {deb.name}"
-        + f"\nSize: {len(raw)}"
-        + f"\nMD5sum: {hashlib.md5(raw).hexdigest()}"
-        + f"\nSHA256: {hashlib.sha256(raw).hexdigest()}\n"
-    )
-pkgs = "\n".join(stanzas) + "\n"
-(out_dir / "Packages").write_text(pkgs, encoding="utf-8")
-buf = io.BytesIO()
-with gzip.GzipFile(filename="", mode="wb", fileobj=buf, compresslevel=9, mtime=int(os.environ.get("SOURCE_DATE_EPOCH", "1795478400"))) as gz:
-    gz.write(pkgs.encode("utf-8"))
-(out_dir / "Packages.gz").write_bytes(buf.getvalue())
-print(f"wrote apt index: {out_dir / 'Packages.gz'} ({len(stanzas)} packages)")
-PY
+	set -- build --repo "${REPO_DIR:-$OUT_DIR/repo}"
+	[ -z "$REPO_MERGE" ] || set -- "$@" --merge "$REPO_MERGE"
+	if [ "$UNSIGNED" = 1 ]; then
+		set -- "$@" --unsigned
+	else
+		set -- "$@" --gpg-key "$GPG_KEY" --require-sign --passphrase-env SOLIS_APT_GPG_PASSPHRASE
+	fi
+	python3 "$HERE/make-apt-repo.py" "$@" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"
 fi
 
 echo "== Built Debian packages in $OUT_DIR:"

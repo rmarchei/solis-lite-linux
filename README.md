@@ -1,10 +1,10 @@
-# Running Debian (with Linux `7.3.6`) on a Skyroam Solis Lite (`S018L`)
+# Running Debian 13 on a Skyroam Solis Lite (`S018L`)
 
 <p align="center">
   <img src="docs/solis-lite.jpg" alt="Skyroam Solis Lite" width="400">
 </p>
 
-I had an old 2019 **Skyroam (now SIMO) Solis Lite** sitting in a drawer and didn't know what to do with it, so I tried unlocking it and running Debian (with a newer kernel) on it.
+I had an old 2019 **Skyroam (now SIMO) Solis Lite** sitting in a drawer and didn't know what to do with it, so I tried unlocking it and running Debian (with a modern kernel) on it.
 
 Originally, the Solis Lite (`model S018L` / `sr39_solis2_lite`, FCC ID [`GVQS018L`](https://fccid.io/GVQS018L), later re-filed by SIMO Holdings Inc. as [`2A9UPS018L`](https://fccid.io/2A9UPS018L)) is a pocket **4G LTE virtual-SIM Wi-Fi travel hotspot** and **4,700 mAh USB power bank**. It has no physical SIM card slot (connectivity relies on Skyroam's paid cloud vSIM service) and ships with a stripped-down Android 8.1.0 image on an EOL Linux `4.4.95+` kernel.
 
@@ -17,7 +17,7 @@ Inside that orange puck, though, is a surprisingly capable little battery-backed
 - **Power:** 4,700 mAh Li-Ion battery, MediaTek `MT6357` PMIC/RTC/AUXADC, and TI `BQ25601` I2C charger
 - **UI & I/O:** 15 individual PWM LEDs (`ET6034A`), power button, USB-C gadget port (RNDIS Ethernet + CDC ACM serial)
 
-This repository contains the full lab notes, rooting tools, reproducible patch stack, and build scripts to unlock the unit and boot **Debian 13.8 (`armhf`) on mainline Linux `7.3.6`** with dual-band Wi-Fi, native Bluetooth, supervised battery charging, persistent RTC, CPUfreq/thermal management, LED/button control, and battery cold-boot USB hotplug.
+This repository contains the full lab notes, rooting tools, reproducible kernel patch stack, and Debian packaging pipeline to unlock the unit and run **Debian 13 (`trixie`, `armhf`) on a patched Debian `trixie-backports` `7.3` kernel (`7.3.4+deb13-solis`)** (plus a pinned mainline `7.3.6` reference tree) with dual-band Wi-Fi, native Bluetooth, supervised battery charging, persistent RTC, CPUfreq/thermal management, LED/button control, battery cold-boot USB hotplug, and standard `.deb` / `apt` kernel and userspace upgrades.
 
 > **AI-assisted development note:** Most of the kernel patches, driver forward-ports, userspace tooling, and test suites in this repository were written and iteratively audited with the help of AI coding agents (using separate implementing and adversarial-review agents, host/mutation test suites, QEMU emulation, and step-by-step verification on real hardware).
 
@@ -25,13 +25,13 @@ This repository contains the full lab notes, rooting tools, reproducible patch s
 
 ---
 
-## 1. What Works Today on Mainline Linux `7.3.6` + Debian 13
+## 1. What Works Today on Debian 13 (`7.3.4+deb13-solis`)
 
-Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) runs via **Option B** (flashed to the `recovery` partition, leaving Stock Android 8.1 untouched on `boot` as a safety net, with Debian stored in `/data/debian.img` behind a kernel eMMC write-window guard):
+Debian 13 (`trixie`, `armhf`) boots directly from the normal `boot` partition (`mmcblk0p25`) with a Debian `trixie-backports` `7.3` kernel packaged as standard `.deb` archives (and can also be trial-booted non-destructively via **Option B** on the `recovery` partition, leaving Stock Android 8.1 untouched on `boot` as a safety net):
 
 | Subsystem | Status (Rev 24) | Notes |
 | :--- | :--- | :--- |
-| **Mainline kernel** | Working (`7.3.6-solis-wifi7`) | Reproducible 73-patch base stack (`0001`-`0073`) + 151 Wi-Fi/BT patches, 0 taint, 0 warnings |
+| **Debian kernel & packaging** | Working (`7.3.4+deb13-solis`) | Built from official Debian `trixie-backports` `linux-source-7.3` + 73 base patches (`0001`-`0073`) + 151 Wi-Fi/BT patches; packaged as `linux-image-<krel>`, `linux-image-solis`, `solis-boot-tools`, and `solis-system` `.deb`s with `/etc/kernel/postinst.d/zz-solis-bootimg` and signed GitHub Pages `apt` repo (`7.3.6` reference tree also supported); 0 taint, 0 warnings |
 | **Rootfs & storage guard** | Working (Debian 13.8 `armhf`) | 3 GiB ext4 `/data/debian.img` on `userdata`; kernel `write_window` locks all other 35 eMMC partitions read-only |
 | **Dual-band Wi-Fi (STA & AP)** | Working (`MT6625LN`) | Blob-free repo/image; runtime extraction from read-only `vendor` + `nvram`, `iw power_save`, LED indicators |
 | **Bluetooth** | Working (`btmtkstp` + BlueZ 5.82) | Native HCI over shared CONSYS WMT/STP, BR/EDR discovery and Wi-Fi coexistence tested on hardware |
@@ -41,7 +41,7 @@ Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) runs via **Option B** (flashed to
 | **LEDs & watchdog** | Working (`ET6034A` + `mtk-wdt`) | All 15 PWM LEDs controllable; hardware watchdog active across boot and shutdown |
 | **LTE modem (`MD1`) & RAM reclaim** | Off + Rev 24 reclaim live | No physical SIM slot (Skyroam cloud-vSIM only); kept powered off; Rev 24 reclaims `+191.875 MiB` (`196,480 KiB`) of LK normal-boot padding (`914 MiB` usable RAM, `808 MiB` LowMem+HighMem stress verified on hardware) |
 
-See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) and [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md) for the complete revision-by-revision engineering log, QEMU suites (371/371 checks), and hardware verification notes.
+See [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md), [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md), and [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) for the complete revision-by-revision engineering log, Debian packaging workflow, QEMU suites (371/371 checks), and hardware verification notes.
 
 ---
 
@@ -65,8 +65,8 @@ Verified across FCC filings (`GVQS018L`, `GVQS018`, `2A9UPS018L`), `mtkclient` p
 
 | Partition | GPT Offset | Size | Filesystem / Notes |
 | :--- | :--- | :--- | :--- |
-| `boot` | (by name) | 24 MiB | Standard `ANDROID!` boot image + trailing MediaTek `cert1` (`0x76c800`) / `cert2` (`0x76d0b0`) records |
-| `recovery` | (by name) | 24 MiB | Hosts mainline Linux `7.3.6` Option-B boot image without touching Stock Android `boot` |
+| `boot` | (by name) | 24 MiB | Standard `ANDROID!` boot image (hosts active Debian `7.3.4+deb13-solis` kernel after normal-boot cutover; factory Android image + trailing MediaTek `cert1`/`cert2` records backed up in `dump/boot.img`) |
+| `recovery` | (by name) | 24 MiB | Fallback / Option-B boot image slot (lets you trial-boot Debian without touching Stock Android on `boot`) |
 | `lk` | (by name) | 1 MiB | MediaTek Little Kernel bootloader |
 | `seccfg` | (by name) | 8 MiB | Bootloader lock state (SecCfgV4 hwtype V3) |
 | `vendor` | `0x15000000` | 456 MiB | ext4, ~263 MiB free, no `verify` in fstab (supplies read-only `MT6625LN` firmware blobs at runtime) |
@@ -271,26 +271,49 @@ sudo ./venv/bin/python mtkclient/mtk.py w seccfg dump/seccfg.img
 
 ---
 
-## 7. Mainline Linux `7.3.6` + Debian 13.8 (`armhf`) Build & Deliverables (Rev 24)
+## 7. Debian 13 (`armhf`) Kernel Packaging & Build Deliverables (Rev 24)
 
-All boot images and the Debian root filesystem image build deterministically from scratch without root privileges via `kernel7/tools/bootstrap.sh`, `kernel7/build.sh`, and `kernel7/debian/build.sh`.
+### Primary Target: Debian `trixie-backports` `.deb` Packages & Signed `apt` Repo
+
+All Debian packages build deterministically from scratch without root privileges or `dpkg-deb` via [`kernel7/deb-kernel/build-deb.sh`](kernel7/deb-kernel/build-deb.sh) (after `./kernel7/tools/bootstrap.sh`):
+
+```bash
+# Build from official Debian trixie-backports linux-source-7.3 (primary target)
+./kernel7/deb-kernel/build-deb.sh --source debian-backports
+
+# Or package the pinned mainline 7.3.6 reference tree
+./kernel7/deb-kernel/build-deb.sh --source local
+```
+
+| Package (Rev 24) | Status | Contents & Role |
+| :--- | :--- | :--- |
+| **`linux-image-7.3.4+deb13-solis`** (`7.3.4-1~bpo13+1+solis24`) | Primary target (live on `boot` `mmcblk0p25`) | Patched official Debian `trixie-backports` `linux-source-7.3` (`zImage`, Solis DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation); Rev 24 reclaim live (`935,904 kB`), `wlan0` + `btmtkstp` verified on hardware, `tainted=0` |
+| **`linux-image-solis`** | Verified offline (`39/39` checks) | Metapackage depending on the latest `linux-image-<krel>` + `solis-boot-tools` so `sudo apt full-upgrade` automatically follows future kernel version bumps |
+| **`solis-boot-tools`** (`1.0-solis24`) | Live on hardware (`dpkg -i`) | Depends only on Debian Essential packages (`perl-base`, `gzip`, `coreutils`); installs `/etc/kernel/postinst.d/zz-solis-bootimg`, `postrm.d` cleanup hook, LK boot packer/validator, and `solis-bootimg` CLI (stages LK-verified `/var/lib/solis/pending-boot/candidate.img` automatically; never touches raw eMMC inside `dpkg`/`apt`) |
+| **`solis-system`** (`1.0-solis24`) | Live on hardware (`dpkg -i`) | All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`), systemd units, udev/networkd/modprobe rules, dynamic `/etc/update-motd.d/20-solis` banner, non-clobbering `/etc/solis/*.conf` defaults, and inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example` |
+
+See [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) for the signed GitHub Pages `apt` repository (`make-apt-repo.py` + `.github/workflows/build-deb-kernel.yml`) and one-time key/Pages setup.
+
+### Reference Mainline `7.3.6` Boot Images & Debian 13.8 Rootfs
+
+The pinned upstream `7.3.6` patch base and 3 GiB Debian root filesystem image build deterministically via `kernel7/tools/bootstrap.sh`, `kernel7/build.sh`, and `kernel7/debian/build.sh`:
 
 | Deliverable | Status (Rev 24) | Artifact & Reproducible SHA-256 |
 | :--- | :--- | :--- |
 | **Stage 1 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (Stage 1 DTS untouched, reclaim off) | `kernel7/boot_mainline7.img` (`a9f4b0247a38132a5f35559260bc30314531b66719248842f591ef640e5b4c68`) |
 | **Stage 2 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_stage2.img` (`56691c50b26dfa881107042ab807e20a60005443935a010042b1d897fdce361a`) |
 | **Stage 3 Debian** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_debian.img` (`5a74ad10953a8ef3e20b974991571d535c50ad19522a646ddcf877e1481348bc`) |
-| **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Tested on hardware (normal `boot` cutover: Rev 24 `+191.875 MiB` reclaim + USB/Wi-Fi/BT/charging) | `kernel7/boot_mainline7_debian_wifi.img` (`8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) |
+| **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Verified on hardware (fallback slot `recovery` `mmcblk0p2`) | `kernel7/boot_mainline7_debian_wifi.img` (`8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) |
 | **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 193 pkgs) | Tested on hardware + 371/371 QEMU checks | `kernel7/out/debian/debian.img` (`562121d8f43177e0e517c80d8c145d60325ec8ebc56d4513bb3f877fbc9afaac`) |
 
 ### Key Engineering Milestones (Rev 15 through Rev 24)
-- **Clean-clone bootstrap & reproducible builds:** `kernel7/tools/bootstrap.sh` reproduces the toolchain, Alpine initramfs, and patched Linux `7.3.6` tree (`kernel7/patches/` `0001`-`0073` + `151` Wi-Fi/BT patches in `wifi.series`, `TREE_SHA`: `base=2049ad96…`, `wifi=5f1b4e49…`) from scratch. All 4 boot images build byte-for-byte identically across clean rebuilds, differing host umasks, `TZ`, and `LANG`, with zero vendor blobs, personal SSH keys, or real MAC addresses embedded.
+- **Clean-clone bootstrap & reproducible builds:** `kernel7/tools/bootstrap.sh` reproduces the toolchain, Alpine initramfs, and patched Linux `7.3.6` reference tree (`kernel7/patches/` `0001`-`0073` + `151` Wi-Fi/BT patches in `wifi.series`, `TREE_SHA`: `base=2049ad96…`, `wifi=5f1b4e49…`) from scratch. All 4 reference boot images build byte-for-byte identically across clean rebuilds, differing host umasks, `TZ`, and `LANG`, with zero vendor blobs, personal SSH keys, or real MAC addresses embedded.
 - **CPUfreq, thermal, managed charging & RTC (Rev 16-21):** Full 16-OPP `schedutil` scaling (`403..1495 MHz`), supervised TI `BQ25601` charging guard (`4352 mV / 480 mA / 500 mA` with NTC temperature window, deadline latch, and `solis-charge`), native persistent `MT6397` 32-bit RTC (`solis-rtc`), power-button daemon (`solis-powerbtn`), off-mode charger supervisor, and atomic `solis-flash` partition/BCB promotion tooling.
 - **Native Linux Bluetooth over shared CONSYS WMT/STP (Rev 22):** `btmtkstp` HCI driver + BlueZ 5.82 (`solis-bt`), sharing `MT6625LN` cleanly with `solis-wifi` under coordinated CONSYS rail reference counting and privacy-preserving runtime BT address staging.
 - **VBUS-gated USB2 peripheral hotplug (Rev 23):** Solves battery cold-boot USB gadget enumeration on Solis Lite hardware (where VBUS is routed to the `BQ25601` / `MT6357` `CHRDET` rather than the MT6739 USB2 PHY analog comparator). Gates `musb` pull-up and `mtk-tphy` UTMI session directly on `bq256xx-charger` VBUS state (`0067`-`0071`), tested across pure battery cold-boot first attach (`DTM1` `forced=0x0` -> `480 Mbps` attach) and 65 s unplug/replug (`SOFTCONN=0`, `0` spurious IRQs while unplugged).
 - **LK CCCI modem padding RAM reclaim (Rev 24):** Fixes ARM32 `initial_boot_params_pa` (`0072`) and adds a fail-closed, built-in `mtk-lk-ccci-reclaim` helper (`0073`, enabled in `solis_wifi.config` via `0179` with `mtk_lk_ccci_reclaim=off` kill-switch) that returns LK's `191.875 MiB` (`0xbfe0000` B) of unused normal-boot modem padding across LowMem and HighMem back to the page allocator after validating exclusive early reservation, boot-FDT ownership, SMEM `no-map` RAM, `CHECK_HEADER` v6 layout parity, MPU permissions/image extents, and per-PFN state. Verified across 17 ARM32 HighMem QEMU boots (`+196,480 KiB`, 262/262 mutants killed), as a silent no-op on Option-B `recovery`, and live on normal `boot` (`mmcblk0p25`: `reclaimed 7 ranges (196480 KiB)`, `MemTotal: 935,888 kB`, `808 MiB` word-for-word LowMem+HighMem RAM stress with `0` errors under active EMI MPU, live `wlan0` traffic, and unattended normal reboot).
-- **Debian `.deb` kernel & system packaging (`kernel7/deb-kernel/`):** Builds deterministic `solis-boot-tools`, `solis-system` (userspace CLI tools, systemd units, udev/networkd/modprobe rules, dynamic `/etc/update-motd.d/20-solis` banner, and non-clobbering `/etc/solis/*.conf` defaults), and `linux-image-*` `.deb` packages (plus static `apt` `Packages.gz` index and GitHub Actions workflow `.github/workflows/build-deb-kernel.yml`) from either the local `7.3.6` tree or official Debian `trixie-backports` `linux-source-7.3` (named `<ver>+deb13-solis`, matching Debian's `<ver>+deb13-<flavour>` convention). On the device, `/etc/kernel/postinst.d/zz-solis-bootimg` (pure `perl-base`, zero non-essential dependencies) automatically packs, LK-validates, and stages `/var/lib/solis/pending-boot/candidate.img` on `dpkg -i` / `apt upgrade`. Verified live on hardware running official Debian `trixie-backports` `linux-source-7.3` (`7.3.4-1~bpo13+1+solis24`, Rev 24 reclaim live at `935,904 kB`, `wlan0` ping `3/3`, `btmtkstp` + `bluetooth` linked cleanly, `tainted=0`).
-- **Default credentials & safety note:** Debian ships with default admin user `solis` (password `solis`, SSH password login restricted strictly to USB RNDIS `172.16.42.0/24`), passwordless root on USB CDC ACM `/dev/ttyACM0`, and a 600 s auto-reboot failsafe back to Android (`touch /run/stay-up` or `touch /etc/solis/disable-failsafe`).
+- **Signed `apt` repository & Debian kernel automation (`kernel7/deb-kernel/`):** `build-deb.sh`, `mkdeb.py`, and `make-apt-repo.py` build and sign a full Debian archive (`pool/main/`, `dists/trixie/` with `InRelease` + `Release.gpg`, `solis-archive-keyring.pgp`) deployable to GitHub Pages via the opt-in `publish_pages` job in `.github/workflows/build-deb-kernel.yml`, letting the Solis Lite track new Debian `trixie-backports` kernels (`linux-image-solis`), `solis-boot-tools`, and `solis-system` with `apt` over Wi-Fi (`39/39` offline tests including ephemeral GPG signing, loopback HTTP `fetch`, and tamper rejection).
+- **Default credentials & safety note:** Debian ships with default admin user `solis` (password `solis`, SSH password login restricted strictly to USB RNDIS `172.16.42.0/24`), passwordless root on USB CDC ACM `/dev/ttyACM0`, and a 600 s auto-reboot failsafe (`touch /run/stay-up` or `touch /etc/solis/disable-failsafe`).
 
 ---
 
@@ -305,7 +328,7 @@ All boot images and the Debian root filesystem image build deterministically fro
 | `solis_adb.py` | Yes | Standalone zero-dependency Linux USBDEVFS ADB client (`shell`, `push`, `pull`) |
 | `tools/verify-repro.sh` | Yes | Cross-umask / cross-TZ end-to-end reproducibility checker for `kernel7` + `debian` |
 | `kernel7/` | Sources/patches/notes only | Mainline Linux `7.3.6` port (`PORT_NOTES.md`, `SOURCES.{sha256,urls}`, `patches/` `0001`-`0073` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `deb-kernel/`, `tools/`, `SHA256SUMS`) |
-| `.github/workflows/` | Yes | GitHub Actions workflow (`build-deb-kernel.yml`) for building `.deb` kernel and system packages from Debian `trixie-backports` or local `7.3.6` |
+| `.github/workflows/` | Yes | GitHub Actions workflow (`build-deb-kernel.yml`) for building `.deb` kernel and system packages from Debian `trixie-backports` or local `7.3.6`, and (opt-in) publishing the signed `apt` repository to GitHub Pages |
 | `wifi7/` | Sources/patches/notes only | MT6739 CONSYS / MT6625LN Wi-Fi & BT port (`WIFI_PORT_NOTES.md`, `patches/` `0017`-`0179`, `firmware.pins`, `phase1/`, `phase2/`, `tools/`, `out/{MANIFEST.txt,RELEASE.txt,SHA256SUMS,boot_mainline7_wifi.sha256}`) |
 | `dump/` | **No (private)** | Untouched factory partition backups (`boot`, `lk`, `seccfg`, `proinfo`, `nvram`, `odmdtbo`, `vendor`, `system`, `recovery`, `para`, `tee1`, `tee2`, `SHA256SUMS`) |
 | `work/` & `ramdisk/` | **No (generated/vendor)** | Generated root-patch artifacts and unpacked vendor ramdisk |

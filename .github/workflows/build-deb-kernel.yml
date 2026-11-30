@@ -23,6 +23,10 @@ on:
         description: "Solis revision suffix"
         type: string
         default: "24"
+      publish_pages:
+        description: "Sign the apt repository and deploy it to GitHub Pages (main branch only)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -45,28 +49,136 @@ jobs:
         run: ./kernel7/tools/bootstrap.sh
 
       - name: Build Debian kernel and boot-tools .deb packages
+        env:
+          SOURCE: ${{ inputs.source }}
+          REV: ${{ inputs.rev }}
+          BP_PKG: ${{ inputs.backports_pkg }}
+          BP_VER: ${{ inputs.backports_version }}
         run: |
-          args="--source ${{ inputs.source }} --rev ${{ inputs.rev }} --make-repo"
-          if [ "${{ inputs.source }}" = "debian-backports" ]; then
-            args="$args --backports-pkg ${{ inputs.backports_pkg }}"
-            if [ -n "${{ inputs.backports_version }}" ]; then
-              args="$args --backports-version ${{ inputs.backports_version }}"
+          set -- --source "$SOURCE" --rev "$REV"
+          if [ "$SOURCE" = "debian-backports" ]; then
+            set -- "$@" --backports-pkg "$BP_PKG"
+            if [ -n "$BP_VER" ]; then
+              set -- "$@" --backports-version "$BP_VER"
             fi
           fi
-          # shellcheck disable=SC2086
-          ./kernel7/deb-kernel/build-deb.sh $args
+          ./kernel7/deb-kernel/build-deb.sh "$@"
 
       - name: Run offline deb-kernel verification (local mode)
         if: ${{ inputs.source == 'local' }}
         run: ./kernel7/deb-kernel/test-deb-kernel.sh
 
-      - name: Upload .deb packages and apt index
+      - name: Upload .deb packages
         uses: actions/upload-artifact@v4
         with:
           name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
-            kernel7/out/deb/Packages
-            kernel7/out/deb/Packages.gz
           if-no-files-found: error
+
+  # The site is the only copy of the pool: fetch it back through its signed
+  # InRelease, add the new packages, sign, verify and redeploy the whole tree.
+  publish-apt:
+    name: Publish the signed apt repository to GitHub Pages
+    needs: build-deb
+    if: ${{ inputs.publish_pages == true && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    # a second run must start from what the first one deployed
+    concurrency:
+      group: solis-apt-pages
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Download the built packages
+        uses: actions/download-artifact@v4
+        with:
+          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          path: ${{ runner.temp }}/debs
+
+      - name: Check the built packages
+        run: cd "$RUNNER_TEMP/debs" && sha256sum --strict -c SHA256SUMS
+
+      - name: Configure GitHub Pages
+        id: pages
+        uses: actions/configure-pages@v5
+
+      - name: Import the archive signing key
+        env:
+          SOLIS_APT_GPG_PRIVATE_KEY: ${{ secrets.SOLIS_APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SOLIS_APT_GPG_PRIVATE_KEY" ]; then
+            echo "::error::secret SOLIS_APT_GPG_PRIVATE_KEY is not set: refusing to publish"
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$SOLIS_APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          keys=$(gpg --batch --with-colons --list-secret-keys)
+          if [ "$(grep -c '^sec:' <<< "$keys")" != 1 ]; then
+            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY must hold exactly one secret key"
+            exit 1
+          fi
+          fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$keys")
+          gpg --batch --export --export-options export-minimal "$fpr" > "$RUNNER_TEMP/archive-keyring.pgp"
+          echo "SOLIS_APT_KEY=$fpr" >> "$GITHUB_ENV"
+          echo "archive signing key: $fpr"
+
+      - name: Fetch the published repository
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+        run: |
+          python3 kernel7/deb-kernel/make-apt-repo.py fetch --url "$PAGES_URL" \
+            --keyring "$RUNNER_TEMP/archive-keyring.pgp" --out "$RUNNER_TEMP/published"
+
+      - name: Merge, sign and verify the repository
+        env:
+          PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          SOLIS_APT_GPG_PASSPHRASE: ${{ secrets.SOLIS_APT_GPG_PASSPHRASE }}
+        run: |
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          export SOURCE_DATE_EPOCH
+          site="$RUNNER_TEMP/site"
+          keyring="$RUNNER_TEMP/archive-keyring.pgp"
+          python3 kernel7/deb-kernel/make-apt-repo.py build --repo "$site" \
+            --merge "$RUNNER_TEMP/published" --url "$PAGES_URL" \
+            --gpg-key "$SOLIS_APT_KEY" --require-sign \
+            --passphrase-env SOLIS_APT_GPG_PASSPHRASE \
+            "$RUNNER_TEMP"/debs/*.deb
+          gpgv --keyring "$keyring" "$site/dists/trixie/InRelease"
+          gpgv --keyring "$keyring" "$site/dists/trixie/Release.gpg" "$site/dists/trixie/Release"
+          cmp "$keyring" "$site/solis-archive-keyring.pgp"
+          python3 kernel7/deb-kernel/make-apt-repo.py verify --repo "$site" --keyring "$keyring"
+
+      - name: Remove the signing key
+        if: always()
+        run: |
+          if [ -n "${GNUPGHOME:-}" ]; then
+            gpgconf --kill all || true
+            rm -rf "${GNUPGHOME:?}"
+          fi
+
+      - name: Upload the Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: ${{ runner.temp }}/site
+
+      - name: Deploy to GitHub Pages
+        id: deploy
+        uses: actions/deploy-pages@v4

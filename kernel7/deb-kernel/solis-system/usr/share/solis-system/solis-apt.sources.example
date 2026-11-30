@@ -1,0 +1,9 @@
+# Solis Lite apt repository (inactive template). To enable it, install the
+# archive key at the Signed-By path, then copy this file to
+# /etc/apt/sources.list.d/solis.sources and run apt update.
+Types: deb
+URIs: https://rmarchei.github.io/solis-lite-linux/
+Suites: trixie
+Components: main
+Architectures: armhf
+Signed-By: /usr/share/keyrings/solis-archive-keyring.pgp
