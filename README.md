@@ -271,9 +271,9 @@ sudo ./venv/bin/python mtkclient/mtk.py w seccfg dump/seccfg.img
 
 ---
 
-## 7. Debian 13 (`armhf`) Kernel Packaging & Build Deliverables (Rev 24)
+## 7. Building Debian 13 (`armhf`) Packages & Boot Images (Rev 24)
 
-### Primary Target: Debian `trixie-backports` `.deb` Packages & Signed `apt` Repo
+### Debian `trixie-backports` `.deb` Packages & Signed `apt` Repo
 
 All Debian packages build deterministically from scratch without root privileges or `dpkg-deb` via [`kernel7/deb-kernel/build-deb.sh`](kernel7/deb-kernel/build-deb.sh) (after `./kernel7/tools/bootstrap.sh`):
 
@@ -285,21 +285,21 @@ All Debian packages build deterministically from scratch without root privileges
 ./kernel7/deb-kernel/build-deb.sh --source local
 ```
 
-| Package (Rev 24) | Status | Contents & Role |
+| Package (Rev 24) | Status | Contents |
 | :--- | :--- | :--- |
-| **`linux-image-7.3.4+deb13-solis`** (`7.3.4-1~bpo13+1+solis24`) | Primary target (live on `boot` `mmcblk0p25`) | Patched official Debian `trixie-backports` `linux-source-7.3` (`zImage`, Solis DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation); Rev 24 reclaim live (`935,904 kB`), `wlan0` + `btmtkstp` verified on hardware, `tainted=0` |
-| **`linux-image-solis`** | Verified offline (`39/39` checks) | Metapackage depending on the latest `linux-image-<krel>` + `solis-boot-tools` so `sudo apt full-upgrade` automatically follows future kernel version bumps |
+| **`linux-image-7.3.4+deb13-solis`** (`7.3.4-1~bpo13+1+solis24`) | Live on `boot` (`mmcblk0p25`) | Patched official Debian `trixie-backports` `linux-source-7.3` (`zImage`, Solis DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation); Rev 24 reclaim live (`935,904 kB`), `wlan0` + `btmtkstp` verified on hardware, `tainted=0` |
+| **`linux-image-solis`** | Live on hardware (`apt install`) | Metapackage depending on the latest `linux-image-<krel>` + `solis-boot-tools` so `sudo apt full-upgrade` automatically follows future kernel version bumps |
 | **`solis-boot-tools`** (`1.0-solis24`) | Live on hardware (`dpkg -i`) | Depends only on Debian Essential packages (`perl-base`, `gzip`, `coreutils`); installs `/etc/kernel/postinst.d/zz-solis-bootimg`, `postrm.d` cleanup hook, LK boot packer/validator, and `solis-bootimg` CLI (stages LK-verified `/var/lib/solis/pending-boot/candidate.img` automatically; never touches raw eMMC inside `dpkg`/`apt`) |
 | **`solis-system`** (`1.0-solis24`) | Live on hardware (`dpkg -i`) | All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`), systemd units, udev/networkd/modprobe rules, dynamic `/etc/update-motd.d/20-solis` banner, non-clobbering `/etc/solis/*.conf` defaults, and inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example` |
-| **`solis-archive-keyring`** (`1.0-solis24`) | Verified offline (`40/40` checks) | Installs the public OpenPGP archive key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`) and `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals |
+| **`solis-archive-keyring`** (`1.0-solis24`) | Live on hardware (`apt update` / `sqv`) | Installs the public OpenPGP archive key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`) and `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals |
 
-See [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) for the signed GitHub Pages `apt` repository (`make-apt-repo.py` + `.github/workflows/build-deb-kernel.yml`) and one-time key/Pages setup.
+See [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) for the live signed GitHub Pages `apt` repository (`https://rmarchei.github.io/solis-lite-linux/`), `make-apt-repo.py`, and `.github/workflows/build-deb-kernel.yml`.
 
 ### Reference Mainline `7.3.6` Boot Images & Debian 13.8 Rootfs
 
 The pinned upstream `7.3.6` patch base and 3 GiB Debian root filesystem image build deterministically via `kernel7/tools/bootstrap.sh`, `kernel7/build.sh`, and `kernel7/debian/build.sh`:
 
-| Deliverable | Status (Rev 24) | Artifact & Reproducible SHA-256 |
+| Image | Status (Rev 24) | Output & Reproducible SHA-256 |
 | :--- | :--- | :--- |
 | **Stage 1 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (Stage 1 DTS untouched, reclaim off) | `kernel7/boot_mainline7.img` (`a9f4b0247a38132a5f35559260bc30314531b66719248842f591ef640e5b4c68`) |
 | **Stage 2 rescue** (`7.3.6-solis`) | Rebuilt Rev 24 (VBUS-gated USB2, reclaim off) | `kernel7/boot_mainline7_stage2.img` (`56691c50b26dfa881107042ab807e20a60005443935a010042b1d897fdce361a`) |
@@ -307,7 +307,7 @@ The pinned upstream `7.3.6` patch base and 3 GiB Debian root filesystem image bu
 | **Stage 3 Debian + Wi-Fi + BT** (`7.3.6-solis-wifi7`) | Verified on hardware (fallback slot `recovery` `mmcblk0p2`) | `kernel7/boot_mainline7_debian_wifi.img` (`8fbe02c03a9336a341e3cb46e66241eb3e7e36a4c6607b6609751096527688da`) |
 | **Debian 13.8 `armhf` rootfs** (3 GiB ext4, 193 pkgs) | Tested on hardware + 371/371 QEMU checks | `kernel7/out/debian/debian.img` (`562121d8f43177e0e517c80d8c145d60325ec8ebc56d4513bb3f877fbc9afaac`) |
 
-### Key Engineering Milestones (Rev 15 through Rev 24)
+### Notable Changes (Rev 15 through Rev 24)
 - **Clean-clone bootstrap & reproducible builds:** `kernel7/tools/bootstrap.sh` reproduces the toolchain, Alpine initramfs, and patched Linux `7.3.6` reference tree (`kernel7/patches/` `0001`-`0073` + `151` Wi-Fi/BT patches in `wifi.series`, `TREE_SHA`: `base=2049ad96…`, `wifi=5f1b4e49…`) from scratch. All 4 reference boot images build byte-for-byte identically across clean rebuilds, differing host umasks, `TZ`, and `LANG`, with zero vendor blobs, personal SSH keys, or real MAC addresses embedded.
 - **CPUfreq, thermal, managed charging & RTC (Rev 16-21):** Full 16-OPP `schedutil` scaling (`403..1495 MHz`), supervised TI `BQ25601` charging guard (`4352 mV / 480 mA / 500 mA` with NTC temperature window, deadline latch, and `solis-charge`), native persistent `MT6397` 32-bit RTC (`solis-rtc`), power-button daemon (`solis-powerbtn`), off-mode charger supervisor, and atomic `solis-flash` partition/BCB promotion tooling.
 - **Native Linux Bluetooth over shared CONSYS WMT/STP (Rev 22):** `btmtkstp` HCI driver + BlueZ 5.82 (`solis-bt`), sharing `MT6625LN` cleanly with `solis-wifi` under coordinated CONSYS rail reference counting and privacy-preserving runtime BT address staging.
