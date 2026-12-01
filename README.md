@@ -1,185 +1,172 @@
-# Debian 13 on the Skyroam Solis Lite (`S018L`)
+# Debian on the Skyroam Solis Lite
 
 <p align="center">
   <img src="docs/solis-lite.jpg" alt="Skyroam Solis Lite" width="400">
 </p>
 
-Turn a **Skyroam (SIMO) Solis Lite** travel hotspot into a standalone, battery-backed **Debian 13 (`trixie`, `armhf`)** Linux computer running a modern Debian `trixie-backports` **Linux 7.3** kernel.
+Run Debian on a Skyroam Solis Lite (`S018L`) travel hotspot in place of stock Android.
 
-- **SoC:** MediaTek `MT6739V` (quad-core Cortex-A53 up to 1.5 GHz, `armv7l`, NEON/AES/SHA1/SHA2/CRC32)
-- **RAM / Storage:** 1 GB LPDDR3 (`~914 MiB` usable) + 8 GB eMMC 5.1 (`~5.3 GiB` native ext4 root)
-- **Wireless:** MediaTek `MT6625LN` dual-band 2.4 + 5 GHz Wi-Fi and Bluetooth 4.2/BLE (blob-free repo; firmware is read from the device's own read-only `vendor` and `nvram` partitions)
-- **Power & I/O:** 4,700 mAh Li-Ion battery, `MT6357` PMIC/RTC, TI `BQ25601` charger, 15 PWM LEDs (`ET6034A`), power button, USB-C gadget (RNDIS Ethernet `172.16.42.1/24` + CDC ACM serial console)
+**Supported model:** 2019 Skyroam (SIMO) Solis Lite (`S018L`, FCC ID [GVQS018L](https://fccid.io/GVQS018L) or [2A9UPS018L](https://fccid.io/2A9UPS018L) on the back label). The backup and install scripts check the device and partition layout before writing anything and refuse unrecognized hardware.
 
-> **Compatibility note:** Tested on the 2019 Skyroam Solis Lite (`S018L`, FCC ID [`GVQS018L`](https://fccid.io/GVQS018L) / [`2A9UPS018L`](https://fccid.io/2A9UPS018L), unlocked MediaTek Preloader with `Target config: 0x0`). Both `./backup.sh` and `./install.sh` verify the exact 34-partition S018L GPT layout before touching flash and refuse mismatched hardware. Most kernel patches, drivers, packaging, and tests were built and audited with AI coding agents and verified on hardware.
+Most patches, drivers, scripts, packaging, and tests were built and audited with AI coding agents and verified on Solis Lite hardware.
 
----
+## Quick Start
 
-## 1. Quick Start (Linux and macOS)
+You need a Solis Lite (`S018L`), a USB-C data cable, and a Mac or Linux computer with ~10 GB free for the backup and install files. Steps 1-3 run on your computer; steps 4-5 run on the Solis Lite.
 
-You need a Solis Lite (`S018L`), a **data-capable USB cable**, ~10 GB of free disk space (for your full factory backup), and a computer running **macOS** or **Linux** (Ubuntu, Debian, Fedora, Arch, Omarchy, etc.).
+### 1. Prepare your computer
 
-### Step 1: Install host prerequisites
+Install the prerequisites for your OS:
 
-Pick your OS:
+| System | Command |
+| --- | --- |
+| macOS (Homebrew) | `brew install python3 git curl gnupg zstd libusb` |
+| Debian / Ubuntu | `sudo apt install make python3 python3-venv git curl gpgv zstd libusb-1.0-0` |
+| Fedora | `sudo dnf install make python3 git curl gnupg2 zstd libusb1` |
+| Arch / Omarchy | `sudo pacman -S make python git curl gnupg zstd libusb` |
 
-```bash
-# macOS (Homebrew)
-brew install python3 git curl gnupg zstd libusb
+Clone the repo and set up `mtkclient` in a local virtual environment:
 
-# Debian / Ubuntu
-sudo apt install python3 python3-venv git curl gpgv zstd libusb-1.0-0
-
-# Fedora
-sudo dnf install python3 git curl gnupg2 zstd libusb1
-
-# Arch / Omarchy
-sudo pacman -S python git curl gnupg zstd libusb
-```
-
-### Step 2: Clone, set up `mtkclient`, back up stock firmware, and flash Debian
-
-```bash
+```sh
 git clone https://github.com/rmarchei/solis-lite-linux.git
 cd solis-lite-linux
-
-make setup      # clones pinned mtkclient and creates ./venv (one-time)
-make backup     # verifies MT6739 S018L GPT, backs up 20 essential stock partitions (incl. userdata) to ./dump, unlocks bootloader
-make install    # guided installer: choose release & mode (full install, boot-only update, or download-only)
+make setup
 ```
 
-**Entering MediaTek flashing mode (BROM / Preloader):**
-When `make backup` or `make install` prints `Waiting for device`, unplug USB, hold Power for ~10 s to make sure the Solis Lite is off, then plug the USB cable in while holding Power (release once `mtkclient` detects the device).
+### 2. Back up stock Android
 
-What the installer verifies automatically before resetting the device:
-- Checks `solis-archive-keyring.pgp` against its pinned SHA-256 (`20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6`, OpenPGP key fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`), then verifies `SHA256SUMS.asc` and every downloaded asset.
-- Validates the LK `ANDROID!` boot header, DTB, ramdisk, and ext4 superblock.
-- Runs read-only `mtk.py printgpt` to confirm the connected device is an MT6739 S018L with the exact ordered 34-partition GPT layout (and binds subsequent operations to that single verified USB unit) before writing a single byte.
-- Writes and readback-verifies `recovery`, then `boot`, then `userdata` one by one, stopping immediately on any mismatch.
-
-> **Keep `./dump` safe and private:** it saves the 20 essential stock partitions (including `userdata`, `boot`, `recovery`, `system`, `vendor`, `seccfg`, and per-unit NVRAM/proinfo). Never commit or share it. To return to Stock Android at any time, run `make restore`.
-
-### Step 3: Boot and run `sudo solis setup` (Release `r26+` fresh install)
-
-*(If you chose **Boot / kernel update only** or flashed an older release such as `r25`, follow the mode- and revision-specific instructions printed at the end of `./install.sh`; on `r25` userspace, run `sudo touch /run/stay-up` before `sudo apt update && sudo apt full-upgrade`.)*
-
-1. **Boot the Solis Lite:** after `make install` finishes and runs `mtk.py reset`:
-   - Unplug the USB cable for ~2 seconds.
-   - Hold Power (~2-3 s) until the white LED ring lights up, then release.
-   - Wait ~15 seconds for Debian to boot, then plug USB back in.
-   - On first boot, the root filesystem automatically expands to fill all 5.3 GiB of `userdata`.
-
-2. **Connect from your computer:**
-   - **Linux (USB Ethernet, recommended):**
-     ```bash
-     ssh -o PubkeyAuthentication=no solis@172.16.42.1    # default password: solis (passwordless sudo)
-     ```
-     *(If USB Ethernet did not get `172.16.42.2/24` by DHCP, check `ip -br addr` or use the USB serial console: `screen /dev/ttyACM0 115200` and press Enter.)*
-   - **macOS (built-in USB serial console, no extra drivers):**
-     ```bash
-     screen /dev/cu.usbmodem* 115200                     # press Enter once for a root shell
-     ```
-     *(macOS does not include an RNDIS USB-Ethernet driver. Use USB serial to run `solis setup`, connect Wi-Fi, import your SSH key, and enable key-only SSH over Wi-Fi so you can SSH directly over your LAN.)*
-
-3. **Run the guided setup wizard on the Solis Lite:**
-   ```bash
-   sudo solis setup
-   ```
-   Every step is optional (press Enter to keep defaults):
-   - Change the default `solis` password.
-   - Connect to Wi-Fi (country code, SSID, hidden passphrase; hashed PSK stored `0600`).
-   - Optionally import your SSH public keys directly from GitHub (`https://github.com/<user>.keys`, validated and shown with fingerprints before installing).
-   - Optionally enable key-only SSH over Wi-Fi (password login stays restricted to USB `172.16.42.0/24` only).
-   - Pick charging profile (`usb` 4.352 V full capacity vs `longevity` 4.208 V cap), power-button 3 s hold action, idle LED mode, and Bluetooth.
-
-4. **Pull the latest updates:**
-   ```bash
-   sudo apt update && sudo apt full-upgrade
-   ```
-
----
-
-## 2. Everyday Use
-
-### Power Button & LEDs
-
-- **Turn on (from off):** hold Power ~2-3 s until the white LED ring lights up, then release.
-- **Check battery (while running):** short press (< 1 s) animates the charge level on the 8 white LED bars.
-- **Turn off cleanly (while running):** hold Power for 3 s and release as soon as the red LED starts blinking rapidly (or run `sudo poweroff`).
-- **Emergency hard reset (if hung):** hold Power ~10 s (hardware PMIC reset).
-- **Idle LEDs:** while plugged into USB, the white ring stays lit; while running on battery above 15%, the white ring turns off to save power (configurable via `sudo solis setup` or `/etc/solis/power.conf`). Red LED indicates low battery (blinking) or a charger/hardware fault (solid).
-
-### The `solis` Command
-
-All Solis Lite utilities live in one package (`solis-system`) under a single command (classic `solis-*` names remain as aliases):
-
-| Command | Purpose |
-| :--- | :--- |
-| `solis status` | Battery, charger, thermal, Wi-Fi/USB IPs, disk usage, and kernel summary |
-| `sudo solis setup` | Guided setup (password, Wi-Fi, GitHub SSH keys, Wi-Fi SSH, charging, LEDs, BT) |
-| `sudo solis wifi connect` | Connect to a Wi-Fi network (`status`, `enable`, `disable`) |
-| `sudo solis ssh-keys github <user>` | Fetch, validate, and install SSH public keys from GitHub (`list` to inspect) |
-| `solis battery` | Detailed battery, charger, thermal, CPU frequency, and Wi-Fi power-save telemetry |
-| `sudo solis charge status` | Charging control (`on`, `off`, `profile usb`, `profile longevity`, `wall`) |
-| `solis bt status` | Bluetooth HCI / BlueZ control (`enable`, `disable`) |
-| `solis boot status` | Installed kernels and staged LK boot image (`verify`, `build`) |
-| `solis rtc` | Read or sync the MT6357 hardware RTC |
-| `sudo solis uplink` | Route internet through a Linux USB host doing NAT on `172.16.42.0/24` |
-
----
-
-## 3. Keeping Updated (Signed APT Repository)
-
-Fresh installs come pre-configured for the signed Solis Lite APT repository at [**https://rmarchei.github.io/solis-lite-linux/**](https://rmarchei.github.io/solis-lite-linux/) (OpenPGP key fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`):
-
-```bash
-sudo apt update && sudo apt full-upgrade
+```sh
+make backup
 ```
 
-- Userspace updates (`solis-system`, `solis-archive-keyring`, and all Debian 13 packages) apply immediately.
-- Kernel updates (`linux-image-solis`) automatically build, LK-validate, and stage a new boot image at `/var/lib/solis/pending-boot/candidate.img` without writing raw eMMC automatically. Check `solis boot status` after upgrading; to activate a new kernel, either run `make install` -> **Boot / kernel update only** from your host, or promote on-device via the rescue shell (`solis-flash`).
+When prompted for the device, put the Solis Lite in flashing mode:
+1. Unplug the USB cable.
+2. Hold **Power** for ~10 seconds to make sure it is completely off.
+3. Plug the cable back in while holding **Power**, and release once detected.
+
+This saves the 20 essential stock partitions (including Android `userdata` and your unit's factory calibration) to `./dump`, verifies the files, and unlocks the bootloader. Keep `./dump` somewhere safe and private if you ever want to restore Android.
+
+### 3. Install Debian
+
+```sh
+make install
+```
+
+Choose the latest release and **Full fresh install** (this replaces stock Android data), put the device in flashing mode when prompted, and wait for the write and readback verification to finish.
 
 <details>
-<summary>Upgrading an older Solis Lite Debian install (before pre-configured APT)</summary>
+<summary>How the installer verifies the release</summary>
 
-Download, verify the pinned SHA-256 of the keyring package first, then install:
+The installer checks the SHA-256 of `solis-archive-keyring.pgp`, verifies the OpenPGP signature on `SHA256SUMS.asc`, validates each image before connecting, and reads back every written partition byte for byte before resetting the device.
 
-```bash
-set -euo pipefail
-curl -fsSLo /tmp/solis-archive-keyring.pgp \
-  https://rmarchei.github.io/solis-lite-linux/solis-archive-keyring.pgp
-printf '20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6  /tmp/solis-archive-keyring.pgp\n' | sha256sum -c -
-sudo install -m 644 /tmp/solis-archive-keyring.pgp /usr/share/keyrings/solis-archive-keyring.pgp
-rm -f /tmp/solis-archive-keyring.pgp
-sudo cp /usr/share/solis-system/solis-apt.sources.example /etc/apt/sources.list.d/solis.sources
-sudo apt update && sudo apt install linux-image-solis solis-system solis-archive-keyring
-```
+| Signing key | Value |
+| --- | --- |
+| Keyring SHA-256 | `20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6` |
+| OpenPGP fingerprint | `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B` |
 
 </details>
 
----
+### 4. Boot Debian and log in over USB
 
-## 4. What Works
+Unplug USB for ~2 seconds, hold **Power** for 2-3 seconds until the white ring lights up, wait ~15 seconds for Debian to boot, then plug USB back in. On first boot, the root filesystem automatically expands to use all 5.3 GiB.
 
-| Subsystem | Status | Notes |
-| :--- | :--- | :--- |
-| **Debian 13 + Linux `7.3` kernel** | Working | Patched Debian `trixie-backports` kernel (`7.3.4+deb13-solis`), 0 taint, 0 warnings, native ext4 on `userdata` (5.3 GiB auto-expanded on first boot) |
-| **Storage lock-down** | Working | Only `userdata` (`mmcblk0p33`) is writable via kernel `write_window`; the other 33 eMMC partitions and hardware boot areas stay read-only |
-| **Dual-band Wi-Fi & Bluetooth** | Working (`MT6625LN`) | STA & AP (`solis wifi`), native BlueZ HCI (`btmtkstp`, `solis bt`), shared CONSYS power management |
-| **Battery, charging & thermal** | Working (`MT6357` + `BQ25601`) | Supervised charging (`usb` 4.352 V / `longevity` 4.208 V, NTC limits), 16-OPP `schedutil` CPUfreq (`403..1495 MHz`) |
-| **RTC, LEDs, button & watchdog** | Working | Native 32-bit `MT6357` RTC, 15 PWM LEDs (`ET6034A`), power-button gauge + 3 s shutdown, hardware `mtk-wdt` |
-| **USB-C gadget & hotplug** | Working | VBUS-gated RNDIS Ethernet (`172.16.42.1/24`) + CDC ACM serial console; battery cold-boot and replug verified |
-| **RAM reclaim** | Working (`~914 MiB`) | No physical SIM slot; `mtk-lk-ccci-reclaim` reclaims `+191.875 MiB` of unused modem memory |
+**On Linux**, SSH over USB Ethernet (password `solis`, passwordless `sudo`):
 
----
+```sh
+ssh -o PubkeyAuthentication=no solis@172.16.42.1
+```
 
-## 5. Building from Source & Documentation
+If USB Ethernet does not come up, use the USB serial console (`screen /dev/ttyACM0 115200` and press **Enter**).
 
-| Document / Path | Description |
-| :--- | :--- |
-| [`Makefile`](Makefile), [`install.sh`](install.sh), [`backup.sh`](backup.sh) | Cross-platform (Linux & macOS) setup, full stock backup/restore, and verified installer |
-| [`docs/building.md`](docs/building.md) | Building `.deb` packages and release images from source, QEMU tests, rescue shell, and USB modes |
-| [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) | Debian kernel & `solis-system` `.deb` packaging, signed APT repository, and GitHub Actions publishing |
-| [`docs/stock-android-root.md`](docs/stock-android-root.md) | Optional Stock Android 8.1 rooting (`patch_solis.py`, `solis_adb.py`) and manual `mtkclient` notes |
-| [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) & [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md) | Full kernel, hardware bring-up, and Wi-Fi/BT driver forward-port engineering log |
-| [`LICENSE`](LICENSE) & [`NOTICE`](NOTICE) | GNU GPL-2.0-only license and provenance summary (zero vendor blobs) |
+**On macOS**, use the built-in USB serial console:
+
+```sh
+screen /dev/cu.usbmodem* 115200
+```
+
+Press **Enter** for a shell (to exit `screen` later, press **Ctrl+A**, then **K**, then **Y**).
+
+### 5. Run the setup wizard
+
+On the Solis Lite:
+
+```sh
+sudo solis setup
+```
+
+Every prompt is optional (press **Enter** to skip, or re-run `sudo solis setup` anytime):
+
+- Change the `solis` password and connect to Wi-Fi
+- Import SSH public keys from GitHub and optionally enable key-only SSH over Wi-Fi (password login stays USB-only)
+- Pick a charging profile (`usb` for full charge or `longevity` for an ~80% cap)
+- Configure the 3-second Power hold action, idle battery LEDs, and Bluetooth
+
+## Everyday use
+
+### Power button and LEDs
+
+| Action | How |
+| --- | --- |
+| Turn on | Hold Power 2-3 s until the white ring lights up |
+| Check battery | Short press (< 1 s) to show charge level on the 8 white bars |
+| Shut down | Hold Power 3 s and release when the red light blinks quickly (or run `sudo poweroff`) |
+| Hard reset (if frozen) | Hold Power ~10 s |
+
+On USB the white ring stays lit; on battery it turns off above 15% to save power. A blinking red light means low battery, and a steady red light means a battery or charger fault.
+
+### The `solis` command
+
+All device tools live in the `solis-system` package under `solis`:
+
+| Command | What it does |
+| --- | --- |
+| `solis status` | Battery, temperature, Wi-Fi/USB IPs, disk space, and kernel summary |
+| `sudo solis setup` | Guided setup wizard |
+| `sudo solis wifi connect` | Join a Wi-Fi network (also `status`, `enable`, `disable`) |
+| `sudo solis ssh-keys github <user>` | Import SSH public keys from GitHub (or `list` installed keys) |
+| `solis battery` | Detailed battery, charger, thermal, and CPU frequency stats |
+| `sudo solis charge status` | Charging control (`on`, `off`, `profile usb`, `profile longevity`, `wall`) |
+| `solis bt status` | Bluetooth status (`enable`, `disable`) |
+| `solis boot status` | Installed kernels and any staged boot image |
+| `solis rtc` | Read or sync the hardware clock |
+| `sudo solis uplink` | Share internet from a Linux host over USB |
+
+### Updates
+
+Fresh installs come configured with Debian and the [Solis Lite APT repository](https://rmarchei.github.io/solis-lite-linux/):
+
+```sh
+sudo apt update && sudo apt full-upgrade
+```
+
+Userspace packages update immediately. New kernels (`linux-image-solis`) build and stage a verified boot image instead of flashing eMMC automatically; check `solis boot status` after upgrading, then switch to the new kernel either with `make install` -> **Boot / kernel update only** from your computer (keeps your Debian data) or from the rescue shell in [docs/building.md](docs/building.md).
+
+## Return to stock Android
+
+With your original backup in `./dump`, run `make restore` on your computer and put the Solis Lite in flashing mode when prompted:
+
+```sh
+make restore
+```
+
+This overwrites Debian with your backed-up Android partitions (`recovery`, `boot`, `vendor`, `system`, `userdata`), verifies each write by reading it back, and leaves factory calibration untouched. Once done, unplug USB for ~2 seconds and hold **Power** for ~3 seconds to boot Android.
+
+## What works
+
+| Feature | Details |
+| --- | --- |
+| Debian & kernel | Debian 13 (`trixie`, `armhf`) with Linux 7.3 from Debian backports; native ext4 root (~5.3 GiB of the 8 GB eMMC) |
+| Wi-Fi & Bluetooth | 2.4 and 5 GHz Wi-Fi (client and AP) plus Bluetooth 4.2/BLE, using firmware read directly from the device's read-only partitions |
+| Battery & charging | 4,700 mAh battery with full and ~80% longevity profiles, temperature limits, and dynamic CPU frequency scaling |
+| Clock & controls | Persistent hardware clock, 15 PWM LEDs, battery gauge, 3 s clean shutdown, and hardware watchdog |
+| USB-C | USB Ethernet (`172.16.42.1/24`) and serial console across battery boots and replugs |
+| Flash lock & RAM | All internal partitions except `userdata` stay read-only; ~192 MiB of unused modem RAM reclaimed (~914 MiB usable out of 1 GB) |
+
+## Source and further reading
+
+- [`Makefile`](Makefile), [`install.sh`](install.sh), [`backup.sh`](backup.sh): host setup, verified flashing, and Android backup/restore
+- [`docs/building.md`](docs/building.md): building packages and release images from source, running tests, and using the rescue shell
+- [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md): kernel and `solis-system` packaging, signed APT repo, and CI workflow
+- [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) & [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md): hardware, kernel, Wi-Fi, and Bluetooth bring-up notes
+- [`docs/stock-android-root.md`](docs/stock-android-root.md): optional root tools for stock Android 8.1
+- [`LICENSE`](LICENSE) & [`NOTICE`](NOTICE): GPL-2.0-only license and code/firmware provenance notes
