@@ -412,6 +412,8 @@ say "verifying installed packages, configs, and hygiene inside chroot"
 	v=$(dpkg --verify solis-archive-keyring solis-boot-tools solis-system "linux-image-$krel" linux-image-solis)
 	[ -z "$v" ] || { echo "dpkg --verify reported mismatches:" >&2; echo "$v" >&2; exit 1; }
 	solis-bootimg verify /var/lib/solis/pending-boot/candidate.img >/dev/null
+	visudo -cf /etc/sudoers.d/solis >/dev/null
+	sudo -l -U solis | grep -q "NOPASSWD: ALL" || { echo "solis lacks passwordless sudo" >&2; exit 1; }
 	perl -c /usr/local/sbin/solis-grow-root >/dev/null 2>&1
 	/usr/local/sbin/solis-cutover-check --help >/dev/null
 	apt-get indextargets >/dev/null
@@ -434,6 +436,8 @@ cmp -s "$R/usr/share/keyrings/solis-archive-keyring.pgp" "$REPO_KEYRING" ||
 	[ ! -s root/.ssh/authorized_keys ] && [ ! -s home/solis/.ssh/authorized_keys ] ||
 		{ echo "personal SSH keys present in release image" >&2; exit 1; }
 	[ "$(stat -c "%a %u %g" etc/solis/bt.conf)" = "600 0 0" ] || { echo "bt.conf bad mode/owner" >&2; exit 1; }
+	[ "$(stat -c "%a %u %g" etc/sudoers.d)" = "750 0 0" ] || { echo "sudoers.d bad mode/owner" >&2; exit 1; }
+	[ "$(stat -c "%a %u %g" etc/sudoers.d/solis)" = "440 0 0" ] || { echo "sudoers.d/solis bad mode/owner" >&2; exit 1; }
 	[ -z "$(ls -A var/lib/solis/wifi)" ] && [ -z "$(ls -A var/lib/solis/bt)" ] ||
 		{ echo "wifi/bt state dirs not empty" >&2; exit 1; }
 	! find . -xdev -path "*mediatek/mt6739*" | grep -q . || { echo "vendor firmware found in image" >&2; exit 1; }

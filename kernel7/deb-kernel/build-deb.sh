@@ -330,6 +330,10 @@ mkdir -p "$SYS_STAGE/DEBIAN" \
 			[ "$base" = "bt.conf" ] && mode=600
 			install -D -m "$mode" "$OV/$rel" "$SYS_STAGE/usr/share/solis-system/defaults/$base"
 			;;
+		etc/sudoers.d/solis)
+			install -d -m 750 "$SYS_STAGE/etc/sudoers.d"
+			install -m 440 "$OV/$rel" "$SYS_STAGE/$rel"
+			;;
 		*)
 			mode=644
 			[ -x "$OV/$rel" ] && mode=755
@@ -344,6 +348,10 @@ install -m 644 "$HERE/solis-system/usr/share/solis-system/solis-apt.sources.exam
 
 ln -sf /usr/local/lib/solis/wifi "$SYS_STAGE/usr/local/sbin/solis-wifi"
 ln -sf /usr/local/lib/solis/bt "$SYS_STAGE/usr/local/sbin/solis-bt"
+
+cat > "$SYS_STAGE/DEBIAN/conffiles" <<'EOF'
+/etc/sudoers.d/solis
+EOF
 
 cat > "$SYS_STAGE/DEBIAN/control" <<EOF
 Package: solis-system

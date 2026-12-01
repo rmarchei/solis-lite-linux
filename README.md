@@ -56,7 +56,7 @@ After setup, `sudo apt update && sudo apt full-upgrade` pulls updates for `solis
 | **USB-C gadget & cold-boot hotplug** | Working | VBUS-gated RNDIS (`172.16.42.1/24`, SSH) + CDC ACM console; battery cold-boot attach and unplug/replug verified |
 | **RAM reclaim (`MD1` off)** | Working (`~914 MiB`) | No physical SIM slot; `mtk-lk-ccci-reclaim` reclaims `+191.875 MiB` of LK normal-boot modem padding (`808 MiB` LowMem+HighMem stress verified) |
 
-Default Debian credentials: user `solis` / password `solis` (SSH password login restricted to USB `172.16.42.0/24`), passwordless root on USB serial `/dev/ttyACM0`, and a 600 s auto-reboot failsafe (`touch /run/stay-up` or `sudo touch /etc/solis/disable-failsafe`).
+Default Debian credentials: user `solis` / password `solis` (passwordless `sudo` via `/etc/sudoers.d/solis`; SSH password login restricted to USB `172.16.42.0/24`), passwordless root on USB serial `/dev/ttyACM0`, and a 600 s auto-reboot failsafe (`touch /run/stay-up` or `sudo touch /etc/solis/disable-failsafe`).
 
 ---
 

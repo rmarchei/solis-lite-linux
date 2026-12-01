@@ -46,8 +46,8 @@ t "sshd effective settings: USB address only, password only for solis on 172.16.
 	 sshd -T -h /tmp/k -C user=solis,addr=172.16.42.2 | grep -qx "passwordauthentication yes" &&
 	 sshd -T -h /tmp/k -C user=solis,addr=192.168.1.5 | grep -qx "passwordauthentication no" &&
 	 sshd -T -h /tmp/k -C user=root,addr=172.16.42.2 | grep -qx "passwordauthentication no"'
-t "default sudo user 'solis' exists (uid 1000, in sudo group)" inroot sh -c \
-	'[ "$(id -u solis)" = 1000 ] && id -nG solis | grep -qw sudo && sudo -V > /dev/null'
+t "default sudo user 'solis' exists (uid 1000, in sudo group, NOPASSWD sudoers valid)" inroot sh -c \
+	'[ "$(id -u solis)" = 1000 ] && id -nG solis | grep -qw sudo && sudo -V > /dev/null && visudo -cf /etc/sudoers.d/solis > /dev/null && sudo -l -U solis | grep -q "NOPASSWD: ALL"'
 t "systemd-analyze verify: the solis units" inroot sh -c \
 	'o=$(systemd-analyze verify --man=no /etc/systemd/system/solis-*.service /etc/systemd/system/solis-*.timer 2>&1 | grep -v -e "Failed to connect" -e "proceeding" -e "not found" -e "^$"); [ -z "$o" ] || { echo "$o"; exit 1; }'
 t "networkd configuration parses (usb0)" inroot sh -c \
@@ -467,7 +467,7 @@ c "journal volatile, no /var/log/journal" "grep -qx Storage=volatile etc/systemd
 c "machine-id empty (made on first boot)" "[ -f etc/machine-id ] && [ ! -s etc/machine-id ]"
 c "no SSH host keys shipped" "! ls etc/ssh/ssh_host_* 2>/dev/null | grep -q ."
 c "root: password locked, authorized_keys 0600 in a 0700 directory" "grep -q '^root:[!*]' etc/shadow && [ \"\$(stat -c %a root/.ssh)\" = 700 ] && [ \"\$(stat -c '%a %u' root/.ssh/authorized_keys)\" = '600 0' ]"
-c "solis: password hash present, authorized_keys 0600 owned by 1000:1000" "grep -q '^solis:[\$]6[\$]' etc/shadow && [ \"\$(stat -c '%a %u %g' home/solis/.ssh)\" = '700 1000 1000' ] && [ \"\$(stat -c '%a %u %g' home/solis/.ssh/authorized_keys)\" = '600 1000 1000' ]"
+c "solis: password hash present, authorized_keys 0600 owned by 1000:1000, sudoers.d/solis 0440 root" "grep -q '^solis:[\$]6[\$]' etc/shadow && [ \"\$(stat -c '%a %u %g' home/solis/.ssh)\" = '700 1000 1000' ] && [ \"\$(stat -c '%a %u %g' home/solis/.ssh/authorized_keys)\" = '600 1000 1000' ] && [ \"\$(stat -c '%a %u %g' etc/sudoers.d)\" = '750 0 0' ] && [ \"\$(stat -c '%a %u %g' etc/sudoers.d/solis)\" = '440 0 0' ]"
 c "resolv.conf is systemd-resolved's stub" "[ \"\$(readlink etc/resolv.conf)\" = ../run/systemd/resolve/stub-resolv.conf ]"
 c "no hwclock, no fdisk/parted/sgdisk, no mmc-utils" "! ls usr/sbin/hwclock sbin/hwclock usr/sbin/fdisk usr/sbin/parted usr/sbin/sgdisk usr/bin/mmc 2>/dev/null | grep -q ."
 c "container leftovers of the base tree removed" "! ls etc/apt/apt.conf.d/docker-* etc/dpkg/dpkg.cfg.d/docker-* usr/sbin/policy-rc.d 2>/dev/null | grep -q ."

@@ -74,6 +74,10 @@ fi
 # shellcheck disable=SC2016
 printf 'solis:%s\n' '$6$solislite$RHHBzg5vHK/E.0sSPB7V9dAQqtAn/Al1BtzIbVEiCAxEeWGMD9ANuemXMM5A.y2VYccgLMtN.LK1KQFiVTzrW/' | chpasswd -e
 chage -d 20000 solis
+chown root:root /etc/sudoers.d /etc/sudoers.d/solis
+chmod 0750 /etc/sudoers.d
+chmod 0440 /etc/sudoers.d/solis
+visudo -cf /etc/sudoers.d/solis > /dev/null
 rm -f /etc/passwd- /etc/shadow- /etc/group- /etc/gshadow- /etc/subuid- /etc/subgid-
 
 # --- per-device secrets and identifiers are made on first boot, not shipped

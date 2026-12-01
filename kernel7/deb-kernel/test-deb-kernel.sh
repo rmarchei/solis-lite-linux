@@ -514,6 +514,10 @@ ok "solis-system ships the inactive DEB822 template solis-apt.sources.example an
 	if tar -tJf data.tar.xz | grep -q 'system-generators'; then exit 1; fi
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/local/sbin/solis-grow-root$'
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/local/sbin/solis-cutover-check$'
+	tar -tvJf data.tar.xz | grep -q '^drwxr-x--- .* \./etc/sudoers\.d/$'
+	tar -tvJf data.tar.xz | grep -q '^-r--r----- .* \./etc/sudoers\.d/solis$'
+	grep -qx '/etc/sudoers.d/solis' conffiles
+	grep -qx 'solis ALL=(ALL:ALL) NOPASSWD: ALL' etc/sudoers.d/solis
 	grep -q 'userdata itself (direct mode)' usr/local/lib/solis/boot-report
 	grep -q '/sys/class/block/mmcblk0p33/dev' usr/local/lib/solis/boot-report
 	[ -x postinst ] && [ -x postrm ]

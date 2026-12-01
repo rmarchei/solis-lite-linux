@@ -1,0 +1,3 @@
+# Allow the default 'solis' account passwordless sudo.
+# Remove or edit this file if you want sudo to prompt for a password.
+solis ALL=(ALL:ALL) NOPASSWD: ALL
