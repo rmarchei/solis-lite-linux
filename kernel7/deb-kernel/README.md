@@ -176,7 +176,7 @@ To build or test release images locally without root or `dpkg-deb`:
 
 ### Automated Debian kernel tracking (`renovate.json` + `pins.env`)
 
-`kernel7/deb-kernel/pins.env` pins the current Debian `trixie-backports` kernel source (`BACKPORTS_PKG`, `BACKPORTS_VERSION`), and `renovate.json` tracks it via Renovate's `deb` datasource (plus `github-actions` versions). When Debian publishes a newer `linux-source-7.3` point release, Renovate opens a PR updating `BACKPORTS_VERSION`; the workflow's read-only `pull_request` trigger (`contents: read`, no signing secrets) automatically runs `build-deb` and `build-images` to verify that all 73 base + 151 Wi-Fi/BT patches, LK checks, and rootfs checks pass cleanly before you review, merge, and run a manual `workflow_dispatch` publish with the next `rev`.
+`kernel7/deb-kernel/pins.env` pins the current Debian `trixie-backports` kernel source (`BACKPORTS_PKG`, `BACKPORTS_VERSION`), and `renovate.json` tracks it against Debian's official `sources.debian.org` API via a custom JSON datasource (`versioning=deb`, plus `github-actions` versions). When Debian publishes a newer `linux-source-7.3` point release, Renovate opens a PR updating `BACKPORTS_VERSION`; the workflow's read-only `pull_request` trigger (`contents: read`, no signing secrets) automatically runs `build-deb` and `build-images` to verify that all 73 base + 151 Wi-Fi/BT patches, LK checks, and rootfs checks pass cleanly before you review, merge, and run a manual `workflow_dispatch` publish with the next `rev`.
 
 ### Use it on the Solis Lite
 
