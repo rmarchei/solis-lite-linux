@@ -288,8 +288,11 @@ jobs:
               ./configure --prefix="$prefix" --disable-elf-shlibs --disable-nls \
                 --disable-uuidd --disable-fsck --disable-defrag --disable-e2initrd-helper
               make -j"$(nproc)"
-              make install
             )
+            mkdir -p "$prefix/sbin"
+            for bin in misc/mke2fs e2fsck/e2fsck misc/dumpe2fs debugfs/debugfs resize/resize2fs; do
+              install -m 755 "$src/$bin" "$prefix/sbin/$(basename "$bin")"
+            done
           fi
           # Install regular binaries (not symlinks into $HOME) into /usr/local/bin
           # so sandbox.sh (which bind-mounts /usr without /home) finds e2fsprogs 1.47.4.
