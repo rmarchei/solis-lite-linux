@@ -22,7 +22,8 @@ if [ -r "$R/var/lib/solis/pending-boot/candidate.meta" ]; then
 fi
 
 cat <<'EOF'
-  sudo solis setup       guided setup (Wi-Fi, GitHub SSH keys, charging, LEDs)
+  solis setup            guided setup (Wi-Fi, SSH keys, charging, LEDs)
   solis status           battery, Wi-Fi, disk, and kernel summary
-  solis help             all commands (wifi, bt, charge, rtc, boot, uplink)
+  solis upgrade          update Debian and Solis packages
+  solis help             all commands
 EOF

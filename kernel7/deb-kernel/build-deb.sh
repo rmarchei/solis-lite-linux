@@ -31,7 +31,7 @@ if [ -r "$HERE/pins.env" ]; then
 fi
 
 SOURCE_MODE="local"
-REV="26"
+REV="27"
 OUT_DIR="$K7/out/deb"
 BP_SUITE="${BACKPORTS_SUITE:-trixie-backports}"
 BP_PKG=""
@@ -49,7 +49,7 @@ usage() {
 	cat >&2 <<'EOF'
 Usage: build-deb.sh [options]
   --source local|debian-backports   Kernel source mode (default: local)
-  --rev N                           Solis revision suffix (default: 26)
+  --rev N                           Solis revision suffix (default: 27)
   --out DIR                         Output directory (default: kernel7/out/deb)
   --backports-suite SUITE           Debian suite (default: from pins.env)
   --backports-pkg PKG               Debian linux-source package (default: derived from version)

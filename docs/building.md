@@ -27,7 +27,7 @@ See [`kernel7/deb-kernel/README.md`](../kernel7/deb-kernel/README.md) for signin
 
 ```bash
 # Offline installer & backup tests (self-contained, works on a clean checkout)
-make test
+./kernel7/debian/test-install-release.sh
 
 # Debian rootfs image build + chroot verification (solis-wifi, powerbtn, ssh-keys, charging, RTC)
 ./kernel7/debian/build.sh image
@@ -61,7 +61,7 @@ The stage-3 initramfs embedded in every Solis boot image includes an Alpine-base
 
 | Path | Description |
 | :--- | :--- |
-| `Makefile`, `install.sh`, `backup.sh` | Top-level cross-platform (Linux & macOS) host tools |
+| `setup.sh`, `backup.sh`, `install.sh`, `Makefile` | Top-level cross-platform (Linux & macOS) host tools |
 | `kernel7/deb-kernel/` | `.deb` builder (`build-deb.sh`, `mkdeb.py`), `pins.env`, signed APT repo tool (`make-apt-repo.py`), boot hooks, archive keyring, and test suite |
 | `kernel7/debian/` | Debian 13 rootfs builder, `overlay/` (packaged into `solis-system`), release image builder (`build-release.sh`), verification & QEMU suites |
 | `kernel7/` | Base MT6739 Linux `7.3` port (`patches/0001`-`0073` + `wifi.series`, `config/`, `initramfs/`, `tools/`, `PORT_NOTES.md`) |

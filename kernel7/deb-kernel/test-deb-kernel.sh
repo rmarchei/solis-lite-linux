@@ -738,8 +738,9 @@ if SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "FAILSAFE ARMED
 	echo "FAIL: 20-solis still printed retired FAILSAFE ARMED warning" >&2
 	exit 1
 fi
-SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "sudo solis setup"
+SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis setup"
 SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis status"
+SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis upgrade"
 ok "dynamic /etc/update-motd.d/20-solis has no failsafe nag and lists solis setup + solis status"
 
 KREL=$(cat "$KW/include/config/kernel.release")

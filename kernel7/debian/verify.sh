@@ -523,8 +523,8 @@ t "SSH Wi-Fi policy forbids password auth on WLAN even from 172.16.42.0/24, and 
 	 printf "#!/bin/sh\nexec sshd -f %s/sshd_config \"\$@\"\n" "$d" > "$d/sshd-wrap"
 	 printf "#!/bin/sh\nexit 1\n" > "$d/sctl-fail"
 	 chmod 755 "$d/sshd-wrap" "$d/sctl-fail"
-	 # Answers: 1:pw=n, 2:wifi=n, 3:gh=n, 4:wifissh=y, 5:chg="", 6:hold="", 6b:led="", 7:bt=n
-	 printf "n\nn\nn\ny\n\n\n\nn\n" | \
+	 # Answers: 1:pw=n, 2:wifi=n, 3:sshkeys="", 4:wifissh=y, 5:chg="", 6:hold="", 6b:led="", 7:bt=n
+	 printf "n\nn\n\ny\n\n\n\nn\n" | \
 	   SOLIS_SETUP_TEST=1 SOLIS_SETUP_SSHD_LISTEN_CONF="$d/sshd_config.d/50-solis-listen.conf" \
 	   SOLIS_SETUP_SSHD="$d/sshd-wrap" SOLIS_SETUP_SYSTEMCTL="$d/sctl-fail" \
 	   SOLIS_SSH_AUTHKEYS="$d/authorized_keys" SOLIS_SETUP_WIFI_CONF="$d/w.conf" \
@@ -532,11 +532,15 @@ t "SSH Wi-Fi policy forbids password auth on WLAN even from 172.16.42.0/24, and 
 	   /usr/lib/solis/setup > "$d/setup.out" 2>&1
 	 grep -qx "ListenAddress 172.16.42.1" "$d/sshd_config.d/50-solis-listen.conf"
 	 grep -q "ERROR: failed to reload ssh.service" "$d/setup.out"
-	 # solis ssh-keys github: existing authorized_keys WITHOUT trailing newline MUST keep both keys valid
+	 # solis ssh-keys add (pasted key) + github on existing authorized_keys WITHOUT trailing newline
 	 tr -d "\n" < "$d/u1.pub" > "$d/auth-nonl"
-	 SOLIS_SSH_AUTHKEYS="$d/auth-nonl" SOLIS_GH_KEYS_URL="file://$d/u2.pub" \
+	 cat "$d/u2.pub" | SOLIS_SSH_AUTHKEYS="$d/auth-nonl" \
+	   /usr/lib/solis/ssh-keys add --yes >/dev/null
+	 [ "$(ssh-keygen -l -f "$d/auth-nonl" | wc -l | tr -d " ")" = "2" ]
+	 ssh-keygen -q -t ed25519 -N "" -f "$d/u3"
+	 SOLIS_SSH_AUTHKEYS="$d/auth-nonl" SOLIS_GH_KEYS_URL="file://$d/u3.pub" \
 	   /usr/lib/solis/ssh-keys github octocat --yes >/dev/null
-	 [ "$(ssh-keygen -l -f "$d/auth-nonl" | wc -l | tr -d " ")" = "2" ]'
+	 [ "$(ssh-keygen -l -f "$d/auth-nonl" | wc -l | tr -d " ")" = "3" ]'
 t "solis-charge persistence errors and lock serialization" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sc-test2.XXXXXX)
 	 cleanup() { umount "$d/etc/charge.conf" 2>/dev/null || true; umount "$d/etc" 2>/dev/null || true; rm -rf "$d"; }

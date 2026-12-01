@@ -103,8 +103,7 @@ The repository installer verifies the pinned OpenPGP keyring, checks signatures 
 ```bash
 git clone https://github.com/rmarchei/solis-lite-linux.git
 cd solis-lite-linux
-make setup                          # one-time: clones pinned mtkclient + ./venv
-make backup                         # one-time: full stock backup (incl. userdata) + unlock
+./backup.sh                         # one-time: sets up mtkclient + full stock backup + unlock
 ./install.sh --tag {args.tag}       # guided install (full, boot-only, or download-only)
 ```
 
@@ -114,10 +113,10 @@ After `mtk.py reset`, unplug USB for ~2 s, hold Power ~2-3 s until the white LED
 
 - **Linux:** `ssh -o PubkeyAuthentication=no solis@172.16.42.1` (password `solis`, passwordless `sudo`) or USB serial `screen /dev/ttyACM0 115200`
 - **macOS:** USB serial `screen /dev/cu.usbmodem* 115200` (press Enter once)
-- **Guided setup (inside Solis Lite):** `sudo solis setup` (change password, connect Wi-Fi, optionally import SSH keys from GitHub, enable key-only Wi-Fi SSH, choose charging profile & LEDs)
+- **Guided setup (inside Solis Lite):** `solis setup` (change password, connect Wi-Fi, paste an SSH key or import from GitHub, enable key-only Wi-Fi SSH, choose charging profile & LEDs)
 - **Power button:** short press = battery gauge on the 8 white LEDs; hold 3 s = clean shutdown (release when red LED blinks); hold ~10 s = hardware reset.
 
-Existing installations already subscribed to the signed Solis APT repository do not need to re-flash `userdata`; run `sudo apt update && sudo apt full-upgrade` (then check `solis boot status` if a new kernel image was staged).
+Existing installations already subscribed to the signed Solis APT repository do not need to re-flash `userdata`; run `solis upgrade` (then check `solis boot status` if a new kernel image was staged).
 
 <details>
 <summary>Manual offline verification and flashing fallback</summary>

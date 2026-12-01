@@ -11,6 +11,7 @@ usage() {
 	cat >&2 <<'EOF'
 Usage: solis ssh-keys <command> [args...]
   list                        Show installed SSH key fingerprints
+  add [--yes]                 Add a pasted (or piped) SSH public key
   github <username> [--yes]   Fetch and validate public keys from https://github.com/<username>.keys
 EOF
 	exit 2
@@ -51,6 +52,153 @@ cmd_list() {
 	ssh-keygen -l -f "$AUTH_KEYS"
 }
 
+KEY_RE='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]+$'
+
+parse_keys_file() { # parse_keys_file <raw_file> <valid_file> <work_dir> <comment_tag> -> echoes count
+	pk_raw=$1 pk_valid=$2 pk_work=$3 pk_tag=$4
+	: > "$pk_valid"
+	pk_count=0
+	while IFS= read -r line || [ -n "$line" ]; do
+		line=$(printf '%s' "$line" | tr -d '\r')
+		[ -n "$line" ] || continue
+		ktype=$(printf '%s\n' "$line" | awk '{print $1}')
+		kblob=$(printf '%s\n' "$line" | awk '{print $2}')
+		[ -n "$ktype" ] && [ -n "$kblob" ] || continue
+		cand="$ktype $kblob"
+		if ! printf '%s\n' "$cand" | grep -qE "$KEY_RE"; then
+			continue
+		fi
+		printf '%s\n' "$cand" > "$pk_work/one.pub"
+		if ssh-keygen -l -f "$pk_work/one.pub" >/dev/null 2>&1; then
+			if [ -n "$pk_tag" ]; then
+				printf '%s %s\n' "$cand" "$pk_tag" >> "$pk_valid"
+			else
+				kcomment=$(printf '%s\n' "$line" | awk '{print $3}' | tr -cd 'A-Za-z0-9._@+-')
+				if [ -n "$kcomment" ]; then
+					printf '%s %s\n' "$cand" "$kcomment" >> "$pk_valid"
+				else
+					printf '%s\n' "$cand" >> "$pk_valid"
+				fi
+			fi
+			pk_count=$((pk_count + 1))
+		fi
+	done < "$pk_raw"
+	printf '%s\n' "$pk_count"
+}
+
+install_valid_keys() { # install_valid_keys <work_dir> <valid_file> <assume_yes> <desc>
+	ik_work=$1 ik_valid=$2 ik_yes=$3 ik_desc=$4
+	echo "Valid SSH public key(s) ($ik_desc):"
+	ssh-keygen -l -f "$ik_valid" | sed 's/^/  /'
+
+	if [ "$ik_yes" = 0 ]; then
+		if [ ! -t 0 ]; then
+			echo "solis ssh-keys: non-interactive stdin requires --yes" >&2
+			exit 1
+		fi
+		printf "Install these key(s) for user '%s'? [y/N]: " "$TARGET_USER"
+		IFS= read -r ans || { echo "solis ssh-keys: aborted" >&2; exit 1; }
+		case "$ans" in
+		y|Y|yes|YES) ;;
+		*) echo "solis ssh-keys: aborted (no keys added)" >&2; exit 1 ;;
+		esac
+	fi
+
+	ssh_dir=$(dirname "$AUTH_KEYS")
+	if [ ! -d "$ssh_dir" ]; then
+		mkdir -p "$ssh_dir" || exit 1
+		chmod 700 "$ssh_dir" || exit 1
+	fi
+
+	merged="$ik_work/merged.keys"
+	: > "$merged"
+	before_cnt=0
+	before_valid=1
+	if [ -s "$AUTH_KEYS" ]; then
+		if before_out=$(ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null); then
+			before_cnt=$(printf '%s\n' "$before_out" | wc -l | tr -d ' ')
+		else
+			before_valid=0
+		fi
+		cat "$AUTH_KEYS" > "$merged"
+		# Guarantee a trailing newline before appending so a new key can never
+		# concatenate onto the end of a final line lacking LF.
+		if [ "$(tail -c 1 "$merged" | wc -l | tr -d ' ')" -eq 0 ]; then
+			printf '\n' >> "$merged"
+		fi
+	fi
+	added=0
+	while IFS= read -r kline; do
+		[ -n "$kline" ] || continue
+		ktype=$(printf '%s\n' "$kline" | awk '{print $1}')
+		kblob=$(printf '%s\n' "$kline" | awk '{print $2}')
+		if ! awk -v kt="$ktype" -v kb="$kblob" '
+			$0 !~ /^[[:space:]]*#/ && $1 == kt && $2 == kb { found=1; exit 0 }
+			END { exit !found }
+		' "$merged" 2>/dev/null; then
+			printf '%s\n' "$kline" >> "$merged"
+			added=$((added + 1))
+		fi
+	done < "$ik_valid"
+
+	# Validate the entire merged file with ssh-keygen BEFORE replacing authorized_keys
+	if ! after_out=$(ssh-keygen -l -f "$merged" 2>/dev/null); then
+		echo "solis ssh-keys: merged authorized_keys failed ssh-keygen validation (original file preserved)" >&2
+		exit 1
+	fi
+	after_cnt=$(printf '%s\n' "$after_out" | wc -l | tr -d ' ')
+	if [ "$before_valid" = 1 ] && [ "$after_cnt" -ne $((before_cnt + added)) ]; then
+		echo "solis ssh-keys: merged key count mismatch (expected $((before_cnt + added)), ssh-keygen parsed $after_cnt); original file preserved" >&2
+		exit 1
+	fi
+
+	tmp_out=$(umask 077 && mktemp "$ssh_dir/.authorized_keys.XXXXXX") || exit 1
+	cp "$merged" "$tmp_out" || { rm -f "$tmp_out"; exit 1; }
+	chmod 600 "$tmp_out" || { rm -f "$tmp_out"; exit 1; }
+	if [ "$(id -u)" = 0 ] && [ -z "${SOLIS_SSH_AUTHKEYS:-}" ]; then
+		uid=$(id -u "$TARGET_USER")
+		gid=$(id -g "$TARGET_USER")
+		chown "$uid:$gid" "$ssh_dir" "$tmp_out" || { rm -f "$tmp_out"; exit 1; }
+	fi
+	sync -- "$tmp_out" 2>/dev/null || sync
+	mv -f "$tmp_out" "$AUTH_KEYS" || { rm -f "$tmp_out"; exit 1; }
+	sync -f "$ssh_dir" 2>/dev/null || sync
+	echo "solis ssh-keys: installed $added new key(s) ($after_cnt total verified in $AUTH_KEYS)"
+}
+
+cmd_add() {
+	assume_yes=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--yes|-y) assume_yes=1; shift ;;
+		-h|--help) usage ;;
+		*) echo "solis ssh-keys add: unknown argument '$1'" >&2; usage ;;
+		esac
+	done
+	resolve_auth_keys
+	if [ "$(id -u)" != 0 ] && [ -z "${SOLIS_SSH_AUTHKEYS:-}" ]; then
+		echo "solis ssh-keys: must be run as root (use: sudo solis ssh-keys add)" >&2
+		exit 1
+	fi
+	work=$(mktemp -d "${TMPDIR:-/tmp}/solis-sshkeys.XXXXXX")
+	trap 'rm -rf "$work"' EXIT
+	raw="$work/raw.keys"
+	valid="$work/valid.keys"
+	if [ -t 0 ]; then
+		printf 'Paste SSH public key (single line, e.g. ssh-ed25519 AAAA...): '
+		IFS= read -r pasted || { echo "solis ssh-keys: aborted" >&2; exit 1; }
+		printf '%s\n' "$pasted" > "$raw"
+	else
+		cat > "$raw"
+	fi
+	count=$(parse_keys_file "$raw" "$valid" "$work" "")
+	if [ "$count" -eq 0 ]; then
+		echo "solis ssh-keys: no valid SSH public key provided (certificates and options prefixes are rejected)" >&2
+		exit 1
+	fi
+	install_valid_keys "$work" "$valid" "$assume_yes" "pasted key"
+}
+
 cmd_github() {
 	gh_user=""
 	assume_yes=0
@@ -85,7 +233,6 @@ cmd_github() {
 
 	raw="$work/raw.keys"
 	valid="$work/valid.keys"
-	: > "$valid"
 
 	if [ -n "${SOLIS_GH_KEYS_URL:-}" ]; then
 		curl -fsSL --max-time 15 --max-filesize 65536 "$url" -o "$raw" || {
@@ -99,109 +246,13 @@ cmd_github() {
 		}
 	fi
 
-	# Keep ONLY clean standard public keys (no options prefixes, no certificates)
-	key_re='^(ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/=]+$'
-	count=0
-	while IFS= read -r line || [ -n "$line" ]; do
-		line=$(printf '%s' "$line" | tr -d '\r')
-		[ -n "$line" ] || continue
-		# Strip any comment field (field 3+) and validate exact type + base64 blob
-		ktype=$(printf '%s\n' "$line" | awk '{print $1}')
-		kblob=$(printf '%s\n' "$line" | awk '{print $2}')
-		[ -n "$ktype" ] && [ -n "$kblob" ] || continue
-		cand="$ktype $kblob"
-		if ! printf '%s\n' "$cand" | grep -qE "$key_re"; then
-			continue
-		fi
-		# Verify cryptographic structure with ssh-keygen
-		printf '%s\n' "$cand" > "$work/one.pub"
-		if ssh-keygen -l -f "$work/one.pub" >/dev/null 2>&1; then
-			printf '%s github:%s\n' "$cand" "$gh_user" >> "$valid"
-			count=$((count + 1))
-		fi
-	done < "$raw"
-
+	count=$(parse_keys_file "$raw" "$valid" "$work" "github:$gh_user")
 	if [ "$count" -eq 0 ]; then
 		echo "solis ssh-keys: no valid SSH public keys found for GitHub user '$gh_user'" >&2
 		exit 1
 	fi
 
-	echo "Found $count valid SSH public key(s) for GitHub user '$gh_user':"
-	ssh-keygen -l -f "$valid" | sed 's/^/  /'
-
-	if [ "$assume_yes" = 0 ]; then
-		if [ ! -t 0 ]; then
-			echo "solis ssh-keys: non-interactive stdin requires --yes" >&2
-			exit 1
-		fi
-		printf "Install these key(s) for user '%s'? [y/N]: " "$TARGET_USER"
-		IFS= read -r ans || { echo "solis ssh-keys: aborted" >&2; exit 1; }
-		case "$ans" in
-		y|Y|yes|YES) ;;
-		*) echo "solis ssh-keys: aborted (no keys added)" >&2; exit 1 ;;
-		esac
-	fi
-
-	ssh_dir=$(dirname "$AUTH_KEYS")
-	if [ ! -d "$ssh_dir" ]; then
-		mkdir -p "$ssh_dir" || exit 1
-		chmod 700 "$ssh_dir" || exit 1
-	fi
-
-	merged="$work/merged.keys"
-	: > "$merged"
-	before_cnt=0
-	before_valid=1
-	if [ -s "$AUTH_KEYS" ]; then
-		if before_out=$(ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null); then
-			before_cnt=$(printf '%s\n' "$before_out" | wc -l | tr -d ' ')
-		else
-			before_valid=0
-		fi
-		cat "$AUTH_KEYS" > "$merged"
-		# Guarantee a trailing newline before appending so a new key can never
-		# concatenate onto the end of a final line lacking LF.
-		if [ "$(tail -c 1 "$merged" | wc -l | tr -d ' ')" -eq 0 ]; then
-			printf '\n' >> "$merged"
-		fi
-	fi
-	added=0
-	while IFS= read -r kline; do
-		[ -n "$kline" ] || continue
-		ktype=$(printf '%s\n' "$kline" | awk '{print $1}')
-		kblob=$(printf '%s\n' "$kline" | awk '{print $2}')
-		if ! awk -v kt="$ktype" -v kb="$kblob" '
-			$0 !~ /^[[:space:]]*#/ && $1 == kt && $2 == kb { found=1; exit 0 }
-			END { exit !found }
-		' "$merged" 2>/dev/null; then
-			printf '%s\n' "$kline" >> "$merged"
-			added=$((added + 1))
-		fi
-	done < "$valid"
-
-	# Validate the entire merged file with ssh-keygen BEFORE replacing authorized_keys
-	if ! after_out=$(ssh-keygen -l -f "$merged" 2>/dev/null); then
-		echo "solis ssh-keys: merged authorized_keys failed ssh-keygen validation (original file preserved)" >&2
-		exit 1
-	fi
-	after_cnt=$(printf '%s\n' "$after_out" | wc -l | tr -d ' ')
-	if [ "$before_valid" = 1 ] && [ "$after_cnt" -ne $((before_cnt + added)) ]; then
-		echo "solis ssh-keys: merged key count mismatch (expected $((before_cnt + added)), ssh-keygen parsed $after_cnt); original file preserved" >&2
-		exit 1
-	fi
-
-	tmp_out=$(umask 077 && mktemp "$ssh_dir/.authorized_keys.XXXXXX") || exit 1
-	cp "$merged" "$tmp_out" || { rm -f "$tmp_out"; exit 1; }
-	chmod 600 "$tmp_out" || { rm -f "$tmp_out"; exit 1; }
-	if [ "$(id -u)" = 0 ] && [ -z "${SOLIS_SSH_AUTHKEYS:-}" ]; then
-		uid=$(id -u "$TARGET_USER")
-		gid=$(id -g "$TARGET_USER")
-		chown "$uid:$gid" "$ssh_dir" "$tmp_out" || { rm -f "$tmp_out"; exit 1; }
-	fi
-	sync -- "$tmp_out" 2>/dev/null || sync
-	mv -f "$tmp_out" "$AUTH_KEYS" || { rm -f "$tmp_out"; exit 1; }
-	sync -f "$ssh_dir" 2>/dev/null || sync
-	echo "solis ssh-keys: installed $added new key(s) ($after_cnt total verified in $AUTH_KEYS)"
+	install_valid_keys "$work" "$valid" "$assume_yes" "github:$gh_user"
 }
 
 cmd=${1:-}
@@ -209,6 +260,7 @@ cmd=${1:-}
 
 case "$cmd" in
 list)   cmd_list "$@" ;;
+add)    cmd_add "$@" ;;
 github) cmd_github "$@" ;;
 -h|--help|"") usage ;;
 *) echo "solis ssh-keys: unknown command '$cmd'" >&2; usage ;;

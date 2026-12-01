@@ -11,12 +11,13 @@ Usage: solis <command> [args...]
 
 Everyday commands:
   status                 battery, Wi-Fi, disk, and kernel summary
-  setup                  guided setup (password, Wi-Fi, GitHub SSH keys, charging, LEDs)
+  setup                  guided setup (password, Wi-Fi, SSH keys, charging, LEDs)
+  upgrade [apt args...]  update Debian and Solis packages (apt update + full-upgrade)
   wifi [args...]         Wi-Fi setup and control (connect|status|enable|disable)
   bt [args...]           Bluetooth control (status|enable|disable)
   battery [args...]      battery, charger, thermal, CPU, and Wi-Fi details
   charge [args...]       charging control (status|on|off|profile usb|longevity|wall)
-  ssh-keys [args...]     manage SSH keys (github <user> | list)
+  ssh-keys [args...]     manage SSH keys (add | github <user> | list)
   boot [args...]         kernel and boot image management (solis-bootimg)
   rtc [args...]          hardware RTC read/sync
   uplink [args...]       route through USB host NAT (172.16.42.0/24)
@@ -44,22 +45,128 @@ cmd_status() {
 	fi
 }
 
+has_help_flag() {
+	for a in "$@"; do
+		case "$a" in
+		-h|--help|help) return 0 ;;
+		esac
+	done
+	return 1
+}
+
+run_root() {
+	if [ "$(id -u)" = 0 ]; then
+		exec "$@"
+	fi
+	if command -v sudo >/dev/null 2>&1; then
+		exec sudo -- "$@"
+	fi
+	echo "solis: root privileges required (run as root or install sudo)" >&2
+	exit 1
+}
+
+cmd_upgrade() {
+	if [ "$(id -u)" != 0 ]; then
+		if command -v sudo >/dev/null 2>&1; then
+			exec sudo -- "$0" upgrade "$@"
+		fi
+		echo "solis upgrade: root privileges required (run as root or install sudo)" >&2
+		exit 1
+	fi
+	apt-get update
+	apt-get full-upgrade "$@"
+	if [ -r /var/lib/solis/pending-boot/candidate.meta ]; then
+		cand_krel=$(sed -n 's/^KREL=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+		run_krel=$(uname -r 2>/dev/null || true)
+		if [ -n "$cand_krel" ] && [ "$cand_krel" != "$run_krel" ]; then
+			printf '\nNote: a new kernel (%s) is staged (currently running %s).\n' "$cand_krel" "${run_krel:-unknown}"
+			printf 'Run "solis boot status" to inspect it.\n'
+		fi
+	fi
+}
+
 cmd=${1:-help}
 [ $# -gt 0 ] && shift
 
 case "$cmd" in
 -h|--help|help) usage ;;
 status)    cmd_status ;;
-setup)     exec "$SOLIS_LIB/setup" "$@" ;;
-wifi)      exec "$SOLIS_LIB/wifi" "$@" ;;
-bt)        exec "$SOLIS_LIB/bt" "$@" ;;
-ssh-keys)  exec "$SOLIS_LIB/ssh-keys" "$@" ;;
+setup)
+	if has_help_flag "$@" || [ -n "${SOLIS_SETUP_TEST:-}" ]; then
+		exec "$SOLIS_LIB/setup" "$@"
+	fi
+	run_root "$SOLIS_LIB/setup" "$@" ;;
+upgrade|update)
+	if has_help_flag "$@"; then
+		echo "Usage: solis upgrade [apt-get full-upgrade options...]"
+		exit 0
+	fi
+	cmd_upgrade "$@" ;;
+wifi)
+	case "${1:-}" in
+	""|status|-h|--help) exec "$SOLIS_LIB/wifi" "$@" ;;
+	*)
+		if has_help_flag "$@" || [ -n "${SOLIS_WIFI_CONF:-}" ]; then
+			exec "$SOLIS_LIB/wifi" "$@"
+		fi
+		run_root "$SOLIS_LIB/wifi" "$@" ;;
+	esac ;;
+bt)
+	case "${1:-}" in
+	""|status|-h|--help) exec "$SOLIS_LIB/bt" "$@" ;;
+	*)
+		if has_help_flag "$@"; then
+			exec "$SOLIS_LIB/bt" "$@"
+		fi
+		run_root "$SOLIS_LIB/bt" "$@" ;;
+	esac ;;
+ssh-keys)
+	case "${1:-}" in
+	""|list|-h|--help) exec "$SOLIS_LIB/ssh-keys" "$@" ;;
+	*)
+		if has_help_flag "$@" || [ -n "${SOLIS_SSH_AUTHKEYS:-}" ]; then
+			exec "$SOLIS_LIB/ssh-keys" "$@"
+		fi
+		run_root "$SOLIS_LIB/ssh-keys" "$@" ;;
+	esac ;;
 battery)   exec /usr/bin/solis-battery "$@" ;;
-charge)    exec /usr/sbin/solis-charge "$@" ;;
-rtc)       exec /usr/sbin/solis-rtc "$@" ;;
-boot|bootimg) exec /usr/sbin/solis-bootimg "$@" ;;
-uplink)    exec /usr/sbin/solis-uplink "$@" ;;
-grow-root) exec /usr/sbin/solis-grow-root "$@" ;;
+charge)
+	case "${1:-}" in
+	""|status|-h|--help) exec /usr/sbin/solis-charge "$@" ;;
+	*)
+		if has_help_flag "$@"; then
+			exec /usr/sbin/solis-charge "$@"
+		fi
+		run_root /usr/sbin/solis-charge "$@" ;;
+	esac ;;
+rtc)
+	case "${1:-}" in
+	""|read|-h|--help) exec /usr/sbin/solis-rtc "$@" ;;
+	*)
+		if has_help_flag "$@"; then
+			exec /usr/sbin/solis-rtc "$@"
+		fi
+		run_root /usr/sbin/solis-rtc "$@" ;;
+	esac ;;
+boot|bootimg)
+	case "${1:-}" in
+	""|status|verify|-h|--help) exec /usr/sbin/solis-bootimg "$@" ;;
+	*)
+		if has_help_flag "$@"; then
+			exec /usr/sbin/solis-bootimg "$@"
+		fi
+		run_root /usr/sbin/solis-bootimg "$@" ;;
+	esac ;;
+uplink)
+	if has_help_flag "$@"; then
+		exec /usr/sbin/solis-uplink "$@"
+	fi
+	run_root /usr/sbin/solis-uplink "$@" ;;
+grow-root)
+	if has_help_flag "$@"; then
+		exec /usr/sbin/solis-grow-root "$@"
+	fi
+	run_root /usr/sbin/solis-grow-root "$@" ;;
 *)
 	echo "solis: unknown command '$cmd' (run 'solis help')" >&2
 	exit 2 ;;

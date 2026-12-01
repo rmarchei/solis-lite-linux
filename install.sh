@@ -68,6 +68,8 @@ EOF
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'install.sh: ERROR: %s\n' "$*" >&2; exit 1; }
 
+MTK_DIR_CUSTOM=0
+MTK_PY_CUSTOM=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--mode)                 [ $# -ge 2 ] || usage; MODE=$2; INTERACTIVE_OK=0; shift 2 ;;
@@ -75,8 +77,8 @@ while [ $# -gt 0 ]; do
 	--local-dir)            [ $# -ge 2 ] || usage; LOCAL_DIR=$2; shift 2 ;;
 	--download-only)        MODE="download-only"; INTERACTIVE_OK=0; shift ;;
 	--dir)                  [ $# -ge 2 ] || usage; OUT_DIR=$2; shift 2 ;;
-	--mtk-dir)              [ $# -ge 2 ] || usage; MTK_DIR=$2; shift 2 ;;
-	--mtk-python)           [ $# -ge 2 ] || usage; MTK_PY=$2; shift 2 ;;
+	--mtk-dir)              [ $# -ge 2 ] || usage; MTK_DIR=$2; MTK_DIR_CUSTOM=1; shift 2 ;;
+	--mtk-python)           [ $# -ge 2 ] || usage; MTK_PY=$2; MTK_PY_CUSTOM=1; shift 2 ;;
 	--sudo)                 USE_SUDO=1; shift ;;
 	--no-sudo)              USE_SUDO=0; shift ;;
 	--verify-full-userdata) VERIFY_FULL_USERDATA=1; shift ;;
@@ -105,7 +107,7 @@ Install missing host tools:
   Fedora:            sudo dnf install python3 git curl gnupg2 zstd libusb1
   Arch / Omarchy:    sudo pacman -S python git curl gnupg zstd libusb
 
-Then run:  make setup
+Then run:  ./setup.sh
 EOF
 }
 
@@ -295,8 +297,9 @@ if [ "$MODE" = "full" ] && [ "$ASSUME_YES" != 1 ] && [ -t 0 ]; then
 		IFS= read -r b_ans || die "aborted"
 		case "$b_ans" in
 		""|y|Y|yes|YES)
-			set -- "$REPO_DIR/backup.sh" --dir "$backup_dst" --mtk-dir "$MTK_DIR"
-			[ -z "$MTK_PY" ] || set -- "$@" --mtk-python "$MTK_PY"
+			set -- "$REPO_DIR/backup.sh" --dir "$backup_dst"
+			[ "$MTK_DIR_CUSTOM" = 0 ] || set -- "$@" --mtk-dir "$MTK_DIR"
+			[ "$MTK_PY_CUSTOM" = 0 ] || set -- "$@" --mtk-python "$MTK_PY"
 			if [ "$USE_SUDO" = 1 ]; then set -- "$@" --sudo; else set -- "$@" --no-sudo; fi
 			"$@" || die "backup did not complete"
 			BACKUP_CHECKED_DIR="$backup_dst"
@@ -317,6 +320,11 @@ if [ "$MODE" != "download-only" ]; then
 	if [ "$USE_SUDO" = 1 ]; then
 		command -v sudo >/dev/null 2>&1 || die "sudo is required on Linux (or pass --no-sudo if udev rules are set)"
 	fi
+	if [ "$MTK_DIR_CUSTOM" = 0 ] && [ "$MTK_PY_CUSTOM" = 0 ] && [ -z "${SOLIS_NO_AUTO_SETUP:-}" ] && [ -x "$REPO_DIR/setup.sh" ]; then
+		if [ ! -f "$MTK_DIR/mtk.py" ] || [ ! -x "$REPO_DIR/venv/bin/python" ]; then
+			"$REPO_DIR/setup.sh" || die "automatic mtkclient setup failed"
+		fi
+	fi
 	if [ -n "$MTK_PY" ]; then
 		if [ ! -x "$MTK_PY" ]; then
 			found=$(command -v "$MTK_PY" 2>/dev/null || true)
@@ -333,7 +341,7 @@ if [ "$MODE" != "download-only" ]; then
 	fi
 	if [ ! -f "$MTK_DIR/mtk.py" ]; then
 		printf 'install.sh: ERROR: mtkclient not found at %s/mtk.py\n' "$MTK_DIR" >&2
-		printf 'Run "make setup" first to clone pinned mtkclient and create ./venv.\n' >&2
+		printf 'Run "./setup.sh" first to clone pinned mtkclient and create ./venv.\n' >&2
 		exit 1
 	fi
 	MTK_DIR=$(resolve_path "$MTK_DIR")
@@ -344,10 +352,15 @@ try:
 except ImportError:
     import Crypto
 ' >/dev/null 2>&1; then
-		printf 'install.sh: ERROR: Python at %s is missing mtkclient dependencies.\n' "$MTK_PY" >&2
-		printf 'Run "make setup" to create ./venv and install mtkclient requirements.\n' >&2
-		print_os_hints
-		exit 1
+		if [ "$MTK_DIR_CUSTOM" = 0 ] && [ "$MTK_PY_CUSTOM" = 0 ] && [ -z "${SOLIS_NO_AUTO_SETUP:-}" ] && [ -x "$REPO_DIR/setup.sh" ]; then
+			"$REPO_DIR/setup.sh" || die "automatic mtkclient setup failed"
+			MTK_PY=$(abs_path "$REPO_DIR/venv/bin/python")
+		else
+			printf 'install.sh: ERROR: Python at %s is missing mtkclient dependencies.\n' "$MTK_PY" >&2
+			printf 'Run "./setup.sh" to create ./venv and install mtkclient requirements.\n' >&2
+			print_os_hints
+			exit 1
+		fi
 	fi
 fi
 
@@ -739,7 +752,7 @@ log_p, state_p, want_meid, want_cid = sys.argv[1:5]
 text = re.sub(r"\x1b\[[0-9;]*m", "", open(log_p, "r", encoding="utf-8", errors="replace").read())
 
 for m in re.finditer(r"HW code:\s*0x([0-9a-fA-F]+)", text):
-    if int(m.group(1), 16) not in (0x690, 0x6739):
+    if int(m.group(1), 16) not in (0x699, 0x6739):
         sys.exit(f"unexpected HW code 0x{m.group(1)} mid-session")
 for m in re.finditer(r"\bCPU:\s*(.+)$", text, re.M):
     cpu_val = m.group(1).strip()
@@ -760,7 +773,7 @@ if os.path.isfile(state_p):
     except Exception:
         st = {}
     hw = st.get("hwcode")
-    if isinstance(hw, int) and hw not in (0x690, 0x6739):
+    if isinstance(hw, int) and hw not in (0x699, 0x6739):
         sys.exit(f"mtkclient .state hwcode changed to {hex(hw)}")
     st_meid = st.get("meid")
     if isinstance(st_meid, str) and want_meid and st_meid.upper() != want_meid:
@@ -800,10 +813,8 @@ take_ownership() { # take_ownership <file> <mode>
 say "identifying connected device via read-only 'mtk.py printgpt'..."
 printf '  If waiting in BROM: unplug USB, hold Power ~10 s to power off, then plug USB while holding Power.\n'
 gpt_out="$WORK/printgpt.txt"
-run_mtk printgpt >"$gpt_out" 2>&1 || {
-	cat "$gpt_out" >&2
-	die "mtk.py printgpt failed (check USB cable, BROM mode, and permissions)"
-}
+run_mtk printgpt || die "mtk.py printgpt failed (check USB cable, BROM mode, and permissions)"
+cp "$WORK/mtk_last.txt" "$gpt_out"
 id_vars=$(python3 - "$gpt_out" "$MTK_DIR/.state" <<'PY'
 import hashlib, json, os, re, sys
 
@@ -813,8 +824,8 @@ state_p = sys.argv[2]
 hw_ok = False
 for m in re.finditer(r"HW code:\s*0x([0-9a-fA-F]+)", text):
     code = int(m.group(1), 16)
-    if code not in (0x690, 0x6739):
-        sys.exit(f"unexpected MediaTek HW code 0x{code:x}, expected MT6739 (0x690)")
+    if code not in (0x699, 0x6739):
+        sys.exit(f"unexpected MediaTek HW code 0x{code:x}, expected MT6739 (0x699)")
     hw_ok = True
 for m in re.finditer(r"\bCPU:\s*(.+)$", text, re.M):
     cpu_val = m.group(1).strip()
@@ -838,14 +849,14 @@ if os.path.isfile(state_p):
         st = {}
     hw = st.get("hwcode")
     if isinstance(hw, int):
-        if hw not in (0x690, 0x6739):
+        if hw not in (0x699, 0x6739):
             sys.exit(f"mtkclient .state reports non-MT6739 hwcode {hex(hw)}")
         hw_ok = True
     if not meid and isinstance(st.get("meid"), str) and st["meid"]:
         meid = st["meid"].upper()
 
 if not hw_ok:
-    sys.exit("device did not report MT6739 hardware identity (expected HW code 0x690 or CPU MT6739)")
+    sys.exit("device did not report MT6739 hardware identity (expected HW code 0x699 or CPU MT6739)")
 
 pat = re.compile(r"^\s*([^\s:]+):\s+Offset\s+0x([0-9a-fA-F]+),\s+Length\s+0x([0-9a-fA-F]+),", re.M)
 entries = [(m.group(1), int(m.group(2), 16), int(m.group(3), 16)) for m in pat.finditer(text)]
@@ -898,7 +909,7 @@ print(f"VERIFIED_MEID={meid}")
 print(f"VERIFIED_CID={cid}")
 print(f"VERIFIED_UNIT_HASH={unit_hash}")
 PY
-) || { cat "$gpt_out" >&2; die "connected device does NOT match the exact ordered Skyroam Solis Lite (S018L) MT6739 34-partition layout; ZERO bytes written"; }
+) || die "connected device does NOT match the exact ordered Skyroam Solis Lite (S018L) MT6739 34-partition layout; ZERO bytes written"
 eval "$id_vars"
 
 PROBE_MODE="" PROBE_COUNT=0 PROBE_ID=""
@@ -1064,6 +1075,17 @@ if [ "$MODE" = "boot-only" ]; then
 	printf '   - If upgrading from an older release (e.g. r25), cancel any legacy timer if present\n'
 	printf '     (sudo touch /run/stay-up) and update userspace packages to match:\n'
 	printf '       sudo apt update && sudo apt full-upgrade\n'
+elif [ "$SIGNED_REV" -ge 27 ]; then
+	printf '3. First-time setup (inside the Solis Lite):\n'
+	printf '   - Root filesystem automatically expands to all 5.3 GiB on first boot (verify: df -h /).\n'
+	printf '   - Run the guided setup wizard (password, Wi-Fi, SSH keys, Wi-Fi SSH, charging, LEDs):\n'
+	printf '       solis setup\n'
+	printf '   - Pull future updates anytime:\n'
+	printf '       solis upgrade\n\n'
+	printf 'Power button:\n'
+	printf '   - Short press (< 1 s): animated battery gauge on the 8 white LEDs\n'
+	printf '   - Hold 3 s:            clean shutdown (release when red LED blinks)\n'
+	printf '   - Hold ~10 s:          hardware emergency reset\n'
 elif [ "$SIGNED_REV" -ge 26 ]; then
 	printf '3. First-time setup (inside the Solis Lite):\n'
 	printf '   - Root filesystem automatically expands to all 5.3 GiB on first boot (verify: df -h /).\n'

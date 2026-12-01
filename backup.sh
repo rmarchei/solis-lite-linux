@@ -73,14 +73,16 @@ EOF
 say() { printf '==> %s\n' "$*"; }
 die() { printf 'backup.sh: ERROR: %s\n' "$*" >&2; exit 1; }
 
+MTK_DIR_CUSTOM=0
+MTK_PY_CUSTOM=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--dir)        [ $# -ge 2 ] || usage; OUT_DIR=$2; shift 2 ;;
 	--no-unlock)  DO_UNLOCK=0; shift ;;
 	--restore)    DO_RESTORE=1; shift ;;
 	--force)      FORCE=1; shift ;;
-	--mtk-dir)    [ $# -ge 2 ] || usage; MTK_DIR=$2; shift 2 ;;
-	--mtk-python) [ $# -ge 2 ] || usage; MTK_PY=$2; shift 2 ;;
+	--mtk-dir)    [ $# -ge 2 ] || usage; MTK_DIR=$2; MTK_DIR_CUSTOM=1; shift 2 ;;
+	--mtk-python) [ $# -ge 2 ] || usage; MTK_PY=$2; MTK_PY_CUSTOM=1; shift 2 ;;
 	--sudo)       USE_SUDO=1; shift ;;
 	--no-sudo)    USE_SUDO=0; shift ;;
 	--yes)        ASSUME_YES=1; shift ;;
@@ -101,7 +103,7 @@ if [ "$USE_SUDO" = "auto" ]; then
 	fi
 fi
 
-command -v python3 >/dev/null 2>&1 || die "python3 is required (run 'make setup' first)"
+command -v python3 >/dev/null 2>&1 || die "python3 is required"
 
 resolve_path() {
 	python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
@@ -143,6 +145,13 @@ if free < need:
 PY
 }
 
+# Auto-bootstrap pinned mtkclient + ./venv on first run when using default paths
+if [ "$MTK_DIR_CUSTOM" = 0 ] && [ "$MTK_PY_CUSTOM" = 0 ] && [ -z "${SOLIS_NO_AUTO_SETUP:-}" ] && [ -x "$REPO_DIR/setup.sh" ]; then
+	if [ ! -f "$MTK_DIR/mtk.py" ] || [ ! -x "$REPO_DIR/venv/bin/python" ]; then
+		"$REPO_DIR/setup.sh" || die "automatic mtkclient setup failed"
+	fi
+fi
+
 # Resolve mtkclient + Python upfront (preserve venv symlink via abs_path!)
 if [ -n "$MTK_PY" ]; then
 	if [ ! -x "$MTK_PY" ]; then
@@ -159,7 +168,7 @@ else
 	MTK_PY=$(abs_path "$(command -v python3)")
 fi
 
-[ -f "$MTK_DIR/mtk.py" ] || die "mtkclient not found at $MTK_DIR/mtk.py (run 'make setup' first)"
+[ -f "$MTK_DIR/mtk.py" ] || die "mtkclient not found at $MTK_DIR/mtk.py (run './setup.sh' first)"
 MTK_DIR=$(resolve_path "$MTK_DIR")
 if [ "$USE_SUDO" = 1 ]; then
 	command -v sudo >/dev/null 2>&1 || die "sudo is required on Linux (or pass --no-sudo if udev rules are configured)"
@@ -172,7 +181,12 @@ try:
 except ImportError:
     import Crypto
 ' >/dev/null 2>&1; then
-	die "mtkclient Python dependencies missing in $MTK_PY (run 'make setup' first)"
+	if [ "$MTK_DIR_CUSTOM" = 0 ] && [ "$MTK_PY_CUSTOM" = 0 ] && [ -z "${SOLIS_NO_AUTO_SETUP:-}" ] && [ -x "$REPO_DIR/setup.sh" ]; then
+		"$REPO_DIR/setup.sh" || die "automatic mtkclient setup failed"
+		MTK_PY=$(abs_path "$REPO_DIR/venv/bin/python")
+	else
+		die "mtkclient Python dependencies missing in $MTK_PY (run './setup.sh' first)"
+	fi
 fi
 
 DEVICE_VERIFIED=0
@@ -266,7 +280,7 @@ log_p, state_p, want_meid, want_cid = sys.argv[1:5]
 text = re.sub(r"\x1b\[[0-9;]*m", "", open(log_p, "r", encoding="utf-8", errors="replace").read())
 
 for m in re.finditer(r"HW code:\s*0x([0-9a-fA-F]+)", text):
-    if int(m.group(1), 16) not in (0x690, 0x6739):
+    if int(m.group(1), 16) not in (0x699, 0x6739):
         sys.exit(f"unexpected HW code 0x{m.group(1)} mid-session")
 for m in re.finditer(r"\bCPU:\s*(.+)$", text, re.M):
     cpu_val = m.group(1).strip()
@@ -287,7 +301,7 @@ if os.path.isfile(state_p):
     except Exception:
         st = {}
     hw = st.get("hwcode")
-    if isinstance(hw, int) and hw not in (0x690, 0x6739):
+    if isinstance(hw, int) and hw not in (0x699, 0x6739):
         sys.exit(f"mtkclient .state hwcode changed to {hex(hw)}")
     st_meid = st.get("meid")
     if isinstance(st_meid, str) and want_meid and st_meid.upper() != want_meid:
@@ -331,10 +345,8 @@ verify_s018l_gpt() {
 	say "identifying connected device via read-only 'mtk.py printgpt'..."
 	printf '  If waiting in BROM: unplug USB, hold Power ~10 s to power off, then plug USB while holding Power.\n'
 	gpt_out="$WORK/printgpt.txt"
-	run_mtk printgpt >"$gpt_out" 2>&1 || {
-		cat "$gpt_out" >&2
-		die "mtk.py printgpt failed"
-	}
+	run_mtk printgpt || die "mtk.py printgpt failed"
+	cp "$WORK/mtk_last.txt" "$gpt_out"
 	id_vars=$(python3 - "$gpt_out" "$MTK_DIR/.state" <<'PY'
 import hashlib, json, os, re, sys
 
@@ -345,8 +357,8 @@ state_p = sys.argv[2]
 hw_ok = False
 for m in re.finditer(r"HW code:\s*0x([0-9a-fA-F]+)", text):
     code = int(m.group(1), 16)
-    if code not in (0x690, 0x6739):
-        sys.exit(f"unexpected MediaTek HW code 0x{code:x}, expected MT6739 (0x690)")
+    if code not in (0x699, 0x6739):
+        sys.exit(f"unexpected MediaTek HW code 0x{code:x}, expected MT6739 (0x699)")
     hw_ok = True
 for m in re.finditer(r"\bCPU:\s*(.+)$", text, re.M):
     cpu_val = m.group(1).strip()
@@ -370,14 +382,14 @@ if os.path.isfile(state_p):
         st = {}
     hw = st.get("hwcode")
     if isinstance(hw, int):
-        if hw not in (0x690, 0x6739):
+        if hw not in (0x699, 0x6739):
             sys.exit(f"mtkclient .state reports non-MT6739 hwcode {hex(hw)}")
         hw_ok = True
     if not meid and isinstance(st.get("meid"), str) and st["meid"]:
         meid = st["meid"].upper()
 
 if not hw_ok:
-    sys.exit("device did not report MT6739 hardware identity (expected HW code 0x690 or CPU MT6739)")
+    sys.exit("device did not report MT6739 hardware identity (expected HW code 0x699 or CPU MT6739)")
 
 # 2. Exact ordered 34-partition S018L GPT validation
 pat = re.compile(r"^\s*([^\s:]+):\s+Offset\s+0x([0-9a-fA-F]+),\s+Length\s+0x([0-9a-fA-F]+),", re.M)
@@ -431,7 +443,7 @@ print(f"VERIFIED_MEID={meid}")
 print(f"VERIFIED_CID={cid}")
 print(f"VERIFIED_UNIT_HASH={unit_hash}")
 PY
-	) || { cat "$gpt_out" >&2; die "connected device does NOT match the exact ordered Skyroam Solis Lite (S018L) MT6739 34-partition layout; refusing to proceed"; }
+	) || die "connected device does NOT match the exact ordered Skyroam Solis Lite (S018L) MT6739 34-partition layout; refusing to proceed"
 	eval "$id_vars"
 	# Bind subsequent operations to the exact USB topology seen right after printgpt
 	PROBE_MODE="" PROBE_COUNT=0 PROBE_ID=""
@@ -602,11 +614,8 @@ printf 'KEEP THIS DIRECTORY SAFE AND PRIVATE (never share or commit it).\n'
 if [ "$DO_UNLOCK" = 1 ]; then
 	say "unlocking bootloader (mtk.py da seccfg unlock)..."
 	unlock_out="$WORK/unlock.txt"
-	run_mtk da seccfg unlock >"$unlock_out" 2>&1 || {
-		cat "$unlock_out" >&2
-		die "mtk.py da seccfg unlock failed"
-	}
-	cat "$unlock_out"
+	run_mtk da seccfg unlock || die "mtk.py da seccfg unlock failed"
+	cp "$WORK/mtk_last.txt" "$unlock_out"
 	if grep -q "Successfully wrote seccfg" "$unlock_out"; then
 		printf '  ok   bootloader unlocked (seccfg written)\n'
 	elif grep -qi "already unlocked" "$unlock_out"; then
@@ -616,4 +625,4 @@ if [ "$DO_UNLOCK" = 1 ]; then
 	fi
 fi
 
-printf '\nNext step: make install   (or ./install.sh)\n'
+printf '\nNext step: ./install.sh\n'

@@ -1,5 +1,7 @@
 # Unit-specific backups, identifiers, and proprietary vendor binaries (NEVER COMMIT!)
 /dump/
+/dump-*/
+/out/
 /hwparam.json
 /work/
 /ramdisk/

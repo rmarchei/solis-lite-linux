@@ -58,7 +58,8 @@ expect_fail() {
 }
 
 echo "== 0. Static checks & pinned keyring trust anchor consistency"
-sh -n "$INSTALLER" "$BACKUP" && ok "install.sh and backup.sh pass sh -n" || bad "syntax error"
+sh -n "$INSTALLER" "$BACKUP" "$REPO/setup.sh" && ok "setup.sh, install.sh, and backup.sh pass sh -n" || bad "syntax error"
+[ -x "$REPO/setup.sh" ] && [ -x "$INSTALLER" ] && [ -x "$BACKUP" ] && ok "setup.sh, install.sh, and backup.sh are executable" || bad "missing executable bit on top-level scripts"
 REAL_KR_SHA=$(sha256sum "$REPO_KEYRING" | cut -c1-64)
 if grep -q "PINNED_KEYRING_SHA256=\"$REAL_KR_SHA\"" "$INSTALLER" &&
 	grep -q "KEY_SHA256 = \"$REAL_KR_SHA\"" "$HERE/format-release-notes.py"; then
@@ -254,8 +255,8 @@ if cmd == "printgpt":
         print("Preloader - \tCPU:\t\t\tMT6765(Helio P35)")
         print("Preloader - HW code:\t\t\t0x6765")
     else:
-        print("Preloader - \tCPU:\t\t\tMT6739/MT6731/MT8765(Helio A22)")
-        print("Preloader - HW code:\t\t\t0x690")
+        print("Preloader - \tCPU:\t\t\tMT6739/MT6731/MT8765()")
+        print("Preloader - HW code:\t\t\t0x699")
     print("Preloader - ME_ID:\t\t\t11223344556677889900AABBCCDDEEFF")
     print("DAXFlash - EMMC CID:        150100514536334D4201020304050607")
     print("\nGPT Table:\n-------------")

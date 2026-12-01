@@ -21,22 +21,23 @@ Install the prerequisites for your OS:
 | System | Command |
 | --- | --- |
 | macOS (Homebrew) | `brew install python3 git curl gnupg zstd libusb` |
-| Debian / Ubuntu | `sudo apt install make python3 python3-venv git curl gpgv zstd libusb-1.0-0` |
-| Fedora | `sudo dnf install make python3 git curl gnupg2 zstd libusb1` |
-| Arch / Omarchy | `sudo pacman -S make python git curl gnupg zstd libusb` |
+| Debian / Ubuntu | `sudo apt install python3 python3-venv git curl gpgv zstd libusb-1.0-0` |
+| Fedora | `sudo dnf install python3 git curl gnupg2 zstd libusb1` |
+| Arch / Omarchy | `sudo pacman -S python git curl gnupg zstd libusb` |
 
-Clone the repo and set up `mtkclient` in a local virtual environment:
+Clone the repo:
 
 ```sh
 git clone https://github.com/rmarchei/solis-lite-linux.git
 cd solis-lite-linux
-make setup
 ```
+
+`./backup.sh` and `./install.sh` automatically clone pinned `mtkclient` and set up a local Python `./venv` on first run (or you can run `./setup.sh` on its own).
 
 ### 2. Back up stock Android
 
 ```sh
-make backup
+./backup.sh
 ```
 
 When prompted for the device, put the Solis Lite in flashing mode:
@@ -49,7 +50,7 @@ This saves the 20 essential stock partitions (including Android `userdata` and y
 ### 3. Install Debian
 
 ```sh
-make install
+./install.sh
 ```
 
 Choose the latest release and **Full fresh install** (this replaces stock Android data), put the device in flashing mode when prompted, and wait for the write and readback verification to finish.
@@ -91,13 +92,13 @@ Press **Enter** for a shell (to exit `screen` later, press **Ctrl+A**, then **K*
 On the Solis Lite:
 
 ```sh
-sudo solis setup
+solis setup
 ```
 
-Every prompt is optional (press **Enter** to skip, or re-run `sudo solis setup` anytime):
+Every prompt is optional (press **Enter** to skip, or re-run `solis setup` anytime):
 
 - Change the `solis` password and connect to Wi-Fi
-- Import SSH public keys from GitHub and optionally enable key-only SSH over Wi-Fi (password login stays USB-only)
+- Paste an SSH public key or import keys from GitHub, and optionally enable key-only SSH over Wi-Fi (password login stays USB-only)
 - Pick a charging profile (`usb` for full charge or `longevity` for an ~80% cap)
 - Configure the 3-second Power hold action, idle battery LEDs, and Bluetooth
 
@@ -114,39 +115,40 @@ Every prompt is optional (press **Enter** to skip, or re-run `sudo solis setup` 
 
 On USB the white ring stays lit; on battery it turns off above 15% to save power. A blinking red light means low battery, and a steady red light means a battery or charger fault.
 
-### The `solis` command
+### The `solis` helper
 
-All device tools live in the `solis-system` package under `solis`:
+The `solis` helper wraps day-to-day device tasks like Wi-Fi, Bluetooth, battery, charging, and SSH keys (it uses `sudo` automatically when needed):
 
 | Command | What it does |
 | --- | --- |
 | `solis status` | Battery, temperature, Wi-Fi/USB IPs, disk space, and kernel summary |
-| `sudo solis setup` | Guided setup wizard |
-| `sudo solis wifi connect` | Join a Wi-Fi network (also `status`, `enable`, `disable`) |
-| `sudo solis ssh-keys github <user>` | Import SSH public keys from GitHub (or `list` installed keys) |
+| `solis setup` | Guided setup wizard |
+| `solis upgrade` | Update Debian and Solis packages (`apt update` + `full-upgrade`) |
+| `solis wifi connect` | Join a Wi-Fi network (also `status`, `enable`, `disable`) |
+| `solis ssh-keys add` | Paste an SSH public key (or `github <user>` to import from GitHub, `list` to inspect) |
 | `solis battery` | Detailed battery, charger, thermal, and CPU frequency stats |
-| `sudo solis charge status` | Charging control (`on`, `off`, `profile usb`, `profile longevity`, `wall`) |
+| `solis charge status` | Charging control (`on`, `off`, `profile usb`, `profile longevity`, `wall`) |
 | `solis bt status` | Bluetooth status (`enable`, `disable`) |
 | `solis boot status` | Installed kernels and any staged boot image |
 | `solis rtc` | Read or sync the hardware clock |
-| `sudo solis uplink` | Share internet from a Linux host over USB |
+| `solis uplink` | Share internet from a Linux host over USB |
 
 ### Updates
 
 Fresh installs come configured with Debian and the [Solis Lite APT repository](https://rmarchei.github.io/solis-lite-linux/):
 
 ```sh
-sudo apt update && sudo apt full-upgrade
+solis upgrade
 ```
 
-Userspace packages update immediately. New kernels (`linux-image-solis`) build and stage a verified boot image instead of flashing eMMC automatically; check `solis boot status` after upgrading, then switch to the new kernel either with `make install` -> **Boot / kernel update only** from your computer (keeps your Debian data) or from the rescue shell in [docs/building.md](docs/building.md).
+Userspace packages update immediately. New kernels (`linux-image-solis`) build and stage a verified boot image instead of flashing eMMC automatically; check `solis boot status` after upgrading, then switch to the new kernel either with `./install.sh` -> **Boot / kernel update only** from your computer (keeps your Debian data) or from the rescue shell in [docs/building.md](docs/building.md).
 
 ## Return to stock Android
 
-With your original backup in `./dump`, run `make restore` on your computer and put the Solis Lite in flashing mode when prompted:
+With your original backup in `./dump`, run `./backup.sh --restore` on your computer and put the Solis Lite in flashing mode when prompted:
 
 ```sh
-make restore
+./backup.sh --restore
 ```
 
 This overwrites Debian with your backed-up Android partitions (`recovery`, `boot`, `vendor`, `system`, `userdata`), verifies each write by reading it back, and leaves factory calibration untouched. Once done, unplug USB for ~2 seconds and hold **Power** for ~3 seconds to boot Android.
@@ -155,7 +157,7 @@ This overwrites Debian with your backed-up Android partitions (`recovery`, `boot
 
 | Feature | Details |
 | --- | --- |
-| Debian & kernel | Debian 13 (`trixie`, `armhf`) with Linux 7.3 from Debian backports; native ext4 root (~5.3 GiB of the 8 GB eMMC) |
+| Debian & kernel | Debian (32-bit ARM) with a kernel from Debian backports; ~5.3 GiB usable on the 8 GB eMMC |
 | Wi-Fi & Bluetooth | 2.4 and 5 GHz Wi-Fi (client and AP) plus Bluetooth 4.2/BLE, using firmware read directly from the device's read-only partitions |
 | Battery & charging | 4,700 mAh battery with full and ~80% longevity profiles, temperature limits, and dynamic CPU frequency scaling |
 | Clock & controls | Persistent hardware clock, 15 PWM LEDs, battery gauge, 3 s clean shutdown, and hardware watchdog |
@@ -164,7 +166,7 @@ This overwrites Debian with your backed-up Android partitions (`recovery`, `boot
 
 ## Source and further reading
 
-- [`Makefile`](Makefile), [`install.sh`](install.sh), [`backup.sh`](backup.sh): host setup, verified flashing, and Android backup/restore
+- [`setup.sh`](setup.sh), [`backup.sh`](backup.sh), [`install.sh`](install.sh): host setup, Android backup/restore, and verified flashing
 - [`docs/building.md`](docs/building.md): building packages and release images from source, running tests, and using the rescue shell
 - [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md): kernel and `solis-system` packaging, signed APT repo, and CI workflow
 - [`kernel7/PORT_NOTES.md`](kernel7/PORT_NOTES.md) & [`wifi7/WIFI_PORT_NOTES.md`](wifi7/WIFI_PORT_NOTES.md): hardware, kernel, Wi-Fi, and Bluetooth bring-up notes
