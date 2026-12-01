@@ -245,12 +245,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             attr binutils coreutils curl e2fsprogs gcc libblkid-dev libc6-dev make \
-            perl pkg-config python3 qemu-user-static rsync tar uidmap \
+            perl pkg-config python3 qemu-user qemu-user-binfmt rsync tar uidmap \
             util-linux uuid-dev xz-utils zstd
 
       - name: Configure unprivileged user namespaces and ARM32 binfmt_misc
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           user=$(id -un)
           if ! grep -q "^${user}:" /etc/subuid 2>/dev/null; then
             sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$user"
@@ -269,6 +269,10 @@ jobs:
 
       - name: Ensure e2fsprogs 1.47.4 is installed
         run: |
+          if mke2fs -V 2>&1 | head -n1 | grep -q '^mke2fs 1\.47\.4 '; then
+            mke2fs -V
+            exit 0
+          fi
           prefix="$HOME/.cache/solis-e2fsprogs-1.47.4"
           if [ ! -x "$prefix/sbin/mke2fs" ]; then
             tarball="$RUNNER_TEMP/e2fsprogs-1.47.4.tar.xz"
