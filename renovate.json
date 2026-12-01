@@ -1,0 +1,43 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "config:recommended"
+  ],
+  "ignorePaths": [
+    "kernel7/src/**"
+  ],
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Track pinned Debian trixie-backports linux-source package version",
+      "managerFilePatterns": [
+        "kernel7/deb-kernel/pins.env"
+      ],
+      "matchStrings": [
+        "#\\s*renovate:\\s*datasource=(?<datasource>deb)\\s+depName=(?<depName>\\S+)\\s+registryUrl=(?<registryUrl>\\S+)\\s+versioning=(?<versioning>deb)\\s*\\nBACKPORTS_VERSION=(?<currentValue>\\S+)"
+      ]
+    }
+  ],
+  "packageRules": [
+    {
+      "matchDatasources": [
+        "deb"
+      ],
+      "automerge": false,
+      "labels": [
+        "dependencies",
+        "kernel"
+      ]
+    },
+    {
+      "matchManagers": [
+        "github-actions"
+      ],
+      "automerge": false,
+      "labels": [
+        "dependencies",
+        "ci"
+      ]
+    }
+  ]
+}

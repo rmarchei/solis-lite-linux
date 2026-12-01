@@ -24,6 +24,9 @@ REQUIRED = (
     "ROOTFS_RAW",
     "ROOTFS_RAW_BYTES",
     "ROOTFS_RAW_SHA256",
+    "DEBS_TAR",
+    "DEBS_TAR_BYTES",
+    "DEBS_TAR_SHA256",
     "KR_DEB",
     "BT_DEB",
     "SYS_DEB",
@@ -89,15 +92,16 @@ Ready-to-flash boot image and native ext4 rootfs image (plus matching `.deb` pac
 | `{boot_img}` | {human_size(m['BOOT_BYTES'])} | `{m['BOOT_SHA256']}` |
 | `{rootfs_zst}` | {human_size(m['ROOTFS_ZST_BYTES'])} | `{m['ROOTFS_ZST_SHA256']}` |
 | `{rootfs_raw}` (after `zstd -d`) | {human_size(m['ROOTFS_RAW_BYTES'])} ({m['SIZE_MIB']} MiB ext4) | `{m['ROOTFS_RAW_SHA256']}` |
+| `{m['DEBS_TAR']}` (all 5 `.deb`s + `SHA256SUMS`) | {human_size(m['DEBS_TAR_BYTES'])} | `{m['DEBS_TAR_SHA256']}` |
 
 ### 1. Verify Download Signatures
 
-Verify `solis-archive-keyring.pgp` against the pinned fingerprint (`{KEY_FPR}`) and SHA-256 (`{KEY_SHA256}`), then check `SHA256SUMS.asc` and every file before decompressing or flashing:
+Verify `solis-archive-keyring.pgp` against the pinned fingerprint (`{KEY_FPR}`) and SHA-256 (`{KEY_SHA256}`), then check `SHA256SUMS.asc` and every downloaded file before decompressing or flashing:
 
 ```bash
 sha256sum solis-archive-keyring.pgp
 gpgv --keyring ./solis-archive-keyring.pgp SHA256SUMS.asc SHA256SUMS
-sha256sum --strict -c SHA256SUMS
+sha256sum --ignore-missing -c SHA256SUMS
 zstd -d {rootfs_zst}
 printf '%s  %s\\n' '{m['ROOTFS_RAW_SHA256']}' '{rootfs_raw}' | sha256sum -c -
 ```

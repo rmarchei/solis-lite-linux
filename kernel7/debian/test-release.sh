@@ -94,15 +94,29 @@ else
 fi
 
 if (cd "$WORK/rel1" && sha256sum --strict -c SHA256SUMS >/dev/null 2>&1); then
-	ok "SHA256SUMS verifies all 8 release assets"
+	ok "SHA256SUMS verifies all 4 release assets"
 else
 	bad "SHA256SUMS failed strict check"
 fi
 
-if [ "$(wc -l < "$WORK/rel1/SHA256SUMS")" = 8 ]; then
-	ok "SHA256SUMS lists exactly 8 assets (boot + rootfs.zst + keyring + 5 debs)"
+if [ "$(wc -l < "$WORK/rel1/SHA256SUMS")" = 4 ]; then
+	ok "SHA256SUMS lists exactly 4 assets (boot + rootfs.zst + debs.tar + keyring)"
 else
 	bad "unexpected SHA256SUMS line count: $(wc -l < "$WORK/rel1/SHA256SUMS")"
+fi
+
+if ! grep -q '~' "$WORK/rel1/SHA256SUMS"; then
+	ok "no tilde characters in GitHub Release asset filenames"
+else
+	bad "tilde character found in SHA256SUMS asset names"
+fi
+
+mkdir -p "$WORK/debs-untar"
+tar -xf "$WORK/rel1"/solis-debs-r*.tar -C "$WORK/debs-untar"
+if (cd "$WORK/debs-untar" && sha256sum --strict -c SHA256SUMS >/dev/null 2>&1); then
+	ok "solis-debs tarball unpacks and verifies all 5 .deb packages"
+else
+	bad "solis-debs tarball internal SHA256SUMS check failed"
 fi
 
 echo "== 3. Release notes rendering check"

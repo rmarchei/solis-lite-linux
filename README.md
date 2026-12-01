@@ -87,7 +87,7 @@ See [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) for signing/p
 3. **Flash Debian (recommended: prebuilt GitHub Releases, native ext4 on `userdata`):** download `solis-boot-*.img`, `solis-debian-13-armhf-*.img.zst`, `solis-archive-keyring.pgp`, `SHA256SUMS`, and `SHA256SUMS.asc` from [GitHub Releases](https://github.com/rmarchei/solis-lite-linux/releases), verify the signature and checksums against the pinned keyring SHA-256 above, decompress (`zstd -d`), and flash both boot slots plus `userdata` (replaces Android's `/data`, no Stock Android rooting required):
    ```bash
    gpgv --keyring ./solis-archive-keyring.pgp SHA256SUMS.asc SHA256SUMS
-   sha256sum --strict -c SHA256SUMS
+   sha256sum --ignore-missing -c SHA256SUMS
    zstd -d solis-debian-13-armhf-r25.img.zst
 
    sudo ./venv/bin/python mtkclient/mtk.py w recovery solis-boot-7.3.4+deb13-solis-r25.img

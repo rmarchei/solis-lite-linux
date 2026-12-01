@@ -2,6 +2,16 @@
 name: Build Solis Lite Debian Kernel Packages
 
 on:
+  pull_request:
+    paths:
+      - "kernel7/patches/**"
+      - "wifi7/**"
+      - "kernel7/config/**"
+      - "kernel7/initramfs/**"
+      - "kernel7/deb-kernel/**"
+      - "kernel7/debian/**"
+      - "kernel7/tools/**"
+      - ".github/workflows/build-deb-kernel.yml"
   workflow_dispatch:
     inputs:
       source:
@@ -12,11 +22,11 @@ on:
           - debian-backports
           - local
       backports_pkg:
-        description: "Debian backports linux-source package name (debian-backports mode)"
+        description: "Debian backports linux-source package name (blank = kernel7/deb-kernel/pins.env)"
         type: string
-        default: linux-source-7.3
+        default: ""
       backports_version:
-        description: "Optional exact Debian package version (blank = latest)"
+        description: "Debian package version (blank = kernel7/deb-kernel/pins.env; 'latest' = newest in index)"
         type: string
         default: ""
       rev:
@@ -51,12 +61,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: solis-build-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   build-deb:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Install host build dependencies
         run: |
@@ -70,16 +86,26 @@ jobs:
 
       - name: Build Debian kernel and boot-tools .deb packages
         env:
-          SOURCE: ${{ inputs.source }}
-          REV: ${{ inputs.rev }}
+          SOURCE: ${{ inputs.source || 'debian-backports' }}
+          REV: ${{ inputs.rev || '25' }}
           BP_PKG: ${{ inputs.backports_pkg }}
           BP_VER: ${{ inputs.backports_version }}
         run: |
+          # shellcheck disable=SC1091
+          . ./kernel7/deb-kernel/pins.env
+          pkg="${BP_PKG:-$BACKPORTS_PKG}"
+          if [ "$BP_VER" = "latest" ]; then
+            ver=""
+          elif [ -n "$BP_VER" ]; then
+            ver="$BP_VER"
+          else
+            ver="$BACKPORTS_VERSION"
+          fi
           set -- --source "$SOURCE" --rev "$REV"
           if [ "$SOURCE" = "debian-backports" ]; then
-            set -- "$@" --backports-pkg "$BP_PKG"
-            if [ -n "$BP_VER" ]; then
-              set -- "$@" --backports-version "$BP_VER"
+            set -- "$@" --backports-suite "$BACKPORTS_SUITE" --backports-pkg "$pkg"
+            if [ -n "$ver" ]; then
+              set -- "$@" --backports-version "$ver"
             fi
           fi
           ./kernel7/deb-kernel/build-deb.sh "$@"
@@ -91,7 +117,7 @@ jobs:
       - name: Upload .deb packages
         uses: actions/upload-artifact@v7
         with:
-          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '25' }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
@@ -102,7 +128,7 @@ jobs:
   publish-apt:
     name: Publish the signed apt repository to GitHub Pages
     needs: build-deb
-    if: ${{ inputs.publish_pages == true && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_pages == true && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -226,7 +252,7 @@ jobs:
   build-images:
     name: Build ready-to-flash boot and Debian ext4 images
     needs: build-deb
-    if: ${{ inputs.build_images == true || (inputs.publish_release == true && github.ref == 'refs/heads/main') }}
+    if: ${{ github.event_name == 'pull_request' || inputs.build_images == true || (inputs.publish_release == true && github.ref == 'refs/heads/main') }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -313,12 +339,12 @@ jobs:
       - name: Download the built packages
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '25' }}
           path: ${{ runner.temp }}/debs
 
       - name: Build and verify ready-to-flash release images
         env:
-          REV: ${{ inputs.rev }}
+          REV: ${{ inputs.rev || '25' }}
         run: |
           ./kernel7/debian/build-release.sh \
             --deb-dir "$RUNNER_TEMP/debs" \
@@ -328,7 +354,7 @@ jobs:
       - name: Upload ready-to-flash release assets
         uses: actions/upload-artifact@v7
         with:
-          name: solis-release-images-${{ inputs.source }}-r${{ inputs.rev }}
+          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '25' }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
 
@@ -337,7 +363,7 @@ jobs:
   publish-release:
     name: Sign and publish GitHub Release
     needs: [build-deb, build-images]
-    if: ${{ inputs.publish_release == true && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
@@ -399,8 +425,14 @@ jobs:
           debs="$RUNNER_TEMP/debs"
           (cd "$debs" && sha256sum --strict -c SHA256SUMS)
           (cd "$stage" && sha256sum --strict -c SHA256SUMS)
+          debs_tar=$(sed -n 's/^DEBS_TAR=//p' "$stage/RELEASE_META")
+          [ -f "$stage/$debs_tar" ]
+          tar_dir="$RUNNER_TEMP/debs-from-tar"
+          mkdir -p "$tar_dir"
+          tar -xf "$stage/$debs_tar" -C "$tar_dir"
+          (cd "$tar_dir" && sha256sum --strict -c SHA256SUMS)
           for f in "$debs"/*.deb; do
-            cmp -s "$f" "$stage/$(basename "$f")"
+            cmp -s "$f" "$tar_dir/$(basename "$f")"
           done
           cmp -s "$stage/solis-archive-keyring.pgp" \
             kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp

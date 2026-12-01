@@ -6,8 +6,8 @@
 #
 #   - solis-boot-<krel>-r<rev>.img          LK ANDROID! boot image (flash to recovery & boot)
 #   - solis-debian-13-armhf-r<rev>.img.zst  Native ext4 rootfs labelled solis-debian (flash to userdata)
+#   - solis-debs-r<rev>.tar                 Deterministic archive of the 5 matching .deb packages + SHA256SUMS
 #   - solis-archive-keyring.pgp             Public OpenPGP signing key
-#   - the 5 matching .deb packages          Same packages pre-installed inside the rootfs image
 #   - SHA256SUMS (+ optional SHA256SUMS.asc)
 #   - RELEASE_META                          Machine-readable metadata for CI release notes
 #
@@ -506,17 +506,33 @@ echo "  ok   $ZST_NAME ($ZST_BYTES B, sha256 $ZST_SHA256)"
 # ---------------------------------------------------------------------------
 install -m 644 "$WORK/$BOOT_NAME" "$STAGE/$BOOT_NAME"
 install -m 644 "$REPO_KEYRING" "$STAGE/solis-archive-keyring.pgp"
+
+# Bundle the 5 .deb packages + their SHA256SUMS into a deterministic tarball so
+# GitHub Releases never mangles Debian '~' version characters in asset names.
+DEBS_TAR="solis-debs-r${REV}.tar"
+DEBS_STAGE="$WORK/debs-stage"
+mkdir -p "$DEBS_STAGE"
 for deb in "$KR_DEB" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"; do
-	install -m 644 "$DEB_DIR/$deb" "$STAGE/$deb"
+	install -m 644 "$DEB_DIR/$deb" "$DEBS_STAGE/$deb"
 done
+(
+	cd "$DEBS_STAGE"
+	sha256sum ./*.deb | sed 's| \./| |' | LC_ALL=C sort -k2 > SHA256SUMS
+	sha256sum --strict -c SHA256SUMS >/dev/null
+)
+tar --format=gnu --sort=name --mtime="@$IMG_EPOCH" --owner=0 --group=0 --numeric-owner \
+	-cf "$STAGE/$DEBS_TAR" -C "$DEBS_STAGE" \
+	SHA256SUMS "$KR_DEB" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"
+DEBS_TAR_SHA256=$(sha256sum "$STAGE/$DEBS_TAR" | cut -c1-64)
+DEBS_TAR_BYTES=$(wc -c < "$STAGE/$DEBS_TAR" | tr -d ' ')
 
 (
 	cd "$STAGE"
 	sha256sum \
 		"$BOOT_NAME" \
 		"$ZST_NAME" \
+		"$DEBS_TAR" \
 		solis-archive-keyring.pgp \
-		"$KR_DEB" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB" \
 		| LC_ALL=C sort -k2 > SHA256SUMS
 	sha256sum --strict -c SHA256SUMS >/dev/null
 )
@@ -553,6 +569,9 @@ ROOTFS_ZST_SHA256=$ZST_SHA256
 ROOTFS_RAW=$RAW_NAME
 ROOTFS_RAW_BYTES=$RAW_BYTES
 ROOTFS_RAW_SHA256=$RAW_SHA256
+DEBS_TAR=$DEBS_TAR
+DEBS_TAR_BYTES=$DEBS_TAR_BYTES
+DEBS_TAR_SHA256=$DEBS_TAR_SHA256
 KR_DEB=$KR_DEB
 BT_DEB=$BT_DEB
 SYS_DEB=$SYS_DEB
