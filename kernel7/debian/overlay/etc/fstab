@@ -1,12 +1,15 @@
 # <file system>   <mount point>   <type>  <options>                    <dump> <pass>
 #
-# The root filesystem is the image file debian.img on Android's userdata,
-# through a loop device.  The stage 3 initramfs checks it (e2fsck -p) and
-# mounts it before systemd starts, hence pass 0.
+# The root filesystem: either the image file debian.img on Android's userdata,
+# through a loop device (loop mode), or the userdata partition itself, ext4
+# (direct mode).  The stage 3 initramfs checks it (e2fsck -p) and mounts it
+# before systemd starts, hence pass 0.
 LABEL=solis-debian  /               ext4    noatime,errors=remount-ro    0      0
 
-# Android's userdata (its /data).  The initramfs mounts it because the image
-# lives on it, and hands it over as a READ-ONLY view; the line is here for
-# reference only (noauto, nofail: nothing depends on it, nothing remounts it).
+# Android's userdata (its /data), loop mode only.  The initramfs mounts it
+# because the image lives on it, and hands it over as a READ-ONLY view; the
+# line is here for reference only (noauto, nofail: nothing depends on it,
+# nothing remounts it).  In direct mode userdata is the root filesystem above
+# and /mnt/userdata stays an empty directory.
 # To change something there on purpose:  mount -o remount,bind,rw /mnt/userdata
 /dev/mmcblk0p33     /mnt/userdata   f2fs    noatime,nodiscard,background_gc=off,fastboot,noauto,nofail  0  0

@@ -1,10 +1,15 @@
 #!/bin/sh
+# shellcheck shell=busybox source-path=SCRIPTDIR
 # Skyroam Solis Lite - stage 3 initramfs, first process.
-# Tries to boot the Debian system kept in an image file on Android's userdata
+# Tries to boot the Debian system kept on Android's userdata partition, as an
+# image file in its f2fs or as an ext4 filling the partition
 # (/etc/solis/debian-lib).  If that is not possible, or not wanted, everything
 # is put back as it was - eMMC read-only - and this continues as the rescue
 # system of stage 2 (busybox init, /etc/inittab).
 export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+# What the kernel unpacked for this boot, measured before anything is mounted
+# or written (solis-cutover-check compares it with the staged candidate)
+SOLIS_TREE_ID=$(solis-guard measure / 2>/dev/null) || SOLIS_TREE_ID=
 
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys

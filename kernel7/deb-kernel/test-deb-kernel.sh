@@ -6,8 +6,12 @@
 #   2. Pure perl-base mkbootimg_solis pack/check byte-identity against
 #      kernel7/tools/mkbootimg_solis.py and boot_mainline7_debian_wifi.img.
 #   3. Negative fail-closed tests for mkbootimg_solis check (corrupt magic,
-#      bad bootopt, bad SHA-1, bad gzip, bad DTB magic).
-#   4. Dynamic DKMS/updates module repacking (pack-modules + postinst.d hook).
+#      bad bootopt, bad SHA-1, bad gzip, bad DTB magic), and its ramdisk
+#      verification: the identities of the reference images recomputed
+#      independently (boot bundle, the unpacked tree), every form of ramdisk
+#      the strict reader refuses, and the same results from Debian 13's armhf
+#      perl-base, gzip and coreutils (out/debian/rootfs under qemu-arm).
+#   4. Dynamic DKMS/updates modules in the bundle (pack-bundle + postinst.d hook).
 #   5. Reproducible 2x build-deb.sh (--source local --make-repo --unsigned)
 #      proving byte-identical .deb archives and apt repository, and valid
 #      Debian ar/tar structure.
@@ -15,8 +19,11 @@
 #      proving candidate.img matches boot_mainline7_debian_wifi.img byte-for-byte.
 #   7. Signed apt repository (make-apt-repo.py) with an ephemeral GPG key:
 #      gpgv on InRelease and Release.gpg, every Release and Packages hash,
-#      incremental merge, fetch over loopback HTTP, and fail-closed refusals.
+#      incremental merge, fetch over loopback HTTP, and fail-closed refusals,
+#      and the upgrade of the published previous release (fetched and verified
+#      against the archive key by fetch-published.sh) to this one.
 set -eu
+export PYTHONDONTWRITEBYTECODE=1
 
 HERE=$(cd "$(dirname "$0")" && pwd)
 K7=$(cd "$HERE/.." && pwd)
@@ -59,10 +66,14 @@ for s in \
 	"$HERE/solis-boot-tools/usr/sbin/solis-bootimg" \
 	"$HERE/solis-boot-tools/etc/kernel/postinst.d/zz-solis-bootimg" \
 	"$HERE/solis-boot-tools/etc/kernel/postrm.d/zz-solis-bootimg" \
-	"$K7/debian/overlay/etc/update-motd.d/20-solis"; do
+	"$K7/debian/overlay/etc/update-motd.d/20-solis" \
+	"$K7/debian/overlay/usr/local/sbin/solis-cutover-check" \
+	"$HERE/fetch-published.sh" \
+	"$HERE/pack-linux-image.sh"; do
 	sh -n "$s"
 done
-ok "all shell scripts sh -n"
+perl -c "$K7/debian/overlay/usr/local/sbin/solis-grow-root" 2>/dev/null
+ok "all shell scripts sh -n, solis-grow-root perl -c"
 
 echo "== 2. Pure perl-base mkbootimg_solis byte-identity vs mkbootimg_solis.py"
 KW="$K7/out/build-arm-wifi"
@@ -83,6 +94,40 @@ cmp -s "$REF_IMG" "$WORK/perl_boot.img"
 ok "mkbootimg_solis pack is byte-identical to kernel7/boot_mainline7_debian_wifi.img"
 "$MKBOOT" check "$WORK/perl_boot.img" >/dev/null
 ok "mkbootimg_solis check passes on packed image"
+
+# pack-linux-image.sh takes only plain strings into paths, control file and
+# maintainer scripts, and stops on notes or a module list it cannot make
+mkdir -p "$WORK/pl/mods/kernel/drivers/x" "$WORK/pl/nomods"
+printf 'a module\n' > "$WORK/pl/mods/kernel/drivers/x/x.ko"
+printf 'notes\n' > "$WORK/pl/notes.bin"
+: > "$WORK/pl/empty.bin"
+pl() { # pl <krel> <version> <notes> <modules dir> <description>
+	"$HERE/pack-linux-image.sh" "$1" "$2" "$KW/arch/arm/boot/zImage" "$KW/System.map" "$KW/.config" \
+		"$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb" \
+		"$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dtb" "$3" "$4" "$5" "$WORK/pl/out.deb" 2>&1
+}
+for spec in "kernel release:7.3.6-x/../y|1.0|notes.bin|mods|d" "kernel release:7.3.6 x|1.0|notes.bin|mods|d" \
+	"package version:7.3.6|1.0\$(id)|notes.bin|mods|d" "empty Debian revision:7.3.6|1.0-|notes.bin|mods|d" \
+	"holds '..':7.3.6..test|1.0|notes.bin|mods|d" "description:7.3.6|1.0|notes.bin|mods|two
+lines" "no kernel notes:7.3.6|1.0|empty.bin|mods|d" "no kernel notes:7.3.6|1.0|missing.bin|mods|d" \
+	"cannot list the modules:7.3.6|1.0|notes.bin|nomods|d"; do
+	want=${spec%%:*}
+	a=${spec#*:}
+	IFS='|' read -r k v nb md d <<EOF
+$a
+EOF
+	[ "$d" != two ] || d="two
+lines"
+	rc=0
+	o=$(pl "$k" "$v" "$WORK/pl/$nb" "$WORK/pl/$md" "$d") || rc=$?
+	case "$rc:$o" in
+	1:*"$want"*) [ ! -e "$WORK/pl/out.deb" ] || fail "pack-linux-image wrote a package for: $want" ;;
+	*) fail "pack-linux-image ($want): rc=$rc: $o" ;;
+	esac
+done
+pl 7.3.6-test 7.3.6-test1 "$WORK/pl/notes.bin" "$WORK/pl/mods" "a test kernel" > /dev/null
+[ -s "$WORK/pl/out.deb" ] || fail "pack-linux-image made no package from good input"
+ok "pack-linux-image.sh refuses a release or version that is not plain, a release with '..' (7.3.6..test, which solis-bootimg refuses), a version with an empty Debian revision (1.0-, which dpkg refuses), a multi-line description, missing notes and a module list it cannot make (no package written); good input packs"
 
 echo "== 3. Negative fail-closed tests for mkbootimg_solis check"
 python3 - "$WORK/perl_boot.img" "$WORK" <<'PY'
@@ -130,6 +175,236 @@ for neg in bad_magic bad_bootopt bad_sha1 bad_gzip bad_dtb; do
 	ok "mkbootimg_solis check rejected $neg.img"
 done
 
+# the reference images: what identity reports, and the boot bundle identity
+# and unpacked tree computed here independently (python, the kernel's own
+# built-in dev, dev/console and root first, then each archive in order)
+for spec in "boot_mainline7.img rescue rescue" "boot_mainline7_stage2.img rescue rescue" \
+	"boot_mainline7_debian.img dual debian" "boot_mainline7_debian_wifi.img dual debian_wifi"; do
+	# shellcheck disable=SC2086
+	set -- $spec
+	"$MKBOOT" identity "$K7/$1" > "$WORK/$1.id"
+	if ! grep -qx "LAYOUT=$2" "$WORK/$1.id" || ! grep -qx "VARIANT=$3" "$WORK/$1.id"; then
+		fail "$1: identity $(tr '\n' ' ' < "$WORK/$1.id")"
+	fi
+	python3 -I - "$K7/$1" "$WORK/$1.id" <<'PY2'
+import gzip, hashlib, struct, sys, zlib
+b = open(sys.argv[1], "rb").read()
+got = dict(l.split("=", 1) for l in open(sys.argv[2]).read().split())
+ks, _, rs = struct.unpack_from("<III", b, 8)
+k = b[2048:2048 + ks]
+r = b[2048 + -(-ks // 2048) * 2048:][:rs]
+data = b""
+while r:
+    d = zlib.decompressobj(31)
+    data += d.decompress(r)
+    r = d.unused_data
+archives, cur, pos = [], [], 0
+while pos < len(data):
+    if data[pos] == 0:
+        pos += 1
+        continue
+    f = [int(data[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
+    name = data[pos + 110:pos + 109 + f[11]].decode()
+    d = pos + 110 + f[11]
+    d += -d % 4
+    body = data[d:d + f[6]]
+    pos = d + f[6]
+    pos += -pos % 4
+    if name == "TRAILER!!!":
+        archives.append(cur)
+        cur = []
+        continue
+    mode = f[1]
+    if mode & 0o170000 == 0o120000:
+        body, mode = body.rstrip(b"\0"), 0o120777
+    dev = mode & 0o170000 in (0o020000, 0o060000)
+    cur.append((name, mode, f[2], f[3], f[9] if dev else 0, f[10] if dev else 0, body))
+def canon(members, skip=None):
+    h = hashlib.sha256()
+    for m in sorted((m for m in members if m[0] != skip), key=lambda m: m[0].replace("/", "\0")):
+        payload = b"" if m[1] & 0o170000 in (0o040000, 0o020000, 0o060000) else m[6]
+        h.update(m[0].encode() + b"\0" + b"".join(b"%08x" % v for v in (*m[1:6], len(payload))) + payload)
+    return h.hexdigest()
+tree = {"dev": ("dev", 0o40755, 0, 0, 0, 0, b""), "dev/console": ("dev/console", 0o20600, 0, 0, 5, 1, b""),
+        "root": ("root", 0o40700, 0, 0, 0, 0, b"")}
+for a in archives:
+    for m in a:
+        tree[m[0]] = m
+assert got["TREE_ID"] == canon(tree.values()), "tree"
+assert got["INITRAMFS_ID"] == canon(archives[0], "etc/solis/initramfs-id"), "base"
+assert got["KERNEL_SHA256"] == hashlib.sha256(k).hexdigest(), "kernel"
+if len(archives) == 2:
+    files = {m[0]: m[6] for m in archives[1]}
+    var = files["etc/solis/initramfs-variant"].decode().strip()
+    want = hashlib.sha256(("solis-boot-bundle 1\nbase %s\nkernel %s\nbundle %s\nvariant %s\n" % (
+        got["INITRAMFS_ID"], got["KERNEL_SHA256"], canon(archives[1], "etc/solis/boot-bundle.id"), var)).encode()).hexdigest()
+    assert got["BOOT_BUNDLE_ID"] == want == files["etc/solis/boot-bundle.id"].decode().strip(), "bundle"
+    assert got["KERNEL_NOTES"] == files["etc/solis/kernel-notes.sha256"].decode().strip(), "notes"
+PY2
+done
+ok "identity of the 4 reference images (rescue, rescue, debian, debian_wifi): base, boot bundle, kernel and unpacked tree recomputed independently"
+
+# every form of ramdisk the strict reader refuses, each packed as a valid LK
+# image around the real base and bundle of boot_mainline7_debian_wifi.img
+cat > "$WORK/negfix.py" <<'PY2'
+import gzip, os, struct, sys, zlib
+b = open(sys.argv[1], "rb").read()
+out = sys.argv[2]
+want = sys.argv[3]
+ks, _, rs = struct.unpack_from("<III", b, 8)
+r = b[2048 + -(-ks // 2048) * 2048:][:rs]
+parts = []
+while r:
+    d = zlib.decompressobj(31)
+    parts.append(d.decompress(r))
+    r = d.unused_data
+def members(data):
+    res, pos = [], 0
+    while pos < len(data):
+        if data[pos] == 0:
+            pos += 1
+            continue
+        f = [int(data[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
+        name = data[pos + 110:pos + 109 + f[11]].decode()
+        d = pos + 110 + f[11]
+        d += -d % 4
+        body = data[d:d + f[6]]
+        pos = d + f[6]
+        pos += -pos % 4
+        if name != "TRAILER!!!":
+            res.append([name, f[1], f[2], f[3], f[4], f[9], f[10], body])
+    return res
+def cpio(ms, magic=b"070701", pad=b"\0", chk=0):
+    o = b""
+    for i, m in enumerate(ms + [["TRAILER!!!", 0, 0, 0, 1, 0, 0, b""]]):
+        name, mode, uid, gid, nlink, rmaj, rmin, body = m[:8]
+        ino = m[8] if len(m) > 8 else i + 1
+        nm = name.encode() + b"\0"
+        o += magic + b"".join(b"%08X" % v for v in (ino, mode, uid, gid, nlink, 0, len(body), 0, 0, rmaj, rmin, len(nm), chk)) + nm
+        o += pad * (-len(o) % 4) + body
+        o += b"\0" * (-len(o) % 4)
+    return o + b"\0" * (-len(o) % 512)
+gz = lambda x: gzip.compress(x, mtime=0)
+def gz_flags(x, flags, extra):
+    c = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return (b"\x1f\x8b\x08" + bytes([flags]) + b"\0\0\0\0\x02\x03" + extra + c.compress(x) + c.flush()
+            + struct.pack("<II", zlib.crc32(x), len(x)))
+base, bundle = members(parts[0]), members(parts[1])
+B, U = gz(parts[0]), gz(parts[1])
+cut = 0
+while cut <= 4096:
+    f = [int(parts[1][cut + 6 + 8 * i:cut + 14 + 8 * i], 16) for i in range(13)]
+    cut += 110 + f[11]
+    cut += -cut % 4 + f[6]
+    cut += -cut % 4
+cases = {
+    "split": gz(parts[0][:1]) + gz(parts[0][1:]) + U,
+    "split2": gz(parts[0][:4]) + gz(parts[0][4:] + parts[1]),
+    "members3": B + gz(parts[1][:cut]) + gz(parts[1][cut:]),
+    "nulpad": B + b"\0\0\0\0" + U,
+    "trailzero": B + U + b"\0" * 8,
+    "oldmagic": B + U[:1] + b"\x9e" + U[2:],
+    "fextra": B + gz_flags(parts[1], 4, b"\x04\0SL\0\0"),
+    "fextrafirst": gz_flags(parts[0], 4, b"\x04\0SL\0\0") + U,
+    "devlink": gz(cpio(base + [["dev/x", 0o020600, 0, 0, 2, 1, 3, b""]])) + U,
+    "sameino": gz(cpio(base + [["dev/x1", 0o020600, 0, 0, 1, 1, 3, b"", 50000], ["dev/x2", 0o020600, 0, 0, 1, 1, 3, b"", 50000]])) + U,
+    "longlink": gz(cpio(base + [["etc/long", 0o120777, 0, 0, 1, 0, 0, b"a" * 4096 + b"\0"]])) + U,
+    "widemode": gz(cpio(base + [["etc/x", 0o200644 | 0o100000, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "third": B + U + gz(cpio([["init", 0o100755, 0, 0, 1, 0, 0, b"#!/bin/sh\n"]])),
+    "overlap": B + gz(cpio(bundle + [["etc/solis/debian-lib", 0o100644, 0, 0, 1, 0, 0, b"x"]])),
+    "variant": B + gz(cpio([m if m[0] != "etc/solis/initramfs-variant" else m[:7] + [b"rescue\n"] for m in bundle])),
+    "module": B + gz(cpio([m if not m[0].endswith(".ko") else m[:7] + [m[7] + b"x"] for m in bundle])),
+    "basechanged": gz(cpio(base + [["etc/extra", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "dup": gz(cpio(base + [base[1]])) + U,
+    "dotdot": gz(cpio(base + [["etc/../init2", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "abs": gz(cpio(base + [["/init2", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "hardlink": gz(cpio(base + [["etc/x", 0o100644, 0, 0, 2, 0, 0, b"x"]])) + U,
+    "fifo": gz(cpio(base + [["etc/fifo", 0o010644, 0, 0, 1, 0, 0, b""]])) + U,
+    "devnode": B + gz(cpio(bundle + [["etc/solis/disk", 0o060600, 0, 0, 1, 179, 0, b""]])),
+    "owner": gz(cpio(base + [["etc/x", 0o100644, 1000, 1000, 1, 0, 0, b"x"]])) + U,
+    "noparent": gz(cpio(base + [["nodir/x", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "linkparent": gz(cpio(base + [["via", 0o120777, 0, 0, 1, 0, 0, b"etc\0"], ["via/x", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "big": gz(cpio(base + [["etc/big", 0o100644, 0, 0, 1, 0, 0, b"\0" * (30 << 20)], ["etc/big2", 0o100644, 0, 0, 1, 0, 0, b"\0" * (30 << 20)]])) + U,
+    "garbage": B + U + b"junk",
+    "crc": gz(cpio(base, magic=b"070702")) + U,
+    "padding": gz(cpio(base, pad=b"\1")) + U,
+}
+open(out, "wb").write(cases[want])
+PY2
+for spec in "split:3 gzip members holding 2 archives" "split2:archive 2 does not start where gzip member 2 does" \
+	"members3:3 gzip members holding 2 archives" "nulpad:not a valid gzip stream" \
+	"trailzero:zero bytes after the gzip member at byte" "oldmagic:is not a gzip member (1f 8b 08, no flags)" \
+	"fextra:is not a gzip member (1f 8b 08, no flags)" "fextrafirst:does not start with a gzip member" \
+	"devlink:dev/x: 2 links (Linux would hard-link it)" "sameino:dev/x2: inode 0:0:50000 of another member" \
+	"longlink:a symlink target of 4097 bytes" "widemode:is wider than the 16 bits Linux keeps" \
+	"third:3 archives" "overlap:etc/solis/debian-lib: archive 2 replaces what is there already" \
+	"variant:variant 'rescue' is not one of debian, debian_wifi" "module:is not this image's" \
+	"basechanged:etc/solis/initramfs-id" "dup:twice in one archive" \
+	"dotdot:is not canonical" "abs:is not canonical" "hardlink:etc/x: 2 links (Linux would hard-link it)" \
+	"fifo:type 10000 is not allowed" "devnode:a device node outside dev/ of the base" \
+	"owner:owner 1000:1000, not root" "noparent:its directory nodir is not there before it" \
+	"linkparent:its directory via is not there before it" "big:unpacks to more than" \
+	"garbage:not a valid gzip stream" "crc:not a newc (070701) archive" "padding:non-zero padding"; do
+	k=${spec%%:*}
+	python3 -I "$WORK/negfix.py" "$REF_IMG" "$WORK/neg.cpio.gz" "$k"
+	"$MKBOOT" pack --zimage "$KW/arch/arm/boot/zImage" \
+		--dtb "$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb" \
+		--ramdisk "$WORK/neg.cpio.gz" -o "$WORK/neg-$k.img" > /dev/null 2>&1 || fail "cannot pack the $k fixture"
+	rc=0
+	err=$("$MKBOOT" identity "$WORK/neg-$k.img" 2>&1 > /dev/null) || rc=$?
+	rm -f "$WORK/neg.cpio.gz" "$WORK/neg-$k.img"
+	case "$rc:$err" in
+	1:*"${spec#*:}"*) ;;
+	*) fail "identity of the $k ramdisk: rc=$rc: $err" ;;
+	esac
+done
+ok "identity refuses 30 malformed ramdisks: a gzip member ending inside an archive (1 byte into the first header, or 4 bytes in), an archive in two members, zero bytes between or after members, a later member in old gzip format or with a header field Linux does not skip (first member too), a hard-linked or inode-sharing device node, a symlink target Linux skips, a mode wider than 16 bits, a third archive, a bundle overwriting the base, another variant, a changed module, a changed base, duplicate, '..' and absolute names, hard links, FIFOs, device nodes outside dev/, non-root owners, a missing or symlinked parent, over 64 MiB unpacked, trailing data, 070702 and non-zero padding"
+
+# Debian 13's armhf perl-base, gzip and coreutils (out/debian/rootfs, run
+# under the qemu-arm binfmt handler): the same identities and the same bundle
+ROOTFS=$K7/out/debian/rootfs
+if [ -x "$ROOTFS/usr/bin/perl" ] && [ -e /proc/sys/fs/binfmt_misc/qemu-arm ] && unshare --user --map-root-user --mount true 2>/dev/null; then
+	mkdir -p "$WORK/armhf"
+	cp "$MKBOOT" "$REF_IMG" "$K7/out/initramfs_debian.cpio.gz" "$KW/arch/arm/boot/zImage" \
+		"$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb" "$WORK/armhf/"
+	grep '^KERNEL_NOTES=' "$WORK/boot_mainline7_debian_wifi.img.id" | cut -d= -f2 > "$WORK/armhf/notes.sha256"
+	cp -r "$K7/out/modules-wifi-raw/lib/modules/$(cat "$KW/include/config/kernel.release")" "$WORK/armhf/mods"
+	# shellcheck disable=SC2016
+	unshare --user --map-root-user --mount sh -euc '
+		R=$1 A=$2 K=$3
+		mount -t tmpfs t "$R/mnt"
+		mkdir "$R/mnt/a"
+		mount --bind "$A" "$R/mnt/a"
+		chroot "$R" /bin/sh -euc "
+			cd /mnt/a
+			perl mkbootimg_solis identity boot_mainline7_debian_wifi.img > armhf.id
+			perl mkbootimg_solis cpio-id initramfs_debian.cpio.gz > armhf.cpio-id
+			mkdir swap-d
+			ln -s swap-gen swap-l
+			perl mkbootimg_solis swap-path swap-l swap-d
+			[ -L swap-d ] && [ -d swap-l ] && echo swapped > armhf.swap
+			perl mkbootimg_solis pack-bundle --base initramfs_debian.cpio.gz --zimage zImage \
+				--dtb mt6739-skyroam-solis-lite-wifi.dtb --notes-sha256 notes.sha256 --variant debian_wifi \
+				--modules-dir mods --krel $K -o armhf-bundle.cpio.gz
+			perl -e 1 2>/dev/null
+		"' sh "$ROOTFS" "$WORK/armhf" "$(cat "$KW/include/config/kernel.release")"
+	cmp -s "$WORK/armhf/armhf.id" "$WORK/boot_mainline7_debian_wifi.img.id" ||
+		fail "Debian armhf perl reports another identity: $(cat "$WORK/armhf/armhf.id")"
+	[ "$(cat "$WORK/armhf/armhf.cpio-id")" = "$(grep '^INITRAMFS_ID=' "$WORK/armhf/armhf.id" | cut -d= -f2)" ] ||
+		fail "Debian armhf perl computes another base identity"
+	[ "$(cat "$WORK/armhf/armhf.swap" 2>/dev/null)" = swapped ] || fail "Debian armhf perl did not exchange a directory and a link (swap-path)"
+	python3 -I - "$REF_IMG" "$K7/out/initramfs_debian.cpio.gz" "$WORK/armhf/armhf-bundle.cpio.gz" <<'PY2' || fail "the bundle packed by Debian armhf perl differs from the image's"
+import struct, sys
+b = open(sys.argv[1], "rb").read()
+ks, _, rs = struct.unpack_from("<III", b, 8)
+r = b[2048 + -(-ks // 2048) * 2048:][:rs]
+assert r == open(sys.argv[2], "rb").read() + open(sys.argv[3], "rb").read()
+PY2
+	ok "Debian 13 armhf perl-base/gzip/coreutils: the same identity, base identity and byte-identical bundle as on this host; swap-path exchanges a directory and a link (renameat2 382)"
+else
+	echo "  SKIP Debian 13 armhf run (needs out/debian/rootfs from debian/build.sh, binfmt qemu-arm and user namespaces)"
+fi
+
 echo "== 4. 2x Reproducible build-deb.sh (--source local --make-repo --unsigned)"
 if "$HERE/build-deb.sh" --source local --out "$WORK/deb0" --make-repo >/dev/null 2>&1; then
 	fail "build-deb.sh --make-repo ran without --gpg-key or --unsigned"
@@ -141,6 +416,9 @@ ok "build-deb.sh --make-repo refuses to run without --gpg-key or --unsigned"
 diff -u "$WORK/deb1/SHA256SUMS" "$WORK/deb2/SHA256SUMS"
 diff -r "$WORK/deb1/repo" "$WORK/deb2/repo"
 ok "2x clean build-deb.sh produces byte-identical .deb archives and apt repository"
+SYS_DEB=$(basename "$WORK"/deb1/solis-system_*_all.deb)
+SYS_VER=${SYS_DEB#solis-system_}
+SYS_VER=${SYS_VER%_all.deb}
 
 echo "== 5. Simulate on-device dpkg install + postinst.d hook + DKMS extra module + postrm.d"
 SIM="$WORK/root"
@@ -224,6 +502,169 @@ done
 )
 ok "solis-system ships the inactive DEB822 template solis-apt.sources.example and enables nothing"
 
+# What direct mode needs from solis-system: solis-grow-root, the cutover
+# check and the mode-aware boot report as files; the generator mask is no
+# file of the package (dpkg never owns or replaces anything at the mask path)
+(
+	cd "$WORK"
+	rm -rf unpack_payload && mkdir unpack_payload && cd unpack_payload
+	ar x "$WORK/deb1/$SYS_DEB"
+	tar -xJf data.tar.xz
+	tar -xzf control.tar.gz
+	if tar -tJf data.tar.xz | grep -q 'system-generators'; then exit 1; fi
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/local/sbin/solis-grow-root$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/local/sbin/solis-cutover-check$'
+	grep -q 'userdata itself (direct mode)' usr/local/lib/solis/boot-report
+	grep -q '/sys/class/block/mmcblk0p33/dev' usr/local/lib/solis/boot-report
+	[ -x postinst ] && [ -x postrm ]
+)
+ok "solis-system $SYS_VER payload: no file at any generator path, solis-grow-root and solis-cutover-check 0755, mode-aware boot-report, postinst and postrm"
+
+# The mask as postinst and postrm keep it, run against test roots: made in
+# /etc only where nothing is, as a symlink to the package's empty file (a mask
+# for systemd); removed on remove/purge only while it is that symlink, so an
+# administrator's file, an own mask before install or one put in its place
+# afterwards (even an equal symlink to /dev/null) stays
+G=etc/systemd/system-generators/systemd-gpt-auto-generator
+OWN=/usr/share/solis-system/gpt-auto-generator.mask
+CTL="$WORK/unpack_payload"
+[ -f "$CTL/${OWN#/}" ] && [ ! -s "$CTL/${OWN#/}" ] || fail "solis-system does not ship the empty $OWN"
+mask_root() { # mask_root <name>: an empty root for the maintainer scripts
+	rm -rf "${WORK:?}/mask-$1"
+	mkdir -p "$WORK/mask-$1"
+	echo "$WORK/mask-$1"
+}
+MR=$(mask_root fresh)
+SOLIS_ROOT="$MR" sh "$CTL/postinst" configure
+[ "$(readlink "$MR/$G")" = "$OWN" ]
+SOLIS_ROOT="$MR" sh "$CTL/postrm" upgrade
+[ "$(readlink "$MR/$G")" = "$OWN" ]
+SOLIS_ROOT="$MR" sh "$CTL/postinst" configure 1.0-solis24
+[ "$(readlink "$MR/$G")" = "$OWN" ]
+SOLIS_ROOT="$MR" sh "$CTL/postrm" remove
+[ ! -e "$MR/$G" ] && [ ! -L "$MR/$G" ]
+SOLIS_ROOT="$MR" sh "$CTL/postrm" purge
+MR=$(mask_root admin)
+mkdir -p "$MR/etc/systemd/system-generators"
+printf '#!/bin/sh\nexit 0\n' > "$MR/$G"
+OV_SHA=$(sha256sum < "$MR/$G")
+SOLIS_ROOT="$MR" sh "$CTL/postinst" configure
+[ "$(sha256sum < "$MR/$G")" = "$OV_SHA" ]
+SOLIS_ROOT="$MR" sh "$CTL/postrm" remove
+SOLIS_ROOT="$MR" sh "$CTL/postrm" purge
+[ "$(sha256sum < "$MR/$G")" = "$OV_SHA" ]
+MR=$(mask_root ownmask)
+mkdir -p "$MR/etc/systemd/system-generators"
+ln -s /dev/null "$MR/$G"
+SOLIS_ROOT="$MR" sh "$CTL/postinst" configure
+SOLIS_ROOT="$MR" sh "$CTL/postrm" purge
+[ "$(readlink "$MR/$G")" = /dev/null ]
+MR=$(mask_root replaced)
+SOLIS_ROOT="$MR" sh "$CTL/postinst" configure
+[ "$(readlink "$MR/$G")" = "$OWN" ]
+rm "$MR/$G"
+ln -s /dev/null "$MR/$G"
+SOLIS_ROOT="$MR" sh "$CTL/postrm" remove
+SOLIS_ROOT="$MR" sh "$CTL/postrm" purge
+[ "$(readlink "$MR/$G")" = /dev/null ]
+ok "solis-system postinst masks the generator in /etc where nothing is (a symlink to its empty file), postrm removes only that; an administrator's file, own mask, or a /dev/null mask put in its place later stays"
+
+# solis-grow-root's decisions: an error of the resize or of the flush is a
+# failure whatever the block count says, partial growth is exit 2, and the
+# board checks and superblock rules refuse what is not the pinned userdata
+perl -I"$K7/debian/overlay/usr/local/sbin" -e '
+	use strict; use warnings;
+	require "solis-grow-root";
+	my %b = (cur => 786432, want => 1411067, bs => 4096);
+	my @r = outcome(%b, now => 1411067, ioctl_ok => 0, ioctl_err => "EIO", sync_ok => 1, sync_err => "");
+	die "ioctl error masked" unless $r[0] == 1 && $r[1] =~ /failed: EIO/ && $r[1] =~ /1411067 of 1411067/;
+	@r = outcome(%b, now => 1411067, ioctl_ok => 1, ioctl_err => "", sync_ok => 0, sync_err => "sync -f / exit 1");
+	die "flush error masked" unless $r[0] == 1 && $r[1] =~ /flushing/;
+	@r = outcome(%b, now => 1000000, ioctl_ok => 1, ioctl_err => "", sync_ok => 1, sync_err => "");
+	die "partial growth" unless $r[0] == 2;
+	@r = outcome(%b, now => 1411067, ioctl_ok => 1, ioctl_err => "", sync_ok => 1, sync_err => "");
+	die "full growth" unless $r[0] == 0;
+	@r = outcome(%b, now => 786432, ioctl_ok => 1, ioctl_err => "", sync_ok => 1, sync_err => "");
+	die "no growth" unless $r[0] == 1;
+	@r = outcome(%b, now => 1411067, ioctl_ok => 1, ioctl_err => "", sync_ok => 1, sync_err => "",
+		post_err => "block size 1024 and label \x27x\x27, it had 4096 and \x27solis-debian\x27");
+	die "read-back error masked" unless $r[0] == 1 && $r[1] =~ /read back afterwards: block size 1024/;
+	@r = outcome(%b, now => undef, ioctl_ok => 1, ioctl_err => "", sync_ok => 1, sync_err => "", post_err => "cannot read the superblock");
+	die "unreadable read-back" unless $r[0] == 1 && $r[1] =~ /now has \? of 1411067/;
+	die "no syncfs number for this host" unless defined syncfs_nr();
+	my $sb = "\0" x 1024;
+	substr($sb, 0x38, 2) = pack("v", 0xEF53); substr($sb, 0x04, 4) = pack("V", 786432);
+	substr($sb, 0x18, 4) = pack("V", 2); substr($sb, 0x5C, 4) = pack("V", 4);
+	substr($sb, 0xE0, 4) = pack("V", 8); substr($sb, 0x78, 12) = "solis-debian";
+	my @s = sb_info($sb);
+	die "good superblock" unless !defined $s[3] && $s[0] == 4096 && $s[1] == 786432 && $s[2] eq "solis-debian";
+	my $x = $sb; substr($x, 0xE4, 4) = pack("V", 0x0801);
+	die "external journal device number accepted" unless defined((sb_info($x))[3]);
+	$x = $sb; substr($x, 0xD0, 1) = "\1";
+	die "journal UUID accepted" unless defined((sb_info($x))[3]);
+	$x = $sb; substr($x, 0x60, 4) = pack("V", 8);
+	die "journal_dev incompat accepted" unless defined((sb_info($x))[3]);
+	my %sys = ("/sys/class/block/mmcblk0p33/dev" => "179:33", "/sys/block/mmcblk0/mmcblk0p33/partition" => 33,
+		"/sys/class/block/mmcblk0p33/partition" => 33, "/sys/block/mmcblk0/queue/logical_block_size" => 512,
+		"/sys/class/block/mmcblk0p33/start" => 3948544, "/sys/class/block/mmcblk0p33/size" => 11288543,
+		"/sys/block/mmcblk0/write_window" => "3948544 11288543", "/sys/block/mmcblk0/force_ro" => 0,
+		"/sys/class/block/mmcblk0p33/ro" => 0);
+	$sys{"/sys/class/block/mmcblk0p$_/uevent"} = "MAJOR=179\nPARTNAME=" . ($_ == 33 ? "userdata" : "p$_") for 1 .. 34;
+	my $rdev = (179 << 8) | 33;
+	my $rd = sub { my %t = @_; sub { exists $t{$_[0]} ? $t{$_[0]} : $sys{$_[0]} } };
+	die "pinned board refused: " . board_check($rd->(), $rdev) if defined board_check($rd->(), $rdev);
+	die "moved partition" unless (board_check($rd->("/sys/class/block/mmcblk0p33/start" => 3950592), $rdev) // "") =~ /expected the board/;
+	die "wrong window" unless (board_check($rd->("/sys/block/mmcblk0/write_window" => "0 1"), $rdev) // "") =~ /write window/;
+	die "second userdata" unless (board_check($rd->("/sys/class/block/mmcblk0p32/uevent" => "PARTNAME=userdata"), $rdev) // "") =~ /2 partitions/;
+	die "wrong device" unless (board_check($rd->(), (179 << 8) | 34) // "") =~ /is device/;
+	die "locked" unless (board_check($rd->("/sys/block/mmcblk0/force_ro" => 1), $rdev) // "") =~ /not writable/;
+'
+ok "solis-grow-root: resize, flush or read-back errors never reported as success, partial growth exit 2, external journals, wrong window, device, geometry or a second userdata refused"
+
+# solis-boot-tools carries this source's stage 3 base initramfs, the copy
+# build.sh put into the boot images: its members, listed from the archive,
+# include the executable ARM solis-guard and the identity that matches the
+# rest of the archive, and nothing bound to a kernel (no notes, no variant,
+# no modules); and the list of this release's reference images
+(
+	cd "$WORK"
+	rm -rf unpack_bt && mkdir unpack_bt && cd unpack_bt
+	ar x "$WORK"/deb1/solis-boot-tools_*_armhf.deb
+	tar -xJf data.tar.xz
+	cmp -s usr/lib/solis-boot/initramfs_debian.cpio.gz "$K7/out/initramfs_debian.cpio.gz"
+	cmp -s usr/lib/solis-boot/reference-images.sha256 "$K7/SHA256SUMS"
+	id=$("$MKBOOT" cpio-id usr/lib/solis-boot/initramfs_debian.cpio.gz)
+	python3 -I - usr/lib/solis-boot/initramfs_debian.cpio.gz "$id" <<'PY2'
+import gzip, struct, sys
+b = gzip.decompress(open(sys.argv[1], "rb").read())
+members, pos = {}, 0
+while pos < len(b):
+    if b[pos] == 0:
+        pos += 1
+        continue
+    assert b[pos:pos + 6] == b"070701", pos
+    f = [int(b[pos + 6 + 8 * i:pos + 14 + 8 * i], 16) for i in range(13)]
+    name = b[pos + 110:pos + 109 + f[11]].decode()
+    d = pos + 110 + f[11]
+    d += -d % 4
+    members[name] = (f[1], b[d:d + f[6]])
+    pos = d + f[6]
+    pos += -pos % 4
+    if name == "TRAILER!!!":
+        break
+mode, g = members["usr/local/bin/solis-guard"]
+assert mode == 0o100755 and g[:4] == b"\x7fELF" and struct.unpack_from("<H", g, 18)[0] == 40, oct(mode)
+mode, i = members["etc/solis/initramfs-id"]
+assert mode == 0o100644 and i == (sys.argv[2] + "\n").encode(), (i, sys.argv[2])
+assert b"deb_attach_direct()" in members["etc/solis/debian-lib"][1]
+assert b"solis-guard measure /" in members["init"][1] and members["init"][0] == 0o100755
+for n in ("etc/solis/kernel-notes.sha256", "etc/solis/initramfs-variant", "etc/solis/boot-bundle.id"):
+    assert n not in members, n
+assert not any(n.startswith("lib/modules/") for n in members)
+PY2
+)
+ok "solis-boot-tools ships out/initramfs_debian.cpio.gz (solis-guard 0755 ARM ELF, initramfs-id equal to its identity, /init measuring the tree, nothing bound to a kernel) and SHA256SUMS as reference-images.sha256"
+
 # Dynamic MOTD shows warning when failsafe is armed and hides it when disabled
 SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "FAILSAFE ARMED"
 touch "$SIM/etc/solis/disable-failsafe"
@@ -235,11 +676,16 @@ SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis-bootimg sta
 ok "dynamic /etc/update-motd.d/20-solis adapts to failsafe state and lists solis-bootimg + solis-bt"
 
 KREL=$(cat "$KW/include/config/kernel.release")
+[ ! -e "$SIM/usr/lib/solis-kernel/$KREL/modules_wifi.cpio.gz" ] || fail "the kernel package still ships a prebuilt modules archive"
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "$KREL" "/boot/vmlinuz-$KREL" >/dev/null
 cmp -s "$REF_IMG" "$SIM/boot/solis-boot-$KREL.img"
 cmp -s "$REF_IMG" "$SIM/var/lib/solis/pending-boot/candidate.img"
 (cd "$SIM/var/lib/solis/pending-boot" && sha256sum -c --quiet candidate.sha256)
-ok "postinst.d hook produced candidate.img BYTE-FOR-BYTE identical to boot_mainline7_debian_wifi.img"
+"$MKBOOT" identity "$SIM/var/lib/solis/pending-boot/candidate.img" > "$WORK/cand.id"
+cmp -s "$WORK/cand.id" "$WORK/boot_mainline7_debian_wifi.img.id"
+grep -qx "BOOT_BUNDLE_ID=$(grep '^BOOT_BUNDLE_ID=' "$WORK/cand.id" | cut -d= -f2)" "$SIM/var/lib/solis/pending-boot/candidate.meta"
+grep -qx "VARIANT=debian_wifi" "$SIM/var/lib/solis/pending-boot/candidate.meta"
+ok "postinst.d hook (the packaged kernel and solis-boot-tools) produced candidate.img BYTE-FOR-BYTE identical to boot_mainline7_debian_wifi.img: variant debian_wifi, its boot bundle in candidate.meta"
 
 # Non-Solis kernel must be skipped cleanly (exit 0)
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "6.12.0-armmp" "/boot/vmlinuz-6.12.0-armmp" >/dev/null
@@ -250,28 +696,101 @@ ok "postinst.d hook cleanly skipped non-Solis kernel 6.12.0-armmp"
 SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status | grep -q "INTEGRITY=OK"
 ok "solis-bootimg status reports INTEGRITY=OK"
 
+# Two builds at once, of two kernels, with the same --output path, starting
+# from a staging directory as an older solis-bootimg left it: each time one
+# whole generation is staged, all three files of the same one of the builds
+PB="$SIM/var/lib/solis/pending-boot"
+K2=$KREL-b
+cp "$SIM/boot/vmlinuz-$KREL" "$SIM/boot/vmlinuz-$K2"
+cp -r "$SIM/usr/lib/solis-kernel/$KREL" "$SIM/usr/lib/solis-kernel/$K2"
+cp -r "$SIM/lib/modules/$KREL" "$SIM/lib/modules/$K2"
+rm "$PB"
+mkdir "$PB"
+printf 'old\n' > "$PB/candidate.img"
+printf 'old\n' > "$PB/candidate.meta"
+for round in 1 2 3; do
+	SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" build "$KREL" --output "$WORK/race.img" > "$WORK/race-a.log" 2>&1 &
+	pa=$!
+	SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" build "$K2" --output "$WORK/race.img" > "$WORK/race-b.log" 2>&1 &
+	pb=$!
+	wait "$pa" || fail "concurrent build of $KREL failed: $(tail -n 3 "$WORK/race-a.log")"
+	wait "$pb" || fail "concurrent build of $K2 failed: $(tail -n 3 "$WORK/race-b.log")"
+	SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status | grep -q "INTEGRITY=OK" ||
+		fail "round $round: the staged files do not match (status)"
+	[ -L "$PB" ] && [ -f "$PB/candidate.img" ] && [ ! -L "$PB/candidate.img" ] ||
+		fail "round $round: pending-boot is not a link to a generation holding a regular candidate.img"
+	"$MKBOOT" identity "$PB/candidate.img" > "$WORK/race.id"
+	mk=$(sed -n 's/^KREL=//p' "$PB/candidate.meta")
+	[ "$mk" = "$KREL" ] || [ "$mk" = "$K2" ] || fail "round $round: candidate.meta names $mk"
+	if ! { grep -qx "KERNEL_RELEASE=$mk" "$WORK/race.id" &&
+		grep -qx "$(grep '^BOOT_BUNDLE_ID=' "$WORK/race.id")" "$PB/candidate.meta" &&
+		grep -qx "SHA256=$(sha256sum < "$PB/candidate.img" | cut -c1-64)" "$PB/candidate.meta"; }; then
+		fail "round $round: candidate.img is not the image candidate.meta describes ($mk)"
+	fi
+	[ "$(find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -type d -name '.pending-boot.*' | wc -l)" = 1 ] ||
+		fail "round $round: generations left over: $(ls -A "$SIM/var/lib/solis")"
+done
+rm -rf "${SIM:?}/boot/vmlinuz-$K2" "${SIM:?}/usr/lib/solis-kernel/$K2" "${SIM:?}/lib/modules/$K2" "$WORK/race.img"
+
+# From a plain staging directory of an older solis-bootimg, a build that
+# fails to make its link, or whose single exchange fails, leaves that
+# directory and its candidate as they were and nothing of its own; then a
+# build exchanges it for the link in one step
+rm "$PB"
+find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -type d -name '.pending-boot.*' -exec rm -rf {} +
+mkdir "$PB"
+cp "$REF_IMG" "$PB/candidate.img"
+(cd "$PB" && sha256sum candidate.img > candidate.sha256)
+printf 'KREL=legacy\n' > "$PB/candidate.meta"
+mkdir -p "$WORK/failln"
+printf '#!/bin/sh\nexit 1\n' > "$WORK/failln/ln"
+# shellcheck disable=SC2016
+printf '#!/bin/sh\n[ "$1" = swap-path ] && exit 1\nexec %s "$@"\n' "$SIM/usr/lib/solis-boot/mkbootimg_solis" > "$WORK/failswap"
+chmod 755 "$WORK/failln/ln" "$WORK/failswap"
+legacy_kept() { # legacy_kept <what>: the plain directory, whole, and nothing else of a build
+	[ -d "$PB" ] && [ ! -L "$PB" ] && cmp -s "$REF_IMG" "$PB/candidate.img" &&
+		(cd "$PB" && sha256sum -c --quiet candidate.sha256) && grep -qx 'KREL=legacy' "$PB/candidate.meta" &&
+		[ "$(find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -name '.pending-boot.*' ! -name '.pending-boot.lock' | wc -l)" = 0 ] ||
+		fail "$1: the legacy staging directory was not left as it was: $(ls -A "$SIM/var/lib/solis")"
+}
+if PATH="$WORK/failln:$PATH" SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" build "$KREL" --output "$WORK/f1.img" > "$WORK/f1.log" 2>&1; then
+	fail "a build whose link could not be made succeeded"
+fi
+legacy_kept "link creation failing"
+if SOLIS_MKBOOT="$WORK/failswap" SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" build "$KREL" --output "$WORK/f2.img" > "$WORK/f2.log" 2>&1; then
+	fail "a build whose exchange failed succeeded"
+fi
+legacy_kept "the exchange failing"
+grep -q 'cannot exchange the plain staging directory' "$WORK/f2.log" || fail "no word of the failed exchange: $(tail -n 2 "$WORK/f2.log")"
+SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" build "$KREL" --output "$WORK/f3.img" > /dev/null
+[ -L "$PB" ] && cmp -s "$REF_IMG" "$PB/candidate.img" && SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status | grep -q "INTEGRITY=OK" &&
+	[ "$(find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -type d -name '.pending-boot.*' | wc -l)" = 1 ] ||
+	fail "the plain staging directory was not exchanged for one generation: $(ls -A "$SIM/var/lib/solis")"
+rm -f "$WORK/f1.img" "$WORK/f2.img" "$WORK/f3.img"
+ok "from an older plain staging directory: a build whose link cannot be made, or whose renameat2 exchange fails, leaves it and its candidate intact and nothing of its own; the next build exchanges it for one generation in one step"
+ok "two solis-bootimg builds at once, of two kernels with one --output path (3 rounds, from an older plain staging directory): one whole generation staged each time, candidate.img the image its .sha256 and .meta describe, a regular file behind the pending-boot link, nothing else left"
+
 # Simulate an out-of-tree DKMS module added to /lib/modules/<krel>/updates/dkms/
 mkdir -p "$SIM/lib/modules/$KREL/updates/dkms"
 printf 'FAKE_DKMS_KO_PAYLOAD' > "$SIM/lib/modules/$KREL/updates/dkms/test_dkms.ko"
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "$KREL" "/boot/vmlinuz-$KREL" >/dev/null
-grep -q "^MODULES_SOURCE=repacked$" "$SIM/var/lib/solis/pending-boot/candidate.meta"
 "$MKBOOT" check "$SIM/var/lib/solis/pending-boot/candidate.img" >/dev/null
-# Confirm test_dkms.ko is actually inside the repacked ramdisk cpio!
-python3 - "$SIM/var/lib/solis/pending-boot/candidate.img" "$KREL" <<'PY'
+"$MKBOOT" identity "$SIM/var/lib/solis/pending-boot/candidate.img" > "$WORK/dkms.id"
+grep -qx "VARIANT=debian_wifi" "$WORK/dkms.id" && grep -qx "KERNEL_RELEASE=$KREL" "$WORK/dkms.id"
+[ "$(grep '^BOOT_BUNDLE_ID=' "$WORK/dkms.id")" != "$(grep '^BOOT_BUNDLE_ID=' "$WORK/cand.id")" ]
+python3 - "$SIM/var/lib/solis/pending-boot/candidate.img" "$KREL" <<'PY2'
 import gzip, struct, sys
 b = open(sys.argv[1], "rb").read()
 krel = sys.argv[2].encode()
 ks, ka, rs, ra, ss, sa, tags, page, hv, osv = struct.unpack_from("<10I", b, 8)
 pg = lambda n: (n + page - 1) // page * page
 rd = b[page + pg(ks):page + pg(ks) + rs]
-# Concatenated gzip streams: Python gzip.decompress handles multi-member gzip natively!
 raw = gzip.decompress(rd)
 needle = b"lib/modules/" + krel + b"/updates/dkms/test_dkms.ko"
-assert needle in raw, f"missing {needle!r} in repacked initramfs"
+assert needle in raw, f"missing {needle!r} in the bundle"
 assert b"FAKE_DKMS_KO_PAYLOAD" in raw
-assert b"etc/solis/kernel-notes.sha256" in raw
-PY
-ok "dynamic DKMS repacking included updates/dkms/test_dkms.ko + attestation and passed LK check"
+PY2
+ok "an updates/dkms module goes into the bundle (another boot bundle identity, still the verified debian_wifi layout)"
 
 # postrm.d hook cleans up /boot/solis-boot-<krel>.img
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postrm.d/zz-solis-bootimg" "$KREL" "/boot/vmlinuz-$KREL" >/dev/null
@@ -403,14 +922,14 @@ ok "re-merging the same .deb files deduplicates exact filenames and leaves Relea
 CS="$WORK/conflict-stage"
 mkdir -p "$CS/DEBIAN" "$CS/usr/share/doc/solis-system"
 printf 'changed without a new version\n' > "$CS/usr/share/doc/solis-system/README"
-printf 'Package: solis-system\nVersion: 1.0-solis24\nArchitecture: all\nMaintainer: Solis test <test@example.invalid>\nDescription: conflicting rebuild\n' > "$CS/DEBIAN/control"
-python3 "$HERE/mkdeb.py" "$CS" "$WORK/conflict/solis-system_1.0-solis24_all.deb" >/dev/null
+printf 'Package: solis-system\nVersion: %s\nArchitecture: all\nMaintainer: Solis test <test@example.invalid>\nDescription: conflicting rebuild\n' "$SYS_VER" > "$CS/DEBIAN/control"
+python3 "$HERE/mkdeb.py" "$CS" "$WORK/conflict/$SYS_DEB" >/dev/null
 IN_SHA=$(sha "$RM/dists/trixie/InRelease")
-if signed --repo "$RM" --merge "$RM" "$WORK/conflict/solis-system_1.0-solis24_all.deb" >/dev/null 2>&1; then
+if signed --repo "$RM" --merge "$RM" "$WORK/conflict/$SYS_DEB" >/dev/null 2>&1; then
 	fail "make-apt-repo.py replaced a published package with different content under the same version"
 fi
 [ "$(sha "$RM/dists/trixie/InRelease")" = "$IN_SHA" ]
-cmp -s "$WORK/deb1/solis-system_1.0-solis24_all.deb" "$RM/pool/main/solis-system_1.0-solis24_all.deb"
+cmp -s "$WORK/deb1/$SYS_DEB" "$RM/pool/main/$SYS_DEB"
 ok "same filename with different content is refused and the repository is left untouched"
 
 cp -r "$R" "$WORK/t-pkg"
@@ -437,7 +956,7 @@ fi
 ok "tampered InRelease is rejected by gpgv and verify"
 
 cp -r "$R" "$WORK/t-pool"
-printf 'x' >> "$WORK/t-pool/pool/main/solis-system_1.0-solis24_all.deb"
+printf 'x' >> "$WORK/t-pool/pool/main/$SYS_DEB"
 if repo verify --repo "$WORK/t-pool" --keyring "$WORK/expected.pgp" >/dev/null 2>&1; then
 	fail "verify accepted a tampered pool .deb"
 fi
@@ -480,18 +999,26 @@ while [ -z "$PORT" ] && [ $i -lt 100 ]; do
 done
 [ -n "$PORT" ] || fail "loopback http.server did not start"
 URL="http://127.0.0.1:$PORT/"
-repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-empty" >/dev/null
+if repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-none" >/dev/null 2>&1; then
+	fail "fetch accepted a site with no repository (HTTP 404) without --allow-empty"
+fi
+repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-empty" --allow-empty >/dev/null
 [ -d "$WORK/f-empty/pool/main" ] && [ -z "$(ls -A "$WORK/f-empty/pool/main")" ]
-ok "fetch of a site with no repository yet (HTTP 404) yields an empty pool"
+if repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "check-upgrade accepted an empty repository without --allow-empty"
+fi
+repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" --allow-empty "$WORK"/deb1/*.deb >/dev/null
+ok "a site with no repository (HTTP 404): fetch and check-upgrade refuse it, unless --allow-empty (the first publication)"
 
 cp -r "$RM/." "$SITE/"
 repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-pub" >/dev/null
 diff -r "$RM/pool" "$WORK/f-pub/pool"
-cmp -s "$RM/dists/trixie/Release" "$WORK/f-pub/dists/trixie/Release"
+diff -r "$RM/dists" "$WORK/f-pub/dists"
+repo verify --repo "$WORK/f-pub" --keyring "$WORK/expected.pgp" >/dev/null
 signed --repo "$WORK/r-pub" --merge "$WORK/f-pub" "$WORK"/deb1/*.deb >/dev/null
 cmp -s "$RM/dists/trixie/Release" "$WORK/r-pub/dists/trixie/Release"
 repo verify --repo "$WORK/r-pub" --keyring "$WORK/expected.pgp" >/dev/null
-ok "fetch over loopback HTTP verifies InRelease and every pool file; the merged republish keeps all 7 packages"
+ok "fetch over loopback HTTP verifies InRelease, Release.gpg, every index and pool file, and keeps the signed metadata (verify passes on the copy offline); the merged republish keeps all 7 packages"
 
 printf 'x' >> "$SITE/pool/main/linux-image-7.3.5-solis-wifi7_7.3.5-solis9_armhf.deb"
 if repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-bad" >/dev/null 2>&1; then
@@ -507,5 +1034,84 @@ if repo fetch --url "$URL" --keyring "$WORK/other.pgp" --out "$WORK/f-other" >/d
 fi
 repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-again" >/dev/null
 ok "fetch fails closed on a tampered published .deb and on a repository signed by another key"
+
+# The published previous release, 1.0-solis24 (fetched with its signed
+# metadata and verified against the archive key by fetch-published.sh, the
+# five packages pinned by name and SHA-256), upgrades to this one: both stay in
+# the pool, and every package both have is strictly newer in this one
+PUB=$("$HERE/fetch-published.sh" --copy "$WORK/pub")
+[ "$PUB" = "$WORK/pub" ] || fail "fetch-published --copy gave $PUB"
+mkdir -p "$WORK/deb24"
+(cd "$PUB/pool/main" && sha256sum --strict --quiet -c "$HERE/published-1.0-solis24.sha256")
+while read -r _ f; do
+	cp "$PUB/pool/main/$f" "$WORK/deb24/"
+done < "$HERE/published-1.0-solis24.sha256"
+cp -r "$PUB" "$WORK/pub-fixture"
+[ "$(SOLIS_PUBLISHED_FIXTURE="$WORK/pub-fixture" "$HERE/fetch-published.sh")" = "$WORK/pub-fixture" ]
+if "$HERE/fetch-published.sh" --copy "$WORK/pub" > /dev/null 2>&1; then
+	fail "fetch-published --copy wrote over an existing directory"
+fi
+printf 'x' >> "$WORK/pub-fixture/pool/main/$(sed -n '1s/^[0-9a-f]*  //p' "$HERE/published-1.0-solis24.sha256")"
+if SOLIS_PUBLISHED_FIXTURE="$WORK/pub-fixture" "$HERE/fetch-published.sh" >/dev/null 2>&1; then
+	fail "fetch-published accepted a tampered offline copy"
+fi
+ok "the published 1.0-solis24 set: its signed metadata kept and verified, read from a private verified copy (--copy, never over an existing one), the five packages pinned by SHA-256; an offline copy is used after the same verification, a tampered one refused"
+RU="$WORK/upgrade"
+signed --repo "$RU" "$WORK"/deb24/*.deb >/dev/null
+signed --repo "$RU" --merge "$RU" "$WORK"/deb1/*.deb >/dev/null
+repo verify --repo "$RU" --keyring "$WORK/expected.pgp" >/dev/null
+[ "$(find "$RU/pool/main" -name '*.deb' | wc -l)" = 10 ]
+python3 - "$REPO_PY" "$RU/dists/trixie/main/binary-armhf/Packages" "$WORK/deb24" "$WORK/deb1" <<'PY2'
+import importlib.machinery, importlib.util, pathlib, sys
+loader = importlib.machinery.SourceFileLoader("make_apt_repo", sys.argv[1])
+spec = importlib.util.spec_from_loader("make_apt_repo", loader)
+m = importlib.util.module_from_spec(spec)
+loader.exec_module(m)
+newest = {}
+versions = {}
+for st in m.parse_stanzas(pathlib.Path(sys.argv[2]).read_text(), "Packages"):
+    p, v = st["Package"], st["Version"]
+    versions.setdefault(p, []).append(v)
+    if p not in newest or m.version_cmp(v, newest[p]) > 0:
+        newest[p] = v
+def ver(d, pkg):
+    for f in pathlib.Path(d).glob("*.deb"):
+        name, v, _ = f.name[:-4].split("_")
+        if name == pkg:
+            return v
+    raise SystemExit(f"no {pkg} in {d}")
+def names(d):
+    return {f.name.split("_")[0] for f in pathlib.Path(d).glob("*.deb")}
+both = names(sys.argv[3]) & names(sys.argv[4])
+assert {"solis-system", "solis-boot-tools", "solis-archive-keyring", "linux-image-solis"} <= both, both
+for pkg in both:
+    old, new = ver(sys.argv[3], pkg), ver(sys.argv[4], pkg)
+    assert "solis24" in old, (pkg, old)
+    assert m.version_cmp(new, old) > 0, (pkg, new, old)
+    assert {old, new} <= set(versions[pkg]), (pkg, versions[pkg])
+    assert newest[pkg].split(":")[-1] == new, (pkg, newest[pkg], new)
+PY2
+ok "upgrade from the published, signed 1.0-solis24 release: merged pool keeps both, every package both carry is $SYS_VER's build (strictly newer)"
+KR=$HERE/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
+repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null
+if repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb24/solis-system_*.deb > /dev/null 2>&1; then
+	fail "check-upgrade accepted a package that is not newer than the published one"
+fi
+if repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb1/solis-system_*.deb "$WORK/conflict/$SYS_DEB" > /dev/null 2>&1; then
+	fail "check-upgrade accepted two candidates of the same package"
+fi
+if repo check-upgrade --repo "$PUB" --keyring "$WORK/other.pgp" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
+	fail "check-upgrade accepted a repository signed by another key"
+fi
+mkdir -p "$WORK/nopool"
+if repo check-upgrade --repo "$WORK/nopool" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
+	fail "check-upgrade accepted a missing repository"
+fi
+cp -r "$PUB" "$WORK/pub-tampered"
+rm -f "$WORK/pub-tampered/pool/main/"solis-system_*.deb
+if repo check-upgrade --repo "$WORK/pub-tampered" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
+	fail "check-upgrade accepted a repository whose pool disagrees with its signed Packages"
+fi
+ok "check-upgrade (the publish job's gate): this build upgrades every published package; refused: a republished 1.0-solis24, two candidates of one package, another key, a missing repository, a pool that is not the signed one"
 
 echo "ALL $PASS DEB-KERNEL TESTS PASSED"

@@ -3,23 +3,49 @@
 # + initramfs/overlay, all files owned by root, plus the nodes in nodes.list.
 set -e
 K7=$(cd "$(dirname "$0")/.." && pwd)
+# shellcheck source=SCRIPTDIR/../env.sh
 . "$K7/env.sh"
 # Variants:
-#   (none)   the rescue initramfs of stages 1 and 2: out/initramfs.cpio.gz
-#   debian   the same plus e2fsck, losetup and the stage 3 scripts that try to
-#            boot Debian first: out/initramfs_debian.cpio.gz
+#   (none)   the rescue initramfs of stages 1 and 2: out/initramfs.cpio.gz,
+#            bound to the kernel just built ($KOUT/vmlinux: its notes digest
+#            and the variant "rescue" in etc/solis)
+#   debian   the stage 3 base: the same plus e2fsck, losetup, solis-guard and
+#            the stage 3 scripts that try to boot Debian first, the same for
+#            every kernel (out/initramfs_debian.cpio.gz), carrying its own
+#            identity in etc/solis/initramfs-id (mkbootimg_solis cpio-id).
+#            Kernel, modules and variant come with the bundle packed next to
+#            it (mkbootimg_solis pack-bundle).
+# A second argument writes the archive there instead.  Everything is staged
+# and compiled in a directory of this run's own.
 variant=${1:-rescue}
 case "$variant" in
-rescue) S="$K7/out/initramfs-staging"; O="$K7/out/initramfs.cpio" ;;
-debian) S="$K7/out/initramfs-staging-debian"; O="$K7/out/initramfs_debian.cpio" ;;
-*) echo "usage: $0 [debian]" >&2; exit 2 ;;
+rescue) O="$K7/out/initramfs.cpio.gz" ;;
+debian) O="$K7/out/initramfs_debian.cpio.gz" ;;
+*) echo "usage: $0 [debian] [OUT.cpio.gz]" >&2; exit 2 ;;
 esac
+if [ -n "${2:-}" ]; then
+	case "$2" in
+	/*.cpio.gz) ;;
+	*) echo "usage: $0 [debian] [OUT.cpio.gz] (an absolute path ending in .cpio.gz)" >&2; exit 2 ;;
+	esac
+	O=$2
+fi
+mkdir -p "$K7/out"
+P=$(mktemp -d "$K7/out/.initramfs-$variant.XXXXXX")
+trap 'rm -rf "${P:?}"' EXIT
+S=$P/root
 # Normalize git-tracked modes (755/644 for files, 755 for dirs) regardless of checkout umask.
 NORM='--chmod=D755,Fa+rX,Fu+w,Fgo-w'
-rm -rf "$S"
-install -d -m 755 "$S"
+install -d -m 755 "$S" "$P/usr"
 rsync -a "$K7/initramfs/alpine-root/" "$S/"
 rsync -a "$NORM" "$K7/initramfs/overlay/" "$S/"
+helper() { # helper <name>: a zero-libc static ARM32 tool, into usr/local/bin
+	"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -Werror -ffreestanding -nostdlib -static -fno-ident \
+		-ffile-prefix-map="$K7=." -Wl,--build-id=none \
+		"$K7/tools/$1.c" -o "$P/$1"
+	"${CROSS_COMPILE}strip" -s "$P/$1"
+	install -m 755 "$P/$1" "$S/usr/local/bin/$1"
+}
 if [ "$variant" = debian ]; then
 	# Alpine e2fsprogs + losetup and their libraries, fetched and verified
 	# against the signed package index by tools/fetch_apk.sh (the downloads
@@ -35,44 +61,50 @@ if [ "$variant" = debian ]; then
 		"$X/" "$S/"
 	rsync -a "$NORM" "$K7/initramfs/overlay-debian/" "$S/"
 	install -d -m 755 "$S/usr/local/bin" "$S/mnt/userdata" "$S/mnt/newroot"
-	# Zero-libc static ARM32 FIEMAP extent verifier (rejects any 4 KiB hole or
-	# unwritten extent that st_blocks*512 misses due to F2FS indirect nodes).
-	"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -Werror -ffreestanding -nostdlib -static -fno-ident \
-		-ffile-prefix-map="$K7=." -Wl,--build-id=none \
-		"$K7/tools/solis-check-extents.c" -o "$K7/out/solis-check-extents"
-	"${CROSS_COMPILE}strip" -s "$K7/out/solis-check-extents"
-	install -m 755 "$K7/out/solis-check-extents" "$S/usr/local/bin/solis-check-extents"
-	# Zero-libc static ARM32 strict O_DIRECT + BLKFLSBUF + evdev helper (Rev 21 G8/G9).
-	"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -Werror -ffreestanding -nostdlib -static -fno-ident \
-		-ffile-prefix-map="$K7=." -Wl,--build-id=none \
-		"$K7/tools/solis-rawio.c" -o "$K7/out/solis-rawio"
-	"${CROSS_COMPILE}strip" -s "$K7/out/solis-rawio"
-	install -m 755 "$K7/out/solis-rawio" "$S/usr/local/bin/solis-rawio"
-fi
-# Embed exact ELF .notes SHA-256 of the built kernel so promote-step can bind
-# the candidate boot image to the actually running kernel (/sys/kernel/notes).
-if [ -f "$KOUT/vmlinux" ]; then
-	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KOUT/vmlinux" "$KOUT/.notes.bin"
+	# FIEMAP extent verifier (rejects any 4 KiB hole or unwritten extent that
+	# st_blocks*512 misses due to F2FS indirect nodes)
+	helper solis-check-extents
+	# a copy for debian/install-on-device.sh, put in place whole
+	install -m 755 "$P/solis-check-extents" "$P/check-extents.pub"
+	mv -f "$P/check-extents.pub" "$K7/out/solis-check-extents"
+	# strict O_DIRECT + BLKFLSBUF + evdev helper (Rev 21 G8/G9)
+	helper solis-rawio
+	# root inspector (nothing from userdata is executed), boot measurement,
+	# exclusive-claim relock and exact mount table helpers of stage 3
+	helper solis-guard
+else
+	# Embed exact ELF .notes SHA-256 of the built kernel so promote-step can
+	# bind the image to the actually running kernel (/sys/kernel/notes).
+	[ -f "$KOUT/vmlinux" ] || { echo "$KOUT/vmlinux missing: build the rescue kernel first (kernel7/build.sh)" >&2; exit 1; }
+	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KOUT/vmlinux" "$P/notes.bin"
 	install -d -m 755 "$S/etc/solis"
-	sha256sum "$KOUT/.notes.bin" | cut -c1-64 > "$S/etc/solis/kernel-notes.sha256"
-	printf '%s\n' "$variant" > "$S/etc/solis/initramfs-variant"
+	sha256sum "$P/notes.bin" | cut -c1-64 > "$S/etc/solis/kernel-notes.sha256"
+	printf 'rescue\n' > "$S/etc/solis/initramfs-variant"
 	chmod 644 "$S/etc/solis/kernel-notes.sha256" "$S/etc/solis/initramfs-variant"
 fi
 # Strip any group/world write bits inherited from non-022 input trees (keep sticky dirs intact).
 find "$S" ! -type l ! -perm -1000 -perm /022 -exec chmod go-w {} +
 # the Alpine default inittab expects openrc, ours replaced it; drop apk caches
 rm -rf "$S/var/cache/apk"/* 2>/dev/null || true
-if [ ! -x "$KOUT/usr/gen_init_cpio" ]; then
-	mkdir -p "$KOUT/usr"
-	if [ -f "$KOUT/.config" ]; then
-		make -s -C "$KSRC" O="$KOUT" $KARGS usr/gen_init_cpio
-	else
-		"${HOSTCC:-gcc}" -O2 "$KSRC/usr/gen_init_cpio.c" -o "$KOUT/usr/gen_init_cpio"
-	fi
-fi
-cd "$KOUT"
+"${HOSTCC:-gcc}" -O2 "$KSRC/usr/gen_init_cpio.c" -o "$P/usr/gen_init_cpio"
+cd "$P"
 # fixed mtime (-d) and root ownership (-u squash -g squash) so the same inputs always give the same archive
-sh "$KSRC/usr/gen_initramfs.sh" -o "$O" -u squash -g squash \
-	-d "$KBUILD_BUILD_TIMESTAMP" "$S" "$K7/initramfs/nodes.list"
-gzip -9 -n -f "$O"
-ls -la "$O.gz"
+gen() {
+	sh "$KSRC/usr/gen_initramfs.sh" -o "$P/out.cpio" -u squash -g squash \
+		-d "$KBUILD_BUILD_TIMESTAMP" "$S" "$K7/initramfs/nodes.list"
+	gzip -9 -n -f "$P/out.cpio"
+}
+if [ "$variant" = debian ]; then
+	rm -f "$S/etc/solis/initramfs-id"
+	gen
+	id=$(perl "$K7/deb-kernel/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis" cpio-id "$P/out.cpio.gz")
+	install -d -m 755 "$S/etc/solis"
+	printf '%s\n' "$id" > "$S/etc/solis/initramfs-id"
+	chmod 644 "$S/etc/solis/initramfs-id"
+	gen
+	[ "$(perl "$K7/deb-kernel/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis" cpio-id "$P/out.cpio.gz")" = "$id" ]
+fi
+[ -f "$P/out.cpio.gz" ] || gen
+chmod 644 "$P/out.cpio.gz"
+mv -f "$P/out.cpio.gz" "$O"
+ls -la "$O"

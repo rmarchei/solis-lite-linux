@@ -1,8 +1,8 @@
 #!/usr/bin/perl
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# Pure perl-base Android boot image packer, LK validator, and deterministic
-# newc cpio module packer for the Skyroam Solis Lite (MT6739 / Debian 13).
+# Pure perl-base Android boot image packer, LK validator, and initramfs
+# verifier for the Skyroam Solis Lite (MT6739 / Debian 13).
 #
 # Depends ONLY on Debian Essential packages (perl-base, coreutils, gzip).
 # Output of `pack` is byte-for-byte identical to kernel7/tools/mkbootimg_solis.py.
@@ -10,12 +10,58 @@
 # Usage:
 #   mkbootimg_solis pack --zimage Z --dtb D --ramdisk R -o OUT [--cmdline CMD]
 #   mkbootimg_solis check IMG
-#   mkbootimg_solis pack-modules --modules-dir DIR --krel KREL \
-#       --notes-sha256 FILE --variant FILE -o OUT.cpio.gz [--mtime EPOCH]
+#   mkbootimg_solis pack-bundle --base BASE.cpio.gz --zimage Z --dtb D \
+#       --notes-sha256 FILE --variant debian|debian_wifi \
+#       [--modules-dir DIR --krel KREL] -o OUT.cpio.gz [--mtime EPOCH]
+#   mkbootimg_solis cpio-id CPIO.gz
+#   mkbootimg_solis kernel-id --zimage Z --dtb D
+#   mkbootimg_solis identity IMG
+#   mkbootimg_solis swap-path A B
+#       Exchange the names A and B in one renameat2(RENAME_EXCHANGE): each
+#       keeps its own type, nothing in between is ever seen.
+#
+# A Solis ramdisk is read strictly and within fixed limits (64 MiB unpacked,
+# 20000 members, 32 MiB a file), by the rules Linux unpacks it with
+# (init/initramfs.c, lib/decompress_inflate.c): gzip members back to back,
+# nothing before, between or after them, each starting 1f 8b 08 with no
+# flags (the kernel skips no header field but a name) and unpacking to
+# exactly one whole newc archive ("070701", check 0; Linux requires an
+# archive to be complete where a member ends); names relative and canonical
+# (no "", ".", "..", "//", leading or trailing "/"), each below a directory
+# already there; owner and group 0; modes of 16 bits; everything but a
+# directory with one link and an inode number of its own in its archive
+# (Linux hard-links the rest); symlinks with a NUL-terminated target of at
+# most 4096 bytes (Linux skips a longer one), character and block devices
+# only below dev/ of the first archive, no other types.  Then it is one of:
+#   rescue  one archive with etc/solis/initramfs-variant "rescue" and
+#           etc/solis/kernel-notes.sha256 (stages 1 and 2)
+#   dual    the stage 3 base (etc/solis/initramfs-id matching its content,
+#           usr/local/bin/solis-guard an executable ARM ELF), then a bundle
+#           holding only etc/solis/{initramfs-variant,kernel-notes.sha256,
+#           boot-bundle.id}, lib/modules/<krel>/ and the directories to
+#           them; the bundle adds names and never changes one of the base
+#           (a directory both name must be the same), its variant "debian" or
+#           "debian_wifi", its boot-bundle.id the one computed here.
+#
+# Identities, SHA-256 each, of members sorted by path (components compared
+# bytewise), each as: path, NUL, mode (a symlink's as 0120777), uid, gid,
+# device major and minor (devices only), size as 8 hex digits each, then a
+# regular file's data or a symlink's target:
+#   base id    the base archive without etc/solis/initramfs-id
+#              (tools/make_initramfs.sh stores it there)
+#   bundle     the bundle without etc/solis/boot-bundle.id
+#   kernel     the kernel blob of the image: the zImage padded to its span,
+#              then the DTB
+#   boot-bundle.id = SHA-256 of "solis-boot-bundle 1\nbase <base id>\n
+#              kernel <kernel>\nbundle <bundle>\nvariant <variant>\n"
+#   tree       all of it as the kernel unpacks it (its built-in dev,
+#              dev/console and root, then each archive): what
+#              "solis-guard measure /" finds at the start of /init
 
 use strict;
 use warnings;
-use File::Find qw(find);
+use Fcntl qw(O_RDONLY);
+use Config qw(%Config);
 
 my $PAGE            = 2048;
 my $KERNEL_ADDR     = 0x40008000;
@@ -31,36 +77,55 @@ my $FDT_MAGIC       = 0xD00DFEED;
 my $ZIMAGE_MAGIC    = 0x016F2818;
 my $MTK_MAGIC       = 0x58881688;
 
+my $UNPACKED_MAX = 64 * 1024 * 1024;
+my $MEMBERS_MAX  = 20000;
+my $FILE_MAX     = 32 * 1024 * 1024;
+my $NAME_MAX     = 4095;
+my $LINK_MAX     = 4096;
+my $CUTS_MAX     = 64;
+my $GZ_HEAD      = "\x1f\x8b\x08\x00";
+my $MTIME        = 1795478400;
+my %BUNDLE_VARIANT = map { $_ => 1 } qw(debian debian_wifi);
+
+my $ID_PATH      = 'etc/solis/initramfs-id';
+my $VARIANT_PATH = 'etc/solis/initramfs-variant';
+my $NOTES_PATH   = 'etc/solis/kernel-notes.sha256';
+my $BUNDLE_PATH  = 'etc/solis/boot-bundle.id';
+my $GUARD_PATH   = 'usr/local/bin/solis-guard';
+
+my @CLEANUP;
+
 sub die_msg {
     my ($msg) = @_;
+    unlink(@CLEANUP);
     print STDERR "mkbootimg_solis: $msg\n";
     exit 1;
 }
 
 sub slurp {
-    my ($path) = @_;
+    my ($path, $max) = @_;
     open(my $fh, '<:raw', $path) or die_msg("cannot open $path: $!");
-    local $/;
-    my $data = <$fh>;
+    my $data = '';
+    while (1) {
+        my $r = sysread($fh, $data, 1 << 20, length($data));
+        die_msg("cannot read $path: $!") unless defined $r;
+        last if $r == 0;
+        die_msg("$path is larger than $max bytes") if defined $max && length($data) > $max;
+    }
     close($fh);
-    return defined($data) ? $data : '';
+    return $data;
 }
 
-sub run_hash_bytes {
-    my ($tool, @chunks) = @_;
+# $tool (sha1sum or sha256sum) over the chunks written by $writer, run in a
+# child (which sees all of this process's data) so nothing is concatenated
+sub run_hash {
+    my ($tool, $writer) = @_;
     my $pid = open(my $out, '-|');
     die_msg("fork failed: $!") unless defined $pid;
     if ($pid == 0) {
-        # Child: fork writer so we never need temp files or IPC::Open2
-        my $wpid = open(my $in, '|-');
-        die "fork failed: $!\n" unless defined $wpid;
-        if ($wpid == 0) {
-            exec($tool) or die "exec $tool failed: $!\n";
-        }
+        open(my $in, '|-', $tool) or exit 1;
         binmode($in);
-        for my $c (@chunks) {
-            print {$in} $c or die "write to $tool failed: $!\n";
-        }
+        $writer->(sub { print {$in} @_ or exit 1 });
         close($in) or exit 1;
         exit 0;
     }
@@ -68,6 +133,11 @@ sub run_hash_bytes {
     close($out) or die_msg("$tool failed");
     die_msg("unexpected $tool output") unless defined $line && $line =~ /^([0-9a-f]+)/;
     return $1;
+}
+
+sub run_hash_bytes {
+    my ($tool, @chunks) = @_;
+    return run_hash($tool, sub { my ($put) = @_; $put->($_) for @chunks; });
 }
 
 sub sha1_raw {
@@ -99,6 +169,21 @@ sub zimage_span {
     return $end - $start;
 }
 
+# the kernel blob as pack lays it out: zImage padded to its span, then the DTB
+sub kernel_blob {
+    my ($zpath, $dpath) = @_;
+    my $z = slurp($zpath, $PART_SIZE);
+    my $d = slurp($dpath, $DTB_MAX);
+    my $span = zimage_span($z);
+    die_msg(sprintf("zImage file (0x%x) larger than header says (0x%x)", length($z), $span))
+        if length($z) > $span;
+    $z .= "\0" x ($span - length($z));
+    die_msg("DTB too small") if length($d) < 8;
+    my ($fdt_magic) = unpack('N', substr($d, 0, 4));
+    die_msg("DTB magic missing") if $fdt_magic != $FDT_MAGIC;
+    return $z . $d;
+}
+
 sub cmd_pack {
     my %opt = (cmdline => $DEFAULT_CMDLINE);
     while (@_) {
@@ -114,20 +199,8 @@ sub cmd_pack {
         die_msg("missing --$req") unless defined $opt{$req};
     }
 
-    my $z = slurp($opt{zimage});
-    my $d = slurp($opt{dtb});
-    my $r = slurp($opt{ramdisk});
-
-    my $span = zimage_span($z);
-    die_msg(sprintf("zImage file (0x%x) larger than header says (0x%x)", length($z), $span))
-        if length($z) > $span;
-    $z .= "\0" x ($span - length($z));
-
-    die_msg("DTB too small") if length($d) < 8;
-    my ($fdt_magic) = unpack('N', substr($d, 0, 4));
-    die_msg("DTB magic missing") if $fdt_magic != $FDT_MAGIC;
-
-    my $kernel = $z . $d;
+    my $kernel = kernel_blob($opt{zimage}, $opt{dtb});
+    my $r      = slurp($opt{ramdisk}, $PART_SIZE);
     my $cmd    = $opt{cmdline};
     die_msg("cmdline too long") if length($cmd) >= 512;
 
@@ -154,19 +227,24 @@ sub cmd_pack {
     die_msg(sprintf("image %d bytes does not fit the 24 MiB partition", length($img)))
         if length($img) > $PART_SIZE;
 
-    my $tmp = "$opt{output}.tmp.$$";
-    open(my $fh, '>:raw', $tmp) or die_msg("cannot write $tmp: $!");
-    print {$fh} $img or die_msg("write failed: $!");
-    close($fh) or die_msg("close failed: $!");
-    chmod(0644, $tmp);
-    rename($tmp, $opt{output}) or die_msg("rename to $opt{output} failed: $!");
-
+    write_atomic($opt{output}, $img);
     my $h256 = sha256_hex($img);
     printf("wrote %s: %d bytes, sha256 %s\n", $opt{output}, length($img), $h256);
 }
 
+sub write_atomic {
+    my ($path, $data) = @_;
+    my $tmp = "$path.tmp.$$";
+    open(my $fh, '>:raw', $tmp) or die_msg("cannot write $tmp: $!");
+    print {$fh} $data or die_msg("write failed: $!");
+    close($fh) or die_msg("close failed: $!");
+    chmod(0644, $tmp);
+    rename($tmp, $path) or die_msg("rename to $path failed: $!");
+}
+
 sub test_gzip_stream {
     my ($bytes) = @_;
+    local $SIG{PIPE} = 'IGNORE';
     my $pid = open(my $fh, '|-');
     return 0 unless defined $pid;
     if ($pid == 0) {
@@ -182,7 +260,7 @@ sub test_gzip_stream {
 sub cmd_check {
     my ($img_path) = @_;
     die_msg("usage: mkbootimg_solis check IMG") unless defined $img_path;
-    my $b  = slurp($img_path);
+    my $b  = slurp($img_path, $PART_SIZE);
     my $ok = 1;
 
     my $rule = sub {
@@ -253,8 +331,11 @@ sub cmd_check {
             sprintf("appended DTB (%u bytes) ends the kernel blob", $dtb_sz));
     $rule->($dtb_ok && $dtb_sz <= $DTB_MAX, "DTB <= 512 KiB");
 
-    my $gz_magic = (length($r) >= 2 && substr($r, 0, 2) eq "\x1f\x8b");
-    $rule->($gz_magic && test_gzip_stream($r), "ramdisk is valid gzip");
+    my ($rdata, $why) = gunzip_soft(\$r);
+    my $mem;
+    ($mem, $why) = gzip_members(\$r, length($$rdata)) if $rdata;
+    $rule->($mem, "ramdisk is whole gzip members as Linux unpacks them ("
+            . ($mem ? scalar(@$mem) . " of them" : $why) . ")");
     $rule->($ra + $rs <= $LK_BASE,
             sprintf("ramdisk end 0x%x below LK at 0x%x", $ra + $rs, $LK_BASE));
     $rule->($ka + $ks <= $tags,
@@ -273,6 +354,406 @@ sub cmd_check {
         exit 1;
     }
     print "RESULT: all checks passed\n";
+}
+
+# ---------------------------------------------------------------- ramdisks
+# The data of the gzip members in $$bytes, read from gzip -dc as it comes and
+# never more than $UNPACKED_MAX bytes; or undef and why.
+sub gunzip_soft {
+    my ($bytes) = @_;
+    return (undef, "not gzip") unless length($$bytes) >= 2 && substr($$bytes, 0, 2) eq "\x1f\x8b";
+    my $pid = open(my $out, '-|');
+    return (undef, "fork failed: $!") unless defined $pid;
+    if ($pid == 0) {
+        my $wpid = open(my $in, '|-');
+        exit 1 unless defined $wpid;
+        if ($wpid == 0) {
+            open(STDERR, '>', '/dev/null');
+            exec('gzip', '-dc') or exit 127;
+        }
+        binmode($in);
+        local $SIG{PIPE} = 'IGNORE';
+        print {$in} $$bytes;
+        close($in) or exit 1;
+        exit 0;
+    }
+    binmode($out);
+    my $data = '';
+    while (1) {
+        my $r = sysread($out, $data, 1 << 20, length($data));
+        return (undef, "cannot read the unpacked data: $!") unless defined $r;
+        last if $r == 0;
+        if (length($data) > $UNPACKED_MAX) {
+            kill('KILL', $pid);
+            close($out);
+            return (undef, "unpacks to more than $UNPACKED_MAX bytes");
+        }
+    }
+    close($out) or return (undef, "not a valid gzip stream");
+    return \$data;
+}
+
+# The gzip members of $$r, as [offset, length, unpacked size] each, $total
+# being what all of them unpack to; or undef and why.  gzip -t, which checks
+# each member whole (CRC and size), also takes later members of other
+# formats (1f 9e, 1f 1e, 1f 9d, 1f a0, PK 03 04) and trailing zero bytes:
+# so every place one of those could start after a whole gzip member (its size
+# field no more than all of the data) is tried as the end of the member
+# before it, and a member must stop being whole without its last byte.
+sub gzip_members {
+    my ($r, $total) = @_;
+    my $n = length($$r);
+    return (undef, "it does not start with a gzip member (1f 8b 08, no flags)") unless substr($$r, 0, 4) eq $GZ_HEAD;
+    my @cut;
+    while ($$r =~ /\x1f[\x8b\x9e\x1e\x9d\xa0]|PK\x03\x04/g) {
+        my $i = $-[0];
+        next if $i < 18 || unpack('V', substr($$r, $i - 4, 4)) > $total;
+        return (undef, "more than $CUTS_MAX places where a gzip member could start") if @cut >= $CUTS_MAX;
+        push @cut, $i;
+    }
+    push @cut, $n;
+    my ($s, @m) = (0);
+    for my $c (@cut) {
+        next unless test_gzip_stream(substr($$r, $s, $c - $s));
+        return (undef, "zero bytes after the gzip member at byte $s")
+            if test_gzip_stream(substr($$r, $s, $c - $s - 1));
+        push @m, [$s, $c - $s, unpack('V', substr($$r, $c - 4, 4))];
+        $s = $c;
+        last if $s == $n;
+        return (undef, "what follows the gzip member ending at byte $s is not a gzip member (1f 8b 08, no flags)")
+            unless substr($$r, $s, 4) eq $GZ_HEAD;
+    }
+    return (undef, "not whole gzip members") unless $s == $n;
+    my $sum = 0;
+    $sum += $_->[2] for @m;
+    return (undef, "the gzip members' sizes do not add up to their data") unless $sum == $total;
+    return \@m;
+}
+
+# The data and the archives of a ramdisk (or .cpio.gz) $$r as Linux unpacks
+# it: one whole archive in each gzip member.  Dies otherwise.
+sub read_ramdisk {
+    my ($r, $what) = @_;
+    my ($buf, $why) = gunzip_soft($r);
+    die_msg("$what: $why") unless $buf;
+    my $mem;
+    ($mem, $why) = gzip_members($r, length($$buf));
+    die_msg("$what: $why") unless $mem;
+    my ($arch, $starts) = parse_archives($buf, $what);
+    die_msg("$what: " . scalar(@$mem) . " gzip members holding " . scalar(@$arch)
+            . " archives: Linux needs each archive whole in a member of its own")
+        unless @$mem == @$arch;
+    my $at = 0;
+    for my $i (0 .. $#$mem) {
+        die_msg("$what: archive " . ($i + 1) . " does not start where gzip member " . ($i + 1) . " does")
+            unless $starts->[$i] == $at;
+        die_msg("$what: gzip member " . ($i + 1) . " unpacks to $mem->[$i][2] bytes, not a multiple of 4")
+            if $mem->[$i][2] % 4;
+        $at += $mem->[$i][2];
+    }
+    return ($buf, $arch);
+}
+
+sub canonical_name {
+    my ($n) = @_;
+    return 0 if $n eq '' || length($n) > $NAME_MAX || $n =~ /[\x00-\x1f\x7f]/;
+    return 0 if $n =~ m{\A/|/\z|//};
+    for my $c (split(m{/}, $n)) {
+        return 0 if $c eq '.' || $c eq '..';
+    }
+    return 1;
+}
+
+sub parent_of {
+    my ($n) = @_;
+    my $i = rindex($n, '/');
+    return $i < 0 ? '' : substr($n, 0, $i);
+}
+
+# Strict parse of the newc archives in $$buf.  Returns the list of archives,
+# each a list of members {name, mode, uid, gid, nlink, rmaj, rmin, off, len}
+# (off/len: the payload in $$buf, a symlink's without its NUL), and the list
+# of where each archive starts.
+sub parse_archives {
+    my ($buf, $what) = @_;
+    my (@archives, @starts, @cur, %names, %inos);
+    my ($pos, $len, $count) = (0, length($$buf), 0);
+    my $bad = sub { die_msg("$what: $_[0]") };
+    while ($pos < $len) {
+        if (substr($$buf, $pos, 1) eq "\0") {
+            $bad->("zero bytes inside an archive") if @cur;
+            $pos++;
+            next;
+        }
+        $bad->("cut short in a header") if $pos + 110 > $len;
+        $bad->("not a newc (070701) archive") unless substr($$buf, $pos, 6) eq '070701';
+        push @starts, $pos unless @cur;
+        my @f;
+        for my $i (0 .. 12) {
+            my $h = substr($$buf, $pos + 6 + 8 * $i, 8);
+            $bad->("a header field is not hex") unless $h =~ /\A[0-9A-Fa-f]{8}\z/;
+            push @f, hex($h);
+        }
+        my ($ino, $mode, $uid, $gid, $nlink, undef, $fsz, $dmaj, $dmin, $rmaj, $rmin, $nsz, $chk) = @f;
+        $bad->("a name of $nsz bytes") if $nsz < 2 || $nsz > $NAME_MAX + 1;
+        $bad->("cut short in a name") if $pos + 110 + $nsz > $len;
+        my $name = substr($$buf, $pos + 110, $nsz - 1);
+        $bad->("a name without its NUL") if substr($$buf, $pos + 109 + $nsz, 1) ne "\0";
+        my $doff = $pos + 110 + $nsz;
+        my $pad = (4 - $doff % 4) % 4;
+        $bad->("non-zero padding") if substr($$buf, $doff, $pad) ne "\0" x $pad;
+        $doff += $pad;
+        $bad->("a member of $fsz bytes") if $fsz > $FILE_MAX;
+        $bad->("cut short in a member's data") if $doff + $fsz > $len;
+        $pos = $doff + $fsz;
+        $pad = (4 - $pos % 4) % 4;
+        $bad->("cut short after a member") if $pos + $pad > $len;
+        $bad->("non-zero padding") if substr($$buf, $pos, $pad) ne "\0" x $pad;
+        $pos += $pad;
+        $bad->("a header checksum in a 070701 archive") if $chk != 0;
+        if ($name eq 'TRAILER!!!') {
+            $bad->("a trailer with data") if $fsz != 0;
+            $bad->("an empty archive") unless @cur;
+            push @archives, [@cur];
+            @cur = ();
+            %names = ();
+            %inos = ();
+            next;
+        }
+        $bad->("more than $MEMBERS_MAX members") if ++$count > $MEMBERS_MAX;
+        $bad->("name '$name' is not canonical") unless canonical_name($name);
+        $bad->("$name: twice in one archive") if $names{$name}++;
+        $bad->("$name: owner $uid:$gid, not root") if $uid != 0 || $gid != 0;
+        $bad->(sprintf("%s: mode %o is wider than the 16 bits Linux keeps", $name, $mode)) if $mode > 0177777;
+        my $t = $mode & 0170000;
+        if ($t != 0040000) {
+            $bad->("$name: $nlink links (Linux would hard-link it)") if $nlink != 1;
+            $bad->("$name: inode $dmaj:$dmin:$ino of another member (Linux would hard-link it)")
+                if $inos{"$dmaj:$dmin:$ino"}++;
+        }
+        my %m = (name => $name, mode => $mode, uid => 0, gid => 0, nlink => $nlink,
+                 rmaj => 0, rmin => 0, off => $doff, len => $fsz);
+        if ($t == 0100000) {
+        } elsif ($t == 0040000) {
+            $bad->("$name: a directory with data") if $fsz != 0;
+        } elsif ($t == 0120000) {
+            my $tg = substr($$buf, $doff, $fsz);
+            $bad->("$name: a symlink target that is not one NUL-terminated string")
+                if $fsz < 2 || substr($tg, -1) ne "\0" || index($tg, "\0") != $fsz - 1;
+            $bad->("$name: a symlink target of $fsz bytes (Linux skips one over $LINK_MAX)") if $fsz > $LINK_MAX;
+            $m{len} = $fsz - 1;
+            $m{mode} = 0120777;
+        } elsif ($t == 0020000 || $t == 0060000) {
+            $bad->("$name: a device node with data") if $fsz != 0;
+            $m{rmaj} = $rmaj;
+            $m{rmin} = $rmin;
+        } else {
+            $bad->(sprintf("%s: type %o is not allowed", $name, $t));
+        }
+        $bad->("$name: a device number on something not a device")
+            if ($t != 0020000 && $t != 0060000) && ($rmaj || $rmin);
+        push @cur, \%m;
+    }
+    $bad->("an archive without its trailer") if @cur;
+    $bad->("no archive") unless @archives;
+    return (\@archives, \@starts);
+}
+
+sub sort_key {
+    (my $k = $_[0]) =~ tr{/}{\0};
+    return $k;
+}
+
+# canonical digest of the members (refs into $$buf), skipping $skip
+sub canon_id {
+    my ($buf, $members, $skip) = @_;
+    my @m = sort { sort_key($a->{name}) cmp sort_key($b->{name}) }
+            grep { !defined $skip || $_->{name} ne $skip } @$members;
+    return run_hash('sha256sum', sub {
+        my ($put) = @_;
+        for my $x (@m) {
+            $put->($x->{name} . "\0"
+                . sprintf('%08x%08x%08x%08x%08x%08x', $x->{mode}, $x->{uid}, $x->{gid},
+                          $x->{rmaj}, $x->{rmin}, $x->{len}),
+                ($x->{mode} & 0170000) == 0040000 || ($x->{mode} & 0170000) == 0020000
+                    || ($x->{mode} & 0170000) == 0060000 ? '' : substr($$buf, $x->{off}, $x->{len}));
+        }
+    });
+}
+
+sub member_data {
+    my ($buf, $m) = @_;
+    return substr($$buf, $m->{off}, $m->{len});
+}
+
+sub hex64_text {
+    my ($v) = @_;
+    return defined $v && $v =~ /\A([0-9a-f]{64})\n\z/ ? $1 : undef;
+}
+
+sub bundle_text {
+    my ($base, $kernel, $bundle, $variant) = @_;
+    return "solis-boot-bundle 1\nbase $base\nkernel $kernel\nbundle $bundle\nvariant $variant\n";
+}
+
+# What the kernel unpacks, checked: the union of its built-in entries and the
+# archives in order.  Returns the members of the effective tree.
+sub union_tree {
+    my ($buf, $archives, $what) = @_;
+    my %tree = (
+        'dev'         => { name => 'dev', mode => 040755, uid => 0, gid => 0, rmaj => 0, rmin => 0, off => 0, len => 0, builtin => 1 },
+        'dev/console' => { name => 'dev/console', mode => 020600, uid => 0, gid => 0, rmaj => 5, rmin => 1, off => 0, len => 0, builtin => 1 },
+        'root'        => { name => 'root', mode => 040700, uid => 0, gid => 0, rmaj => 0, rmin => 0, off => 0, len => 0, builtin => 1 },
+    );
+    for my $ai (0 .. $#$archives) {
+        for my $m (@{ $archives->[$ai] }) {
+            my $n = $m->{name};
+            my $p = parent_of($n);
+            die_msg("$what: $n: its directory $p is not there before it")
+                if $p ne '' && !($tree{$p} && ($tree{$p}{mode} & 0170000) == 0040000);
+            my $t = $m->{mode} & 0170000;
+            die_msg("$what: $n: a device node outside dev/ of the base")
+                if ($t == 0020000 || $t == 0060000) && ($ai != 0 || $p ne 'dev');
+            if (my $o = $tree{$n}) {
+                my $ot = $o->{mode} & 0170000;
+                my $same = $ot == $t && $o->{rmaj} == $m->{rmaj} && $o->{rmin} == $m->{rmin}
+                    && ($t == 0040000 || $t == 0020000 || $t == 0060000);
+                die_msg("$what: $n: archive " . ($ai + 1) . " replaces what is there already")
+                    unless $same && ($o->{builtin} || $o->{mode} == $m->{mode});
+            }
+            $tree{$n} = { %$m };
+        }
+    }
+    return [ values %tree ];
+}
+
+# Read and check the ramdisk; returns a description of it.
+sub ramdisk_identity {
+    my ($rd, $kernel_sha, $what) = @_;
+    my ($buf, $arch) = read_ramdisk($rd, $what);
+    die_msg("$what: " . scalar(@$arch) . " archives: a Solis ramdisk has one, or two (base and bundle)")
+        if @$arch > 2;
+    my $tree = union_tree($buf, $arch, $what);
+    my %r = (archives => scalar(@$arch), tree => canon_id($buf, $tree, undef));
+    my %base = map { $_->{name} => $_ } @{ $arch->[0] };
+    my $text = sub {
+        my ($set, $n) = @_;
+        my $m = $set->{$n};
+        return undef unless $m && ($m->{mode} & 0170000) == 0100000 && $m->{len} <= 4096;
+        return member_data($buf, $m);
+    };
+    if (@$arch == 1) {
+        my $v = $text->(\%base, $VARIANT_PATH);
+        die_msg("$what: one archive without the variant rescue: not a Solis ramdisk")
+            unless defined $v && $v eq "rescue\n";
+        $r{layout}  = 'rescue';
+        $r{variant} = 'rescue';
+        $r{notes}   = hex64_text($text->(\%base, $NOTES_PATH))
+            // die_msg("$what: no kernel notes digest in the rescue ramdisk");
+        $r{base}    = canon_id($buf, $arch->[0], $ID_PATH);
+        return \%r;
+    }
+    $r{layout} = 'dual';
+    $r{base} = canon_id($buf, $arch->[0], $ID_PATH);
+    my $stored = hex64_text($text->(\%base, $ID_PATH));
+    die_msg("$what: the base archive's $ID_PATH ("
+        . ($stored // 'none') . ") is not its identity ($r{base})")
+        unless defined $stored && $stored eq $r{base};
+    for my $n ($VARIANT_PATH, $NOTES_PATH, $BUNDLE_PATH) {
+        die_msg("$what: the base archive carries $n (it belongs to the bundle)") if $base{$n};
+    }
+    my $g = $base{$GUARD_PATH};
+    die_msg("$what: the base archive has no executable ARM $GUARD_PATH")
+        unless $g && $g->{mode} == 0100755 && $g->{len} >= 52
+            && substr($$buf, $g->{off}, 4) eq "\x7fELF" && unpack('v', substr($$buf, $g->{off} + 18, 2)) == 40;
+    my %bundle = map { $_->{name} => $_ } @{ $arch->[1] };
+    my $krel;
+    for my $m (@{ $arch->[1] }) {
+        my ($n, $t) = ($m->{name}, $m->{mode} & 0170000);
+        if ($n =~ m{\Alib/modules/([^/]+)(?:/|\z)}) {
+            die_msg("$what: the bundle holds modules of two kernels ($krel, $1)") if defined $krel && $krel ne $1;
+            $krel = $1;
+            next if $t == 0040000 && $m->{mode} == 040755;
+            next if $t == 0100000 && $m->{mode} == 0100644 && $n ne "lib/modules/$krel";
+        } elsif ($n eq 'etc' || $n eq 'etc/solis' || $n eq 'lib' || $n eq 'lib/modules') {
+            next if $t == 0040000;
+        } elsif ($n eq $VARIANT_PATH || $n eq $NOTES_PATH || $n eq $BUNDLE_PATH) {
+            next if $m->{mode} == 0100644;
+        }
+        die_msg(sprintf("%s: the bundle may not hold %s (mode %o)", $what, $n, $m->{mode}));
+    }
+    my $v = $text->(\%bundle, $VARIANT_PATH);
+    die_msg("$what: no variant in the bundle") unless defined $v && $v =~ /\A([a-z_]+)\n\z/;
+    die_msg("$what: variant '$1' is not one of debian, debian_wifi") unless $BUNDLE_VARIANT{$1};
+    $r{variant} = $1;
+    $r{notes} = hex64_text($text->(\%bundle, $NOTES_PATH))
+        // die_msg("$what: no kernel notes digest in the bundle");
+    $r{bundle_id} = hex64_text($text->(\%bundle, $BUNDLE_PATH))
+        // die_msg("$what: no $BUNDLE_PATH in the bundle");
+    $r{bundle} = canon_id($buf, $arch->[1], $BUNDLE_PATH);
+    $r{krel} = $krel // 'none';
+    my $want = sha256_hex(bundle_text($r{base}, $kernel_sha, $r{bundle}, $r{variant}));
+    die_msg("$what: $BUNDLE_PATH ($r{bundle_id}) is not this image's (base, kernel, bundle, variant: $want)")
+        if $want ne $r{bundle_id};
+    return \%r;
+}
+
+# header, kernel and ramdisk of a boot image (at most 24 MiB)
+sub image_parts {
+    my ($img_path) = @_;
+    my $b = slurp($img_path, $PART_SIZE);
+    die_msg("$img_path: no Android boot image header") if length($b) < $PAGE || substr($b, 0, 8) ne "ANDROID!";
+    my ($ks, $ka, $rs, $ra, $ss, $sa, $tags, $page) = unpack('V8', substr($b, 8, 32));
+    die_msg("$img_path: not a 2048-byte-page image without a second stage") if $page != $PAGE || $ss != 0;
+    die_msg("$img_path: empty kernel or ramdisk") if $ks < 0x30 || $rs < 4;
+    my $need = $page + pg_round($ks, $page) + pg_round($rs, $page);
+    die_msg("$img_path: kernel and ramdisk do not fit the 24 MiB partition") if $need > $PART_SIZE;
+    die_msg("$img_path: shorter than its header says") if length($b) < $need;
+    my $k = substr($b, $page, $ks);
+    my $r = substr($b, $page + pg_round($ks, $page), $rs);
+    my $sha = sha1_raw($k, pack('V', length($k)), $r, pack('V', length($r)), '', pack('V', 0));
+    die_msg("$img_path: header SHA-1 does not match kernel and ramdisk") if substr($b, 576, 20) ne $sha;
+    return ($need, \$k, \$r);
+}
+
+sub cmd_identity {
+    my ($img_path) = @_;
+    die_msg("usage: mkbootimg_solis identity IMG") unless defined $img_path && @_ == 1;
+    my ($need, $k, $r) = image_parts($img_path);
+    my $ksha = sha256_hex($$k);
+    my $id = ramdisk_identity($r, $ksha, "$img_path: ramdisk");
+    printf("IMAGE_BYTES=%d\n", $need);
+    printf("LAYOUT=%s\n", $id->{layout});
+    printf("VARIANT=%s\n", $id->{variant});
+    printf("KERNEL_SHA256=%s\n", $ksha);
+    printf("KERNEL_NOTES=%s\n", $id->{notes});
+    printf("KERNEL_RELEASE=%s\n", $id->{krel} // 'none');
+    printf("INITRAMFS_ID=%s\n", $id->{base});
+    printf("BOOT_BUNDLE_ID=%s\n", $id->{bundle_id} // 'none');
+    printf("TREE_ID=%s\n", $id->{tree});
+    printf("ARCHIVES=%d\n", $id->{archives});
+}
+
+sub cmd_cpio_id {
+    my ($path) = @_;
+    die_msg("usage: mkbootimg_solis cpio-id CPIO.gz") unless defined $path && @_ == 1;
+    my $gz = slurp($path, $PART_SIZE);
+    my ($buf, $arch) = read_ramdisk(\$gz, $path);
+    die_msg("$path: " . scalar(@$arch) . " archives, not one") if @$arch != 1;
+    union_tree($buf, $arch, $path);
+    print canon_id($buf, $arch->[0], $ID_PATH), "\n";
+}
+
+sub cmd_kernel_id {
+    my %opt;
+    while (@_) {
+        my $k = shift @_;
+        if    ($k eq '--zimage') { $opt{zimage} = shift @_; }
+        elsif ($k eq '--dtb')    { $opt{dtb}    = shift @_; }
+        else { die_msg("unknown kernel-id option: $k"); }
+    }
+    die_msg("usage: mkbootimg_solis kernel-id --zimage Z --dtb D") unless defined $opt{zimage} && defined $opt{dtb};
+    print sha256_hex(kernel_blob($opt{zimage}, $opt{dtb})), "\n";
 }
 
 sub cpio_pad4 {
@@ -294,69 +775,108 @@ sub cpio_entry {
          . $data . cpio_pad4($filesize);
 }
 
-sub cmd_pack_modules {
-    my %opt = (mtime => 1795478400);
-    while (@_) {
-        my $k = shift @_;
-        if    ($k eq '--modules-dir')  { $opt{moddir}  = shift @_; }
-        elsif ($k eq '--krel')         { $opt{krel}    = shift @_; }
-        elsif ($k eq '--notes-sha256') { $opt{notes}   = shift @_; }
-        elsif ($k eq '--variant')      { $opt{variant} = shift @_; }
-        elsif ($k eq '--mtime')        { $opt{mtime}   = int(shift @_); }
-        elsif ($k eq '-o' || $k eq '--output') { $opt{output} = shift @_; }
-        else { die_msg("unknown pack-modules option: $k"); }
-    }
-    for my $req (qw(moddir krel notes variant output)) {
-        die_msg("missing --$req") unless defined $opt{$req};
-    }
-    die_msg("modules dir missing: $opt{moddir}") unless -d $opt{moddir};
-
-    my %dirs;
+# the module files of a kernel as solis-bootimg packs them: *.ko below
+# kernel/, updates/ and extra/, and modules.order, .builtin, .builtin.modinfo
+sub module_files {
+    my ($root) = @_;
     my %files;
-    my $add_parent_dirs = sub {
+    my $walk;
+    $walk = sub {
         my ($rel) = @_;
-        my @parts = split(m{/}, $rel);
-        pop @parts;
-        my $cur = '';
-        for my $p (@parts) {
-            $cur = $cur eq '' ? $p : "$cur/$p";
-            $dirs{$cur} = 1;
+        my $dir = "$root/$rel";
+        opendir(my $dh, $dir) or die_msg("cannot read $dir: $!");
+        my @e = sort grep { $_ ne '.' && $_ ne '..' } readdir($dh);
+        closedir($dh);
+        for my $e (@e) {
+            my $r = "$rel/$e";
+            my $p = "$root/$r";
+            if (-l $p) {
+                next;
+            } elsif (-d _) {
+                $walk->($r);
+            } elsif (-f _ && $e =~ /\.ko\z/) {
+                $files{$r} = $p;
+            }
         }
     };
-
-    # Always include etc/solis attestation files
-    for my $pair (
-        ["etc/solis/kernel-notes.sha256", slurp($opt{notes})],
-        ["etc/solis/initramfs-variant",   slurp($opt{variant})],
-    ) {
-        $add_parent_dirs->($pair->[0]);
-        $files{$pair->[0]} = $pair->[1];
-    }
-
-    # Include *.ko under kernel/, updates/, extra/ plus module metadata files
-    my $modroot = $opt{moddir};
-    $modroot =~ s{/\z}{};
     for my $sub (qw(kernel updates extra)) {
-        my $sd = "$modroot/$sub";
-        next unless -d $sd;
-        find({
-            wanted => sub {
-                return unless -f $_ && /\.ko\z/;
-                my $rel = substr($File::Find::name, length($modroot) + 1);
-                my $arc = "lib/modules/$opt{krel}/$rel";
-                $add_parent_dirs->($arc);
-                $files{$arc} = slurp($File::Find::name);
-            },
-            no_chdir => 1,
-        }, $sd);
+        $walk->($sub) if -d "$root/$sub" && !-l "$root/$sub";
     }
     for my $meta (qw(modules.order modules.builtin modules.builtin.modinfo)) {
-        my $mf = "$modroot/$meta";
-        next unless -f $mf;
-        my $arc = "lib/modules/$opt{krel}/$meta";
-        $add_parent_dirs->($arc);
-        $files{$arc} = slurp($mf);
+        $files{$meta} = "$root/$meta" if -f "$root/$meta" && !-l "$root/$meta";
     }
+    return \%files;
+}
+
+sub cmd_pack_bundle {
+    my %opt = (mtime => $MTIME);
+    while (@_) {
+        my $k = shift @_;
+        if    ($k eq '--base')         { $opt{base}    = shift @_; }
+        elsif ($k eq '--zimage')       { $opt{zimage}  = shift @_; }
+        elsif ($k eq '--dtb')          { $opt{dtb}     = shift @_; }
+        elsif ($k eq '--notes-sha256') { $opt{notes}   = shift @_; }
+        elsif ($k eq '--variant')      { $opt{variant} = shift @_; }
+        elsif ($k eq '--modules-dir')  { $opt{moddir}  = shift @_; }
+        elsif ($k eq '--krel')         { $opt{krel}    = shift @_; }
+        elsif ($k eq '--mtime')        { $opt{mtime}   = shift @_; }
+        elsif ($k eq '-o' || $k eq '--output') { $opt{output} = shift @_; }
+        else { die_msg("unknown pack-bundle option: $k"); }
+    }
+    for my $req (qw(base zimage dtb notes variant output)) {
+        die_msg("missing --$req") unless defined $opt{$req};
+    }
+    die_msg("--modules-dir and --krel go together") if defined($opt{moddir}) != defined($opt{krel});
+    die_msg("variant '$opt{variant}' is not one of debian, debian_wifi") unless $BUNDLE_VARIANT{$opt{variant}};
+    die_msg("bad --mtime") unless $opt{mtime} =~ /\A[0-9]{1,10}\z/;
+    die_msg("bad kernel release '$opt{krel}'")
+        if defined $opt{krel} && ($opt{krel} !~ /\A[A-Za-z0-9._+~-]+\z/ || $opt{krel} =~ /\A\.\.?\z/);
+
+    my $gz = slurp($opt{base}, $PART_SIZE);
+    my ($buf, $arch) = read_ramdisk(\$gz, $opt{base});
+    die_msg("$opt{base}: " . scalar(@$arch) . " archives, not the one of a stage 3 base") if @$arch != 1;
+    union_tree($buf, $arch, $opt{base});
+    my $base_id = canon_id($buf, $arch->[0], $ID_PATH);
+    my ($stored) = map { hex64_text(member_data($buf, $_)) } grep { $_->{name} eq $ID_PATH } @{ $arch->[0] };
+    die_msg("$opt{base}: its $ID_PATH is not its identity ($base_id): not a stage 3 base")
+        unless defined $stored && $stored eq $base_id;
+    my $ksha = sha256_hex(kernel_blob($opt{zimage}, $opt{dtb}));
+    my $notes = slurp($opt{notes}, 4096);
+    $notes =~ s/[\s]+\z//;
+    die_msg("$opt{notes}: not a SHA-256") unless $notes =~ /\A[0-9a-f]{64}\z/;
+
+    my (%dirs, %files);
+    $dirs{$_} = 1 for qw(etc etc/solis);
+    $files{$VARIANT_PATH} = "$opt{variant}\n";
+    $files{$NOTES_PATH}   = "$notes\n";
+    if (defined $opt{moddir}) {
+        die_msg("modules dir missing: $opt{moddir}") unless -d $opt{moddir};
+        my $mods = module_files($opt{moddir});
+        if (%$mods) {
+            for my $rel (keys %$mods) {
+                my $arc = "lib/modules/$opt{krel}/$rel";
+                my $p = parent_of($arc);
+                while ($p ne '') {
+                    $dirs{$p} = 1;
+                    $p = parent_of($p);
+                }
+                $files{$arc} = slurp($mods->{$rel}, $FILE_MAX);
+            }
+        }
+    }
+    my @members;
+    my $off = 0;
+    my $data = '';
+    for my $n (keys %dirs) {
+        push @members, { name => $n, mode => 040755, uid => 0, gid => 0, rmaj => 0, rmin => 0, off => 0, len => 0 };
+    }
+    for my $n (keys %files) {
+        push @members, { name => $n, mode => 0100644, uid => 0, gid => 0, rmaj => 0, rmin => 0,
+                         off => length($data), len => length($files{$n}) };
+        $data .= $files{$n};
+    }
+    my $bundle = canon_id(\$data, \@members, undef);
+    $files{$BUNDLE_PATH} = sha256_hex(bundle_text($base_id, $ksha, $bundle, $opt{variant})) . "\n";
 
     my @entries;
     my $ino = 1;
@@ -366,31 +886,56 @@ sub cmd_pack_modules {
     for my $f (sort keys %files) {
         push @entries, cpio_entry($ino++, 0100644, $opt{mtime}, $f, $files{$f});
     }
+    die_msg("the bundle and the base would have more than $MEMBERS_MAX members")
+        if @entries + @{ $arch->[0] } > $MEMBERS_MAX;
     push @entries, cpio_entry(0, 0, 0, "TRAILER!!!", '');
     my $cpio = join('', @entries);
-    # Pad archive to 512-byte boundary as gen_init_cpio does
     my $rem = length($cpio) % 512;
     $cpio .= "\0" x (512 - $rem) if $rem;
+    die_msg("the bundle and the base would unpack to more than $UNPACKED_MAX bytes")
+        if length($cpio) + length($$buf) > $UNPACKED_MAX;
 
     my $tmp = "$opt{output}.tmp.$$";
     open(my $out_fh, '>:raw', $tmp) or die_msg("cannot write $tmp: $!");
-    my $pid = open(my $gz, '|-');
+    push @CLEANUP, $tmp;
+    my $pid = open(my $gzp, '|-');
     die_msg("fork failed: $!") unless defined $pid;
     if ($pid == 0) {
         open(STDOUT, '>&', $out_fh) or die "dup stdout failed: $!\n";
         exec('gzip', '-9', '-n') or die "exec gzip failed: $!\n";
     }
-    binmode($gz);
-    print {$gz} $cpio or die_msg("write to gzip failed: $!");
-    close($gz) or die_msg("gzip failed");
+    binmode($gzp);
+    print {$gzp} $cpio or die_msg("write to gzip failed: $!");
+    close($gzp) or die_msg("gzip failed");
     close($out_fh) or die_msg("close failed: $!");
+    my $ramdisk = $gz . slurp($tmp, $PART_SIZE);
+    ramdisk_identity(\$ramdisk, $ksha, "$opt{base} with the new bundle");
     chmod(0644, $tmp);
     rename($tmp, $opt{output}) or die_msg("rename to $opt{output} failed: $!");
 }
 
+# renameat2 of this perl's own ABI (the kernel tables: arch/arm/tools/syscall.tbl,
+# arch/x86/entry/syscalls, include/uapi/asm-generic/unistd.h)
+sub cmd_swap_path {
+    my ($a, $b) = @_;
+    die_msg("usage: mkbootimg_solis swap-path A B") unless defined $b && @_ == 2;
+    my $arch = $Config{archname};
+    my $nr = $arch =~ /\Ax86_64-linux(?!-gnux32)/ ? 316
+           : $arch =~ /\Ai[3-6]86-linux/        ? 353
+           : $arch =~ /\Aarm/                   ? 382
+           : $arch =~ /\A(?:aarch64|riscv64|loongarch64)-linux/ ? 276
+           : undef;
+    die_msg("swap-path: renameat2 is not known for $arch") unless defined $nr;
+    syscall($nr, -100, $a, -100, $b, 2) == 0 or die_msg("swap-path: cannot exchange $a and $b: $!");
+}
+
 my $subcmd = shift @ARGV;
-die_msg("usage: mkbootimg_solis {pack|check|pack-modules} ...") unless defined $subcmd;
-if    ($subcmd eq 'pack')         { cmd_pack(@ARGV); }
-elsif ($subcmd eq 'check')        { cmd_check(@ARGV); }
-elsif ($subcmd eq 'pack-modules') { cmd_pack_modules(@ARGV); }
+die_msg("usage: mkbootimg_solis {pack|check|pack-bundle|cpio-id|kernel-id|identity|swap-path} ...") unless defined $subcmd;
+if    ($subcmd eq 'pack')        { cmd_pack(@ARGV); }
+elsif ($subcmd eq 'check')       { cmd_check(@ARGV); }
+elsif ($subcmd eq 'pack-bundle') { cmd_pack_bundle(@ARGV); }
+elsif ($subcmd eq 'cpio-id')     { cmd_cpio_id(@ARGV); }
+elsif ($subcmd eq 'kernel-id')   { cmd_kernel_id(@ARGV); }
+elsif ($subcmd eq 'identity')    { cmd_identity(@ARGV); }
+elsif ($subcmd eq 'swap-path')   { cmd_swap_path(@ARGV); }
 else { die_msg("unknown subcommand: $subcmd"); }

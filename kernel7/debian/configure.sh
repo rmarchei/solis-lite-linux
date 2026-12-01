@@ -31,8 +31,8 @@ systemctl disable wpa_supplicant.service
 systemctl disable bluetooth.service
 # Masked, not just disabled:
 #  - periodic jobs that download or rewrite things on their own
-#  - fstrim: a discard on the root would punch holes into debian.img, i.e.
-#    change block allocation on Android's filesystem
+#  - fstrim: in loop mode a discard on the root would punch holes into
+#    debian.img, i.e. change block allocation on Android's filesystem
 #  - wait-online: usb0 is only "online" while a host is attached
 #  - systemd-pstore: would move the previous boot's kernel log out of pstore
 #  - hostapd.service: AP mode is started on ap0 by solis-wifi-ap.service
@@ -42,6 +42,11 @@ systemctl mask \
 	systemd-networkd-wait-online.service \
 	systemd-pstore.service \
 	hostapd.service
+# In direct mode / is a partition of the eMMC: no mount or swap unit may ever
+# be generated from the type GUIDs of Android's other partitions.  The same
+# mask as solis-system's postinst makes.
+mkdir -p /etc/systemd/system-generators
+ln -s /usr/share/solis-system/gpt-auto-generator.mask /etc/systemd/system-generators/systemd-gpt-auto-generator
 
 # --- Wi-Fi: upstream-signed regulatory.db (mainline 7.3.6 carries sforshee/wens
 # keys, not Debian's), persistent fail-safe state directory, CLI symlink
@@ -66,6 +71,7 @@ passwd -l root > /dev/null
 if ! id -u solis > /dev/null 2>&1; then
 	useradd -m -u 1000 -U -G sudo -s /bin/bash solis
 fi
+# shellcheck disable=SC2016
 printf 'solis:%s\n' '$6$solislite$RHHBzg5vHK/E.0sSPB7V9dAQqtAn/Al1BtzIbVEiCAxEeWGMD9ANuemXMM5A.y2VYccgLMtN.LK1KQFiVTzrW/' | chpasswd -e
 chage -d 20000 solis
 rm -f /etc/passwd- /etc/shadow- /etc/group- /etc/gshadow- /etc/subuid- /etc/subgid-

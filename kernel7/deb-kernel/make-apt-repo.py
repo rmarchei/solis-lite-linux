@@ -533,23 +533,22 @@ def cmd_build(args) -> None:
 # ---------------------------------------------------------------------------
 # verify
 # ---------------------------------------------------------------------------
-def cmd_verify(args) -> None:
-    if bool(args.keyring) == bool(args.unsigned):
-        die("give --keyring KEYRING, or --unsigned for an unsigned dry-run repository")
-    repo = args.repo
-    dist = repo / "dists" / args.suite
+def verify_repo(repo: Path, suite: str, keyring: Path | None) -> tuple[int, int]:
+    """Signatures (with a keyring), every index Release lists, every pool file
+    Packages lists, and nothing else in the pool: (packages, indices)."""
+    dist = repo / "dists" / suite
     release = dist / "Release"
     if not release.is_file():
         die(f"{release}: missing")
     text = release.read_bytes()
-    if args.keyring:
+    if keyring:
         for f in ("InRelease", "Release.gpg"):
             if not (dist / f).is_file():
                 die(f"{dist / f}: missing")
-        if gpgv(args.keyring, ["--output", "-", str(dist / "InRelease")], "InRelease") != text:
+        if gpgv(keyring, ["--output", "-", str(dist / "InRelease")], "InRelease") != text:
             die("InRelease does not sign the text of Release")
-        gpgv(args.keyring, [str(dist / "Release.gpg"), str(release)], "Release.gpg")
-    rel = parse_release(text.decode("utf-8"), args.suite, str(release))
+        gpgv(keyring, [str(dist / "Release.gpg"), str(release)], "Release.gpg")
+    rel = parse_release(text.decode("utf-8"), suite, str(release))
 
     for path, (size, sha) in rel["sha256"].items():
         f = dist / path
@@ -584,9 +583,15 @@ def cmd_verify(args) -> None:
     on_disk = {f"{POOL}/{p.name}" for p in (repo / POOL).iterdir()} if (repo / POOL).is_dir() else set()
     if on_disk != set(referenced):
         die(f"pool and Packages disagree: {sorted(on_disk ^ set(referenced))}")
+    return len(referenced), len(rel["sha256"])
+
+
+def cmd_verify(args) -> None:
+    if bool(args.keyring) == bool(args.unsigned):
+        die("give --keyring KEYRING, or --unsigned for an unsigned dry-run repository")
+    n, idx = verify_repo(args.repo, args.suite, args.keyring)
     mode = "signatures good" if args.keyring else "unsigned"
-    print(f"verified apt repository {repo}: {len(referenced)} packages, "
-          f"{len(rel['sha256'])} indices, {mode}")
+    print(f"verified apt repository {args.repo}: {n} packages, {idx} indices, {mode}")
 
 
 # ---------------------------------------------------------------------------
@@ -606,6 +611,12 @@ def http_get(url: str, missing_ok: bool = False) -> bytes | None:
 
 
 def cmd_fetch(args) -> None:
+    """The published repository, as it is signed: InRelease, Release and
+    Release.gpg (both signatures checked, the same text), every index Release
+    lists and every pool file the Packages indices list, each checked against
+    its hash, then all of it verified again where it was written.  A site
+    with no repository (InRelease: HTTP 404) is an error unless --allow-empty
+    (only for the very first publication): then an empty pool."""
     base = args.url.rstrip("/") + "/"
     if not base.startswith(("https://", "http://")):
         die(f"--url {args.url}: not an http(s) URL")
@@ -616,23 +627,36 @@ def cmd_fetch(args) -> None:
     fresh = f"?{time.time_ns()}"
     dist_url = f"{base}dists/{args.suite}/"
     signed = http_get(dist_url + "InRelease" + fresh, missing_ok=True)
-    (out / POOL).mkdir(parents=True, exist_ok=True)
     if signed is None:
-        print(f"no repository published at {base} yet: nothing to merge")
+        if not args.allow_empty:
+            die(f"no repository published at {base} (InRelease: HTTP 404); "
+                "--allow-empty is only for the very first publication")
+        (out / POOL).mkdir(parents=True, exist_ok=True)
+        print(f"no repository published at {base} yet: an empty one (--allow-empty)")
         return
-
+    plain = http_get(dist_url + "Release" + fresh)
+    detached = http_get(dist_url + "Release.gpg" + fresh)
     with tempfile.TemporaryDirectory() as td:
-        (Path(td) / "InRelease").write_bytes(signed)
-        text = gpgv(args.keyring, ["--output", "-", str(Path(td) / "InRelease")], f"{dist_url}InRelease")
+        t = Path(td)
+        (t / "InRelease").write_bytes(signed)
+        (t / "Release").write_bytes(plain)
+        (t / "Release.gpg").write_bytes(detached)
+        text = gpgv(args.keyring, ["--output", "-", str(t / "InRelease")], f"{dist_url}InRelease")
+        if text != plain:
+            die(f"{dist_url}: InRelease and Release differ (a deploy in progress? fetch again)")
+        gpgv(args.keyring, [str(t / "Release.gpg"), str(t / "Release")], f"{dist_url}Release.gpg")
     rel = parse_release(text.decode("utf-8"), args.suite, f"{dist_url}InRelease")
 
+    dist = out / "dists" / args.suite
     wanted: dict[str, tuple[int, str]] = {}
-    for a in rel["archs"]:
-        path = f"{COMPONENT}/binary-{a}/Packages"
-        size, sha = rel["sha256"][path]
+    for path, (size, sha) in sorted(rel["sha256"].items()):
         data = http_get(dist_url + path + fresh)
-        if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
+        if (len(data) != size or hashlib.sha256(data).hexdigest() != sha
+                or hashlib.md5(data).hexdigest() != rel["md5"][path][1]):
             die(f"{dist_url}{path}: size or hash differs from the signed Release")
+        write_file(dist / path, data)
+        if not path.endswith("/Packages"):
+            continue
         for st in parse_stanzas(data.decode("utf-8"), dist_url + path):
             fn = st.get("Filename", "")
             if not POOL_RE.match(fn) or ".." in fn or not st.get("Size", "").isdigit() or "SHA256" not in st:
@@ -640,14 +664,54 @@ def cmd_fetch(args) -> None:
             entry = (int(st["Size"]), st["SHA256"].lower())
             if wanted.setdefault(fn, entry) != entry:
                 die(f"{fn}: listed with different hashes")
+    if not wanted:
+        die(f"{base}: the signed Packages list no package")
 
     for fn, (size, sha) in sorted(wanted.items()):
         data = http_get(base + fn)
         if len(data) != size or hashlib.sha256(data).hexdigest() != sha:
             die(f"{base}{fn}: size or hash differs from the signed Packages")
         write_file(out / fn, data)
-    write_file(out / "dists" / args.suite / "Release", text)
-    print(f"fetched {len(wanted)} packages from {base}, verified against {args.keyring}")
+    write_file(dist / "InRelease", signed)
+    write_file(dist / "Release", plain)
+    write_file(dist / "Release.gpg", detached)
+    n, _ = verify_repo(out, args.suite, args.keyring)
+    print(f"fetched {n} packages from {base}, verified against {args.keyring}")
+
+
+def cmd_check_upgrade(args) -> None:
+    """Every new package must be strictly newer than each version of it that is
+    already published (same name and architecture): apt then upgrades to it,
+    and nothing published is shadowed or replaced.  The published repository
+    is verified first (a fetch --out, signatures and all); an empty one only
+    with --allow-empty.  Two new packages of the same name and architecture
+    are refused."""
+    published: dict[tuple[str, str], list[str]] = {}
+    if args.allow_empty and args.repo.is_dir() and not (args.repo / "dists").exists() \
+            and not any((args.repo / POOL).glob("*")):
+        print(f"check-upgrade: {args.repo} is empty (--allow-empty): the first publication")
+    else:
+        verify_repo(args.repo, args.suite, args.keyring)
+        pool = args.repo / POOL
+        debs = sorted(pool.glob("*.deb")) if pool.is_dir() else []
+        if not debs:
+            die(f"{args.repo}: no published package (an empty pool needs --allow-empty)")
+        for f in debs:
+            d = Deb(f)
+            published.setdefault((d.package, d.arch), []).append(d.version)
+    bad = []
+    seen: dict[tuple[str, str], Path] = {}
+    for path in args.debs:
+        d = Deb(path)
+        if (d.package, d.arch) in seen:
+            bad.append(f"{d.package} ({d.arch}) twice: {seen[(d.package, d.arch)]} and {path}")
+        seen[(d.package, d.arch)] = path
+        for old in published.get((d.package, d.arch), []):
+            if version_cmp(d.version, old) <= 0:
+                bad.append(f"{d.package} {d.version} ({d.arch}) is not newer than the published {old}")
+    if bad:
+        die("not an upgrade of the published repository: " + "; ".join(bad))
+    print(f"check-upgrade: {len(args.debs)} packages, each newer than every published version of it")
 
 
 def main() -> None:
@@ -677,10 +741,21 @@ def main() -> None:
     f.add_argument("--keyring", type=Path, required=True)
     f.add_argument("--out", type=Path, required=True)
     f.add_argument("--suite", default="trixie")
+    f.add_argument("--allow-empty", action="store_true",
+                   help="a site with no repository yields an empty one (only for the very first publication)")
+
+    c = sub.add_parser("check-upgrade", help="refuse .deb files that are not newer than what is published")
+    c.add_argument("--repo", type=Path, required=True, help="published repository (a fetch --out)")
+    c.add_argument("--keyring", type=Path, required=True, help="the archive keyring it must be signed with")
+    c.add_argument("--suite", default="trixie")
+    c.add_argument("--allow-empty", action="store_true",
+                   help="accept an empty --repo (fetch --allow-empty: the very first publication)")
+    c.add_argument("debs", nargs="+", type=Path, help=".deb files to be added")
 
     args = ap.parse_args()
     try:
-        {"build": cmd_build, "verify": cmd_verify, "fetch": cmd_fetch}[args.cmd](args)
+        {"build": cmd_build, "verify": cmd_verify, "fetch": cmd_fetch,
+         "check-upgrade": cmd_check_upgrade}[args.cmd](args)
     except RepoError as e:
         sys.exit(f"make-apt-repo: error: {e}")
 

@@ -2,6 +2,7 @@
 # One-off report to the kernel log (and so to pstore) once the system has
 # settled: enough to tell from Android, after a boot nobody could log in to,
 # how far Debian got and whether the eMMC is locked down as intended.
+# shellcheck source=SCRIPTDIR/functions
 . /usr/local/lib/solis/functions
 
 r() {
@@ -27,13 +28,24 @@ for b in /sys/class/block/mmcblk*; do
 	fi
 done
 r emmc "writable:${rw:- none}; read-only: $ro devices; force_ro $(cat /sys/block/mmcblk0/force_ro 2>/dev/null), write_window '$(cat /sys/block/mmcblk0/write_window 2>/dev/null)', userdata is sectors $(cat /sys/class/block/mmcblk0p33/start 2>/dev/null)+$(cat /sys/class/block/mmcblk0p33/size 2>/dev/null)"
-l=$(findmnt -n -o SOURCE / 2>/dev/null)
-l=${l##*/}
-r root "/ on $l = image $(cat "/sys/block/$l/loop/backing_file" 2>/dev/null) on userdata (direct I/O $(cat "/sys/block/$l/loop/dio" 2>/dev/null)), $(findmnt -n -o FSTYPE,OPTIONS / 2>/dev/null); $(df -h / 2>/dev/null | awk 'NR == 2 { print $3 " of " $2 " used" }')"
-r userdata "view: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS /mnt/userdata 2>/dev/null | cut -c1-60); backing (read-write, parked for shutdown): $(findmnt -n -o TARGET,OPTIONS /run/initramfs/backing 2>/dev/null | cut -c1-60)"
+src=$(findmnt -n -o SOURCE / 2>/dev/null)
+l=${src##*/}
+used=$(df -h / 2>/dev/null | awk 'NR == 2 { print $3 " of " $2 " used" }')
+rootdev=$(mountpoint -d / 2>/dev/null)
+udev=$(cat /sys/class/block/mmcblk0p33/dev 2>/dev/null)
+if [ -e "/sys/block/$l/loop/backing_file" ]; then
+	r root "/ on $l = image $(cat "/sys/block/$l/loop/backing_file" 2>/dev/null) on userdata (direct I/O $(cat "/sys/block/$l/loop/dio" 2>/dev/null)), $(findmnt -n -o FSTYPE,OPTIONS / 2>/dev/null); $used"
+	r userdata "view: $(findmnt -n -o SOURCE,FSTYPE,OPTIONS /mnt/userdata 2>/dev/null | cut -c1-60); backing (read-write, parked for shutdown): $(findmnt -n -o TARGET,OPTIONS /run/initramfs/backing 2>/dev/null | cut -c1-60)"
+elif [ -n "$udev" ] && [ "$rootdev" = "$udev" ] && [ "$(findmnt -n -o FSTYPE / 2>/dev/null)" = ext4 ]; then
+	r root "/ on $src = userdata itself (direct mode), $(findmnt -n -o FSTYPE,OPTIONS / 2>/dev/null); $used"
+	r userdata "holds the root filesystem (direct mode): no Android view, nothing parked"
+else
+	r root "/ on $src (device ${rootdev:-?}), $(findmnt -n -o FSTYPE,OPTIONS / 2>/dev/null); $used"
+	r userdata "$(findmnt -n -o SOURCE,FSTYPE,OPTIONS /mnt/userdata 2>/dev/null | cut -c1-60)"
+fi
 r usb "udc $(udc_state), usb0 $(ip -4 -o addr show dev usb0 2>/dev/null | awk '{ print $4 }'), sshd $(systemctl is-active ssh 2>/dev/null), listeners $(ss -ltnH 2>/dev/null | awk '{ print $4 }' | tr '\n' ' ')"
 r failsafe "$(systemctl is-active solis-failsafe 2>/dev/null); stay-up $([ -e /run/stay-up ] && echo yes || echo no), disabled $([ -e /etc/solis/disable-failsafe ] && echo yes || echo no)"
-r wifi "$(systemctl is-active solis-wifi.timer 2>/dev/null) timer; service $(systemctl is-active solis-wifi 2>/dev/null); modules for $(uname -r): $([ -d "/run/solis-modules/lib/modules/$(uname -r)" ] && echo yes || echo no); $(ls /var/lib/solis/wifi 2>/dev/null | tr '\n' ' ')"
+r wifi "$(systemctl is-active solis-wifi.timer 2>/dev/null) timer; service $(systemctl is-active solis-wifi 2>/dev/null); modules for $(uname -r): $([ -d "/run/solis-modules/lib/modules/$(uname -r)" ] && echo yes || echo no); $(find /var/lib/solis/wifi -mindepth 1 -maxdepth 1 -printf '%f ' 2>/dev/null)"
 if [ -d /sys/class/power_supply/battery ]; then
 	soc_t=
 	for z in /sys/class/thermal/thermal_zone*; do

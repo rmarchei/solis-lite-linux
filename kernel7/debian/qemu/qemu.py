@@ -7,6 +7,8 @@ Two channels into the guest:
            (on the device that is the internal UART)
 """
 import base64
+import contextlib
+import fcntl
 import gzip
 import hashlib
 import os
@@ -60,13 +62,96 @@ def read_sectors(path, start, n):
         return f.read(n * 512)
 
 
+@contextlib.contextmanager
+def fixtures(out=None):
+    """A shared lock on mkdisk.sh's lock, which it holds exclusively for a
+    whole run: nothing is published while it is held."""
+    out = out or OUT
+    out.mkdir(parents=True, exist_ok=True)
+    with open(out / ".mkdisk.lock", "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_SH)
+        yield
+
+
+GROUPS = {
+    "d12": (
+        "mkdisk.sh ready readybad readyref",
+        ("emmc-ready.img", "emmc-readybad.img", "emmc-readyref.img", "ready-ramdisk.cpio.gz", "split-ramdisk.cpio.gz"),
+    ),
+    "wifisrc": (
+        "mkdisk.sh wifisrc",
+        ("emmc-wifisrc.img", "wifisrc.pins", "wifisrc.default.rec", "wifisrc.unit.rec"),
+    ),
+}
+
+
+def file_id(path):
+    """A file's identity as mkdisk.sh records it (stat -c %d:%i:%s:%.9Y)."""
+    st = os.stat(path)
+    return f"{st.st_dev}:{st.st_ino}:{st.st_size}:{st.st_mtime_ns // 10**9}.{st.st_mtime_ns % 10**9:09d}"
+
+
+@contextlib.contextmanager
+def fixture_group(group, out=None, expected=None):
+    """The files of a fixture group ({name: path}) exactly as mkdisk.sh
+    committed them in fixture-<group>.manifest, under the shared lock for as
+    long as the caller copies them.  RuntimeError if no generation is
+    committed, if the manifest does not list the exact expected set of unique
+    filenames, or if any file is not the one committed (a run that stopped
+    half way, or rebuilt part of the group)."""
+    out = out or OUT
+    if group in GROUPS:
+        redo, default_names = GROUPS[group]
+    else:
+        redo, default_names = "mkdisk.sh", None
+    names = default_names if expected is None else expected
+    if not names:
+        raise RuntimeError(f"fixture group {group}: no expected filenames defined")
+    want_names = frozenset(names)
+    with fixtures(out):
+        try:
+            lines = (out / f"fixture-{group}.manifest").read_text().splitlines()
+        except FileNotFoundError:
+            raise RuntimeError(f"fixture group {group}: no generation committed in {out} (run {redo})") from None
+        files = {}
+        for ln in lines:
+            name, sep, want = ln.partition(" ")
+            if not sep or not name or not want or "/" in name or name in (".", ".."):
+                raise RuntimeError(f"fixture group {group}: malformed manifest entry {ln!r}: run {redo} again")
+            if name in files:
+                raise RuntimeError(f"fixture group {group}: duplicate manifest entry {name}: run {redo} again")
+            try:
+                got = file_id(out / name)
+            except FileNotFoundError:
+                got = "missing"
+            if got != want:
+                raise RuntimeError(f"fixture group {group}: {name} is not the file of the committed generation "
+                                   f"({got}, committed {want}): run {redo} again")
+            files[name] = out / name
+        if frozenset(files) != want_names:
+            raise RuntimeError(f"fixture group {group}: manifest has {sorted(files)}, expected {sorted(want_names)}: "
+                               f"run {redo} again")
+        yield files
+
+
 def work_copy(variant, name):
     WORK.mkdir(parents=True, exist_ok=True)
     dst = WORK / f"work-{name}.img"
     if dst.exists():
         dst.unlink()
     src = variant if isinstance(variant, Path) else OUT / f"emmc-{variant}.img"
-    subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src), str(dst)], check=True)
+    with fixtures():
+        subprocess.run(["cp", "--reflink=auto", "--sparse=always", str(src), str(dst)], check=True)
+    return dst
+
+
+def fixture_copy(name, run):
+    """A private copy, for this run, of a file mkdisk.sh made in OUT."""
+    WORK.mkdir(parents=True, exist_ok=True)
+    src = name if isinstance(name, Path) else OUT / name
+    dst = WORK / f"{run}-{src.name}"
+    with fixtures():
+        subprocess.run(["cp", "--reflink=auto", str(src), str(dst)], check=True)
     return dst
 
 
@@ -103,7 +188,7 @@ def initrd_with(name, files):
         out += b"\0" * (-len(out) % 4) + data
         out += b"\0" * (-len(out) % 4)
     WORK.mkdir(parents=True, exist_ok=True)
-    dst = WORK / f"initramfs-{name}.cpio.gz"
+    dst = WORK / f"initramfs-{name}-{os.getpid()}.cpio.gz"
     dst.write_bytes((OUT.parent.parent / "initramfs_debian.cpio.gz").read_bytes() + gzip.compress(out, mtime=0))
     return dst
 
@@ -281,7 +366,15 @@ class Machine:
         """Run a multi-line script in the guest (non-interactive, so no
         job-control chatter); returns (exit status, output)."""
         b = base64.b64encode(text.encode()).decode()
-        return self.sh(f"echo {b} | base64 -d > /run/t.sh; {shell} /run/t.sh 2>/dev/null", timeout, ch)
+        if len(b) <= 2000:
+            return self.sh(f"echo {b} | base64 -d > /run/t.sh; {shell} /run/t.sh 2>/dev/null", timeout, ch)
+        # a console line has a length limit: longer scripts go in pieces
+        self.sh(": > /run/t.b64", 30, ch)
+        for i in range(0, len(b), 2000):
+            rc, _ = self.sh(f"echo {b[i:i + 2000]} >> /run/t.b64", 30, ch)
+            if rc != 0:
+                return (-1, "<script transfer failed>")
+        return self.sh(f"base64 -d /run/t.b64 > /run/t.sh; {shell} /run/t.sh 2>/dev/null", timeout, ch)
 
     # the rescue system's shell on ttyS0
     def rescue_shell(self, timeout=240):

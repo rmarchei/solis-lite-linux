@@ -1,0 +1,359 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# solis-cutover-check [--help]: is step 1 of the move to direct mode done
+# (README, "Native ext4 on userdata")?  Prints "ready" only if all of this
+# holds.  Only reads; run as root.
+#   - / is debian.img through a loop device: the kernel's backing file is the
+#     image on userdata (mmcblk0p33, partition 33 named userdata at sectors
+#     3948544+11288543), and the dual-mode stage 3 recorded this boot in loop
+#     mode (/run/solis-boot.id)
+#   - LK booted in normal mode, i.e. from the boot slot: the device tree says
+#     "normal" (no mode at all is not taken for normal), and so did the boot
+#   - solis-boot-tools and solis-system 1.0-solis25 or newer are installed,
+#     and every file used here (theirs and the kernel package's) is a regular
+#     file with exactly one record in its package's md5sums that it matches,
+#     and dpkg --verify of the package runs without an error and reports none
+#     of them (it is silent about a file without a record)
+#   - systemd-gpt-auto-generator is masked as systemd decides it, both for
+#     this boot (systemd.gpt_auto=0 on the kernel command line, or the first
+#     of /run, /etc, /usr/local/lib and /usr/lib/systemd/system-generators
+#     that has it, symlinks followed, is an empty file or the null device 1:3,
+#     such as a symlink to /dev/null; another character device, which systemd
+#     would take as a mask too, is refused like rootcheck.py does) and on disk
+#     (the same without /run and the command line: what a direct root starts
+#     with)
+#   - solis-grow-root is installed (and checked as above)
+#   - the staged candidate /var/lib/solis/pending-boot/candidate.img, read
+#     once through one descriptor (opened without following a symlink or
+#     blocking: a regular file of 1 byte to 24 MiB), is
+#     exactly one valid LK boot image (mkbootimg_solis check) whose ramdisk
+#     passes the full check (mkbootimg_solis identity: the dual-mode stage 3,
+#     variant debian or debian_wifi, its boot bundle recomputed); its kernel
+#     and DTB are those of the running release's kernel package
+#     (/boot/vmlinuz-<release>, byte for byte), with that package's and the
+#     running kernel's notes; its stage 3 base is the one of solis-boot-tools;
+#     and its unpacked tree is the one this boot measured before anything in
+#     it ran (TREE_ID in /run/solis-boot.id)
+#   - the boot slot (mmcblk0p25, partition 25 named boot at sectors
+#     553216+49152; read through one descriptor of the block device with
+#     that device number, as the recovery slot) holds exactly the candidate
+#   - the recovery slot (mmcblk0p2, partition 2 named recovery at sectors
+#     2112+49152) holds the candidate too, or one of the boot images of this
+#     release's reference build (/usr/lib/solis-boot/reference-images.sha256),
+#     either passing the same LK and ramdisk checks.  Never Stock Android,
+#     whose recovery could act on a userdata it does not recognise.
+# Exit 0 ready, 1 not ready, 2 usage.
+MIN=1.0-solis25
+CAND=/var/lib/solis/pending-boot/candidate.img
+MK=/usr/lib/solis-boot/mkbootimg_solis
+BOOT_TOOLS_INITRD=/usr/lib/solis-boot/initramfs_debian.cpio.gz
+REFS=/usr/lib/solis-boot/reference-images.sha256
+REC=/run/solis-boot.id
+GEN=systemd-gpt-auto-generator
+SLOT_MAX=25165824
+bad=0
+
+case "${1:-}" in
+'') ;;
+-h | --help) sed -n '3,45p' "$0"; exit 0 ;;
+*) sed -n '3,45p' "$0" >&2; exit 2 ;;
+esac
+
+ok() { echo "  ok    $*"; }
+no() { echo "  FAIL  $*"; bad=1; }
+
+T=$(mktemp -d /run/solis-cutover.XXXXXX) || { echo "cannot make a work directory in /run" >&2; exit 1; }
+trap 'rm -rf "$T"' EXIT
+
+# the device number of block device node $1 (not a symlink), as sysfs writes it
+node_dev() {
+	[ -b "$1" ] && [ ! -L "$1" ] || return 1
+	h=$(stat -c '%t %T' -- "$1" 2>/dev/null) || return 1
+	# shellcheck disable=SC2086
+	set -- $h
+	[ $# = 2 ] && echo "$((0x$1)):$((0x$2))"
+}
+
+# pinned <kernel name> <number> <GPT name> <start> <sectors>: that partition
+# of mmcblk0, by number, name, geometry and device number of its node
+pinned() {
+	q=/sys/class/block/$1
+	[ -d "/sys/block/mmcblk0/$1" ] &&
+		[ "$(cat "$q/partition" 2>/dev/null)" = "$2" ] &&
+		[ "$(sed -n 's/^PARTNAME=//p' "$q/uevent" 2>/dev/null)" = "$3" ] &&
+		[ "$(cat "$q/start" 2>/dev/null)" = "$4" ] &&
+		[ "$(cat "$q/size" 2>/dev/null)" = "$5" ] &&
+		[ "$(node_dev "/dev/$1")" = "$(cat "$q/dev" 2>/dev/null)" ]
+}
+
+# get <key> <text>: the value of the line key=... in text
+get() {
+	printf '%s\n' "$2" | sed -n "s/^$1=//p" | head -n 1
+}
+
+hex64() {
+	[ "${#1}" = 64 ] && case "$1" in *[!0-9a-f]*) false ;; *) true ;; esac
+}
+
+# intact <package> <path>...: the package is installed and owns each path;
+# each is a regular file with exactly one record in the package's md5sums,
+# which it matches; dpkg --verify of the package succeeds and reports none of
+# them.  Sets IN_WHY to what failed.
+intact() {
+	ipk=$1
+	shift
+	IN_WHY="$ipk is not installed"
+	dpkg-query -W -f '${db:Status-Abbrev}' "$ipk" 2>/dev/null | grep -q '^ii' || return 1
+	IN_WHY="cannot list the files of $ipk"
+	il=$(dpkg-query -L "$ipk" 2>/dev/null) || return 1
+	IN_WHY="dpkg --verify $ipk fails"
+	iv=$(dpkg --verify "$ipk" 2> "$T/verify.err") && [ ! -s "$T/verify.err" ] || return 1
+	IN_WHY="no readable md5sums of $ipk"
+	im=$(dpkg-query --control-path "$ipk" md5sums 2>/dev/null) && [ -n "$im" ] && [ -f "$im" ] &&
+		[ ! -L "$im" ] && [ -r "$im" ] || return 1
+	for ip in "$@"; do
+		IN_WHY="$ip is not a file of $ipk"
+		printf '%s\n' "$il" | grep -qxF -- "$ip" || return 1
+		IN_WHY="$ip is not a regular file"
+		[ -f "$ip" ] && [ ! -L "$ip" ] || return 1
+		IN_WHY="dpkg --verify reports $ip"
+		printf '%s\n' "$iv" | awk -v p="$ip" '$NF == p { f = 1 } END { exit !f }' && return 1
+		IN_WHY="$ipk's md5sums has no single record of $ip"
+		isum=$(awk -v p="${ip#/}" '
+			substr($0, 33, 2) == "  " && substr($0, 35) == p { n++; s = substr($0, 1, 32) }
+			END { if (n != 1 || s !~ /^[0-9a-f]+$/ || length(s) != 32) exit 1; print s }' "$im") || return 1
+		IN_WHY="$ip does not match its md5sums record"
+		iget=$(md5sum < "$ip") || return 1
+		[ "${iget%% *}" = "$isum" ] || return 1
+	done
+	IN_WHY=
+	return 0
+}
+
+# rd <path> <f|b> <bytes> [<major:minor>]: copy <path> to standard output
+# from one descriptor, opened without following a symlink or blocking and
+# checked by fstat: a regular file (f; at most <bytes> + 1 bytes, so a
+# larger one shows) or exactly <bytes> bytes of the block device of that
+# number (b)
+rd() {
+	perl -e '
+use strict;
+use Fcntl qw(O_RDONLY O_NOFOLLOW O_NONBLOCK);
+my ($p, $t, $n, $dev) = @ARGV;
+sysopen(my $f, $p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK) or exit 1;
+my @s = stat($f) or exit 1;
+if ($t eq "f") {
+	exit 1 unless -f _;
+	$n++;
+} else {
+	my $r = $s[6];
+	exit 1 unless -b _ && sprintf("%d:%d", ($r >> 8) & 0xfff, ($r & 0xff) | (($r >> 12) & 0xfff00)) eq $dev;
+}
+binmode(STDOUT);
+while ($n > 0) {
+	my $k = sysread($f, my $b, $n > 1048576 ? 1048576 : $n);
+	exit 1 unless defined $k;
+	last if $k == 0;
+	print STDOUT $b or exit 1;
+	$n -= $k;
+}
+close(STDOUT) or exit 1;
+exit($t eq "b" && $n > 0 ? 1 : 0);
+' "$@"
+}
+
+# --- the root, and what booted it
+src=$(findmnt -n -o SOURCE / 2>/dev/null)
+l=${src##*/}
+ud_dev=$(cat /sys/class/block/mmcblk0p33/dev 2>/dev/null)
+if ! pinned mmcblk0p33 33 userdata 3948544 11288543; then
+	no "userdata is not mmcblk0p33, partition 33 named userdata at sectors 3948544+11288543"
+elif [ ! -e "/sys/block/$l/loop/backing_file" ]; then
+	no "/ is $src, not debian.img through a loop device: nothing to migrate"
+else
+	back=$(cat "/sys/block/$l/loop/backing_file")
+	# shellcheck disable=SC2046
+	set -- $(losetup -l -n --raw -O BACK-MAJ:MIN,BACK-INO "$src" 2>/dev/null)
+	if [ "$back" = /run/initramfs/backing/debian.img ] && [ "${1:-}" = "$ud_dev" ] &&
+		[ "${2:-}" = "$(stat -c %i -- "$back" 2>/dev/null)" ]; then
+		ok "/ is $src, the image $back on userdata ($ud_dev, inode $2) (loop mode)"
+	else
+		no "/ is $src on '$back' (device ${1:-?}, inode ${2:-?}), not debian.img on userdata ($ud_dev)"
+	fi
+fi
+
+rec=
+if [ -f "$REC" ] && [ ! -L "$REC" ] && [ "$(stat -c %u -- "$REC")" = 0 ]; then
+	rec=$(cat "$REC")
+fi
+rec_tree=$(get TREE_ID "$rec")
+if hex64 "$rec_tree" && [ "$(get DEB_MODE "$rec")" = loop ] && [ "$(get ROOT_DEVICE "$rec")" = "$src" ]; then
+	ok "this boot went through the dual-mode stage 3 in loop mode (unpacked tree $rec_tree, measured before it ran)"
+else
+	no "this boot has no dual-mode stage 3 record of a loop-mode handover onto $src ($REC)"
+	rec_tree=
+fi
+
+mode=
+[ -r /proc/device-tree/firmware/android/mode ] && mode=$(tr -d '\0' < /proc/device-tree/firmware/android/mode)
+if [ "$mode" = normal ] && [ "$(get BOOT_MODE "$rec")" = normal ]; then
+	ok "booted in normal mode (from the boot slot)"
+elif [ -z "$mode" ]; then
+	no "LK reported no boot mode (/proc/device-tree/firmware/android/mode): cannot tell which slot booted"
+else
+	no "booted in '$mode' mode, not from the boot slot"
+fi
+
+# --- packages and what they install
+for p in solis-boot-tools solis-system; do
+	v=$(dpkg-query -W -f '${db:Status-Abbrev}${Version}' "$p" 2>/dev/null)
+	case "$v" in
+	"ii "*)
+		if dpkg --compare-versions "${v#ii }" ge "$MIN"; then
+			ok "$p ${v#ii } installed"
+		else
+			no "$p ${v#ii } is older than $MIN (apt full-upgrade)"
+		fi
+		;;
+	*) no "$p is not installed (apt install $p)" ;;
+	esac
+done
+if intact solis-boot-tools "$MK" "$BOOT_TOOLS_INITRD" "$REFS" /usr/sbin/solis-bootimg &&
+	intact solis-system /usr/local/sbin/solis-cutover-check /usr/share/solis-system/gpt-auto-generator.mask \
+		/usr/local/sbin/solis-grow-root; then
+	ok "the files of solis-boot-tools and solis-system used here match their md5sums records (dpkg --verify agrees)"
+else
+	no "package files used here: $IN_WHY (reinstall the package)"
+fi
+
+gpt_auto=
+# shellcheck disable=SC2013
+for a in $(cat /proc/cmdline 2>/dev/null); do
+	case "$a" in systemd.gpt_auto=*) gpt_auto=${a#systemd.gpt_auto=} ;; esac
+done
+# gen_state <dir>...: what systemd makes of the generator in these
+# directories, in this order (conf_files_list with CONF_FILES_FILTER_MASKED,
+# CONF_FILES_REGULAR and CONF_FILES_EXECUTABLE): the first entry that
+# exists after following symlinks decides, if it is empty or a character
+# device (masked: only the null device is taken here) or a regular
+# executable (active); anything else is skipped
+gen_state() {
+	for d in "$@"; do
+		f=$d/systemd/system-generators/$GEN
+		[ -e "$f" ] || continue
+		if [ -c "$f" ] && [ "$(stat -L -c '%t:%T' -- "$f" 2>/dev/null)" != 1:3 ]; then
+			echo "$f is a character device other than /dev/null (not taken as a mask here)"
+			return 1
+		fi
+		if [ -c "$f" ] || { [ -f "$f" ] && [ ! -s "$f" ]; }; then
+			echo "masked in $d/systemd/system-generators"
+			return 0
+		fi
+		if [ -f "$f" ] && [ -x "$f" ]; then
+			echo "$f is active"
+			return 1
+		fi
+	done
+	echo "not installed"
+	return 0
+}
+case "$gpt_auto" in
+0 | no | false | off) run_why="masked by systemd.gpt_auto=$gpt_auto on the kernel command line"; run_ok=0 ;;
+*) run_ok=0; run_why=$(gen_state /run /etc /usr/local/lib /usr/lib) || run_ok=1 ;;
+esac
+disk_ok=0
+disk_why=$(gen_state /etc /usr/local/lib /usr/lib) || disk_ok=1
+if [ "$run_ok" = 0 ] && [ "$disk_ok" = 0 ]; then
+	ok "$GEN: this boot $run_why; on disk $disk_why"
+else
+	[ "$run_ok" = 0 ] || no "$GEN for this boot: $run_why"
+	[ "$disk_ok" = 0 ] || no "$GEN on disk (without /run, as a direct root starts): $disk_why (solis-system $MIN or newer masks it in /etc)"
+fi
+
+if [ -f /usr/local/sbin/solis-grow-root ] && [ -x /usr/local/sbin/solis-grow-root ]; then
+	ok "solis-grow-root present"
+else
+	no "solis-grow-root missing (solis-system $MIN or newer)"
+fi
+
+# --- the candidate, the running boot and the two slots
+krel=$(uname -r)
+cand_ok=0
+n=
+if [ -L "$CAND" ] || [ ! -f "$CAND" ]; then
+	no "no staged candidate: $CAND is not a regular file (sudo solis-bootimg build \"\$(uname -r)\")"
+elif ! rd "$CAND" f "$SLOT_MAX" > "$T/cand.img"; then
+	no "$CAND cannot be read as a regular file"
+elif ! n=$(stat -c %s "$T/cand.img") || [ "$n" -lt 1 ] || [ "$n" -gt "$SLOT_MAX" ]; then
+	no "$CAND is ${n:-?} bytes: not a boot image for a 24 MiB slot"
+elif ! "$MK" check "$T/cand.img" > "$T/check.out" 2>&1; then
+	no "$CAND is not a valid LK boot image (mkbootimg_solis check: $(grep -m 1 'FAIL' "$T/check.out" | sed 's/^ *//'))"
+elif ! id=$("$MK" identity "$T/cand.img" 2> "$T/id.err"); then
+	no "the ramdisk of $CAND is not the dual-mode stage 3 ($(sed 's/^mkbootimg_solis: //' "$T/id.err" | head -n 1))"
+else
+	kid=
+	vml=/boot/vmlinuz-$krel
+	kdtb=/usr/lib/solis-kernel/$krel/mt6739-skyroam-solis-lite-wifi.dtb
+	knotes=/usr/lib/solis-kernel/$krel/kernel-notes.sha256
+	kpkg=$(dpkg-query -S "$vml" 2>/dev/null | sed -n '1s/: .*//p')
+	IN_WHY="no package owns $vml"
+	[ -z "$kpkg" ] || kid=$("$MK" kernel-id --zimage "$vml" --dtb "$kdtb" 2>/dev/null)
+	notes=$(sha256sum /sys/kernel/notes 2>/dev/null | cut -c1-64)
+	bt_id=$("$MK" cpio-id "$BOOT_TOOLS_INITRD" 2>/dev/null)
+	if [ "$(get IMAGE_BYTES "$id")" != "$n" ]; then
+		no "$CAND is $n bytes, its boot image $(get IMAGE_BYTES "$id"): not exactly one image"
+	elif [ "$(get LAYOUT "$id")" != dual ]; then
+		no "the ramdisk of $CAND is not the dual-mode stage 3 (variant $(get VARIANT "$id"))"
+	elif [ -z "$kpkg" ] || ! intact "$kpkg" "$vml" "$kdtb" "$knotes" || [ -z "$kid" ]; then
+		no "no intact Solis kernel package for the running release $krel: ${IN_WHY:-$vml with $kdtb is not a Solis kernel}"
+	elif [ "$(get KERNEL_SHA256 "$id")" != "$kid" ]; then
+		no "the kernel of $CAND is not the one of $kpkg ($vml with its DTB): it is for another kernel"
+	elif [ "$(get KERNEL_NOTES "$id")" != "$notes" ] || [ "$(cat "$knotes" 2>/dev/null)" != "$notes" ]; then
+		no "$CAND is for another kernel (notes $(get KERNEL_NOTES "$id"), $kpkg's $(cat "$knotes" 2>/dev/null), running $notes)"
+	elif [ "$(get INITRAMFS_ID "$id")" != "$bt_id" ]; then
+		no "the stage 3 base of $CAND ($(get INITRAMFS_ID "$id")) is not the one of the installed solis-boot-tools ($bt_id): sudo solis-bootimg build \"\$(uname -r)\" again"
+	elif [ "$(get TREE_ID "$id")" != "$rec_tree" ]; then
+		no "this boot's unpacked initramfs (${rec_tree:-not recorded}) is not the candidate's ($(get TREE_ID "$id")): boot the candidate first"
+	else
+		ok "the candidate ($n bytes, $(get VARIANT "$id")) is the dual-mode stage 3 this boot runs, with $kpkg's kernel (boot bundle $(get BOOT_BUNDLE_ID "$id"))"
+		cand_ok=1
+	fi
+fi
+
+if ! pinned mmcblk0p25 25 boot 553216 49152; then
+	no "the boot slot is not mmcblk0p25, partition 25 named boot at sectors 553216+49152"
+elif [ "$cand_ok" != 1 ]; then
+	no "the boot slot cannot be compared with a candidate that failed its checks"
+elif ! rd /dev/mmcblk0p25 b "$n" "$(cat /sys/class/block/mmcblk0p25/dev)" > "$T/boot.img"; then
+	no "the boot slot mmcblk0p25 cannot be read"
+elif cmp -s -- "$T/cand.img" "$T/boot.img"; then
+	ok "the boot slot mmcblk0p25 holds the candidate ($n bytes)"
+else
+	no "the boot slot mmcblk0p25 does not hold $CAND: promote it (solis-flash, or mtk.py w boot) and boot it"
+fi
+
+if ! pinned mmcblk0p2 2 recovery 2112 49152; then
+	no "the recovery slot is not mmcblk0p2, partition 2 named recovery at sectors 2112+49152"
+elif ! rd /dev/mmcblk0p2 b "$SLOT_MAX" "$(cat /sys/class/block/mmcblk0p2/dev)" > "$T/rec.img"; then
+	no "the recovery slot mmcblk0p2 cannot be read"
+elif ! "$MK" check "$T/rec.img" > /dev/null 2>&1 || ! rid=$("$MK" identity "$T/rec.img" 2> "$T/rid.err"); then
+	no "the recovery slot mmcblk0p2 holds no valid Solis boot image (Stock Android, nothing, or a ramdisk that is not Solis: $(sed 's/^mkbootimg_solis: //' "$T/rid.err" 2>/dev/null | head -n 1)): flash the candidate there too"
+else
+	rn=$(get IMAGE_BYTES "$rid")
+	rsha=$(head -c "$rn" "$T/rec.img" | sha256sum | cut -c1-64)
+	rname=$(awk -v s="$rsha" '$1 == s { print $2; exit }' "$REFS" 2>/dev/null)
+	if [ "$cand_ok" = 1 ] && [ "$rn" = "$n" ] && cmp -s -n "$n" -- "$T/cand.img" "$T/rec.img"; then
+		ok "the recovery slot mmcblk0p2 holds the candidate as well"
+	elif [ -n "$rname" ]; then
+		ok "the recovery slot mmcblk0p2 holds $rname of this release's reference build ($(get VARIANT "$rid"), sha256 $rsha)"
+	else
+		no "the recovery slot mmcblk0p2 holds a Solis image ($(get VARIANT "$rid"), sha256 $rsha) that is neither the candidate nor a reference image of this release: flash the candidate there too"
+	fi
+fi
+
+if [ "$bad" = 0 ]; then
+	echo "ready: power off (sudo systemctl poweroff) and back up userdata (step 2)"
+	exit 0
+fi
+echo "NOT ready for step 2"
+exit 1

@@ -2,7 +2,8 @@
 # Background supervisor, respawned by init.  Every 2 seconds it
 #   - services the hardware watchdog (the kernel only does so for the first
 #     60 s, CONFIG_WATCHDOG_OPEN_TIMEOUT),
-#   - enforces the hard reboot deadline,
+#   - enforces the hard reboot deadline (once a dead owner's hold that is
+#     waiting for its relock has been relocked, or a bounded grace is over),
 #   - brings up the USB gadget and reflects its state on the LEDs,
 #   - publishes the kernel log for the built-in web server.
 # All state is derived from /proc/uptime and files in /run, so being
@@ -53,8 +54,8 @@ pet() {
 		pets_fail=$((pets_fail + 1))
 		return 1
 	fi
-	echo -n k >&3
-	pet_rc=$?
+	pet_rc=0
+	echo -n k >&3 || pet_rc=1
 	if [ "$pet_rc" = 0 ]; then
 		pets_ok=$((pets_ok + 1))
 	else
@@ -67,12 +68,124 @@ pet() {
 mled() {
 	mlog "led $1 <- $2 ..."
 	if [ -w "/sys/class/leds/$1/brightness" ]; then
-		echo "$2" > "/sys/class/leds/$1/brightness"
-		mled_rc=$?
+		mled_rc=0
+		echo "$2" > "/sys/class/leds/$1/brightness" || mled_rc=1
 	else
 		mled_rc=absent
 	fi
 	mlog "led $1 <- $2 done (rc $mled_rc)"
+}
+
+# process $1 has start time $2 (field 22 of its stat; "" for any)
+alive_as() {
+	[ -d "/proc/$1" ] || return 1
+	[ -z "$2" ] && return 0
+	[ "$(awk '{ sub(/^.*\)[[:space:]]+/, ""); print $20 }' "/proc/$1/stat" 2>/dev/null)" = "$2" ]
+}
+
+# The relock after a dead owner, as a worker of its own (relock_worker
+# <hold tag> <pid> <start>): the loop below starts it in the background (a
+# subshell that has closed the watchdog and lock descriptors with exec: ash
+# keeps a copy of a descriptor a function's redirection closes, and the
+# worker would then wait on the hold lock it holds itself), at most one at a
+# time ($RELOCK_RUN: its PID and start time), and goes on
+# servicing the watchdog, since the claim below can wait in the kernel for
+# another one and writing force_ro drains the MMC queue.  Under the hold
+# lock, while the hold still has that tag and its owner is still dead,
+# nothing holds the maintenance lock (no surviving child such as a checker
+# or solis-rawio of the dead parent's transaction) and no eMMC filesystem is
+# mounted here, force_ro is set only by solis-guard while it holds an
+# exclusive claim on the whole disk, which the kernel refuses as long as
+# anything holds any of its partitions (a lazily unmounted filesystem, one
+# in another namespace, a checker): until then the hold and stage 3's state
+# stay as they are.  Then every node is made read-only, and hold and state
+# are removed only after full RO confirmation.  Without solis-guard (the
+# rescue images of stages 1 and 2, where nothing takes a hold) a stale hold
+# is left alone.
+RELOCK_RUN=/run/solis-relock.run
+relock_worker() {
+	rw_rc=0
+	(
+		exec 9>> /run/solis-hold.lock || exit 5
+		flock 9 || exit 5
+		[ "$(cut -d' ' -f1 /run/solis-debian.hold 2>/dev/null)" = "$1" ] || exit 6
+		! alive_as "$2" "$3" || exit 6
+		exec 8>> /run/solis-maint.lock
+		flock -n 8 || exit 1
+		[ -r /proc/self/mountinfo ] || exit 1
+		mmc_mnt=$(awk '
+			BEGIN {
+				cnt = 0
+				bad = 0
+				cmd = "for d in /sys/class/block/mmcblk0 /sys/class/block/mmcblk0p*; do [ -e \"$d\" ] || continue; if val=$(cat \"$d/dev\" 2>/dev/null) && [ -n \"$val\" ]; then printf \"%s\\n\" \"$val\"; else echo BAD_DEV; fi; done"
+				while ((cmd | getline d) > 0) {
+					if (d == "BAD_DEV") { bad = 1; continue }
+					if (d ~ /^[0-9]+:[0-9]+$/) { devs[d] = 1; cnt++ } else { bad = 1 }
+				}
+				if (close(cmd) != 0) bad = 1
+				for (i = 1; i <= 34; i++) {
+					if (system("[ -r /sys/class/block/mmcblk0p" i "/dev ]") != 0) bad = 1
+				}
+			}
+			$3 in devs { print $3; exit }
+			$3 ~ /^7:/ { print "loop:" $3; exit }
+			END { if (NR == 0 || bad || cnt < 35) print "UNREADABLE" }
+		' /proc/self/mountinfo 2>/dev/null) || exit 1
+		[ -z "$mmc_mnt" ] || exit 1
+		[ -x /usr/local/bin/solis-guard ] || exit 3
+		/usr/local/bin/solis-guard relock /dev/mmcblk0 /sys/block/mmcblk0/force_ro 2>/dev/null || exit 4
+		setro_bad=0
+		for b in /sys/class/block/mmcblk*; do
+			[ -e "$b/ro" ] || continue
+			blockdev --setro "/dev/${b##*/}" 2>/dev/null || setro_bad=1
+		done
+		all_ro=1
+		[ "$(cat /sys/block/mmcblk0/force_ro 2>/dev/null)" = 1 ] || all_ro=0
+		for b in /sys/class/block/mmcblk*; do
+			[ -e "$b/ro" ] || continue
+			[ "$(cat "$b/ro" 2>/dev/null)" = 1 ] || all_ro=0
+		done
+		[ "$setro_bad" = 0 ] && [ "$all_ro" = 1 ] || exit 2
+		rm -f /run/solis-debian.hold /run/solis-debian.state || exit 2
+		exit 0
+	) || rw_rc=$?
+	case $rw_rc in
+	0) mlog "stale hold from dead pid $2: relocked all mmcblk nodes under an exclusive claim on mmcblk0, removed the hold and the stage 3 state" ;;
+	1) mlog "WARNING: stale hold from dead pid $2: deferred (maintenance lock held, or eMMC mounted here)" ;;
+	3) mlog "WARNING: stale hold from dead pid $2: no solis-guard to relock under an exclusive claim; left alone" ;;
+	4) mlog "WARNING: stale hold from dead pid $2: deferred, mmcblk0 still held by something (exclusive claim refused); hold and state kept" ;;
+	5) mlog "WARNING: stale hold from dead pid $2: deferred (cannot take the hold lock)" ;;
+	6) ;;
+	*) mlog "WARNING: stale hold from dead pid $2: relocked, but not every mmcblk node is read-only; hold and state kept" ;;
+	esac
+}
+
+relock_running() {
+	rr=$(cat "$RELOCK_RUN" 2>/dev/null) || return 1
+	case "$rr" in [0-9]*:[0-9]*) ;; *) return 1 ;; esac
+	alive_as "${rr%%:*}" "${rr#*:}"
+}
+
+# A dead owner's hold still waits for its relock, or the worker runs.  When
+# the hard deadline has passed meanwhile (a leased repair was killed and its
+# checker has just ended, say), the reboot waits for that relock, at most
+# RELOCK_GRACE_SECS from the moment it was first put off, with the watchdog
+# serviced all along; then it goes ahead either way.  That moment is put off
+# only once it is recorded in $DEADLINE_CLEANUP (written, renamed into place
+# and read back: a respawned monitor goes on from it) and is kept in this
+# process as well; if it cannot be recorded, the reboot is not put off.
+RELOCK_GRACE_SECS=120
+DEADLINE_CLEANUP=/run/solis-deadline-cleanup
+grace_from=
+relock_pending() {
+	relock_running && return 0
+	rp_t=$(cut -d' ' -f1 /run/solis-debian.hold 2>/dev/null)
+	case "$rp_t" in pid=*) rp_t=${rp_t#pid=} ;; *) return 1 ;; esac
+	rp_p=${rp_t%%:*}
+	rp_s=
+	case "$rp_t" in *:start=*) rp_s=${rp_t#*:start=} ;; esac
+	case "$rp_p:$rp_s" in :* | *[!0-9:]*) return 1 ;; esac
+	! alive_as "$rp_p" "$rp_s"
 }
 
 n=0
@@ -90,7 +203,37 @@ while :; do
 		# Without a readable clock the deadline cannot be enforced, so that
 		# is handled exactly like the deadline itself: no more watchdog
 		# service, reboot.
-		if [ "$now_ok" = 0 ] || [ "$now" -ge "$HARD_DEADLINE_SECS" ]; then
+		grace=0
+		if [ "$now_ok" = 1 ] && [ "$now" -ge "$HARD_DEADLINE_SECS" ]; then
+			if relock_pending; then
+				if [ -z "$grace_from" ]; then
+					gs=$(cat "$DEADLINE_CLEANUP" 2>/dev/null)
+					case "$gs" in
+					'' | *[!0-9]*)
+						if { echo "$now" > "$DEADLINE_CLEANUP.tmp"; } 2>/dev/null &&
+							mv -f "$DEADLINE_CLEANUP.tmp" "$DEADLINE_CLEANUP" 2>/dev/null &&
+							[ "$(cat "$DEADLINE_CLEANUP" 2>/dev/null)" = "$now" ]; then
+							grace_from=$now
+							mlog "hard deadline (${HARD_DEADLINE_SECS}s) reached while a dead owner's hold waits for its relock: finishing that first (at most ${RELOCK_GRACE_SECS}s), still servicing the watchdog"
+						else
+							rm -f "$DEADLINE_CLEANUP.tmp" 2>/dev/null
+							mlog "WARNING: hard deadline (${HARD_DEADLINE_SECS}s) reached while a dead owner's hold waits for its relock, but its start cannot be recorded in $DEADLINE_CLEANUP: the wait could not be bounded, so there is none"
+						fi
+						;;
+					*) grace_from=$gs ;;
+					esac
+				fi
+				if [ -n "$grace_from" ] && [ $((now - grace_from)) -lt "$RELOCK_GRACE_SECS" ]; then
+					grace=1
+				elif [ -n "$grace_from" ]; then
+					mlog "WARNING: the dead owner's hold was not relocked within ${RELOCK_GRACE_SECS}s of the deadline: rebooting with the hold and the eMMC as they are"
+				fi
+			elif [ -e "$DEADLINE_CLEANUP" ]; then
+				mlog "the dead owner's hold was relocked (all mmcblk nodes read-only, hold and state removed) before the deadline reboot"
+				rm -f "$DEADLINE_CLEANUP"
+			fi
+		fi
+		if [ "$grace" = 0 ] && { [ "$now_ok" = 0 ] || [ "$now" -ge "$HARD_DEADLINE_SECS" ]; }; then
 			if [ "$now_ok" = 0 ]; then
 				mlog "cannot read the uptime ('$now') while the hard deadline is armed: rebooting"
 			else
@@ -117,7 +260,7 @@ while :; do
 		rm -f /run/solis-deadline-led
 		led_trigger signal_red none
 		led signal_red 0
-		mlog "hard deadline cancelled: $STAY_UP_FILE exists"
+		mlog "hard deadline cancelled: $STAY_UP_FILE exists (or the lease of a maintenance command started with it)"
 	fi
 
 	if [ "$wdt" != 1 ] && open_wdt; then
@@ -145,11 +288,9 @@ while :; do
 	# a partition it names the devices it needs writable in /run/solis-debian.hold
 	# (optionally prefixed with "pid=<PID>:start=<TICKS> " or "pid=<PID> ").
 	# Serialize with /run/solis-hold.lock using non-blocking flock so monitor
-	# never stalls watchdog petting and never races an in-flight unlock.  For a
-	# pid-tagged hold whose owner is dead (verified by PID+starttime AND non-blocking
-	# /run/solis-maint.lock so no surviving child holds the maint lock) with zero
-	# eMMC mounts, relock every node and drop the stale hold only after full RO
-	# confirmation.
+	# never stalls watchdog petting and never races an in-flight unlock.  A
+	# pid-tagged hold whose owner is dead (PID and start time) goes to the
+	# relock worker above; its nodes are left as they are meanwhile.
 	if (
 		exec 9>> /run/solis-hold.lock 3>&-
 		flock -n 9 || exit 0
@@ -179,65 +320,12 @@ while :; do
 			case "$hold_start" in
 			*[!0-9]*) hold_start= ;;
 			esac
-			owner_dead=0
-			if [ -n "$hold_pid" ]; then
-				if [ ! -d "/proc/$hold_pid" ]; then
-					owner_dead=1
-				elif [ -n "$hold_start" ] && [ -r "/proc/$hold_pid/stat" ]; then
-					cur_start=$(awk '{
-						sub(/^.*\)[[:space:]]+/, "")
-						print $20
-					}' "/proc/$hold_pid/stat" 2>/dev/null)
-					[ -n "$cur_start" ] && [ "$cur_start" != "$hold_start" ] && owner_dead=1
-				fi
-			fi
-			if [ "$owner_dead" = 1 ]; then
-				# Non-blocking maint lock check ensures no surviving child (e.g. solis-rawio)
-				# is still executing under the dead parent's maintenance transaction.
-				if (
-					exec 8>> /run/solis-maint.lock
-					flock -n 8 || exit 1
-					[ -r /proc/self/mountinfo ] || exit 1
-					mmc_mnt=$(awk '
-						BEGIN {
-							cnt = 0
-							bad = 0
-							cmd = "for d in /sys/class/block/mmcblk0 /sys/class/block/mmcblk0p*; do [ -e \"$d\" ] || continue; if val=$(cat \"$d/dev\" 2>/dev/null) && [ -n \"$val\" ]; then printf \"%s\\n\" \"$val\"; else echo BAD_DEV; fi; done"
-							while ((cmd | getline d) > 0) {
-								if (d == "BAD_DEV") { bad = 1; continue }
-								if (d ~ /^[0-9]+:[0-9]+$/) { devs[d] = 1; cnt++ } else { bad = 1 }
-							}
-							if (close(cmd) != 0) bad = 1
-							for (i = 1; i <= 34; i++) {
-								if (system("[ -r /sys/class/block/mmcblk0p" i "/dev ]") != 0) bad = 1
-							}
-						}
-						$3 in devs { print $3; exit }
-						$3 ~ /^7:/ { print "loop:" $3; exit }
-						END { if (NR == 0 || bad || cnt < 35) print "UNREADABLE" }
-					' /proc/self/mountinfo 2>/dev/null) || exit 1
-					[ -z "$mmc_mnt" ] || exit 1
-					setro_bad=0
-					echo 1 > /sys/block/mmcblk0/force_ro 2>/dev/null || setro_bad=1
-					for b in /sys/class/block/mmcblk*; do
-						[ -e "$b/ro" ] || continue
-						blockdev --setro "/dev/${b##*/}" 2>/dev/null || setro_bad=1
-					done
-					all_ro=1
-					[ "$(cat /sys/block/mmcblk0/force_ro 2>/dev/null)" = 1 ] || all_ro=0
-					for b in /sys/class/block/mmcblk*; do
-						[ -e "$b/ro" ] || continue
-						[ "$(cat "$b/ro" 2>/dev/null)" = 1 ] || all_ro=0
-					done
-					[ "$setro_bad" = 0 ] && [ "$all_ro" = 1 ] || exit 2
-					rm -f /run/solis-debian.hold || exit 2
-					exit 0
-				); then
-					hold_raw=
-					mlog "stale hold from dead pid $hold_pid: relocked all mmcblk nodes and removed hold"
-				else
-					mlog "WARNING: stale hold from dead pid $hold_pid: deferred or failed full relock check"
-				fi
+			if [ -n "$hold_pid" ] && ! alive_as "$hold_pid" "$hold_start" && ! relock_running; then
+				(
+					exec 3>&- 7>&- 8>&- 9>&- < /dev/null
+					relock_worker "pid=$hold_tag" "$hold_pid" "$hold_start"
+				) &
+				echo "$!:$(awk '{ sub(/^.*\)[[:space:]]+/, ""); print $20 }' "/proc/$!/stat" 2>/dev/null)" > "$RELOCK_RUN"
 			fi
 		fi
 		hold=" $hold_raw "

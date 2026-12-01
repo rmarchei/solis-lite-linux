@@ -393,7 +393,10 @@ def test_flash(check):
     good = (K7 / "boot_mainline7_stage2.img").read_bytes()
     g_sha, g_len = _sha(good), len(good)
     g_secs = g_len // 512
-    base_notes_sha = _sha((K7 / "out/build-arm/.notes.bin").read_bytes())
+    ident = subprocess.run(["perl", str(K7 / "deb-kernel/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis"),
+                            "identity", str(K7 / "boot_mainline7_stage2.img")],
+                           capture_output=True, text=True, check=True).stdout
+    base_notes_sha = re.search(r"^KERNEL_NOTES=([0-9a-f]{64})$", ident, re.M).group(1)
     wrong_notes_sha = "0" * 64
     v = _make_boot_variants(good)
     img_files = {

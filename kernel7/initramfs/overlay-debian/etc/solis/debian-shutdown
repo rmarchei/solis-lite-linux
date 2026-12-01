@@ -3,15 +3,21 @@
 # runs this as the last thing before the machine goes down ($1 = reboot,
 # poweroff, halt or kexec).  The old root, i.e. Debian, is at /oldroot.
 #
-# The Debian root is an ext4 image on a loop device whose backing file lives on
-# Android's userdata (f2fs).  The initramfs parked the read-write mount of that
-# filesystem in /run/initramfs/backing; Debian only ever saw a read-only bind
-# of it.  Take all of it apart in the one order that works, check every step,
-# and put the eMMC's read-only flag back only when nothing is mounted on it any
-# more.  If a step fails, say so and stop there: a filesystem that could not be
+# DEB_MODE=loop: the Debian root is an ext4 image on a loop device whose
+# backing file lives on Android's userdata (f2fs).  The initramfs parked the
+# read-write mount of that filesystem in /run/initramfs/backing; Debian only
+# ever saw a read-only bind of it.
+# DEB_MODE=direct: the Debian root is the ext4 on userdata itself; there is
+# no loop device and nothing parked.
+# Take all of it apart in the one order that works, check every step, and put
+# the eMMC's read-only flag back only when nothing is mounted on it any more.
+# If a step fails, say so and stop there: a filesystem that could not be
 # unmounted is synced and left alone, never called clean.
 bb=/bin/busybox
+guard=/bin/solis-guard
+# shellcheck source=/dev/null
 . /etc/shutdown.env
+mode=${DEB_MODE:-loop}
 
 say() {
 	echo "solis-shutdown: $*" > /dev/kmsg 2>/dev/null
@@ -25,25 +31,50 @@ up() {
 	$bb cut -d. -f1 /proc/uptime
 }
 
+# process $1 exists and has not exited (a zombie has)
+alive() {
+	st=$($bb sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | $bb cut -d' ' -f1)
+	[ -n "$st" ] && [ "$st" != Z ] && [ "$st" != X ]
+}
+
 # systemd no longer services the watchdog once it has started this script
 # (RebootWatchdogSec only covered its own part).  Do it here, for a bounded
 # time, so that a slow unmount is not cut short and a stuck one still ends.
-wdt_pid=
+# The helper counts as servicing it once it has opened the device, written
+# to it once and said so, and is still running; without that the take-down
+# is only the reduced one below: no unmount, no relock, just remount
+# read-only, sync and reboot.  Those are storage I/O like any other, so no
+# time bound is promised for them; the watchdog left running by the boot
+# chain (not serviced here then) still resets a machine that hangs in them.
+supervised=1
 if [ -c /dev/watchdog ]; then
 	end=$(($(up) + ${DEB_SHUTDOWN_DEADLINE:-90}))
+	ready=/tmp/solis-wdt.ready
+	$bb rm -f "$ready"
 	(
 		exec 3> /dev/watchdog || exit 1
+		echo -n k >&3 || exit 1
+		: > "$ready" || exit 1
 		echo "solis-shutdown: servicing the watchdog until ${end}s uptime" > /dev/kmsg
 		while [ "$(up)" -lt "$end" ]; do
-			echo -n k >&3 || exit 1
 			$bb sleep 2 3>&-
+			echo -n k >&3 || exit 1
 		done
 		echo "solis-shutdown: still not done after ${DEB_SHUTDOWN_DEADLINE:-90}s: no longer servicing the watchdog" > /dev/kmsg
 	) &
-	wdt_pid=$!
+	wd=$!
+	n=0
+	while [ ! -e "$ready" ] && alive "$wd" && [ "$n" -lt 15 ]; do
+		$bb sleep 0.2
+		n=$((n + 1))
+	done
+	if [ ! -e "$ready" ] || ! alive "$wd"; then
+		supervised=0
+		$bb kill "$wd" 2>/dev/null
+	fi
 fi
 
-say "leaving Debian ($1)"
+say "leaving Debian ($1, $mode mode)"
 # for the emulator tests only: make this step take long (echo DEB_TEST_DELAY=N
 # >> /run/initramfs/etc/shutdown.env before shutting down)
 [ -n "$DEB_TEST_DELAY" ] && { say "test delay ${DEB_TEST_DELAY}s"; $bb sleep "$DEB_TEST_DELAY"; }
@@ -51,6 +82,10 @@ $bb sync
 
 clean=1
 loop=${DEB_LOOP##*/}
+if [ "$supervised" = 0 ]; then
+	say "NOT CLEAN: the watchdog could not be taken over (open, a first write): only the reduced take-down without it"
+	clean=0
+fi
 
 # 1. the parked read-write mount of Android's filesystem: out from under the
 #    old root, into this one.  Break mount propagation on both roots first; if
@@ -58,39 +93,46 @@ loop=${DEB_LOOP##*/}
 #    onto /backing, remove that empty clone before moving the original mount
 #    (the one loop0 references) from /oldroot/run/initramfs/backing -> /backing
 #    so we never stack two mounts on /backing.
+#    (direct mode: nothing is parked; only the propagation is broken)
 $bb mount --make-rprivate / 2>/dev/null
 $bb mount --make-rprivate /oldroot 2>/dev/null
-if mounted /backing && mounted /oldroot/run/initramfs/backing; then
-	$bb umount /backing 2>/dev/null
-fi
-if ! mounted /backing && mounted /oldroot/run/initramfs/backing; then
-	$bb mount -o move /oldroot/run/initramfs/backing /backing 2>/dev/null
-fi
-if ! mounted /backing; then
-	say "NOT CLEAN: could not take the userdata mount out of the old root"
-	clean=0
-fi
-
-# 2. everything below /oldroot, deepest first, and finally the Debian root
-if [ "$clean" = 1 ]; then
-	n=0
-	while mounted /oldroot && [ "$n" -lt 5 ]; do
-		for m in $($bb awk '$2 ~ /^\/oldroot(\/|$)/ { print $2 }' /proc/mounts | $bb sort -r); do
-			$bb umount "$m" 2>/dev/null || { [ "$m" != /oldroot ] && $bb umount -l "$m" 2>/dev/null; }
-		done
-		n=$((n + 1))
-		mounted /oldroot && $bb sleep 1
-	done
-	if mounted /oldroot; then
-		say "NOT CLEAN: the Debian root is still busy"
+if [ "$clean" = 1 ] && [ "$mode" = loop ]; then
+	if mounted /backing && mounted /oldroot/run/initramfs/backing; then
+		$bb umount /backing 2>/dev/null
+	fi
+	if ! mounted /backing && mounted /oldroot/run/initramfs/backing; then
+		$bb mount -o move /oldroot/run/initramfs/backing /backing 2>/dev/null
+	fi
+	if ! mounted /backing; then
+		say "NOT CLEAN: could not take the userdata mount out of the old root"
 		clean=0
-	else
-		say "Debian root unmounted"
 	fi
 fi
 
+# 2. everything below /oldroot, deepest first, and finally the Debian root
+#    (solis-guard umount-tree: mount points exactly as the kernel names
+#    them).  A mount that is not backed by userdata or a loop device and stays
+#    busy is detached lazily, as before - but only while no userdata- or
+#    loop-backed mount is stuck: a lazy unmount would hide such a mount (or
+#    its parent's subtree) from every check below while its filesystem can
+#    still write.
+pdev=$($bb cat "/sys/class/block/$DEB_PART/dev" 2>/dev/null)
+case "$pdev" in
+[0-9]*:[0-9]*) ;;
+*) say "NOT CLEAN: cannot read the device number of $DEB_PART"; clean=0 ;;
+esac
+if [ "$clean" = 1 ]; then
+	rc=0
+	left=$($guard umount-tree /oldroot "$pdev" '7:*' 2>/dev/kmsg) || rc=$?
+	case "$rc" in
+	0) say "Debian root unmounted" ;;
+	4) say "NOT CLEAN: cannot read the mount table"; clean=0 ;;
+	*) say "NOT CLEAN: the Debian root is still busy (userdata or a loop device still mounted on: $left)"; clean=0 ;;
+	esac
+fi
+
 # 3. the loop device - released only when its backing file is gone
-if [ "$clean" = 1 ] && [ -n "$loop" ]; then
+if [ "$clean" = 1 ] && [ "$mode" = loop ] && [ -n "$loop" ]; then
 	$bb losetup -d "$DEB_LOOP" 2>/dev/null
 	n=0
 	while [ -e "/sys/block/$loop/loop/backing_file" ] && [ "$n" -lt 25 ]; do
@@ -105,46 +147,49 @@ if [ "$clean" = 1 ] && [ -n "$loop" ]; then
 	fi
 fi
 
-# 4. Android's filesystem, synchronously: umount returns when it is unmounted.
-#    Retry briefly because __loop_clr_fd() removes sysfs backing_file before
-#    fput() finishes dropping the last reference to the backing image file.
+# 4. no mount of userdata left anywhere in this namespace, by device number
+#    (loop: Android's filesystem, synchronously; retried briefly because
+#    __loop_clr_fd() removes sysfs backing_file before fput() finishes
+#    dropping the last reference to the backing image file)
 if [ "$clean" = 1 ]; then
-	n=0
-	err=
-	while ( mounted /backing || [ -e "/sys/fs/f2fs/$DEB_PART" ] ) && [ "$n" -lt 25 ]; do
-		for m in $($bb awk -v d="/dev/$DEB_PART" '$1 == d { print $2 }' /proc/mounts | $bb sort -r); do
-			err=$($bb umount "$m" 2>&1)
-		done
-		mounted /backing && err=$($bb umount /backing 2>&1)
-		if ! mounted /backing && [ ! -e "/sys/fs/f2fs/$DEB_PART" ]; then
-			break
-		fi
-		$bb sleep 0.2
-		n=$((n + 1))
-	done
-	if mounted /backing || [ -e "/sys/fs/f2fs/$DEB_PART" ]; then
-		say "NOT CLEAN: $DEB_PART is still mounted (err='$err', mounts='$($bb grep "$DEB_PART" /proc/mounts | $bb tr '\n' ';')')"
+	rc=0
+	left=$($guard umount-dev "$pdev" 2>/dev/kmsg) || rc=$?
+	if [ "$rc" != 0 ]; then
+		say "NOT CLEAN: $DEB_PART is still mounted (status $rc, mounts: $left)"
 		clean=0
-	else
-		say "$DEB_PART unmounted cleanly"
 	fi
 fi
 
-# 5. read-only again - but never on top of a filesystem that is still mounted
-#    read-write (the driver would then refuse its remaining writes)
+# 5. read-only again, while solis-guard holds an exclusive claim on userdata:
+#    refused as long as any filesystem still holds it (one detached lazily
+#    somewhere and still writing its last blocks included), so the lock never
+#    lands on top of pending writes.  A refused claim is retried briefly.
 if [ "$clean" = 1 ]; then
-	echo 1 > "/sys/block/$DEB_DISK/force_ro" 2>/dev/null
+	n=0
+	while :; do
+		rc=0
+		$guard relock "/dev/$DEB_PART" "/sys/block/$DEB_DISK/force_ro" 2>/dev/kmsg || rc=$?
+		[ "$rc" = 3 ] && [ "$n" -lt 25 ] || break
+		$bb sleep 0.2
+		n=$((n + 1))
+	done
 	ro_now=$($bb cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
-	say "$DEB_DISK force_ro=$ro_now"
-	if [ "$ro_now" != 1 ]; then
-		say "NOT CLEAN: $DEB_DISK force_ro readback is '$ro_now', expected 1"
+	if [ "$rc" = 0 ] && [ "$ro_now" = 1 ]; then
+		say "$DEB_PART unmounted cleanly (exclusive claim held while relocking)"
+		say "$DEB_DISK force_ro=$ro_now"
+	else
+		say "NOT CLEAN: relocking $DEB_DISK failed (solis-guard status $rc, force_ro now '$ro_now')"
 		clean=0
 	fi
-else
-	# whatever is still mounted gets what it has in memory written out; f2fs
-	# is then at a checkpoint without the umount flag, and stage 3 will not
-	# unlock it again until Android has mounted and cleanly unmounted it
-	mounted /oldroot && $bb mount -o remount,ro /oldroot 2>/dev/null
+fi
+if [ "$clean" != 1 ]; then
+	# whatever is still mounted gets what it has in memory written out and,
+	# where possible, is made read-only.  loop: f2fs is then at a checkpoint
+	# without the umount flag, and stage 3 will not unlock it again until
+	# Android has mounted and cleanly unmounted it.  direct: e2fsck replays
+	# the ext4 journal at the next boot.
+	case "$pdev" in [0-9]*:[0-9]*) $guard remount-ro-dev "$pdev" 2>/dev/null ;; esac
+	$bb mount -o remount,ro /oldroot 2>/dev/null
 	$bb sync
 	say "take-down incomplete: synced only, $DEB_DISK left as it is (force_ro=$($bb cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null))"
 fi

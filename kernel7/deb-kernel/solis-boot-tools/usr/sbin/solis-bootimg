@@ -5,11 +5,20 @@
 # Skyroam Solis Lite (MT6739 / Little Kernel ANDROID! boot format).
 #
 # Never writes to raw eMMC partitions directly: packs & validates the LK boot
-# image into /boot/solis-boot-<krel>.img and stages it atomically under
-# /var/lib/solis/pending-boot/ for safe A/B promotion via solis-flash.
+# image into /boot/solis-boot-<krel>.img and stages it under
+# /var/lib/solis/pending-boot/ for safe A/B promotion via solis-flash.  The
+# staged candidate.img (a regular file), candidate.sha256 and candidate.meta
+# are one generation: written, synced and checked in a new directory beside
+# it (copied from the image this run built and verified, never from the
+# --output path another run may be writing), which pending-boot, a symlink,
+# is switched to in one rename, one build at a time (flock on
+# /var/lib/solis/.pending-boot.lock, which status takes too); a plain
+# pending-boot directory of an older solis-bootimg is exchanged for that
+# symlink in one renameat2 (mkbootimg_solis swap-path).  A reader sees the old
+# generation or the new one, never a mix or nothing, whatever stops a build.
 #
 # Usage:
-#   solis-bootimg build <krel> [--output PATH] [--no-stage] [--force-repack-modules]
+#   solis-bootimg build <krel> [--output PATH] [--no-stage]
 #   solis-bootimg verify <imgpath>
 #   solis-bootimg status
 #   solis-bootimg clean <krel>
@@ -27,7 +36,7 @@ STAGE_DIR="$R/var/lib/solis/pending-boot"
 usage() {
 	cat >&2 <<'EOF'
 Usage:
-  solis-bootimg build <krel> [--output PATH] [--no-stage] [--force-repack-modules]
+  solis-bootimg build <krel> [--output PATH] [--no-stage]
   solis-bootimg verify <imgpath>
   solis-bootimg status
   solis-bootimg clean <krel>
@@ -47,16 +56,6 @@ krel_valid() {
 	return 0
 }
 
-has_extra_modules() {
-	moddir=$1
-	for sub in updates extra; do
-		[ -d "$moddir/$sub" ] || continue
-		found=$(find "$moddir/$sub" -type f -name '*.ko' 2>/dev/null | head -n 1 || true)
-		[ -n "$found" ] && return 0
-	done
-	return 1
-}
-
 cmd_build() {
 	[ $# -ge 1 ] || usage
 	krel=$1
@@ -65,7 +64,6 @@ cmd_build() {
 
 	out_path="$BOOT_DIR/solis-boot-$krel.img"
 	do_stage=1
-	force_repack=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--output)
@@ -77,10 +75,6 @@ cmd_build() {
 			do_stage=0
 			shift
 			;;
-		--force-repack-modules)
-			force_repack=1
-			shift
-			;;
 		*) usage ;;
 		esac
 	done
@@ -90,7 +84,6 @@ cmd_build() {
 	dtb="$kmeta/mt6739-skyroam-solis-lite-wifi.dtb"
 	notes_sha_file="$kmeta/kernel-notes.sha256"
 	variant_file="$kmeta/initramfs-variant"
-	prebuilt_mods="$kmeta/modules_wifi.cpio.gz"
 	moddir="$MOD_BASE/$krel"
 
 	[ -x "$MKBOOT" ] || die "missing executable $MKBOOT"
@@ -99,31 +92,24 @@ cmd_build() {
 	[ -r "$BASE_INITRD" ] || die "missing stage-3 base initramfs $BASE_INITRD"
 	[ -r "$notes_sha_file" ] || die "missing kernel notes attestation $notes_sha_file"
 	[ -r "$variant_file" ] || die "missing initramfs variant file $variant_file"
+	variant=$(cat "$variant_file")
+	[ -d "$moddir" ] || die "missing modules directory $moddir"
 
 	tmp=$(mktemp -d "${TMPDIR:-/tmp}/solis-bootimg.XXXXXX")
 	trap 'rm -rf "$tmp"' EXIT
 
-	if [ "$force_repack" = 0 ] && [ -r "$prebuilt_mods" ] && ! has_extra_modules "$moddir"; then
-		mod_cpio=$prebuilt_mods
-		mod_source="prebuilt"
-	else
-		[ -d "$moddir" ] || die "missing modules directory $moddir"
-		mod_cpio="$tmp/modules.cpio.gz"
-		"$MKBOOT" pack-modules \
-			--modules-dir "$moddir" \
-			--krel "$krel" \
-			--notes-sha256 "$notes_sha_file" \
-			--variant "$variant_file" \
-			-o "$mod_cpio"
-		mod_source="repacked"
-	fi
-
+	"$MKBOOT" pack-bundle --base "$BASE_INITRD" --zimage "$vmlinuz" --dtb "$dtb" \
+		--notes-sha256 "$notes_sha_file" --variant "$variant" \
+		--modules-dir "$moddir" --krel "$krel" -o "$tmp/bundle.cpio.gz"
 	ramdisk="$tmp/initramfs_full.cpio.gz"
-	cat "$BASE_INITRD" "$mod_cpio" > "$ramdisk"
+	cat "$BASE_INITRD" "$tmp/bundle.cpio.gz" > "$ramdisk"
 
 	cand="$tmp/boot.img"
 	"$MKBOOT" pack --zimage "$vmlinuz" --dtb "$dtb" --ramdisk "$ramdisk" -o "$cand"
 	"$MKBOOT" check "$cand"
+	ident=$("$MKBOOT" identity "$cand") || die "the packed image fails its own identity check"
+	bundle_id=$(printf '%s\n' "$ident" | sed -n 's/^BOOT_BUNDLE_ID=//p')
+	tree_id=$(printf '%s\n' "$ident" | sed -n 's/^TREE_ID=//p')
 
 	sha=$(sha256sum "$cand" | cut -c1-64)
 	bytes=$(wc -c < "$cand" | tr -d ' ')
@@ -135,28 +121,53 @@ cmd_build() {
 	mv -f "$out_path.tmp.$$" "$out_path"
 
 	if [ "$do_stage" = 1 ]; then
-		mkdir -p "$STAGE_DIR"
-		cp "$out_path" "$STAGE_DIR/candidate.img.tmp.$$"
-		chmod 0644 "$STAGE_DIR/candidate.img.tmp.$$"
-		mv -f "$STAGE_DIR/candidate.img.tmp.$$" "$STAGE_DIR/candidate.img"
-
-		printf '%s  candidate.img\n' "$sha" > "$STAGE_DIR/candidate.sha256.tmp.$$"
-		chmod 0644 "$STAGE_DIR/candidate.sha256.tmp.$$"
-		mv -f "$STAGE_DIR/candidate.sha256.tmp.$$" "$STAGE_DIR/candidate.sha256"
-
-		cat > "$STAGE_DIR/candidate.meta.tmp.$$" <<EOF
+		sp=$(dirname "$STAGE_DIR")
+		sn=$(basename "$STAGE_DIR")
+		mkdir -p "$sp"
+		exec 9> "$sp/.$sn.lock"
+		flock -w 120 9 || die "another solis-bootimg build holds $sp/.$sn.lock"
+		gen=$(mktemp -d "$sp/.$sn.XXXXXX") || die "cannot make a staging generation in $sp"
+		cp "$cand" "$gen/candidate.img"
+		printf '%s  candidate.img\n' "$sha" > "$gen/candidate.sha256"
+		cat > "$gen/candidate.meta" <<EOF
 KREL=$krel
 IMAGE=$out_path
 SHA256=$sha
 BYTES=$bytes
 NOTES_SHA256=$notes_sha
-MODULES_SOURCE=$mod_source
+VARIANT=$variant
+BOOT_BUNDLE_ID=$bundle_id
+TREE_ID=$tree_id
 EOF
-		chmod 0644 "$STAGE_DIR/candidate.meta.tmp.$$"
-		mv -f "$STAGE_DIR/candidate.meta.tmp.$$" "$STAGE_DIR/candidate.meta"
+		chmod 0644 "$gen/candidate.img" "$gen/candidate.sha256" "$gen/candidate.meta"
+		chmod 0755 "$gen"
+		sync -- "$gen/candidate.img" "$gen/candidate.sha256" "$gen/candidate.meta" "$gen"
+		(cd "$gen" && sha256sum -c --quiet candidate.sha256) || die "the staged copy is not the image built"
+		ln -s "${gen##*/}" "$sp/.$sn.link.$$" || {
+			rm -rf -- "${gen:?}"
+			die "cannot make the link to the new generation in $sp"
+		}
+		if [ -d "$STAGE_DIR" ] && [ ! -L "$STAGE_DIR" ]; then
+			"$MKBOOT" swap-path "$sp/.$sn.link.$$" "$STAGE_DIR" || {
+				rm -f -- "$sp/.$sn.link.$$"
+				rm -rf -- "${gen:?}"
+				die "cannot exchange the plain staging directory $STAGE_DIR for the new generation"
+			}
+		elif [ -e "$STAGE_DIR" ] && [ ! -L "$STAGE_DIR" ]; then
+			rm -f -- "$sp/.$sn.link.$$"
+			rm -rf -- "${gen:?}"
+			die "$STAGE_DIR is neither the staging link nor a directory"
+		else
+			mv -T -- "$sp/.$sn.link.$$" "$STAGE_DIR"
+		fi
+		sync -- "$sp"
+		for g in "$sp"/."$sn".*; do
+			[ -d "$g" ] && [ ! -L "$g" ] && [ "$g" != "$gen" ] || continue
+			rm -rf -- "${g:?}"
+		done
 	fi
 
-	echo "solis-bootimg: built & verified $out_path ($bytes bytes, sha256 $sha, modules=$mod_source)"
+	echo "solis-bootimg: built & verified $out_path ($bytes bytes, sha256 $sha, $variant, boot bundle $bundle_id)"
 	if [ "$do_stage" = 1 ]; then
 		echo "solis-bootimg: staged at $STAGE_DIR/candidate.img"
 		echo "solis-bootimg: raw eMMC boot/recovery was NOT modified automatically."
@@ -167,7 +178,8 @@ EOF
 cmd_verify() {
 	[ $# -eq 1 ] || usage
 	[ -x "$MKBOOT" ] || die "missing executable $MKBOOT"
-	exec "$MKBOOT" check "$1"
+	"$MKBOOT" check "$1"
+	exec "$MKBOOT" identity "$1"
 }
 
 cmd_status() {
@@ -196,6 +208,11 @@ cmd_status() {
 		echo "  (none)"
 	fi
 	echo "Staged pending boot image:"
+	lk="$(dirname "$STAGE_DIR")/.$(basename "$STAGE_DIR").lock"
+	if [ -e "$lk" ]; then
+		exec 9< "$lk"
+		flock -s -w 120 9 || die "a solis-bootimg build holds $lk"
+	fi
 	if [ -r "$STAGE_DIR/candidate.meta" ] && [ -r "$STAGE_DIR/candidate.img" ]; then
 		sed 's/^/  /' "$STAGE_DIR/candidate.meta"
 		if (cd "$STAGE_DIR" && sha256sum -c --quiet candidate.sha256); then

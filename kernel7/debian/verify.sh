@@ -1,4 +1,5 @@
 #!/bin/sh
+# shellcheck disable=SC2015,SC2016
 # Offline checks of the Debian image and of the tree it was packed from
 # (out/debian/rootfs).  Programs of the image run under qemu-user in the same
 # unprivileged namespace the build uses.  Exit status 0 = all passed.
@@ -27,6 +28,7 @@ echo "$f" | grep -q '^Filesystem volume name: *solis-debian$' && ok "label solis
 echo "$f" | grep -q '^Filesystem state: *clean$' && ok "state clean" || bad "state"
 echo "$f" | grep -q 'has_journal' && ok "journal present" || bad "no journal"
 [ "$(echo "$f" | sed -n 's/^Block count: *//p')" = 786432 ] && ok "3072 MiB (786432 blocks of 4096)" || bad "size"
+[ "$(echo "$f" | sed -n 's/^Reserved GDT blocks: *//p')" -gt 0 ] 2>/dev/null && ok "reserved GDT blocks: can grow online to all of userdata (direct mode)" || bad "no reserved GDT blocks"
 [ "$(debugfs -R 'cat /etc/solis/release' "$img" 2>/dev/null | head -n1)" = "Solis Lite Debian image" ] && ok "image holds the tree (/etc/solis/release readable)" || bad "release file not in the image"
 n=$(debugfs -R 'ls -l /dev' "$img" 2>/dev/null | grep . | grep -c -v ' \.\.\? *$')
 [ "$n" = 0 ] && ok "/dev is empty in the image (devtmpfs at run time)" || bad "/dev holds $n entries"
@@ -51,7 +53,7 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /usr/local/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn && perl -c /usr/local/sbin/solis-rtc'
+	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /usr/local/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn && perl -c /usr/local/sbin/solis-rtc && perl -c /usr/local/sbin/solis-grow-root'
 t "solis-rtc and rtc-clock capability checks (native 1968/s32, base-only s32 cap, legacy/unknown/malformed refusal)" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sr-test.XXXXXX)
 	 trap "rm -rf \"$d\"" EXIT
@@ -470,6 +472,7 @@ c "resolv.conf is systemd-resolved's stub" "[ \"\$(readlink etc/resolv.conf)\" =
 c "no hwclock, no fdisk/parted/sgdisk, no mmc-utils" "! ls usr/sbin/hwclock sbin/hwclock usr/sbin/fdisk usr/sbin/parted usr/sbin/sgdisk usr/bin/mmc 2>/dev/null | grep -q ."
 c "container leftovers of the base tree removed" "! ls etc/apt/apt.conf.d/docker-* etc/dpkg/dpkg.cfg.d/docker-* usr/sbin/policy-rc.d 2>/dev/null | grep -q ."
 c "fstab: / by label, userdata noauto,nofail" "grep -q '^LABEL=solis-debian  */ ' etc/fstab && grep -q '^/dev/mmcblk0p33 .*noauto,nofail' etc/fstab"
+c "direct mode: systemd-gpt-auto-generator masked in /etc (as solis-system's postinst does: a symlink to its empty file), nothing below /usr/local, /mnt/userdata an empty mount point, solis-grow-root" "[ \"\$(readlink etc/systemd/system-generators/systemd-gpt-auto-generator)\" = /usr/share/solis-system/gpt-auto-generator.mask ] && [ -f usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -s usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -e var/lib/solis/gpt-auto-generator.masked ] && [ ! -e usr/local/lib/systemd/system-generators ] && [ -d mnt/userdata ] && [ -z \"\$(ls -A mnt/userdata)\" ] && [ -x usr/local/sbin/solis-grow-root ]"
 c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "grep -q SYSTEMD_WANTS etc/udev/rules.d/91-solis-ttygs0.rules && grep -q -- '--autologin root' 'etc/systemd/system/serial-getty@.service.d/autologin.conf'"
 c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"

@@ -28,7 +28,7 @@ K7=$(cd "$HERE/.." && pwd)
 . "$K7/env.sh"
 
 SOURCE_MODE="local"
-REV="24"
+REV="25"
 OUT_DIR="$K7/out/deb"
 BP_SUITE="trixie-backports"
 BP_PKG="linux-source-7.3"
@@ -45,7 +45,7 @@ usage() {
 	cat >&2 <<'EOF'
 Usage: build-deb.sh [options]
   --source local|debian-backports   Kernel source mode (default: local)
-  --rev N                           Solis revision suffix (default: 24)
+  --rev N                           Solis revision suffix (default: 25)
   --out DIR                         Output directory (default: kernel7/out/deb)
   --backports-suite SUITE           Debian suite (default: trixie-backports)
   --backports-pkg PKG               Debian linux-source package (default: linux-source-7.3)
@@ -102,18 +102,15 @@ mkdir -p "$OUT_DIR" "$K7/out"
 WORK=$(mktemp -d "$K7/out/.deb-build.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 
-# Ensure base stage-3 initramfs exists (needed by solis-boot-tools)
-if [ ! -f "$K7/out/initramfs_debian.cpio.gz" ]; then
-	echo "== Building stage-3 base initramfs..."
-	"$K7/tools/make_initramfs.sh" debian
-fi
-
 # ---------------------------------------------------------------------------
 # 1. Build kernel (either reuse/build local 7.3.6 or fetch Debian backports)
 # ---------------------------------------------------------------------------
 if [ "$SOURCE_MODE" = "local" ]; then
 	KW="$K7/out/build-arm-wifi"
-	if [ ! -f "$KW/arch/arm/boot/zImage" ] || [ ! -f "$KW/vmlinux" ] || [ ! -f "$K7/out/modules_wifi.cpio.gz" ]; then
+	KREL=$(cat "$KW/include/config/kernel.release" 2>/dev/null || true)
+	if [ ! -f "$KW/arch/arm/boot/zImage" ] || [ ! -f "$KW/vmlinux" ] || [ -z "$KREL" ] ||
+		[ ! -d "$K7/out/modules-wifi-raw/lib/modules/$KREL" ] || [ ! -f "$K7/out/initramfs_debian.cpio.gz" ] ||
+		[ ! -f "$K7/boot_mainline7_debian_wifi.img" ]; then
 		echo "== Local Wi-Fi kernel build artifacts missing; running kernel7/build.sh..."
 		"$K7/build.sh"
 	fi
@@ -126,16 +123,8 @@ if [ "$SOURCE_MODE" = "local" ]; then
 	K_DTB_WIFI="$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb"
 	K_DTB_S2="$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dtb"
 	K_MOD_RAW="$K7/out/modules-wifi-raw"
-	K_MOD_CPIO="$K7/out/modules_wifi.cpio.gz"
-	K_NOTES_BIN="$KW/.notes.bin"
-	if [ ! -f "$K_NOTES_BIN" ]; then
-		"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KW/vmlinux" "$K_NOTES_BIN"
-	fi
-	if [ ! -d "$K_MOD_RAW/lib/modules/$KREL" ]; then
-		rm -rf "$K_MOD_RAW"
-		# shellcheck disable=SC2086
-		make -C "$KSRC" O="$KW" $KARGS INSTALL_MOD_PATH="$K_MOD_RAW" DEPMOD=true modules_install
-	fi
+	K_NOTES_BIN="$WORK/notes.bin"
+	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KW/vmlinux" "$K_NOTES_BIN"
 	K_SRC_DESC="Mainline Linux $KVER_BASE + Solis Lite Rev $REV patch stack"
 else
 	# Fetch and verify official Debian backports linux-source package
@@ -247,48 +236,10 @@ EOF
 	grep -q ' mtk_lk_ccci_reclaim_init$' "$BP_OUT/System.map" || { echo "missing mtk_lk_ccci_reclaim_init" >&2; exit 1; }
 
 	K_MOD_RAW="$WORK/bp-mod-raw"
-	K_MOD_S="$WORK/bp-mod-staging"
 	# shellcheck disable=SC2086
 	make -C "$BP_SRC" O="$BP_OUT" $KARGS INSTALL_MOD_PATH="$K_MOD_RAW" DEPMOD=true modules_install
-	mkdir -p "$K_MOD_S/lib/modules/$KREL"
-	(
-		cd "$K_MOD_RAW/lib/modules/$KREL"
-		find kernel -type f -name '*.ko' | LC_ALL=C sort | while read -r f; do
-			install -D -m 644 "$f" "$K_MOD_S/lib/modules/$KREL/$f"
-		done
-		for f in modules.order modules.builtin modules.builtin.modinfo; do
-			[ -f "$f" ] && install -m 644 "$f" "$K_MOD_S/lib/modules/$KREL/$f"
-		done
-	)
-	K_NOTES_BIN="$BP_OUT/.notes.bin"
+	K_NOTES_BIN="$WORK/notes.bin"
 	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$BP_OUT/vmlinux" "$K_NOTES_BIN"
-	install -d -m 755 "$K_MOD_S/etc/solis"
-	sha256sum "$K_NOTES_BIN" | cut -c1-64 > "$K_MOD_S/etc/solis/kernel-notes.sha256"
-	printf 'debian_wifi\n' > "$K_MOD_S/etc/solis/initramfs-variant"
-	chmod 644 "$K_MOD_S/etc/solis/kernel-notes.sha256" "$K_MOD_S/etc/solis/initramfs-variant"
-	# shellcheck disable=SC2086
-	[ -x "$BP_OUT/usr/gen_init_cpio" ] || make -s -C "$BP_SRC" O="$BP_OUT" $KARGS usr/gen_init_cpio
-	(
-		cd "$BP_OUT"
-		sh "$BP_SRC/usr/gen_initramfs.sh" -o "$WORK/bp_modules_wifi.cpio" -u squash -g squash \
-			-d "$KBUILD_BUILD_TIMESTAMP" "$K_MOD_S"
-	)
-	gzip -9 -n -f "$WORK/bp_modules_wifi.cpio"
-
-	# Validate resulting boot image against LK rules (+ stock ODM overlay if present)
-	cat "$K7/out/initramfs_debian.cpio.gz" "$WORK/bp_modules_wifi.cpio.gz" > "$WORK/bp_initramfs.cpio.gz"
-	python3 "$K7/tools/mkbootimg_solis.py" pack \
-		--zimage "$BP_OUT/arch/arm/boot/zImage" \
-		--dtb "$BP_OUT/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb" \
-		--ramdisk "$WORK/bp_initramfs.cpio.gz" \
-		-o "$WORK/bp_boot_check.img"
-	ODM="$K7/phase1/stock_odmdtbo_0.dtbo"
-	if [ -f "$ODM" ]; then
-		python3 "$K7/tools/mkbootimg_solis.py" check "$WORK/bp_boot_check.img" --dtbo "$ODM" \
-			--fdtoverlay "$BP_OUT/scripts/dtc/fdtoverlay" --dtc "$BP_OUT/scripts/dtc/dtc"
-	else
-		python3 "$K7/tools/mkbootimg_solis.py" check "$WORK/bp_boot_check.img"
-	fi
 
 	PKG_VER="${DEB_VER}+solis${REV}"
 	K_ZIMAGE="$BP_OUT/arch/arm/boot/zImage"
@@ -296,8 +247,19 @@ EOF
 	K_CONFIG="$BP_OUT/.config"
 	K_DTB_WIFI="$BP_OUT/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb"
 	K_DTB_S2="$BP_OUT/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dtb"
-	K_MOD_CPIO="$WORK/bp_modules_wifi.cpio.gz"
 	K_SRC_DESC="Debian $BP_SUITE $BP_PKG ($DEB_VER) + Solis Lite Rev $REV patch stack"
+fi
+
+# The stage-3 base initramfs of solis-boot-tools: built here from the current
+# source (it is the same for every kernel), never taken from out/ because it
+# exists.  The boot images build.sh made carry out/'s copy: packaging another
+# one would ship a candidate that is not what was built and tested.
+echo "== Building the stage-3 base initramfs..."
+BASE_INITRD="$WORK/initramfs_debian.cpio.gz"
+"$K7/tools/make_initramfs.sh" debian "$BASE_INITRD" > /dev/null
+if [ "$SOURCE_MODE" = "local" ] && ! cmp -s "$BASE_INITRD" "$K7/out/initramfs_debian.cpio.gz"; then
+	echo "out/initramfs_debian.cpio.gz is not the stage-3 initramfs of this source: run kernel7/build.sh first" >&2
+	exit 1
 fi
 
 # ---------------------------------------------------------------------------
@@ -313,8 +275,11 @@ mkdir -p "$BT_STAGE/DEBIAN" \
 
 install -m 755 "$HERE/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis" \
 	"$BT_STAGE/usr/lib/solis-boot/mkbootimg_solis"
-install -m 644 "$K7/out/initramfs_debian.cpio.gz" \
+install -m 644 "$BASE_INITRD" \
 	"$BT_STAGE/usr/lib/solis-boot/initramfs_debian.cpio.gz"
+# this release's reference boot images (build.sh), the ones solis-cutover-check
+# accepts in the recovery slot besides the candidate
+install -m 644 "$K7/SHA256SUMS" "$BT_STAGE/usr/lib/solis-boot/reference-images.sha256"
 install -m 755 "$HERE/solis-boot-tools/usr/sbin/solis-bootimg" \
 	"$BT_STAGE/usr/sbin/solis-bootimg"
 install -m 755 "$HERE/solis-boot-tools/etc/kernel/postinst.d/zz-solis-bootimg" \
@@ -391,11 +356,12 @@ Depends: systemd, udev, coreutils
 Recommends: solis-boot-tools
 Description: Skyroam Solis Lite userspace tools, systemd units, and hardware configs
  Installs the Solis Lite hardware integration scripts (solis-battery,
- solis-charge, solis-rtc, solis-wifi, solis-bt, solis-uplink, powerbtn,
- USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd
- profiles, and modprobe rules. Preserves existing user-edited /etc/solis/*.conf
- files and custom /etc/motd banners across upgrades. Ships an inactive apt
- sources template for the signed Solis Lite repository.
+ solis-charge, solis-rtc, solis-wifi, solis-bt, solis-uplink,
+ solis-grow-root, powerbtn, USB gadget, failsafe, dynamic MOTD), systemd
+ units, udev rules, networkd profiles, and modprobe rules. Preserves
+ existing user-edited /etc/solis/*.conf files and custom /etc/motd banners
+ across upgrades. Ships an inactive apt sources template for the signed
+ Solis Lite repository.
 EOF
 
 cat > "$SYS_STAGE/DEBIAN/postinst" <<'EOF'
@@ -419,6 +385,16 @@ if [ "${1:-}" = configure ]; then
 	if [ -f "$R/etc/solis/bt.conf" ]; then
 		chmod 600 "$R/etc/solis/bt.conf"
 	fi
+	# Direct mode: / is an eMMC partition, and no unit may be generated from
+	# the type GUIDs of Android's partitions.  Masked in /etc unless something
+	# is there already (an administrator's file is left alone), by a symlink
+	# to this package's empty file: that target marks the mask as this
+	# package's, for postrm.
+	gen=$R/etc/systemd/system-generators/systemd-gpt-auto-generator
+	if [ ! -e "$gen" ] && [ ! -L "$gen" ]; then
+		install -d -m 755 "$R/etc/systemd/system-generators"
+		ln -s /usr/share/solis-system/gpt-auto-generator.mask "$gen"
+	fi
 	if [ -f "$R/etc/motd" ]; then
 		cur_sha=$(sha256sum "$R/etc/motd" | cut -c1-64)
 		if [ "$cur_sha" = "$LEGACY_MOTD_SHA" ]; then
@@ -437,6 +413,23 @@ fi
 exit 0
 EOF
 chmod 755 "$SYS_STAGE/DEBIAN/postinst"
+
+cat > "$SYS_STAGE/DEBIAN/postrm" <<'EOF'
+#!/bin/sh
+set -eu
+R=${SOLIS_ROOT:-}
+gen=$R/etc/systemd/system-generators/systemd-gpt-auto-generator
+case "${1:-}" in
+remove | purge)
+	if [ -L "$gen" ] && [ "$(readlink "$gen")" = /usr/share/solis-system/gpt-auto-generator.mask ]; then
+		rm -f "$gen"
+		rmdir "$R/etc/systemd/system-generators" 2>/dev/null || true
+	fi
+	;;
+esac
+exit 0
+EOF
+chmod 755 "$SYS_STAGE/DEBIAN/postrm"
 
 SYS_DEB="$OUT_DIR/solis-system_${SYS_VER}_all.deb"
 python3 "$HERE/mkdeb.py" "$SYS_STAGE" "$SYS_DEB"
@@ -483,84 +476,9 @@ python3 "$HERE/mkdeb.py" "$KR_STAGE" "$KR_DEB"
 # 3. Package linux-image-<krel>_<pkgver>_armhf.deb
 # ---------------------------------------------------------------------------
 KI_PKG="linux-image-${KREL}"
-KI_STAGE="$WORK/$KI_PKG"
-mkdir -p "$KI_STAGE/DEBIAN" \
-	"$KI_STAGE/boot" \
-	"$KI_STAGE/usr/lib/solis-kernel/$KREL" \
-	"$KI_STAGE/lib/modules/$KREL"
-
-install -m 644 "$K_ZIMAGE" "$KI_STAGE/boot/vmlinuz-$KREL"
-install -m 644 "$K_SYSMAP" "$KI_STAGE/boot/System.map-$KREL"
-install -m 644 "$K_CONFIG" "$KI_STAGE/boot/config-$KREL"
-install -m 644 "$K_DTB_WIFI" "$KI_STAGE/usr/lib/solis-kernel/$KREL/mt6739-skyroam-solis-lite-wifi.dtb"
-install -m 644 "$K_DTB_S2" "$KI_STAGE/usr/lib/solis-kernel/$KREL/mt6739-skyroam-solis-lite-stage2.dtb"
-sha256sum "$K_NOTES_BIN" | cut -c1-64 > "$KI_STAGE/usr/lib/solis-kernel/$KREL/kernel-notes.sha256"
-printf 'debian_wifi\n' > "$KI_STAGE/usr/lib/solis-kernel/$KREL/initramfs-variant"
-chmod 644 "$KI_STAGE/usr/lib/solis-kernel/$KREL/kernel-notes.sha256" \
-	"$KI_STAGE/usr/lib/solis-kernel/$KREL/initramfs-variant"
-install -m 644 "$K_MOD_CPIO" "$KI_STAGE/usr/lib/solis-kernel/$KREL/modules_wifi.cpio.gz"
-
-(
-	cd "$K_MOD_RAW/lib/modules/$KREL"
-	find kernel -type f -name '*.ko' | LC_ALL=C sort | while read -r f; do
-		install -D -m 644 "$f" "$KI_STAGE/lib/modules/$KREL/$f"
-	done
-	for f in modules.order modules.builtin modules.builtin.modinfo; do
-		[ -f "$f" ] && install -m 644 "$f" "$KI_STAGE/lib/modules/$KREL/$f"
-	done
-)
-
-cat > "$KI_STAGE/DEBIAN/control" <<EOF
-Package: $KI_PKG
-Version: $PKG_VER
-Architecture: armhf
-Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
-Section: kernel
-Priority: optional
-Provides: linux-image
-Recommends: solis-boot-tools
-Description: Linux $KREL kernel for Skyroam Solis Lite (MT6739)
- $K_SRC_DESC.
- Includes zImage, Solis Lite Wi-Fi/BT and Stage-2 DTBs, CONSYS/Wi-Fi/BT
- kernel modules, and kernel .notes SHA-256 attestation. Triggers
- /etc/kernel/postinst.d/ hooks automatically on install/upgrade.
-EOF
-
-cat > "$KI_STAGE/DEBIAN/postinst" <<EOF
-#!/bin/sh
-set -eu
-krel="$KREL"
-if [ "\${1:-}" = configure ]; then
-	if command -v depmod >/dev/null 2>&1; then
-		depmod -a "\$krel" || true
-	fi
-	if [ -d /etc/kernel/postinst.d ]; then
-		DEB_MAINT_PARAMS="\$*" run-parts --report --exit-on-error \
-			--arg="\$krel" --arg="/boot/vmlinuz-\$krel" \
-			/etc/kernel/postinst.d
-	fi
-fi
-exit 0
-EOF
-chmod 755 "$KI_STAGE/DEBIAN/postinst"
-
-cat > "$KI_STAGE/DEBIAN/postrm" <<EOF
-#!/bin/sh
-set -eu
-krel="$KREL"
-if [ "\${1:-}" = remove ] || [ "\${1:-}" = purge ]; then
-	if [ -d /etc/kernel/postrm.d ]; then
-		DEB_MAINT_PARAMS="\$*" run-parts --report \
-			--arg="\$krel" --arg="/boot/vmlinuz-\$krel" \
-			/etc/kernel/postrm.d || true
-	fi
-fi
-exit 0
-EOF
-chmod 755 "$KI_STAGE/DEBIAN/postrm"
-
 KI_DEB="$OUT_DIR/${KI_PKG}_${PKG_VER}_armhf.deb"
-python3 "$HERE/mkdeb.py" "$KI_STAGE" "$KI_DEB"
+"$HERE/pack-linux-image.sh" "$KREL" "$PKG_VER" "$K_ZIMAGE" "$K_SYSMAP" "$K_CONFIG" "$K_DTB_WIFI" "$K_DTB_S2" \
+	"$K_NOTES_BIN" "$K_MOD_RAW/lib/modules/$KREL" "$K_SRC_DESC" "$KI_DEB"
 
 # ---------------------------------------------------------------------------
 # 3b. Package linux-image-solis_<pkgver>_armhf.deb (kernel metapackage)
@@ -591,6 +509,45 @@ EOF
 
 META_DEB="$OUT_DIR/linux-image-solis_${PKG_VER}_armhf.deb"
 python3 "$HERE/mkdeb.py" "$META_STAGE" "$META_DEB"
+
+# ---------------------------------------------------------------------------
+# 3c. The boot candidate these packages make, as the device makes it: the
+#     kernel package and solis-boot-tools unpacked into an empty root and
+#     solis-bootimg build run there.  It must pass the LK checks (with the
+#     stock ODM overlay, if there is one) and the full ramdisk verification:
+#     the dual-mode stage 3 with variant debian_wifi and this kernel.  In
+#     local mode it must be boot_mainline7_debian_wifi.img, byte for byte.
+# ---------------------------------------------------------------------------
+echo "== Checking the boot candidate of these packages..."
+CR="$WORK/candidate-root"
+for deb in "$BT_DEB" "$KI_DEB"; do
+	rm -rf "$WORK/unpack"
+	mkdir -p "$WORK/unpack" "$CR"
+	(cd "$WORK/unpack" && ar x "$deb" && tar -xJf data.tar.xz -C "$CR")
+done
+SOLIS_ROOT="$CR" TMPDIR="$WORK" "$CR/usr/sbin/solis-bootimg" build "$KREL" --no-stage \
+	--output "$WORK/candidate.img" > /dev/null
+ID=$("$CR/usr/lib/solis-boot/mkbootimg_solis" identity "$WORK/candidate.img")
+KID=$("$CR/usr/lib/solis-boot/mkbootimg_solis" kernel-id --zimage "$CR/boot/vmlinuz-$KREL" \
+	--dtb "$CR/usr/lib/solis-kernel/$KREL/mt6739-skyroam-solis-lite-wifi.dtb")
+NOTES=$(sha256sum "$K_NOTES_BIN" | cut -c1-64)
+for want in LAYOUT=dual VARIANT=debian_wifi "KERNEL_RELEASE=$KREL" "KERNEL_SHA256=$KID" "KERNEL_NOTES=$NOTES" \
+	"INITRAMFS_ID=$("$CR/usr/lib/solis-boot/mkbootimg_solis" cpio-id "$CR/usr/lib/solis-boot/initramfs_debian.cpio.gz")"; do
+	printf '%s\n' "$ID" | grep -qx "$want" || { echo "the boot candidate is not $want:" >&2; echo "$ID" >&2; exit 1; }
+done
+ODM="$K7/phase1/stock_odmdtbo_0.dtbo"
+if [ "$SOURCE_MODE" = local ]; then KB=$KW; else KB=$BP_OUT; fi
+if [ -f "$ODM" ]; then
+	python3 "$K7/tools/mkbootimg_solis.py" check "$WORK/candidate.img" --dtbo "$ODM" \
+		--fdtoverlay "$KB/scripts/dtc/fdtoverlay" --dtc "$KB/scripts/dtc/dtc" > /dev/null
+else
+	python3 "$K7/tools/mkbootimg_solis.py" check "$WORK/candidate.img" > /dev/null
+fi
+if [ "$SOURCE_MODE" = local ] && ! cmp -s "$WORK/candidate.img" "$K7/boot_mainline7_debian_wifi.img"; then
+	echo "the packages make a boot candidate other than boot_mainline7_debian_wifi.img: run kernel7/build.sh first" >&2
+	exit 1
+fi
+echo "  ok   $(printf '%s\n' "$ID" | grep -e '^VARIANT=' -e '^BOOT_BUNDLE_ID=' | tr '\n' ' ')"
 
 # ---------------------------------------------------------------------------
 # 4. Write SHA256SUMS and the optional apt repository

@@ -17,7 +17,11 @@ End-to-end tests of the stage 3 image under qemu (see run.sh, mkdisk.sh, qemu.py
                      minute; a shutdown that never finishes; an e2fsck that
                      exceeds its limit; a mount that hangs for good
   test.py failsafe   boot Debian and touch nothing: it reboots itself at 600 s
-  test.py all        fallback, rescue, debian, slow
+  test.py direct     the same root as ext4 on the whole userdata partition, no
+                     f2fs and no loop device (test_direct.py: boot, crash and
+                     journal recovery, refusals, solis-debian, migration from
+                     loop mode, solis-flash)
+  test.py all        fallback, rescue, debian, wifi, bt, charger, flash, slow, direct
 
 Each run works on its own copy of out/debian/qemu/emmc-<variant>.img and leaves
 its console logs in out/debian/qemu/logs/.  Set SOLIS_QEMU_WORK to a tmpfs
@@ -79,12 +83,12 @@ def fsck_card(img, label, want_clean=True):
 ANDROID_STANDIN = """
 . /etc/solis-debian.conf
 S=$(cat /sys/class/block/$DEB_PART/start); Z=$(cat /sys/class/block/$DEB_PART/size)
-echo "$DEB_DISK $DEB_PART" > /run/solis-debian.hold
+(exec 9>> /run/solis-hold.lock; flock 9 && echo "$DEB_DISK $DEB_PART" > /run/solis-debian.hold)
 [ "$(cat /sys/block/$DEB_DISK/write_window)" = "$S $Z" ] || echo "$S $Z" > /sys/block/$DEB_DISK/write_window
 blockdev --setrw /dev/$DEB_PART; blockdev --setrw /dev/$DEB_DISK
 echo 0 > /sys/block/$DEB_DISK/force_ro
 mkdir -p /mnt/standin
-mount -t f2fs /dev/$DEB_PART /mnt/standin && echo mounted
+mount -t f2fs /dev/$DEB_PART /mnt/standin && awk '$2 == "/mnt/standin" && $4 ~ /^rw(,|$)/ { f = 1 } END { exit !f }' /proc/mounts && echo mounted
 %s
 umount /mnt/standin && echo unmounted
 echo 1 > /sys/block/$DEB_DISK/force_ro
@@ -100,12 +104,12 @@ echo "force_ro=$(cat /sys/block/$DEB_DISK/force_ro)"
 ANDROID_CP_SYNC = """
 . /etc/solis-debian.conf
 S=$(cat /sys/class/block/$DEB_PART/start); Z=$(cat /sys/class/block/$DEB_PART/size)
-echo "$DEB_DISK $DEB_PART" > /run/solis-debian.hold
+(exec 9>> /run/solis-hold.lock; flock 9 && echo "$DEB_DISK $DEB_PART" > /run/solis-debian.hold)
 [ "$(cat /sys/block/$DEB_DISK/write_window)" = "$S $Z" ] || echo "$S $Z" > /sys/block/$DEB_DISK/write_window
 blockdev --setrw /dev/$DEB_PART; blockdev --setrw /dev/$DEB_DISK
 echo 0 > /sys/block/$DEB_DISK/force_ro
 mkdir -p /mnt/standin
-mount -t f2fs -o fastboot /dev/$DEB_PART /mnt/standin && echo mounted
+mount -t f2fs -o fastboot /dev/$DEB_PART /mnt/standin && awk '$2 == "/mnt/standin" && $4 ~ /^rw(,|$)/ { f = 1 } END { exit !f }' /proc/mounts && echo mounted
 %s
 sync && echo synced
 """
@@ -117,12 +121,12 @@ sync && echo synced
 ANDROID_CRASH = """
 . /etc/solis-debian.conf
 S=$(cat /sys/class/block/$DEB_PART/start); Z=$(cat /sys/class/block/$DEB_PART/size)
-echo "$DEB_DISK $DEB_PART" > /run/solis-debian.hold
+(exec 9>> /run/solis-hold.lock; flock 9 && echo "$DEB_DISK $DEB_PART" > /run/solis-debian.hold)
 [ "$(cat /sys/block/$DEB_DISK/write_window)" = "$S $Z" ] || echo "$S $Z" > /sys/block/$DEB_DISK/write_window
 blockdev --setrw /dev/$DEB_PART; blockdev --setrw /dev/$DEB_DISK
 echo 0 > /sys/block/$DEB_DISK/force_ro
 mkdir -p /mnt/standin
-mount -t f2fs /dev/$DEB_PART /mnt/standin && echo mounted
+mount -t f2fs /dev/$DEB_PART /mnt/standin && awk '$2 == "/mnt/standin" && $4 ~ /^rw(,|$)/ { f = 1 } END { exit !f }' /proc/mounts && echo mounted
 dd if=/dev/urandom of=/mnt/standin/android-file bs=4096 count=64 conv=fsync 2>/dev/null &&
 	dd if=/dev/urandom of=/mnt/standin/android-file bs=4096 count=16 oflag=append conv=notrunc,fsync 2>/dev/null && echo fsynced
 echo file=$(sha256sum /mnt/standin/android-file | cut -c1-16)
@@ -300,8 +304,7 @@ umount /mnt/userdata
         # each (busybox dd aligns only buffers of a page or more).
         rc, o = m.rscript(f"""
 E={UD_END}; S={UD_START}; Z={UD_SIZE}
-echo "mmcblk0 mmcblk0p33" > /run/solis-debian.hold
-sleep 3
+(exec 9>> /run/solis-hold.lock; flock 9 && echo "mmcblk0 mmcblk0p33" > /run/solis-debian.hold)
 blockdev --setrw /dev/mmcblk0p33; blockdev --setrw /dev/mmcblk0
 echo 0 > /sys/block/mmcblk0/force_ro
 head -c 3584 /dev/urandom > /run/pat1; head -c 4096 /dev/urandom > /run/pat2
@@ -408,8 +411,8 @@ exec /sbin/losetup "$@"
             "echo rw=$(for b in /sys/class/block/mmcblk0*; do [ \"$(cat $b/ro)\" = 0 ] && echo ${b##*/}; done | tr '\\n' ','); "
             "echo mnt=$(grep -c ' /mnt/userdata f2fs rw,' /proc/mounts)"
         )
-        check("busy fallback: rc and monitor kept mmcblk0 and mmcblk0p33 writable (and all other 33 partitions ro=1)",
-              "hold=mmcblk0_mmcblk0p33" in o and "force_ro=0" in o
+        check("busy fallback: rc and monitor kept mmcblk0 and mmcblk0p33 writable (and all other 33 partitions ro=1); the hold is stage 3's (pid 1)",
+              re.search(r"hold=pid=1:start=\d+_mmcblk0_mmcblk0p33\b", o) and "force_ro=0" in o
               and "rw=mmcblk0,mmcblk0p33," in o and "mnt=1" in o, o)
         rc, o = m2.rsh(
             "p=$(cat /run/test-busy.pid 2>/dev/null); kill \"$p\" 2>/dev/null; "
@@ -425,6 +428,7 @@ exec /sbin/losetup "$@"
         m2.wait_exit(60)
     finally:
         m2.kill()
+        rd2.unlink(missing_ok=True)
     check("busy fallback: nothing outside userdata changed on the card", outside_userdata(img2) == pristine2)
     fsck_card(img2, "busyfallback")
 
@@ -744,6 +748,7 @@ echo accepted=$(journalctl -b -o cat -u ssh | grep -c 'Accepted publickey for ro
             m.send("echo b > /proc/sysrq-trigger\n", m.ser)
             check("(reset without unmounting)", m.wait_exit(60))
         m.kill()
+        umount_rd.unlink(missing_ok=True)
 
         # Now run the UNMODIFIED production initramfs (default DEB_F2FS_CLEAN=checkpoint):
         # pending Android fsync data must STILL be strictly refused with 0 bytes written.
@@ -873,6 +878,7 @@ def test_slow():
             check("and the watchdog then ends it", m.expect(r"softdog: Initiating system reboot", 120) is not None and m.wait_exit(60))
     finally:
         m.kill()
+        rd.unlink(missing_ok=True)
     check("slow run: nothing outside userdata changed on the card", outside_userdata(img) == pristine)
     fsck_card(img, "slow", want_clean=False)
 
@@ -899,6 +905,7 @@ def test_slow():
         check("slow2: all 35 block devices of the card read-only again", len(ro) == 35 and all(v == "1" for _, v in ro))
     finally:
         m.kill()
+        rd.unlink(missing_ok=True)
     check("slow2: nothing outside userdata changed on the card", outside_userdata(img) == pristine)
     fsck_card(img, "slow2")
 
@@ -917,6 +924,7 @@ def test_slow():
               fire.group(1) if fire else "")
     finally:
         m.kill()
+        rd.unlink(missing_ok=True)
     check("slow3: the card is bit-for-bit unchanged (unlocked, but nothing had been mounted)", sha_region(img, 0, CARD) == whole)
 
 
@@ -941,7 +949,7 @@ def test_failsafe():
 def test_wifi():
     import base64 as _b64
     from pathlib import Path as _Path
-    from qemu import OUT as _QOUT
+    from qemu import OUT as _QOUT, fixture_group as _fixture_group
 
     rel_path = _QOUT.parent.parent / "build-virt" / "include" / "config" / "kernel.release"
     virt_rel = rel_path.read_text().strip()
@@ -1087,8 +1095,9 @@ rm -f /usr/local/sbin/modprobe
                   and virt_rel in o.splitlines()[-1:], o)
 
             # W9: configure embedded dummy firmware + hanging modprobe stand-in, trigger sysrq crash
-            pins_txt = (_QOUT / "wifisrc.pins").read_text()
-            def_b64 = _b64.b64encode((_QOUT / "wifisrc.default.rec").read_bytes()).decode()
+            with _fixture_group("wifisrc") as fg:
+                pins_txt = fg["wifisrc.pins"].read_text()
+                def_b64 = _b64.b64encode(fg["wifisrc.default.rec"].read_bytes()).decode()
             # Write exact blobs matching wifisrc.pins via base64 from host so no python3 needed in guest
             blobs_b64 = {
                 "WMT_SOC.cfg": _b64.b64encode(b"# synthetic WMT_SOC.cfg for QEMU W11\nco_clock_flag=0\n").decode(),
@@ -1178,13 +1187,14 @@ echo STARTED""")
     fsck_card(img_cr, "wificrash")
 
     print("== wifi: W11 + W12 + W14b (runtime firmware from fake vendor/nvram, MAC privacy, firmware_class.path)", flush=True)
-    img_src = work_copy("wifisrc", "wifisrc")
+    with _fixture_group("wifisrc") as fg:
+        img_src = work_copy(fg["emmc-wifisrc.img"], "wifisrc")
+        pins_b64 = _b64.b64encode(fg["wifisrc.pins"].read_bytes()).decode()
+        unit_b64 = _b64.b64encode(fg["wifisrc.unit.rec"].read_bytes()).decode()
     pristine_src = outside_userdata(img_src)
     m, ok = boot_debian(img_src, "wifi-src", initrd=rd)
     try:
         if ok:
-            pins_b64 = _b64.b64encode((_QOUT / "wifisrc.pins").read_bytes()).decode()
-            unit_b64 = _b64.b64encode((_QOUT / "wifisrc.unit.rec").read_bytes()).decode()
             rc, o = m.script(f"""
 echo '{pins_b64}' | base64 -d > /etc/solis/wifi-firmware.pins
 echo '{unit_b64}' | base64 -d > /run/expected.unit.rec
@@ -1349,6 +1359,7 @@ solis-wifi enable >/dev/null
             shutdown_checks(m, "wifi W14b")
     finally:
         m.kill()
+        rd.unlink(missing_ok=True)
     check("wifi W11/W12: nothing outside userdata (including p20/p30!) changed on the card", outside_userdata(img_src) == pristine_src)
     fsck_card(img_src, "wifisrc")
 
@@ -1375,6 +1386,9 @@ def main():
         test_flash(check)
     if what in ("slow", "all"):
         test_slow()
+    if what in ("direct", "all"):
+        from test_direct import test_direct
+        test_direct(check, set(a.upper() for a in sys.argv[2:]) if what == "direct" and sys.argv[2:] else None)
     if what == "failsafe":
         test_failsafe()
     bad = [r for r in results if not r[1]]

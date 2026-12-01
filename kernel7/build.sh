@@ -1,13 +1,15 @@
 #!/bin/sh
+# shellcheck disable=SC2086
 # Rebuild everything deterministically:
 #   - rescue kernel (7.3.6-solis) + 3 boot images (stage1, stage2, debian)
-#   - Wi-Fi Debian kernel (7.3.6-solis-wifi7) + modules cpio + 4th boot image
+#   - Wi-Fi Debian kernel (7.3.6-solis-wifi7) + 4th boot image
 #     (boot_mainline7_debian_wifi.img, blob-free)
 # (The Debian root filesystem image is built by debian/build.sh.)
 #   ./build.sh            incremental
 #   ./build.sh defconfig  regenerate solis_defconfig from config/solis.fragment first
 set -e
 K7=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=SCRIPTDIR/env.sh
 . "$K7/env.sh"
 cd "$K7"
 
@@ -21,6 +23,9 @@ REL=$(cat "$KOUT/include/config/kernel.release")
 tools/make_initramfs.sh
 tools/make_initramfs.sh debian
 
+T=$(mktemp -d "$K7/out/.build.XXXXXX")
+trap 'rm -rf "${T:?}"' EXIT
+MK="$K7/deb-kernel/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis"
 DT="$KOUT/arch/arm/boot/dts/mediatek"
 ODM="$K7/phase1/stock_odmdtbo_0.dtbo"
 check_img() {
@@ -35,16 +40,29 @@ check_img() {
 	fi
 }
 
+# bundle <kernel build dir> <dtb> <variant> <out.cpio.gz> [<modules dir> <release>]:
+# what stage 3 carries next to its base for one kernel (mkbootimg_solis
+# pack-bundle, as solis-bootimg packs it on the device)
+bundle() {
+	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$1/vmlinux" "$T/notes.bin"
+	sha256sum "$T/notes.bin" | cut -c1-64 > "$T/notes.sha256"
+	perl "$MK" pack-bundle --base out/initramfs_debian.cpio.gz --zimage "$1/arch/arm/boot/zImage" \
+		--dtb "$2" --notes-sha256 "$T/notes.sha256" --variant "$3" ${5:+--modules-dir "$5" --krel "$6"} -o "$4"
+}
+bundle "$KOUT" "$DT/mt6739-skyroam-solis-lite-stage2.dtb" debian "$T/bundle_debian.cpio.gz"
+cat out/initramfs_debian.cpio.gz "$T/bundle_debian.cpio.gz" > "$T/ramdisk_debian.cpio.gz"
+
 # image file : device tree variant : initramfs : merged-stage tag
 for spec in "boot_mainline7.img::initramfs.cpio.gz:1" \
 	"boot_mainline7_stage2.img:-stage2:initramfs.cpio.gz:2" \
-	"boot_mainline7_debian.img:-stage2:initramfs_debian.cpio.gz:"; do
+	"boot_mainline7_debian.img:-stage2:$T/ramdisk_debian.cpio.gz:"; do
 	IFS=: read -r name v rd merged <<EOF2
 $spec
 EOF2
 	out="$K7/$name"
+	case "$rd" in /*) ;; *) rd=out/$rd ;; esac
 	python3 tools/mkbootimg_solis.py pack --zimage "$KOUT/arch/arm/boot/zImage" \
-		--dtb "$DT/mt6739-skyroam-solis-lite$v.dtb" --ramdisk "out/$rd" -o "$out"
+		--dtb "$DT/mt6739-skyroam-solis-lite$v.dtb" --ramdisk "$rd" -o "$out"
 	check_img "$out" "$KOUT"
 	[ -n "$merged" ] && [ -f "$ODM" ] || continue
 	m="out/merged_stage$merged"
@@ -64,32 +82,11 @@ if [ -f "$KSRC/arch/arm/configs/solis_wifi.config" ]; then
 	grep -q ' write_window_store$' "$KW/System.map" || { echo "missing patch 0018 write_window_store in wifi kernel" >&2; exit 1; }
 
 	WMOD="$K7/out/modules-wifi-raw"
-	WMOD_S="$K7/out/modules-wifi-staging"
-	rm -rf "$WMOD" "$WMOD_S"
+	rm -rf "$WMOD"
 	make -C "$KSRC" O="$KW" $KARGS INSTALL_MOD_PATH="$WMOD" DEPMOD=true modules_install
-	mkdir -p "$WMOD_S/lib/modules/$WREL"
-	(
-		cd "$WMOD/lib/modules/$WREL"
-		find kernel -type f -name '*.ko' | LC_ALL=C sort | while read -r f; do
-			install -D -m 644 "$f" "$WMOD_S/lib/modules/$WREL/$f"
-		done
-		for f in modules.order modules.builtin modules.builtin.modinfo; do
-			[ -f "$f" ] && install -m 644 "$f" "$WMOD_S/lib/modules/$WREL/$f"
-		done
-	)
-	"${CROSS_COMPILE}objcopy" -O binary -j .notes "$KW/vmlinux" "$KW/.notes.bin"
-	install -d -m 755 "$WMOD_S/etc/solis"
-	sha256sum "$KW/.notes.bin" | cut -c1-64 > "$WMOD_S/etc/solis/kernel-notes.sha256"
-	printf 'debian_wifi\n' > "$WMOD_S/etc/solis/initramfs-variant"
-	chmod 644 "$WMOD_S/etc/solis/kernel-notes.sha256" "$WMOD_S/etc/solis/initramfs-variant"
-	[ -x "$KW/usr/gen_init_cpio" ] || make -s -C "$KSRC" O="$KW" $KARGS usr/gen_init_cpio
-	(
-		cd "$KW"
-		sh "$KSRC/usr/gen_initramfs.sh" -o "$K7/out/modules_wifi.cpio" -u squash -g squash \
-			-d "$KBUILD_BUILD_TIMESTAMP" "$WMOD_S"
-	)
-	gzip -9 -n -f "$K7/out/modules_wifi.cpio"
-	cat "$K7/out/initramfs_debian.cpio.gz" "$K7/out/modules_wifi.cpio.gz" > "$K7/out/initramfs_debian_wifi.cpio.gz"
+	bundle "$KW" "$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb" debian_wifi \
+		"$T/bundle_wifi.cpio.gz" "$WMOD/lib/modules/$WREL" "$WREL"
+	cat "$K7/out/initramfs_debian.cpio.gz" "$T/bundle_wifi.cpio.gz" > "$K7/out/initramfs_debian_wifi.cpio.gz"
 
 	WDT="$KW/arch/arm/boot/dts/mediatek"
 	WIMG="$K7/boot_mainline7_debian_wifi.img"

@@ -3,8 +3,8 @@
 Automates building installable Debian packages (`.deb`) for the Skyroam Solis Lite (`MT6739`):
 - **`linux-image-<krel>_<ver>_armhf.deb`**: Patched kernel (`zImage`, DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation) built from official Debian **`trixie-backports` `linux-source-7.3`** (`<ver>+deb13-solis`, primary target) or our pinned mainline Linux `7.3.6` reference tree.
 - **`linux-image-solis_<ver>_armhf.deb`**: Metapackage depending on the latest `linux-image-<krel>` and `solis-boot-tools` (like Debian's `linux-image-armmp`), so `sudo apt full-upgrade` automatically follows future kernel version bumps.
-- **`solis-boot-tools_<ver>_armhf.deb`**: On-device `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` LK boot-image packer/validator, stage-3 base initramfs, and `solis-bootimg` CLI.
-- **`solis-system_<ver>_all.deb`**: All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`, power button, USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults from `kernel7/debian/overlay/`, and the inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example`.
+- **`solis-boot-tools_<ver>_armhf.deb`**: On-device `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` LK boot-image packer/validator and strict initramfs verifier (`mkbootimg_solis identity`), the stage-3 base initramfs (the same for every kernel; boots the root from `debian.img` on f2fs `userdata` or from a native ext4 `userdata`), the list of this release's reference boot images (`reference-images.sha256`), and `solis-bootimg` CLI.
+- **`solis-system_<ver>_all.deb`**: All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`, `solis-grow-root`, `solis-cutover-check`, power button, USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults from `kernel7/debian/overlay/`, a `postinst` that masks `systemd-gpt-auto-generator` in `/etc/systemd/system-generators/` only where nothing is there yet (with a native ext4 `userdata` the root is an eMMC partition) by a symlink to the package's empty `/usr/share/solis-system/gpt-auto-generator.mask` (systemd masks with an empty file; the target marks the mask as the package's, so `postrm` removes only that symlink and never an administrator's file or own mask, even a later `/dev/null` symlink in its place), and the inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example`.
 - **`solis-archive-keyring_<ver>_all.deb`**: Public OpenPGP archive signing key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`, SHA-256 `20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6`) and DEB822 source `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals.
 
 The packages are published as a GPG-signed `apt` repository on GitHub Pages (see [Signed apt repository on GitHub Pages](#signed-apt-repository-on-github-pages)).
@@ -17,13 +17,14 @@ This pipeline solves that cleanly in the standard Debian way:
 
 1. **Host / CI builder (`build-deb.sh` + `mkdeb.py` + `make-apt-repo.py`):**
    - `--source local`: Packages the canonical `7.3.6-solis-wifi7` build alongside `solis-boot-tools` and `solis-system` into deterministic `.deb` archives (works on any Linux host without `dpkg-deb` or root privileges).
-   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`151` patches), cross-compiles `armhf` (`<ver>+deb13-solis`), validates the resulting LK boot image (including stock ODM overlay merge if present), and packages all five `.deb` archives (`linux-image-<krel>`, `linux-image-solis`, `solis-boot-tools`, `solis-system`, `solis-archive-keyring`).
+   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`151` patches), cross-compiles `armhf` (`<ver>+deb13-solis`), and packages all five `.deb` archives (`linux-image-<krel>` by `pack-linux-image.sh`, `linux-image-solis`, `solis-boot-tools`, `solis-system`, `solis-archive-keyring`).
+   - Both modes then check the boot candidate the packages make, as the device makes it: the kernel package and `solis-boot-tools` unpacked into an empty root and `solis-bootimg build` run there; it must pass the LK checks (with the stock ODM overlay, if present) and `mkbootimg_solis identity` as the dual-mode stage 3 with variant `debian_wifi` and this kernel, and in local mode be `boot_mainline7_debian_wifi.img` byte for byte. The stage-3 base initramfs is built fresh in a directory of the run's own and is kernel-independent; in local mode the kernel is built (`kernel7/build.sh`) before anything is compared.
    - `--make-repo --gpg-key KEY` (or `--make-repo --unsigned` for a local dry run): Also writes a standard Debian archive of the five packages to `<out>/repo/` with `make-apt-repo.py`; `--repo-merge DIR` keeps the packages of an existing repository.
 
 2. **On-device automation (`solis-boot-tools` + `solis-system`):**
    - `solis-boot-tools` depends **only** on Debian Essential packages (`perl-base`, `gzip`, `coreutils`): zero extra dependencies on the lean Solis Lite Debian image.
    - Installs `/etc/kernel/postinst.d/zz-solis-bootimg` (sorts after DKMS hooks so any out-of-tree `.ko` modules under `/lib/modules/<krel>/{updates,extra}` are automatically included), `/etc/kernel/postrm.d/zz-solis-bootimg`, `/usr/sbin/solis-bootimg`, `/usr/lib/solis-boot/mkbootimg_solis`, and the stage-3 base initramfs.
-   - Whenever `apt upgrade` or `dpkg -i` installs a Solis kernel package, `zz-solis-bootimg` automatically packs `/boot/solis-boot-<krel>.img`, validates every MT6739 LK invariant (header v0, load addresses, `bootopt` 32-bit field, `zImage` + appended DTB magic & `<= 512 KiB`, gzip stream integrity, `<= 24 MiB`, SHA-1 digest), and atomically stages `/var/lib/solis/pending-boot/{candidate.img,candidate.sha256,candidate.meta}`.
+   - Whenever `apt upgrade` or `dpkg -i` installs a Solis kernel package, `zz-solis-bootimg` automatically packs `/boot/solis-boot-<krel>.img`: the base initramfs followed by a bundle (`mkbootimg_solis pack-bundle`) holding only the kernel's notes digest, the variant, `/lib/modules/<krel>` and `boot-bundle.id` (SHA-256 over the base's identity, the kernel and DTB bytes, the bundle's content and the variant). It validates every MT6739 LK invariant (header v0, load addresses, `bootopt` 32-bit field, `zImage` + appended DTB magic & `<= 512 KiB`, gzip stream integrity, `<= 24 MiB`, SHA-1 digest), verifies the ramdisk strictly (`mkbootimg_solis identity`), and stages `/var/lib/solis/pending-boot/{candidate.img,candidate.sha256,candidate.meta}` as one generation: the three are written from the image this run built and verified (never from the `--output` path another run may be writing), synced and checked in a new directory beside it, and `pending-boot` (a symlink to it) is switched over in one rename, one build at a time (`/var/lib/solis/.pending-boot.lock`, which `solis-bootimg status` takes too); a plain `pending-boot` directory left by an older `solis-bootimg` is exchanged for that symlink in one `renameat2(RENAME_EXCHANGE)` (`mkbootimg_solis swap-path`). A reader sees the previous generation or the new one, never a mix and never nothing, whatever stops a build.
    - `solis-system` ships defaults under `/usr/share/solis-system/defaults/` and only copies missing files into `/etc/solis/` (preserving user edits and `0600` on `bt.conf`), installs the dynamic `/etc/update-motd.d/20-solis` banner, and silently migrates the legacy Option-B `/etc/motd` while leaving custom `/etc/motd` files untouched. It never enables the `apt` repository by itself.
    - **Safety-first:** Never modifies raw eMMC `boot` or `recovery` partitions inside `apt` / `dpkg`. Inspect staged images with `solis-bootimg status` and promote safely via `solis-flash` or `mtkclient`.
 
@@ -42,9 +43,9 @@ This pipeline solves that cleanly in the standard Debian way:
 ```
 
 Outputs in `kernel7/out/deb/`:
-- `solis-boot-tools_1.0-solis24_armhf.deb`
-- `solis-system_1.0-solis24_all.deb`
-- `solis-archive-keyring_1.0-solis24_all.deb`
+- `solis-boot-tools_1.0-solis25_armhf.deb`
+- `solis-system_1.0-solis25_all.deb`
+- `solis-archive-keyring_1.0-solis25_all.deb`
 - `linux-image-<krel>_<ver>_armhf.deb`
 - `linux-image-solis_<ver>_armhf.deb`
 - `SHA256SUMS`
@@ -71,7 +72,7 @@ sudo solis-bootimg verify /var/lib/solis/pending-boot/candidate.img
 ./kernel7/deb-kernel/test-deb-kernel.sh
 ```
 
-The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port).
+The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port); `TMPDIR` chooses where it works. Its upgrade check merges the published previous release, `1.0-solis24`, whose five packages are pinned by name and SHA-256 in `published-1.0-solis24.sha256`: `fetch-published.sh` keeps the published repository with its signed metadata in `out/published/`, verifies a kept copy again before every use (and fetches it anew if that fails, so the first run needs network; one run at a time, the new copy taking the old one's place in one exchange once verified), gives a caller that reads several of its files a private verified copy (`--copy DIR`), and with `SOLIS_PUBLISHED_FIXTURE=DIR` uses an offline copy, verified the same way. It also runs the ramdisk verifier under Debian 13's armhf `perl-base` when `out/debian/rootfs` (`debian/build.sh`) and the `qemu-arm` binfmt handler are there.
 
 ## Signed apt repository on GitHub Pages
 
@@ -101,13 +102,14 @@ dists/trixie/main/binary-all/Packages{,.gz}    all packages
 ./kernel7/deb-kernel/make-apt-repo.py verify --repo DIR --keyring solis-archive-keyring.pgp
 ./kernel7/deb-kernel/make-apt-repo.py fetch --url https://rmarchei.github.io/solis-lite-linux/ \
     --keyring solis-archive-keyring.pgp --out OLD
+./kernel7/deb-kernel/make-apt-repo.py check-upgrade --repo OLD --keyring solis-archive-keyring.pgp FILE.deb...
 ```
 
-`verify` checks `InRelease` and `Release.gpg` with `gpgv`, that `InRelease` signs exactly `Release`, every `Release` size/MD5/SHA-256, `Packages.gz` against `Packages`, and every pool file against `Packages` (with no unlisted pool files). `fetch` downloads a published repository through its `InRelease`, verified against the given keyring, and checks every index and pool file against the signed hashes. A site that does not exist yet (HTTP 404) gives an empty pool; any other error fails.
+`verify` checks `InRelease` and `Release.gpg` with `gpgv`, that `InRelease` signs exactly `Release`, every `Release` size/MD5/SHA-256, `Packages.gz` against `Packages`, and every pool file against `Packages` (with no unlisted pool files). `fetch` downloads a published repository through its `InRelease` and `Release.gpg` (both verified against the given keyring, the same text), every index `Release` lists and every pool file, each against the signed hashes, keeps the signed metadata, and runs `verify` on what it wrote, so the copy can be verified again offline. A site without a repository (HTTP 404) is an error unless `--allow-empty` (only for the very first publication: an empty pool); any other error fails. `check-upgrade` verifies the published copy the same way and refuses a missing or empty one (unless `--allow-empty`), two new packages of one name and architecture, and any new package that is not strictly newer than every published version of it.
 
 ### Why a Pages artifact (not a `gh-pages` branch)
 
-The workflow deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, and `actions/deploy-pages`. Every deployment replaces the whole site, so the publish job first fetches the live site back with `make-apt-repo.py fetch`, verified against the signing key, and merges the new packages into it. A `gh-pages` branch would keep every kernel `.deb` in git history forever (and needs `contents: write`); here the site itself is the only copy of the pool, and nothing reaches it without passing the signed index. If the live site cannot be read, the job fails instead of deploying a pool without the older packages. Pages sites are limited to 1 GB, about 100 packages of the size of a kernel (10 MB).
+The workflow deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, and `actions/deploy-pages`. Every deployment replaces the whole site, so the publish job first fetches the live site back with `make-apt-repo.py fetch`, verified against the signing key, checks with `check-upgrade` that the new packages upgrade it, and merges them into it (the workflow input `initial_publication` passes `--allow-empty` to both, for the very first deployment only). A `gh-pages` branch would keep every kernel `.deb` in git history forever (and needs `contents: write`); here the site itself is the only copy of the pool, and nothing reaches it without passing the signed index. If the live site cannot be read, the job fails instead of deploying a pool without the older packages. Pages sites are limited to 1 GB, about 100 packages of the size of a kernel (10 MB).
 
 ### One-time setup (repository owner)
 
@@ -143,7 +145,7 @@ The workflow deploys with the official `actions/configure-pages`, `actions/uploa
 
 ```bash
 gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
-    -f source=debian-backports -f rev=24 -f publish_pages=true
+    -f source=debian-backports -f rev=25 -f publish_pages=true
 gh run watch --repo rmarchei/solis-lite-linux
 ```
 
@@ -155,7 +157,7 @@ Option A (recommended, installs the keyring package so future key renewals arriv
 
 ```bash
 curl -fsSLo /tmp/solis-archive-keyring.deb \
-    https://rmarchei.github.io/solis-lite-linux/pool/main/solis-archive-keyring_1.0-solis24_all.deb
+    https://rmarchei.github.io/solis-lite-linux/pool/main/solis-archive-keyring_1.0-solis25_all.deb
 sudo dpkg -i /tmp/solis-archive-keyring.deb
 rm -f /tmp/solis-archive-keyring.deb
 sha256sum /usr/share/keyrings/solis-archive-keyring.pgp    # expected: 20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6

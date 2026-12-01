@@ -22,9 +22,13 @@ on:
       rev:
         description: "Solis revision suffix"
         type: string
-        default: "24"
+        default: "25"
       publish_pages:
         description: "Sign the apt repository and deploy it to GitHub Pages (main branch only)"
+        type: boolean
+        default: false
+      initial_publication:
+        description: "First publication only: no repository on GitHub Pages yet (an empty one is accepted)"
         type: boolean
         default: false
 
@@ -148,9 +152,21 @@ jobs:
       - name: Fetch the published repository
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          INITIAL: ${{ inputs.initial_publication }}
         run: |
-          python3 kernel7/deb-kernel/make-apt-repo.py fetch --url "$PAGES_URL" \
+          empty=()
+          if [ "$INITIAL" = true ]; then empty=(--allow-empty); fi
+          python3 kernel7/deb-kernel/make-apt-repo.py fetch --url "$PAGES_URL" "${empty[@]}" \
             --keyring "$RUNNER_TEMP/archive-keyring.pgp" --out "$RUNNER_TEMP/published"
+
+      - name: Check the new packages upgrade the published ones
+        env:
+          INITIAL: ${{ inputs.initial_publication }}
+        run: |
+          empty=()
+          if [ "$INITIAL" = true ]; then empty=(--allow-empty); fi
+          python3 kernel7/deb-kernel/make-apt-repo.py check-upgrade "${empty[@]}" \
+            --keyring "$RUNNER_TEMP/archive-keyring.pgp" --repo "$RUNNER_TEMP/published" "$RUNNER_TEMP"/debs/*.deb
 
       - name: Merge, sign and verify the repository
         env:

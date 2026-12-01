@@ -46,15 +46,28 @@ irq_counts() {
 		}' /proc/interrupts 2>/dev/null
 }
 
+# No reboot deadline for now: $STAY_UP_FILE exists, or a maintenance command
+# that found it when it started, or anything it started (an e2fsck that
+# outlives it), is still running: the command takes a shared flock on
+# $STAY_UP_LEASE through descriptor 7, which every process it starts
+# inherits, so the lock lasts as long as the last of them (and the file is
+# never removed)
+STAY_UP_LEASE=/run/solis-stay-up.lease
 stay_up() {
-	[ -e "$STAY_UP_FILE" ]
+	[ -e "$STAY_UP_FILE" ] && return 0
+	[ -e "$STAY_UP_LEASE" ] || return 1
+	(
+		exec 7< "$STAY_UP_LEASE" || exit 1
+		flock -n -x 7 && exit 1
+		exit 0
+	) 3>&- 2>/dev/null
 }
 
 deadline_text() {
 	if [ "$HARD_DEADLINE_SECS" -le 0 ]; then
 		echo "no reboot deadline configured"
 	elif stay_up; then
-		echo "reboot deadline cancelled ($STAY_UP_FILE exists)"
+		echo "reboot deadline cancelled ($STAY_UP_FILE exists, or a maintenance command started with it still runs)"
 	else
 		echo "THIS IMAGE REBOOTS at ${HARD_DEADLINE_SECS}s uptime (now $(uptime_s)s) unless you run: touch $STAY_UP_FILE"
 	fi

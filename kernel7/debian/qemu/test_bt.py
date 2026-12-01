@@ -48,7 +48,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from qemu import (HERE, OUT, UD_SIZE, UD_START, WORK, Machine, helper, initrd_with,
+from qemu import (HERE, OUT, UD_SIZE, UD_START, WORK, Machine, fixture_group, helper, initrd_with,
                   outside_userdata, work_copy)
 
 K7 = HERE.parent.parent
@@ -149,11 +149,11 @@ def _flag_card(name, flag):
     return card
 
 
-def _bt_src_card(name):
+def _bt_src_card(name, src="wifisrc"):
     """The wifisrc card plus the two places the unit's Bluetooth record lives in: an ext4 nvdata
     with /APCFG/APRDEB/BT_Addr (66 bytes, vendor-default class) and a second entry in the nvram
     BinRegion (66 bytes, usable; non-zero bytes after the path's NUL, as in a factory table)."""
-    card = work_copy("wifisrc", name)
+    card = work_copy(src, name)
     parts = _gpt(card)
     nvd, nvr = parts["nvdata"], parts["nvram"]
     with tempfile.TemporaryDirectory(prefix="solis-bt-nvdata-") as td:
@@ -714,9 +714,11 @@ def _boot_crash(env):
     img = work_copy("normal", "btcrash")
     pristine = outside_userdata(img)
     rd = env.initrd("btcrash", modules=("bt",))
-    pins = (OUT / "wifisrc.pins").read_bytes()
+    with fixture_group("wifisrc") as fg:
+        pins = fg["wifisrc.pins"].read_bytes()
+        default_rec = fg["wifisrc.default.rec"].read_bytes()
     blobs = dict(FW_BLOBS)
-    blobs["nvram/WIFI"] = (OUT / "wifisrc.default.rec").read_bytes()
+    blobs["nvram/WIFI"] = default_rec
     fw = ["install -d -m 755 /usr/local/lib/firmware/mediatek/mt6739/nvram"]
     fw += [f"echo {_b64(d)} | base64 -d > /usr/local/lib/firmware/mediatek/mt6739/{n}" for n, d in blobs.items()]
     fw.append(f"echo {_b64(pins)} | base64 -d > /etc/solis/wifi-firmware.pins")
@@ -811,13 +813,14 @@ echo ATT=$([ -e /var/lib/solis/bt/attempt ] && echo yes || echo no) DIS=$([ -e /
 def _boot_src(env):
     check = env.check
     print("== bt: B6 (address staging, leaks, CONSYS lock, rail accounting, shared unload), B7", flush=True)
-    img = _bt_src_card("btsrc")
+    with fixture_group("wifisrc") as fg:
+        img = _bt_src_card("btsrc", fg["emmc-wifisrc.img"])
+        pins = fg["wifisrc.pins"].read_bytes()
     pristine = outside_userdata(img)
     m, ok = env.boot(img, "bt-src", initrd=env.initrd("btsrc", modules=("bt", "wifi")))
     try:
         if not ok:
             return
-        pins = (OUT / "wifisrc.pins").read_bytes()
         o = _install(m, f"echo {_b64(pins)} | base64 -d > /etc/solis/wifi-firmware.pins\n" + r"""
 printf 'WIFI_MODE=sta\nWIFI_COUNTRY=DE\nWIFI_FIRMWARE=device\nWIFI_NVRAM=unit\nWIFI_PREFLIGHT=never\nWIFI_SETTLE_SECS=1\nWIFI_UNLOAD=no\n' > /etc/solis/wifi.conf
 btconf mgmt ''
@@ -1177,5 +1180,5 @@ def test_bt(check, only=None):
     for groups, fn in BOOTS:
         if only is None or groups & set(only):
             fn(env)
-    for f in WORK.glob("initramfs-bt*.cpio.gz"):
+    for f in WORK.glob(f"initramfs-bt*-{os.getpid()}.cpio.gz"):
         f.unlink(missing_ok=True)

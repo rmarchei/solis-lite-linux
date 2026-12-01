@@ -3,6 +3,6 @@ Skyroam Solis Lite - mainline Linux, RESCUE system of the stage 3 image.
 You are here because Debian was not started:   solis-debian status
 The eMMC is read-only again and nothing here mounts it.
   dmesg | less                 kernel log        ls /run/pstore-prev   previous boot's pstore
-  solis-debian check|attach|fsck|detach          look at / repair the Debian image
+  solis-debian check|attach|fsck|detach          look at / repair the Debian root
   solis-uplink                 route through the USB host (for apk)
   reboot                       back to the bootloader

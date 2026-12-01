@@ -1,0 +1,201 @@
+#!/usr/bin/perl
+# SPDX-License-Identifier: GPL-2.0-only
+# Grow the root filesystem, online, to all of userdata (direct mode: / is the
+# ext4 on mmcblk0p33).  resize2fs cannot do it here: it opens the mounted
+# device for writing, which this kernel refuses (CONFIG_BLK_DEV_WRITE_MOUNTED
+# is off).  The kernel's own online resize, EXT4_IOC_RESIZE_FS on the mounted
+# filesystem, needs no such open; the device is only read.
+# Before: / and /dev/mmcblk0p33 (not through a symlink) are opened once, and
+# through those descriptors found to be an ext4 mount of the board's
+# userdata: the device / is on, partition 33 of mmcblk0, the one partition
+# named userdata, at its pinned sectors 3948544+11288543 of 512 bytes,
+# labelled solis-debian, with its own internal journal, writable within
+# exactly its write window.  After: the root's filesystem is flushed through
+# its descriptor (syncfs), and the superblock read again through the same
+# device descriptor must show the same block size and label and a block count
+# between the old one and all of userdata.  Exit 0 grown to all of it (or
+# already), 1 refused or failed (an error of the resize, of the flush or of
+# the read-back is a failure whatever the block count shows), 2 grown only
+# partly.
+use strict;
+use warnings;
+use Config;
+use Fcntl qw(O_RDONLY O_DIRECTORY O_NOFOLLOW SEEK_SET);
+
+my %B = (
+	disk => 'mmcblk0', part => 'mmcblk0p33', idx => 33, name => 'userdata', label => 'solis-debian',
+	start => 3948544, sectors => 11288543, lbs => 512, parts => 34,
+);
+my $EXT4_IOC_RESIZE_FS = 0x40086610;    # _IOW('f', 16, __u64)
+
+sub majmin {
+	my ($d) = @_;
+	return (($d >> 8) & 0xfff) . ':' . (($d & 0xff) | (($d >> 12) & 0xfff00));
+}
+
+# What a 1024-byte ext4 superblock says: (block size, block count, label,
+# undef) or (undef, undef, undef, why it is not ours to grow).
+sub sb_info {
+	my ($sb) = @_;
+	return (undef, undef, undef, 'cannot read the superblock') unless defined $sb && length($sb) == 1024;
+	return (undef, undef, undef, 'no ext4 superblock') unless unpack('v', substr($sb, 0x38, 2)) == 0xEF53;
+	my $lb = unpack('V', substr($sb, 0x18, 4));
+	return (undef, undef, undef, 'bad block size in the superblock') if $lb > 6;
+	my ($compat, $incompat) = unpack('VV', substr($sb, 0x5C, 8));
+	my ($jinum, $jdev) = unpack('VV', substr($sb, 0xE0, 8));
+	return (undef, undef, undef, 'not an ext4 with its own internal journal')
+		if !($compat & 0x4) || ($incompat & 0x8) || $jinum == 0 || $jdev != 0 || substr($sb, 0xD0, 16) ne "\0" x 16;
+	my $blocks = unpack('V', substr($sb, 0x04, 4));
+	$blocks += unpack('V', substr($sb, 0x150, 4)) * 4294967296 if $incompat & 0x80;
+	(my $lab = substr($sb, 0x78, 16)) =~ s/\0+\z//;
+	return (1024 << $lb, $blocks, $lab, undef);
+}
+
+# The board's userdata as sysfs shows it, read through $rd (path -> content
+# without the trailing newline, undef if unreadable); undef if all is as
+# pinned, else why not.  $rdev: device number of /dev/mmcblk0p33.
+sub board_check {
+	my ($rd, $rdev) = @_;
+	my $sys = "/sys/class/block/$B{part}";
+	my $kdev = $rd->("$sys/dev");
+	return "cannot read $sys/dev" unless defined $kdev;
+	return "/dev/$B{part} is device " . majmin($rdev) . ", the kernel's $B{part} is $kdev" if majmin($rdev) ne $kdev;
+	return "$B{part} is not a partition of $B{disk}" unless defined $rd->("/sys/block/$B{disk}/$B{part}/partition");
+	my $part = $rd->("$sys/partition") // '';
+	return "$B{part} is partition '$part' of $B{disk}, expected $B{idx}" if $part ne $B{idx};
+	my $lbs = $rd->("/sys/block/$B{disk}/queue/logical_block_size") // '';
+	return "$B{disk} has $lbs-byte sectors, expected $B{lbs}" if $lbs ne $B{lbs};
+	my ($start, $size) = ($rd->("$sys/start") // '', $rd->("$sys/size") // '');
+	return "$B{part} is sectors $start+$size, expected the board's $B{start}+$B{sectors}"
+		if "$start $size" ne "$B{start} $B{sectors}";
+	my $n = 0;
+	for my $i (1 .. $B{parts}) {
+		my $u = $rd->("/sys/class/block/$B{disk}p$i/uevent");
+		return "cannot read the uevent of $B{disk}p$i" unless defined $u;
+		my @name = map { /^PARTNAME=(.*)\z/ ? $1 : () } split(/\n/, $u);
+		$n++ if @name == 1 && $name[0] eq $B{name};
+		return "$B{part} is named '" . ($name[0] // '') . "', expected '$B{name}'"
+			if $i == $B{idx} && !(@name == 1 && $name[0] eq $B{name});
+	}
+	return "$n partitions are named '$B{name}'" if $n != 1;
+	my $win = $rd->("/sys/block/$B{disk}/write_window") // '';
+	return "the write window of $B{disk} is '$win', not exactly $B{part}" if $win ne "$B{start} $B{sectors}";
+	my ($fro, $ro) = ($rd->("/sys/block/$B{disk}/force_ro") // '', $rd->("$sys/ro") // '');
+	return "$B{part} is not writable (force_ro '$fro', ro '$ro')" if $fro ne '0' || $ro ne '0';
+	return undef;
+}
+
+# (exit status, message) from what happened; an error of the resize, of the
+# flush or of the read-back is a failure even if the block count reached the
+# target
+sub outcome {
+	my (%o) = @_;
+	if (!$o{ioctl_ok} || !$o{sync_ok} || defined $o{post_err}) {
+		my @why;
+		push @why, "EXT4_IOC_RESIZE_FS to $o{want} blocks failed: $o{ioctl_err}" unless $o{ioctl_ok};
+		push @why, "flushing / afterwards failed: $o{sync_err}" unless $o{sync_ok};
+		push @why, "the superblock read back afterwards: $o{post_err}" if defined $o{post_err};
+		return (1, join('; ', @why) . "; / now has " . ($o{now} // '?') . " of $o{want} blocks of $o{bs} bytes "
+			. "(it had $o{cur}): check it with 'solis-debian fsck' from the rescue shell");
+	}
+	return (0, "/ grown from $o{cur} to $o{now} blocks of $o{bs} bytes (all of $B{part})") if $o{now} == $o{want};
+	return (2, "/ grown only partly, from $o{cur} to $o{now} of $o{want} blocks of $o{bs} bytes; run it again")
+		if $o{now} > $o{cur};
+	return (1, "EXT4_IOC_RESIZE_FS to $o{want} blocks changed nothing; / still has $o{now} blocks");
+}
+
+sub fail { print STDERR "solis-grow-root: $_[0]\n"; exit 1; }
+
+sub slurp {
+	my ($f) = @_;
+	open(my $h, '<', $f) or return undef;
+	my $v = do { local $/; <$h> };
+	close($h);
+	return undef unless defined $v;
+	$v =~ s/\n\z//;
+	return $v;
+}
+
+# the superblock through the open device $d, or undef
+sub read_sb {
+	my ($d) = @_;
+	my $sb;
+	return undef unless sysseek($d, 1024, SEEK_SET);
+	my $n = sysread($d, $sb, 1024);
+	return defined $n && $n == 1024 ? $sb : undef;
+}
+
+# syncfs(2): perl-base has no syscall.ph
+sub syncfs_nr {
+	my $a = $Config{archname};
+	return 373 if $a =~ /\Aarm/;
+	return 267 if $a =~ /\Aaarch64/;
+	return 306 if $a =~ /\Ax86_64/;
+	return 344 if $a =~ /\Ai[3-6]86/;
+	return undef;
+}
+
+sub main {
+	sysopen(my $dev, "/dev/$B{part}", O_RDONLY | O_NOFOLLOW) or fail("cannot open /dev/$B{part}: $!");
+	my @node = stat($dev) or fail("cannot stat /dev/$B{part}: $!");
+	-b _ or fail("/dev/$B{part} is not a block device");
+	sysopen(my $rootfd, '/', O_RDONLY | O_DIRECTORY) or fail("cannot open /: $!");
+	my @root = stat($rootfd) or fail("cannot stat /: $!");
+	$root[0] == $node[6]
+		or fail('/ is device ' . majmin($root[0]) . ", not $B{part} (" . majmin($node[6]) . '): nothing to grow (loop mode?)');
+	my $fdinfo = slurp('/proc/self/fdinfo/' . fileno($rootfd)) // fail('cannot read the fdinfo of /');
+	my ($mnt) = $fdinfo =~ /^mnt_id:\s*(\d+)$/m or fail('the fdinfo of / has no mount id');
+	my ($type, $mdev);
+	open(my $mi, '<', '/proc/self/mountinfo') or fail("cannot read /proc/self/mountinfo: $!");
+	while (<$mi>) {
+		my @f = split;
+		next unless $f[0] eq $mnt;
+		$mdev = $f[2];
+		for my $i (6 .. $#f) {
+			if ($f[$i] eq '-') { $type = $f[$i + 1]; last; }
+		}
+	}
+	close($mi);
+	defined $type && $type eq 'ext4' && $mdev eq majmin($node[6])
+		or fail('the mount / was opened on is not ext4 on ' . $B{part});
+	my $why = board_check(\&slurp, $node[6]);
+	fail($why) if defined $why;
+
+	my ($bs, $cur, $lab, $why0) = sb_info(read_sb($dev));
+	fail("/dev/$B{part}: $why0") if defined $why0;
+	$lab eq $B{label} or fail("/ is labelled '$lab', expected '$B{label}'");
+	my $want = int($B{sectors} * $B{lbs} / $bs);
+	$cur <= $want or fail("/ has $cur blocks of $bs bytes, more than the $want of $B{part}: bad superblock");
+	if ($cur == $want) {
+		print "solis-grow-root: / already has $cur blocks of $bs bytes, all of $B{part}\n";
+		exit 0;
+	}
+	my $ok = ioctl($rootfd, $EXT4_IOC_RESIZE_FS, pack('VV', $want % 4294967296, int($want / 4294967296)));
+	my $err = "$!";
+	my $nr = syncfs_nr();
+	my $sync_ok = defined $nr && syscall($nr, fileno($rootfd)) == 0;
+	my $sync_err = defined $nr ? "syncfs: $!" : "no syncfs number for $Config{archname}";
+	my ($bs2, $now, $lab2, $why2) = sb_info(read_sb($dev));
+	my $post;
+	if (defined $why2) {
+		$post = $why2;
+	} elsif ($bs2 != $bs || $lab2 ne $lab) {
+		$post = "block size $bs2 and label '$lab2', it had $bs and '$lab'";
+	} elsif ($now < $cur || $now > $want) {
+		$post = "$now blocks, outside $cur..$want";
+	}
+	close($rootfd);
+	close($dev);
+	my ($rc, $msg) = outcome(cur => $cur, want => $want, now => $now, bs => $bs,
+		ioctl_ok => $ok ? 1 : 0, ioctl_err => $err, sync_ok => $sync_ok ? 1 : 0, sync_err => $sync_err,
+		post_err => $post);
+	if ($rc == 0) {
+		print "solis-grow-root: $msg\n";
+	} else {
+		print STDERR "solis-grow-root: $msg\n";
+	}
+	exit $rc;
+}
+
+main() unless caller;
+1;

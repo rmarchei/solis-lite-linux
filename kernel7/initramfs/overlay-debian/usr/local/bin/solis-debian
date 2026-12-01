@@ -1,17 +1,24 @@
 #!/bin/sh
-# Work on the Debian image from the rescue shell.
+# shellcheck shell=busybox source-path=SCRIPTDIR/../../..
+# Work on the Debian root from the rescue shell (loop: debian.img in Android's
+# f2fs; direct: ext4 on the whole userdata partition, see /etc/solis-debian.conf).
 #   solis-debian status   what the boot attempt logged; what is set up right now
-#   solis-debian check    read-only look at userdata: checkpoint, flag, image
-#   solis-debian attach   unlock, mount, e2fsck -p, mount the image on /mnt/newroot
-#   solis-debian fsck     full check of the image (e2fsck -f -y), image not mounted
+#   solis-debian check    read-only look at userdata: layout, flag, image or root
+#   solis-debian attach   unlock, mount, e2fsck -p, mount the root on /mnt/newroot;
+#                         a failed attach is undone and the eMMC locked again
+#   solis-debian repair   e2fsck -f -y on the root, never mounted, then locked again
+#   solis-debian fsck     the same on an attached root (unmounted first)
 #   solis-debian detach   unmount everything, then eMMC read-only again
 # While something is attached the rescue system's monitor leaves the partition
-# writable (/run/solis-debian.hold) and it services the watchdog, so there is no
-# time limit here; the 600 s reboot deadline still applies unless you touch
-# /run/stay-up.  ALWAYS detach before you reboot.
+# writable (/run/solis-debian.hold) and services the watchdog.  Its reboot
+# deadline (600 s of uptime) still applies unless /run/stay-up exists: attach,
+# repair and fsck get only what is left of it (less 30 s for the clean-up), and
+# refuse to start without enough; touch /run/stay-up first for a long check.
+# ALWAYS detach before you reboot.
 . /etc/solis/debian-lib
 DEB_LOG=/run/solis-debian.manual.log
 DEB_ECHO=1
+DEB_FSCK_TIMEOUT=$DEB_MAINT_BUDGET
 MAINT_LOCK=/run/solis-maint.lock
 
 reject_charger_mode() {
@@ -27,60 +34,187 @@ acquire_maint_lock() {
 	flock -n 8 || { echo "solis-debian: another maintenance tool holds $MAINT_LOCK" >&2; exit 1; }
 }
 
-show() {
+nothing_attached() {
 	deb_state_load
-	echo "state: unlocked=${DEB_ST_UNLOCKED:-no} userdata=${DEB_ST_USERDATA:-not mounted} loop=${DEB_ST_LOOP:-none} image mounted=${DEB_ST_ROOT:-no}"
+	if [ -n "$DEB_ST_UNLOCKED$DEB_ST_PROBE$DEB_ST_USERDATA$DEB_ST_LOOP$DEB_ST_ROOT$DEB_ST_VIEW" ] ||
+		deb_mounted "$DEB_ROOT_MNT" || deb_mounted "$DEB_USERDATA_MNT"; then
+		echo "something is attached already; solis-debian detach first" >&2
+		show
+		exit 1
+	fi
+}
+
+# The time a mutating command may take: at most DEB_MAINT_BUDGET, and while
+# the rescue system's monitor will reboot at HARD_DEADLINE_SECS of uptime
+# (no $STAY_UP_FILE) only what is left of that, less DEB_TEARDOWN_RESERVE for
+# stopping e2fsck and the clean-up.  Too little: refused before anything is
+# unlocked.  With $STAY_UP_FILE the command takes a lease (a shared flock on
+# $STAY_UP_LEASE, descriptor 7, inherited by e2fsck as the maintenance lock
+# is) that keeps the monitor's deadline off until it and everything it
+# started have ended, even if the file goes or the command is killed.
+maint_budget() {
+	local b left n
+	b=$DEB_MAINT_BUDGET
+	if [ "$HARD_DEADLINE_SECS" -gt 0 ] && [ -e "$STAY_UP_FILE" ]; then
+		exec 7>> "$STAY_UP_LEASE" || { echo "solis-debian: cannot open $STAY_UP_LEASE" >&2; exit 1; }
+		n=0
+		until flock -n -s 7; do
+			n=$((n + 1))
+			[ "$n" -lt 10 ] || { echo "solis-debian: cannot lock $STAY_UP_LEASE" >&2; exit 1; }
+			sleep 1
+		done
+		[ -e "$STAY_UP_FILE" ] || { echo "solis-debian: $STAY_UP_FILE went away while the lease was taken: run it again" >&2; exit 1; }
+		dlog "time budget ${b}s: $STAY_UP_FILE exists; this command's lease keeps the reboot deadline off until it and all it started end"
+	elif [ "$HARD_DEADLINE_SECS" -gt 0 ]; then
+		left=$((HARD_DEADLINE_SECS - $(uptime_s) - DEB_TEARDOWN_RESERVE))
+		[ "$left" -ge "$b" ] || b=$left
+		if [ "$b" -lt "$DEB_FSCK_MIN" ]; then
+			echo "solis-debian: REFUSED: the rescue system reboots at ${HARD_DEADLINE_SECS}s of uptime (now $(uptime_s)s): too little time left; touch $STAY_UP_FILE first" >&2
+			exit 1
+		fi
+		dlog "time budget ${b}s: the rescue system reboots at ${HARD_DEADLINE_SECS}s of uptime (touch $STAY_UP_FILE for more)"
+	else
+		dlog "time budget ${b}s (no reboot deadline)"
+	fi
+	deb_budget_set "$b"
+}
+
+# what the partition holds, by the same rules as the boot (only reads)
+layout() (
+	dlog() { :; }
+	if deb_classify "/dev/$DEB_PART" "$DEB_PART" $((DEB_PART_SECTORS * 512)) 2>/dev/null; then
+		case "$DEB_MODE" in
+		loop) echo "f2fs, root in $DEB_IMAGE (loop mode)" ;;
+		direct) echo "ext4 '$DEB_LABEL', $((DEB_FS_BYTES / 1048576)) MiB (direct mode)" ;;
+		esac
+	else
+		echo "nothing stage 3 boots: $DEB_REASON"
+	fi
+)
+
+show() {
+	DEB_ST_MODE=''
+	DEB_ST_UNLOCKED=''
+	DEB_ST_PROBE=''
+	DEB_ST_USERDATA=''
+	DEB_ST_LOOP=''
+	DEB_ST_ROOT=''
+	DEB_ST_VIEW=''
+	deb_state_load
+	echo "state: mode=${DEB_ST_MODE:-none} unlocked=${DEB_ST_UNLOCKED:-no} probe=${DEB_ST_PROBE:-none} userdata=${DEB_ST_USERDATA:-not mounted} loop=${DEB_ST_LOOP:-none} image mounted=${DEB_ST_ROOT:-no}"
 	echo "eMMC:  force_ro=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null) write_window=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null) $DEB_PART ro=$(deb_ro "$DEB_PART") hold=$(cat "$DEB_HOLD" 2>/dev/null || echo none)"
 	grep -E " ($DEB_USERDATA_MNT|$DEB_ROOT_MNT|$DEB_BACKING) " /proc/mounts
 	return 0
+}
+
+# undo a failed attach or repair; if that cannot be done the hold stays
+rollback() {
+	echo "$1 failed: $DEB_REASON" >&2
+	if deb_detach; then
+		echo "rolled back; eMMC read-only again" >&2
+	else
+		echo "NOT rolled back: $DEB_REASON (the partition stays held; solis-debian detach once it is free)" >&2
+	fi
+	show
+	exit 1
+}
+
+# e2fsck -f -y on a device that nothing mounts or holds (e2fsck claims it
+# itself while it runs, and keeps the maintenance lock), a single-device ext4
+# with its own journal, within what is left of the budget
+full_fsck() {
+	local busy rc left
+	busy=$(deb_part_users) || { DEB_REASON="cannot read the mount table"; return 1; }
+	if [ "$DEB_MODE" = direct ]; then
+		[ -z "$busy" ] || { DEB_REASON="$DEB_PART is in use ($busy)"; return 1; }
+		"$DEB_GUARD" claim "/dev/$DEB_PART" || { DEB_REASON="$DEB_PART is held by something else"; return 1; }
+		deb_ext4_check "$1" "$DEB_PART" $((DEB_PART_SECTORS * 512)) || return 1
+	else
+		grep -q "^$1 " /proc/mounts && { DEB_REASON="$1 is mounted"; return 1; }
+		deb_ext4_journal "$1" "$DEB_IMAGE" || return 1
+	fi
+	left=$(deb_budget_left)
+	[ "$left" -ge "$DEB_FSCK_MIN" ] || { DEB_REASON="no time left for e2fsck (${left}s)"; return 1; }
+	rc=0
+	deb_run_bounded "$left" e2fsck -f -y "$1" || rc=$?
+	echo "e2fsck exit $rc (0 clean, 1 errors corrected, 4 errors left, 124 stopped at the ${left}s limit)"
+	FSCK_RC=$rc
+	[ "$rc" -le 1 ] || { DEB_REASON="e2fsck -f -y exit $rc"; return 1; }
 }
 
 case "$1" in
 status)
 	cat /run/www/debian-boot.txt 2>/dev/null
 	echo "reason: $(cat /run/solis-debian.reason 2>/dev/null)"
+	echo "layout: $DEB_PART holds $(layout)"
 	show
 	;;
 check)
 	reject_charger_mode
 	acquire_maint_lock
+	nothing_attached
 	deb_part_check && deb_inspect
 	;;
 attach)
 	reject_charger_mode
 	acquire_maint_lock
-	DEB_FSCK_TIMEOUT=3600
-	deb_state_load
-	[ -z "$DEB_ST_UNLOCKED$DEB_ST_USERDATA$DEB_ST_LOOP$DEB_ST_ROOT" ] || { echo "something is attached already; solis-debian detach first" >&2; show; exit 1; }
+	nothing_attached
+	maint_budget
 	deb_part_check && deb_inspect || exit 1
-	if deb_unlock && deb_attach; then
+	{ deb_unlock && deb_attach && deb_hold_session; } || rollback attach
+	if [ "$DEB_MODE" = direct ]; then
+		echo "Debian root on $DEB_ROOT_MNT (direct: ext4 on $DEB_PART, read-write). When done: solis-debian detach"
+	else
 		echo "Debian root on $DEB_ROOT_MNT, userdata on $DEB_USERDATA_MNT (read-write). When done: solis-debian detach"
-		exit 0
 	fi
-	echo "attach failed: $DEB_REASON" >&2
-	echo "left as far as it got, for inspection (solis-debian fsck works on the loop device); when done: solis-debian detach" >&2
-	show
-	exit 1
+	;;
+repair)
+	reject_charger_mode
+	acquire_maint_lock
+	nothing_attached
+	maint_budget
+	deb_part_check || exit 1
+	# loop mode needs Android's filesystem as clean as for a boot
+	if [ "$DEB_MODE" = loop ]; then
+		deb_inspect || exit 1
+		{ deb_unlock && deb_loop_setup; } || rollback repair
+		dev=$DEB_ST_LOOP
+	else
+		deb_unlock || rollback repair
+		dev=/dev/$DEB_PART
+	fi
+	full_fsck "$dev" || rollback repair
+	deb_detach || { echo "repaired (e2fsck exit $FSCK_RC), but NOT detached: $DEB_REASON" >&2; show; exit 1; }
+	echo "repaired (e2fsck exit $FSCK_RC); eMMC read-only again"
 	;;
 fsck)
 	reject_charger_mode
 	acquire_maint_lock
+	maint_budget
 	deb_state_load
-	[ -n "$DEB_ST_LOOP" ] && [ -e "/sys/block/${DEB_ST_LOOP##*/}/loop/backing_file" ] || { echo "no image attached: solis-debian attach first (it may stop at the mount; that is fine)" >&2; exit 1; }
-	# never check a mounted filesystem: unmount, and make sure it is gone
-	if [ -n "$DEB_ST_ROOT" ] || grep -q "^$DEB_ST_LOOP " /proc/mounts; then
+	if [ "$DEB_MODE" = direct ] && [ -n "$DEB_ST_UNLOCKED" ] && [ "$(deb_ro "$DEB_PART")" = 0 ]; then
+		dev=/dev/$DEB_PART
+	elif [ "$DEB_MODE" != direct ] && [ -n "$DEB_ST_LOOP" ] && [ -e "/sys/block/${DEB_ST_LOOP##*/}/loop/backing_file" ]; then
+		dev=$DEB_ST_LOOP
+	else
+		echo "nothing attached: solis-debian attach first, or solis-debian repair" >&2
+		exit 1
+	fi
+	# never check a mounted filesystem: unmount the root first
+	if [ -n "$DEB_ST_ROOT" ]; then
 		umount "$DEB_ROOT_MNT" 2>/dev/null
-		if grep -q "^$DEB_ST_LOOP " /proc/mounts; then
-			echo "$DEB_ST_LOOP is still mounted ($(grep "^$DEB_ST_LOOP " /proc/mounts | cut -d' ' -f2)): not running e2fsck" >&2
+		if deb_mounted "$DEB_ROOT_MNT"; then
+			echo "$DEB_ROOT_MNT is still mounted: not running e2fsck" >&2
 			exit 1
 		fi
 		DEB_ST_ROOT=
-		deb_state_save
+		deb_state_save || exit 1
 	fi
-	e2fsck -f -y "$DEB_ST_LOOP"
-	rc=$?
-	echo "e2fsck exit $rc (0 clean, 1 errors corrected, 4 errors left)"
-	exit $rc
+	if full_fsck "$dev"; then
+		exit "$FSCK_RC"
+	fi
+	echo "$DEB_REASON" >&2
+	exit "${FSCK_RC:-1}"
 	;;
 detach)
 	reject_charger_mode
@@ -95,7 +229,7 @@ detach)
 	fi
 	;;
 *)
-	sed -n '2,12p' "$0"
+	sed -n '3,17p' "$0"
 	exit 2
 	;;
 esac
