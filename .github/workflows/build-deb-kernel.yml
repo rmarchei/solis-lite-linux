@@ -288,7 +288,7 @@ jobs:
           grep -q 'flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm
 
       - name: Cache e2fsprogs 1.47.4 for reproducible ext4 layout
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: ~/.cache/solis-e2fsprogs-1.47.4
           key: solis-e2fsprogs-1.47.4-x86_64-v1
@@ -328,7 +328,7 @@ jobs:
           mke2fs -V
 
       - name: Cache Debian 13 stage-base rootfs
-        uses: actions/cache@v5
+        uses: actions/cache@v6
         with:
           path: |
             kernel7/out/debian/stage-base.tar
