@@ -1,12 +1,12 @@
 [Unit]
-Description=Solis: physical power button handler (short press = battery gauge, 3s hold = reboot)
-Documentation=file:/usr/local/lib/solis/powerbtn
+Description=Solis: physical power button handler (/etc/solis/power.conf)
+Documentation=file:/usr/lib/solis/powerbtn
 After=basic.target
 Conflicts=shutdown.target
 Before=shutdown.target
 
 [Service]
-ExecStart=/usr/local/lib/solis/powerbtn
+ExecStart=/usr/lib/solis/powerbtn
 Restart=on-failure
 RestartSec=2
 

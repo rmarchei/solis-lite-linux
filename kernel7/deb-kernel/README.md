@@ -1,10 +1,9 @@
 # Debian Kernel & System Packaging (`kernel7/deb-kernel/`)
 
 Automates building installable Debian packages (`.deb`) for the Skyroam Solis Lite (`MT6739`):
-- **`linux-image-<krel>_<ver>_armhf.deb`**: Patched kernel (`zImage`, DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation) built from official Debian **`trixie-backports` `linux-source-7.3`** (`<ver>+deb13-solis`, primary target) or our pinned mainline Linux `7.3.6` reference tree.
-- **`linux-image-solis_<ver>_armhf.deb`**: Metapackage depending on the latest `linux-image-<krel>` and `solis-boot-tools` (like Debian's `linux-image-armmp`), so `sudo apt full-upgrade` automatically follows future kernel version bumps.
-- **`solis-boot-tools_<ver>_armhf.deb`**: On-device `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` LK boot-image packer/validator and strict initramfs verifier (`mkbootimg_solis identity`), the stage-3 base initramfs (the same for every kernel; boots the root from `debian.img` on f2fs `userdata` or from a native ext4 `userdata`), the list of this release's reference boot images (`reference-images.sha256`), and `solis-bootimg` CLI.
-- **`solis-system_<ver>_all.deb`**: All Solis Lite userspace tools (`solis-battery`, `solis-charge`, `solis-rtc`, `solis-wifi`, `solis-bt`, `solis-uplink`, `solis-grow-root`, `solis-cutover-check`, power button, USB gadget, failsafe, dynamic MOTD), systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults from `kernel7/debian/overlay/`, a `postinst` that masks `systemd-gpt-auto-generator` in `/etc/systemd/system-generators/` only where nothing is there yet (with a native ext4 `userdata` the root is an eMMC partition) by a symlink to the package's empty `/usr/share/solis-system/gpt-auto-generator.mask` (systemd masks with an empty file; the target marks the mask as the package's, so `postrm` removes only that symlink and never an administrator's file or own mask, even a later `/dev/null` symlink in its place), and the inactive `apt` template `/usr/share/solis-system/solis-apt.sources.example`.
+- **`linux-image-<krel>_<ver>_armhf.deb`**: Patched kernel (`zImage`, DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation) built from official Debian **`trixie-backports`** (`<ver>+deb13-solis`, pinned in `pins.env`, primary target) or our pinned mainline Linux `7.3.6` reference tree.
+- **`linux-image-solis_<ver>_armhf.deb`**: Metapackage depending on the latest `linux-image-<krel>` and `solis-system` (like Debian's `linux-image-armmp`), so `sudo apt full-upgrade` automatically follows future kernel version bumps.
+- **`solis-system_<ver>_armhf.deb`**: Single unified system package carrying all Solis Lite userspace tools under standard Debian `/usr` paths (`/usr/bin/solis`, `/usr/lib/solis/*`, `/usr/bin/solis-battery`, `/usr/sbin/solis-*`), first-boot `solis-grow-root.service`, systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults, the `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` `mkbootimg_solis`, stage-3 base initramfs, and `solis-bootimg` CLI. Declares `Provides`/`Replaces`/`Conflicts: solis-boot-tools` for seamless upgrades from `1.0-solis24`/`1.0-solis25`, masks `systemd-gpt-auto-generator` cleanly in `/etc/systemd/system-generators/`, retires legacy `r24`/`r25` bring-up units (`solis-failsafe`, `solis-boot-report`, `solis-rtc-clock`), and ships `/usr/share/solis-system/solis-apt.sources.example`.
 - **`solis-archive-keyring_<ver>_all.deb`**: Public OpenPGP archive signing key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`, SHA-256 `20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6`) and DEB822 source `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals.
 
 The packages are published as a GPG-signed `apt` repository on GitHub Pages (see [Signed apt repository on GitHub Pages](#signed-apt-repository-on-github-pages)).
@@ -36,16 +35,15 @@ This pipeline solves that cleanly in the standard Debian way:
 ./kernel7/deb-kernel/build-deb.sh --source local
 ```
 
-### Build `.deb` packages from official Debian `trixie-backports` (`linux-source-7.3`)
+### Build `.deb` packages from official Debian `trixie-backports` (pinned in `pins.env`)
 
 ```bash
 ./kernel7/deb-kernel/build-deb.sh --source debian-backports
 ```
 
 Outputs in `kernel7/out/deb/`:
-- `solis-boot-tools_1.0-solis25_armhf.deb`
-- `solis-system_1.0-solis25_all.deb`
-- `solis-archive-keyring_1.0-solis25_all.deb`
+- `solis-system_1.0-solis26_armhf.deb`
+- `solis-archive-keyring_1.0-solis26_all.deb`
 - `linux-image-<krel>_<ver>_armhf.deb`
 - `linux-image-solis_<ver>_armhf.deb`
 - `SHA256SUMS`
@@ -57,13 +55,13 @@ Add `--make-repo --unsigned` for a local dry-run repository, or `--make-repo --g
 
 ```bash
 # Direct dpkg install (or apt, once the signed repository is configured):
-sudo dpkg -i solis-boot-tools_*_armhf.deb solis-system_*_all.deb linux-image-*_armhf.deb
+sudo dpkg -i solis-system_*_armhf.deb linux-image-*_armhf.deb
 
 # Inspect the automatically generated & LK-validated boot image:
-sudo solis-bootimg status
+sudo solis boot status
 
 # Verify any image manually:
-sudo solis-bootimg verify /var/lib/solis/pending-boot/candidate.img
+sudo solis boot verify /var/lib/solis/pending-boot/candidate.img
 ```
 
 ### Run offline verification suite
@@ -176,7 +174,7 @@ To build or test release images locally without root or `dpkg-deb`:
 
 ### Automated Debian kernel tracking (`renovate.json` + `pins.env`)
 
-`kernel7/deb-kernel/pins.env` pins the current Debian `trixie-backports` kernel source (`BACKPORTS_PKG`, `BACKPORTS_VERSION`), and `renovate.json` tracks it against Debian's official `sources.debian.org` API via a custom JSON datasource (`versioning=deb`, plus `github-actions` versions). When Debian publishes a newer `linux-source-7.3` point release, Renovate opens a PR updating `BACKPORTS_VERSION`; the workflow's read-only `pull_request` trigger (`contents: read`, no signing secrets) automatically runs `build-deb` and `build-images` to verify that all 73 base + 151 Wi-Fi/BT patches, LK checks, and rootfs checks pass cleanly before you review, merge, and run a manual `workflow_dispatch` publish with the next `rev`.
+`kernel7/deb-kernel/pins.env` pins the current Debian `trixie-backports` kernel version (`BACKPORTS_VERSION`; `linux-source-<major>.<minor>` is derived automatically), and `renovate.json` tracks all `trixie-backports` `linux` uploads against Debian's official `sources.debian.org` API via a custom JSON datasource (`versioning=deb`, plus `github-actions` versions). When Debian publishes a newer point release (`7.3.x`) or moves `trixie-backports` to a newer kernel series (`7.4+`), Renovate opens a PR updating `BACKPORTS_VERSION`; the workflow's read-only `pull_request` trigger (`contents: read`, no signing secrets) automatically runs `build-deb` and `build-images` to verify that all 73 base + 151 Wi-Fi/BT patches, LK checks, and rootfs checks pass cleanly before you review, merge, and run a manual `workflow_dispatch` publish with the next `rev`.
 
 ### Use it on the Solis Lite
 

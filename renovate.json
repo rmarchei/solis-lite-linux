@@ -7,32 +7,32 @@
     "kernel7/src/**"
   ],
   "customDatasources": {
-    "debianBackportsLinux73": {
+    "debianBackportsLinux": {
       "defaultRegistryUrlTemplate": "https://sources.debian.org/api/src/{{packageName}}/",
       "format": "json",
       "transformTemplates": [
-        "{\"releases\": [versions[\"trixie-backports\" in suites and $contains(version, /^7\\.3\\./)].{\"version\": version}], \"sourceUrl\": \"https://tracker.debian.org/pkg/linux\"}"
+        "{\"releases\": [versions[\"trixie-backports\" in suites].{\"version\": version}], \"sourceUrl\": \"https://tracker.debian.org/pkg/linux\"}"
       ]
     }
   },
   "customManagers": [
     {
       "customType": "regex",
-      "description": "Track pinned Debian trixie-backports linux-source-7.3 version via sources.debian.org",
+      "description": "Track pinned Debian trixie-backports linux kernel version via sources.debian.org",
       "managerFilePatterns": [
         "kernel7/deb-kernel/pins.env"
       ],
       "matchStrings": [
         "#\\s*renovate:\\s*depName=(?<depName>\\S+)\\s+packageName=(?<packageName>\\S+)\\s*\\nBACKPORTS_VERSION=(?<currentValue>\\S+)"
       ],
-      "datasourceTemplate": "custom.debianBackportsLinux73",
+      "datasourceTemplate": "custom.debianBackportsLinux",
       "versioningTemplate": "deb"
     }
   ],
   "packageRules": [
     {
       "matchDatasources": [
-        "custom.debianBackportsLinux73"
+        "custom.debianBackportsLinux"
       ],
       "automerge": false,
       "labels": [

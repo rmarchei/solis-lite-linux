@@ -13,30 +13,16 @@ else
 	printf '\nSkyroam Solis Lite (MT6739)\n\n'
 fi
 
-if [ ! -e "$R/etc/solis/disable-failsafe" ] && [ ! -e "$R/run/stay-up" ]; then
-	cat <<'EOF'
-  FAILSAFE ARMED: system reboots at 600 s uptime unless you run:
-      touch /run/stay-up                 (this boot)
-      touch /etc/solis/disable-failsafe  (persistent)
-
-EOF
-fi
-
 if [ -r "$R/var/lib/solis/pending-boot/candidate.meta" ]; then
 	cand_krel=$(sed -n 's/^KREL=//p' "$R/var/lib/solis/pending-boot/candidate.meta" 2>/dev/null | head -n 1)
 	run_krel=$(uname -r 2>/dev/null || true)
 	if [ -n "$cand_krel" ] && [ "$cand_krel" != "$run_krel" ]; then
-		printf "  Pending boot image staged: %s (run 'solis-bootimg status')\n\n" "$cand_krel"
+		printf "  Pending boot image staged: %s (run 'solis boot status')\n\n" "$cand_krel"
 	fi
 fi
 
 cat <<'EOF'
-  solis-battery           battery, charger, thermal, CPU freq, and Wi-Fi PS summary
-  solis-charge status     supervised BQ25601 charging (on|off|enable|disable|wall|profile usb|longevity)
-  solis-rtc               read/sync MT6357 hardware RTC (native 32-bit, RTC_SYSTOHC enabled)
-  solis-wifi status       Wi-Fi STA/AP (/etc/solis/wifi.conf; solis-wifi enable|disable)
-  solis-bt status         Bluetooth HCI/BlueZ (/etc/solis/bt.conf; solis-bt enable|disable)
-  solis-bootimg status    installed Solis kernels and staged LK boot image
-  solis-uplink            route through the USB host (NAT 172.16.42.0/24)
-  journalctl -b           in-RAM system log (/etc/solis/power.conf sets idle LED policy)
+  sudo solis setup       guided setup (Wi-Fi, GitHub SSH keys, charging, LEDs)
+  solis status           battery, Wi-Fi, disk, and kernel summary
+  solis help             all commands (wifi, bt, charge, rtc, boot, uplink)
 EOF

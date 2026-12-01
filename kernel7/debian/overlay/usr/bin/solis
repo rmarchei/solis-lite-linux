@@ -1,0 +1,66 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Unified CLI for Skyroam Solis Lite Linux.
+set -eu
+
+SOLIS_LIB=${SOLIS_LIB:-/usr/lib/solis}
+
+usage() {
+	cat <<'EOF'
+Usage: solis <command> [args...]
+
+Everyday commands:
+  status                 battery, Wi-Fi, disk, and kernel summary
+  setup                  guided setup (password, Wi-Fi, GitHub SSH keys, charging, LEDs)
+  wifi [args...]         Wi-Fi setup and control (connect|status|enable|disable)
+  bt [args...]           Bluetooth control (status|enable|disable)
+  battery [args...]      battery, charger, thermal, CPU, and Wi-Fi details
+  charge [args...]       charging control (status|on|off|profile usb|longevity|wall)
+  ssh-keys [args...]     manage SSH keys (github <user> | list)
+  boot [args...]         kernel and boot image management (solis-bootimg)
+  rtc [args...]          hardware RTC read/sync
+  uplink [args...]       route through USB host NAT (172.16.42.0/24)
+  grow-root              expand root filesystem to fill userdata
+EOF
+}
+
+cmd_status() {
+	if [ -x /usr/bin/solis-battery ]; then
+		/usr/bin/solis-battery || true
+	fi
+	printf '\n'
+	printf 'Kernel:    %s\n' "$(uname -r 2>/dev/null || echo unknown)"
+	root_df=$(df -h / 2>/dev/null | awk 'NR==2 { printf "%s used of %s (%s free)", $3, $2, $4 }')
+	[ -n "$root_df" ] && printf 'Root disk: %s\n' "$root_df"
+	wlan_ip=$(ip -4 -o addr show dev wlan0 scope global 2>/dev/null | awk '{print $4; exit}' || true)
+	usb_ip=$(ip -4 -o addr show dev usb0 2>/dev/null | awk '{print $4; exit}' || true)
+	printf 'Network:   usb0=%s  wlan0=%s\n' "${usb_ip:-down}" "${wlan_ip:-down}"
+	if [ -r /var/lib/solis/pending-boot/candidate.meta ]; then
+		cand_krel=$(sed -n 's/^KREL=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+		run_krel=$(uname -r 2>/dev/null || true)
+		if [ -n "$cand_krel" ] && [ "$cand_krel" != "$run_krel" ]; then
+			printf 'Boot:      pending kernel %s staged (run: solis boot status)\n' "$cand_krel"
+		fi
+	fi
+}
+
+cmd=${1:-help}
+[ $# -gt 0 ] && shift
+
+case "$cmd" in
+-h|--help|help) usage ;;
+status)    cmd_status ;;
+setup)     exec "$SOLIS_LIB/setup" "$@" ;;
+wifi)      exec "$SOLIS_LIB/wifi" "$@" ;;
+bt)        exec "$SOLIS_LIB/bt" "$@" ;;
+ssh-keys)  exec "$SOLIS_LIB/ssh-keys" "$@" ;;
+battery)   exec /usr/bin/solis-battery "$@" ;;
+charge)    exec /usr/sbin/solis-charge "$@" ;;
+rtc)       exec /usr/sbin/solis-rtc "$@" ;;
+boot|bootimg) exec /usr/sbin/solis-bootimg "$@" ;;
+uplink)    exec /usr/sbin/solis-uplink "$@" ;;
+grow-root) exec /usr/sbin/solis-grow-root "$@" ;;
+*)
+	echo "solis: unknown command '$cmd' (run 'solis help')" >&2
+	exit 2 ;;
+esac

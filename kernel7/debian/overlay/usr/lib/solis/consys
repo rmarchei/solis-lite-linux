@@ -1,6 +1,6 @@
 # Shared helpers of the two CONSYS users, Wi-Fi (solis-wifi) and Bluetooth
-# (solis-bt). POSIX sh; sourced after /usr/local/lib/solis/functions.
-# Installed as /usr/local/lib/solis/consys.
+# (solis-bt). POSIX sh; sourced after /usr/lib/solis/functions.
+# Installed as /usr/lib/solis/consys.
 #
 #  - one lock, /run/solis-consys.lock, around every check/up/down/firmware/
 #    preflight/reconcile step of either service, so bring-ups, take-downs
@@ -56,7 +56,7 @@ CONSYS_GENPD_SUMMARY=${SOLIS_CONSYS_GENPD_SUMMARY:-${SOLIS_WIFI_GENPD_SUMMARY:-/
 CONSYS_BT_STATE=${SOLIS_CONSYS_BT_STATE:-/sys/module/mtk_wcn_mainline/parameters/bt_state}
 CONSYS_MODULES=${SOLIS_CONSYS_MODULES:-/proc/modules}
 # this file and the shell its bounded children (consys_ask) run it with
-CONSYS_SELF=${SOLIS_CONSYS_SELF:-${SOLIS_LIB:-/usr/local/lib/solis}/consys}
+CONSYS_SELF=${SOLIS_CONSYS_SELF:-${SOLIS_LIB:-/usr/lib/solis}/consys}
 CONSYS_SH=${SOLIS_CONSYS_SH:-sh}
 # leaves (one per function) and the base, in removal order
 CONSYS_LEAVES="btmtkstp wlan_drv_gen2 wmt_chrdev_wifi"

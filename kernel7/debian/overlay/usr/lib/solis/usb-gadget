@@ -4,7 +4,7 @@
 # (ttyGS0), same identity as the rescue system's.  The network side is
 # configured by systemd-networkd (10-usb0.network), the serial side by
 # serial-getty@ttyGS0.service.
-. /usr/local/lib/solis/functions
+. /usr/lib/solis/functions
 
 CFS=/sys/kernel/config/usb_gadget
 G=$CFS/solis

@@ -1,13 +1,13 @@
 [Unit]
 Description=Solis: LED status (user space up, USB services ready, host connected)
-Documentation=file:/usr/local/lib/solis/status
+Documentation=file:/usr/lib/solis/status
 DefaultDependencies=no
 After=sysinit.target
 Conflicts=shutdown.target
 Before=shutdown.target
 
 [Service]
-ExecStart=/usr/local/lib/solis/status
+ExecStart=/usr/lib/solis/status
 Restart=always
 RestartSec=2
 

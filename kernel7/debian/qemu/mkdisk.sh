@@ -204,7 +204,7 @@ gate_inputs() {
 	(cd "$pub/pool/main" && sha256sum --strict --quiet -c "$K7/deb-kernel/published-1.0-solis24.sha256") ||
 		{ echo "the published 1.0-solis24 packages are not the pinned ones" >&2; exit 1; }
 	for gi in "$pub/pool/main/solis-system_1.0-solis24_all.deb" "$pub/pool/main/solis-boot-tools_1.0-solis24_armhf.deb" \
-		"$(sysdeb)" "$(newest "$out/../deb" solis-boot-tools)" "$VIRT/arch/arm/boot/zImage" "$VIRT/vmlinux" \
+		"$(sysdeb)" "$VIRT/arch/arm/boot/zImage" "$VIRT/vmlinux" \
 		"$VIRT/System.map" "$VIRT/.config" "$VIRT/include/config/kernel.release" "$K7/out/build-arm/arch/arm/boot/zImage" \
 		"$out/../merged_wifi.dtb" "$out/../merged_stage2.dtb" "$K7/boot_mainline7_stage2.img" \
 		"$K7/deb-kernel/pack-linux-image.sh" "$K7/deb-kernel/mkdeb.py"; do
@@ -224,7 +224,7 @@ cache_id() { # cache_id <variant>
 	case "$1" in
 	oldsys)
 		ci_deb=$(sysdeb)
-		[ -n "$ci_deb" ] || { echo "oldsys needs out/deb/solis-system_*_all.deb" >&2; exit 1; }
+		[ -n "$ci_deb" ] || { echo "oldsys needs out/deb/solis-system_*_armhf.deb" >&2; exit 1; }
 		h256 "$ci_deb"
 		;;
 	ready)
@@ -260,7 +260,7 @@ candidates() {
 	"$K7/deb-kernel/pack-linux-image.sh" "$cn_rel" "$cn_rel-qemu25" "$VIRT/arch/arm/boot/zImage" "$VIRT/System.map" \
 		"$VIRT/.config" "$out/../merged_wifi.dtb" "$out/../merged_stage2.dtb" "$cn_d/notes.bin" "$cn_d/mods" \
 		"the emulator's kernel, packaged as a Solis kernel for the cutover gate tests" "$cn_d/linux-image-test.deb" > /dev/null
-	for cn_deb in "$(newest "$out/../deb" solis-boot-tools)" "$cn_d/linux-image-test.deb"; do
+	for cn_deb in "$(sysdeb)" "$cn_d/linux-image-test.deb"; do
 		rm -rf "$cn_d/x"
 		mkdir "$cn_d/x"
 		(cd "$cn_d/x" && ar x "$cn_deb" && tar -xJf data.tar.xz -C "$cn_d/root")
@@ -482,10 +482,11 @@ CMDS
 		;;
 	oldsys)
 		pkg=$(sysdeb)
-		[ -n "$pkg" ] || { echo "oldsys needs out/deb/solis-system_*_all.deb (deb-kernel/build-deb.sh)" >&2; exit 1; }
+		[ -n "$pkg" ] || { echo "oldsys needs out/deb/solis-system_*_armhf.deb (deb-kernel/build-deb.sh)" >&2; exit 1; }
 		cp --reflink=auto "$out/debian.img" "$src/debian.img"
 		debugfs -w -f - "$src/debian.img" > /dev/null 2>&1 <<CMDS
 rm /etc/systemd/system-generators/systemd-gpt-auto-generator
+rm /usr/sbin/solis-grow-root
 rm /usr/local/sbin/solis-grow-root
 cd /root
 write $pkg solis-system.deb
@@ -493,19 +494,19 @@ CMDS
 		;;
 	ready)
 		gate_inputs > "$T/gate-inputs"
-		{ read -r g_sys24; read -r g_bt24; read -r g_sys25; read -r g_bt25; } < "$T/gate-inputs"
+		{ read -r g_sys24; read -r g_bt24; read -r g_sys_cur; } < "$T/gate-inputs"
 		candidates
 		cp --reflink=auto "$out/debian.img" "$src/debian.img"
 		debugfs -w -f - "$src/debian.img" > /dev/null 2>&1 <<CMDS
 rm /etc/systemd/system-generators/systemd-gpt-auto-generator
+rm /usr/sbin/solis-grow-root
 rm /usr/local/sbin/solis-grow-root
 mkdir /root/rev24
-mkdir /root/rev25
+mkdir /root/rev26
 write $g_sys24 /root/rev24/solis-system.deb
 write $g_bt24 /root/rev24/solis-boot-tools.deb
-write $g_sys25 /root/rev25/solis-system.deb
-write $g_bt25 /root/rev25/solis-boot-tools.deb
-write $W/linux-image-test.deb /root/rev25/linux-image.deb
+write $g_sys_cur /root/rev26/solis-system.deb
+write $W/linux-image-test.deb /root/rev26/linux-image.deb
 write $W/cand-other.img /root/cand-other.img
 write $W/cand-padflip.img /root/cand-padflip.img
 write $W/cand-corrupt.img /root/cand-corrupt.img

@@ -10,13 +10,11 @@ rm -f /etc/apt/apt.conf.d/docker-* /etc/dpkg/dpkg.cfg.d/docker-* /usr/sbin/polic
 # --- services
 systemctl enable \
 	systemd-networkd.service \
-	solis-rtc-clock.service \
 	solis-usb-gadget.service \
 	solis-status.service \
 	solis-powerbtn.service \
 	solis-charge.service \
-	solis-failsafe.service \
-	solis-boot-report.timer \
+	solis-grow-root.service \
 	solis-sshd-keygen.service \
 	solis-wifi.timer \
 	solis-bt.timer
@@ -52,14 +50,14 @@ ln -s /usr/share/solis-system/gpt-auto-generator.mask /etc/systemd/system-genera
 # keys, not Debian's), persistent fail-safe state directory, CLI symlink
 update-alternatives --set regulatory.db /lib/firmware/regulatory.db-upstream
 install -d -m 700 /var/lib/solis/wifi
-ln -sf /usr/local/lib/solis/wifi /usr/local/sbin/solis-wifi
+ln -sf /usr/lib/solis/wifi /usr/sbin/solis-wifi
 
 # --- Bluetooth: persistent fail-safe state directory, CLI symlink (shares
-# /usr/local/lib/solis/consys and the CONSYS lock with Wi-Fi). bt.conf can
+# /usr/lib/solis/consys and the CONSYS lock with Wi-Fi). bt.conf can
 # hold this unit's address (BT_ADDRESS): root only, after the overlay copy
 # made it world-readable; solis-bt refuses to read it with any other mode.
 install -d -m 700 /var/lib/solis/bt
-ln -sf /usr/local/lib/solis/bt /usr/local/sbin/solis-bt
+ln -sf /usr/lib/solis/bt /usr/sbin/solis-bt
 chown root:root /etc/solis/bt.conf
 chmod 0600 /etc/solis/bt.conf
 
@@ -122,14 +120,11 @@ rm -rf /var/cache/apt/archives/*.deb /var/cache/apt/*.bin /root/.cache /root/.gn
 
 # --- units must at least parse
 systemd-analyze verify --man=no \
-	/etc/systemd/system/solis-rtc-clock.service \
 	/etc/systemd/system/solis-usb-gadget.service \
 	/etc/systemd/system/solis-status.service \
 	/etc/systemd/system/solis-powerbtn.service \
 	/etc/systemd/system/solis-charge.service \
-	/etc/systemd/system/solis-failsafe.service \
-	/etc/systemd/system/solis-boot-report.service \
-	/etc/systemd/system/solis-boot-report.timer \
+	/etc/systemd/system/solis-grow-root.service \
 	/etc/systemd/system/solis-sshd-keygen.service \
 	/etc/systemd/system/solis-wifi.service \
 	/etc/systemd/system/solis-wifi.timer \

@@ -136,13 +136,24 @@ sub syncfs_nr {
 }
 
 sub main {
+	my $auto = 0;
+	if (@ARGV == 1 && $ARGV[0] eq '--auto') {
+		$auto = 1;
+	} elsif (@ARGV) {
+		fail("usage: solis-grow-root [--auto]");
+	}
 	sysopen(my $dev, "/dev/$B{part}", O_RDONLY | O_NOFOLLOW) or fail("cannot open /dev/$B{part}: $!");
 	my @node = stat($dev) or fail("cannot stat /dev/$B{part}: $!");
 	-b _ or fail("/dev/$B{part} is not a block device");
 	sysopen(my $rootfd, '/', O_RDONLY | O_DIRECTORY) or fail("cannot open /: $!");
 	my @root = stat($rootfd) or fail("cannot stat /: $!");
-	$root[0] == $node[6]
-		or fail('/ is device ' . majmin($root[0]) . ", not $B{part} (" . majmin($node[6]) . '): nothing to grow (loop mode?)');
+	if ($root[0] != $node[6]) {
+		if ($auto) {
+			print "solis-grow-root: / is not $B{part} (loop mode); nothing to grow\n";
+			exit 0;
+		}
+		fail('/ is device ' . majmin($root[0]) . ", not $B{part} (" . majmin($node[6]) . '): nothing to grow (loop mode?)');
+	}
 	my $fdinfo = slurp('/proc/self/fdinfo/' . fileno($rootfd)) // fail('cannot read the fdinfo of /');
 	my ($mnt) = $fdinfo =~ /^mnt_id:\s*(\d+)$/m or fail('the fdinfo of / has no mount id');
 	my ($type, $mdev);

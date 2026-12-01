@@ -14,9 +14,9 @@ After=local-fs.target systemd-udevd.service systemd-networkd.service
 Type=oneshot
 RemainAfterExit=yes
 # exit 1 = skipped, not failed: unfinished earlier attempt, configuration, modules for this kernel, regulatory.db, firmware
-ExecCondition=/usr/local/lib/solis/wifi check
-ExecStart=/usr/local/lib/solis/wifi up
-ExecStop=/usr/local/lib/solis/wifi down
+ExecCondition=/usr/lib/solis/wifi check
+ExecStart=/usr/lib/solis/wifi up
+ExecStop=/usr/lib/solis/wifi down
 # above the script's own deadlines (wifi: WIFI_CHECK_BUDGET 240 s +
 # WIFI_UP_BUDGET 600 s, of which 90 s are kept for a rollback;
 # WIFI_DOWN_BUDGET 180 s), with 60 s / 30 s to spare: a unit kill never cuts

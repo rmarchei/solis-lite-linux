@@ -6,7 +6,7 @@ After=local-fs.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/sbin/solis-charge apply
+ExecStart=/usr/sbin/solis-charge apply
 
 [Install]
 WantedBy=multi-user.target

@@ -11,18 +11,22 @@ on:
       - "kernel7/deb-kernel/**"
       - "kernel7/debian/**"
       - "kernel7/tools/**"
+      - "renovate.json"
+      - "install.sh"
+      - "backup.sh"
+      - "Makefile"
       - ".github/workflows/build-deb-kernel.yml"
   workflow_dispatch:
     inputs:
       source:
-        description: "Kernel source (local 7.3.6 or Debian trixie-backports linux-source-7.3)"
+        description: "Kernel source (local or Debian trixie-backports linux-source)"
         type: choice
         default: debian-backports
         options:
           - debian-backports
           - local
       backports_pkg:
-        description: "Debian backports linux-source package name (blank = kernel7/deb-kernel/pins.env)"
+        description: "Debian backports linux-source package name (blank = derived from version)"
         type: string
         default: ""
       backports_version:
@@ -32,7 +36,7 @@ on:
       rev:
         description: "Solis revision suffix"
         type: string
-        default: "25"
+        default: "26"
       publish_pages:
         description: "Sign the apt repository and deploy it to GitHub Pages (main branch only)"
         type: boolean
@@ -87,25 +91,17 @@ jobs:
       - name: Build Debian kernel and boot-tools .deb packages
         env:
           SOURCE: ${{ inputs.source || 'debian-backports' }}
-          REV: ${{ inputs.rev || '25' }}
+          REV: ${{ inputs.rev || '26' }}
           BP_PKG: ${{ inputs.backports_pkg }}
           BP_VER: ${{ inputs.backports_version }}
         run: |
-          # shellcheck disable=SC1091
-          . ./kernel7/deb-kernel/pins.env
-          pkg="${BP_PKG:-$BACKPORTS_PKG}"
-          if [ "$BP_VER" = "latest" ]; then
-            ver=""
-          elif [ -n "$BP_VER" ]; then
-            ver="$BP_VER"
-          else
-            ver="$BACKPORTS_VERSION"
-          fi
           set -- --source "$SOURCE" --rev "$REV"
           if [ "$SOURCE" = "debian-backports" ]; then
-            set -- "$@" --backports-suite "$BACKPORTS_SUITE" --backports-pkg "$pkg"
-            if [ -n "$ver" ]; then
-              set -- "$@" --backports-version "$ver"
+            if [ -n "$BP_PKG" ]; then
+              set -- "$@" --backports-pkg "$BP_PKG"
+            fi
+            if [ -n "$BP_VER" ]; then
+              set -- "$@" --backports-version "$BP_VER"
             fi
           fi
           ./kernel7/deb-kernel/build-deb.sh "$@"
@@ -117,7 +113,7 @@ jobs:
       - name: Upload .deb packages
         uses: actions/upload-artifact@v7
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '25' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '26' }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
@@ -270,7 +266,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            attr binutils coreutils curl e2fsprogs gcc libblkid-dev libc6-dev make \
+            attr binutils coreutils curl e2fsprogs gcc gnupg gpgv libblkid-dev libc6-dev make \
             perl pkg-config python3 qemu-user qemu-user-binfmt rsync tar uidmap \
             util-linux uuid-dev xz-utils zstd
 
@@ -339,22 +335,27 @@ jobs:
       - name: Download the built packages
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '25' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '26' }}
           path: ${{ runner.temp }}/debs
 
       - name: Build and verify ready-to-flash release images
         env:
-          REV: ${{ inputs.rev || '25' }}
+          REV: ${{ inputs.rev || '26' }}
         run: |
           ./kernel7/debian/build-release.sh \
             --deb-dir "$RUNNER_TEMP/debs" \
             --out "$RUNNER_TEMP/release" \
             --rev "$REV"
 
+      - name: Run installer and backup offline verification suite
+        run: |
+          boot_img=$(sed -n 's/^BOOT_IMG=//p' "$RUNNER_TEMP/release/RELEASE_META")
+          SOLIS_TEST_BOOT_IMG="$RUNNER_TEMP/release/$boot_img" ./kernel7/debian/test-install-release.sh
+
       - name: Upload ready-to-flash release assets
         uses: actions/upload-artifact@v7
         with:
-          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '25' }}
+          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '26' }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
 

@@ -1,0 +1,252 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Interactive first-time setup wizard for Skyroam Solis Lite Linux.
+set -eu
+
+SOLIS_LIB=${SOLIS_LIB:-/usr/lib/solis}
+SSHD_CONF=${SOLIS_SETUP_SSHD_CONF:-/etc/ssh/sshd_config.d/solis.conf}
+SSHD_LISTEN_CONF=${SOLIS_SETUP_SSHD_LISTEN_CONF:-/etc/ssh/sshd_config.d/50-solis-listen.conf}
+SSHD_CMD=${SOLIS_SETUP_SSHD:-sshd}
+SYSTEMCTL_CMD=${SOLIS_SETUP_SYSTEMCTL:-systemctl}
+POWER_CONF=${SOLIS_SETUP_POWER_CONF:-/etc/solis/power.conf}
+WIFI_CONF=${SOLIS_SETUP_WIFI_CONF:-/etc/solis/wifi.conf}
+BT_CONF=${SOLIS_SETUP_BT_CONF:-/etc/solis/bt.conf}
+AUTH_KEYS=${SOLIS_SSH_AUTHKEYS:-/home/solis/.ssh/authorized_keys}
+
+if [ "${1:-}" = "-h" ] || [ "${1:-}" = "--help" ]; then
+	cat <<'EOF'
+Usage: sudo solis setup
+Interactive first-boot setup wizard:
+  1. Change default 'solis' password
+  2. Connect to Wi-Fi
+  3. Import SSH public keys from GitHub (optional)
+  4. Enable key-only SSH over Wi-Fi (only when SSH keys are installed)
+  5. Charging profile (usb vs longevity)
+  6. Power button 3 s hold action & idle battery LEDs
+  7. Bluetooth (off vs on)
+Press Enter at any prompt to keep the current setting.
+EOF
+	exit 0
+fi
+
+if [ "$(id -u)" != 0 ] && [ -z "${SOLIS_SETUP_TEST:-}" ]; then
+	echo "solis setup: must be run as root (use: sudo solis setup)" >&2
+	exit 1
+fi
+
+ask_yn() { # ask_yn <prompt> <default y|n>
+	prompt=$1
+	def=$2
+	if [ "$def" = "y" ]; then
+		printf '%s [Y/n]: ' "$prompt"
+	else
+		printf '%s [y/N]: ' "$prompt"
+	fi
+	IFS= read -r ans || return 1
+	case "$ans" in
+	"") [ "$def" = "y" ] ;;
+	y|Y|yes|YES) return 0 ;;
+	*) return 1 ;;
+	esac
+}
+
+update_kv() { # update_kv <file> <key> <val> <mode>
+	f=$1 k=$2 v=$3 mode=$4
+	dir=$(dirname "$f")
+	[ -d "$dir" ] || mkdir -p "$dir"
+	tmp=$(mktemp "$dir/.solis-setup.XXXXXX")
+	if [ -f "$f" ]; then
+		awk -v k="$k" -v v="$v" '
+			BEGIN { found=0 }
+			$0 ~ "^[[:space:]]*" k "=" { print k "=" v; found=1; next }
+			{ print }
+			END { if (!found) print k "=" v }
+		' "$f" > "$tmp"
+	else
+		printf '%s=%s\n' "$k" "$v" > "$tmp"
+	fi
+	chmod "$mode" "$tmp"
+	sync -- "$tmp" 2>/dev/null || sync
+	mv -f "$tmp" "$f"
+	sync -f "$dir" 2>/dev/null || sync
+}
+
+printf '\n=== Skyroam Solis Lite Setup ===\n'
+printf 'Press Enter at any step to keep the current setting.\n\n'
+
+# 1. Password
+printf '[1/7] Account password\n'
+if ask_yn "Change password for user 'solis'?" n; then
+	passwd solis || echo "  (skipped: passwd did not complete)"
+fi
+printf '\n'
+
+# 2. Wi-Fi
+printf '[2/7] Wi-Fi\n'
+cur_wmode=$(sed -n 's/^[[:space:]]*WIFI_MODE=\([^[:space:]#]*\).*/\1/p' "$WIFI_CONF" 2>/dev/null | tail -n 1 || true)
+cur_wcc=$(sed -n 's/^[[:space:]]*WIFI_COUNTRY=\([^[:space:]#]*\).*/\1/p' "$WIFI_CONF" 2>/dev/null | tail -n 1 || true)
+printf '  Current: mode=%s country=%s\n' "${cur_wmode:-off}" "${cur_wcc:-unset}"
+wdef=n
+[ "${cur_wmode:-off}" = "off" ] && wdef=y
+if ask_yn "Configure and connect to a Wi-Fi network now?" "$wdef"; then
+	"$SOLIS_LIB/wifi" connect || echo "  (Wi-Fi setup did not finish; you can retry anytime with: sudo solis wifi connect)"
+fi
+printf '\n'
+
+# 3. GitHub SSH keys
+printf '[3/7] SSH keys (GitHub import)\n'
+nkeys=0
+if [ -s "$AUTH_KEYS" ]; then
+	nkeys=$(ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null | wc -l | tr -d ' ' || echo 0)
+fi
+printf '  Currently installed keys for solis: %s\n' "$nkeys"
+if ask_yn "Import SSH public keys from a GitHub username?" n; then
+	printf '  GitHub username: '
+	if IFS= read -r gh_user && [ -n "$gh_user" ]; then
+		"$SOLIS_LIB/ssh-keys" github "$gh_user" || echo "  (could not import keys; retry anytime with: sudo solis ssh-keys github <user>)"
+	fi
+fi
+printf '\n'
+
+# 4. SSH over Wi-Fi (key-only; stored in upgrade-safe 50-solis-listen.conf)
+printf '[4/7] SSH access over Wi-Fi\n'
+verify_sshd_policy() {
+	"$SSHD_CMD" -t 2>/dev/null || return 1
+	# Confirm WLAN connections ALWAYS forbid password/kbd-interactive auth,
+	# even when a peer presents an address inside 172.16.42.0/24.
+	wlan_spoof=$("$SSHD_CMD" -T -C user=solis,host=localhost,addr=172.16.42.2,laddr=192.168.1.10,lport=22 2>/dev/null) || return 1
+	printf '%s\n' "$wlan_spoof" | grep -qx 'passwordauthentication no' || return 1
+	printf '%s\n' "$wlan_spoof" | grep -qx 'kbdinteractiveauthentication no' || return 1
+	wlan_lan=$("$SSHD_CMD" -T -C user=solis,host=localhost,addr=192.168.1.20,laddr=192.168.1.10,lport=22 2>/dev/null) || return 1
+	printf '%s\n' "$wlan_lan" | grep -qx 'passwordauthentication no' || return 1
+	# Confirm USB endpoint retains password login for solis over 172.16.42.0/24.
+	usb_eff=$("$SSHD_CMD" -T -C user=solis,host=localhost,addr=172.16.42.2,laddr=172.16.42.1,lport=22 2>/dev/null) || return 1
+	printf '%s\n' "$usb_eff" | grep -qx 'passwordauthentication yes' || return 1
+	return 0
+}
+
+nkeys=0
+if [ -s "$AUTH_KEYS" ]; then
+	nkeys=$(ssh-keygen -l -f "$AUTH_KEYS" 2>/dev/null | wc -l | tr -d ' ' || echo 0)
+fi
+if [ -f "$SSHD_LISTEN_CONF" ] && grep -q '^[[:space:]]*ListenAddress 172\.16\.42\.1$' "$SSHD_LISTEN_CONF"; then
+	if [ "$nkeys" -gt 0 ]; then
+		printf '  SSH currently listens on USB only (172.16.42.1).\n'
+		printf '  Enabling Wi-Fi SSH keeps password login OFF on Wi-Fi (SSH keys only).\n'
+		if ask_yn "Allow key-only SSH over Wi-Fi?" n; then
+			listen_dir=$(dirname "$SSHD_LISTEN_CONF")
+			orig_sshd=$(mktemp "$listen_dir/.solis-sshd-orig.XXXXXX")
+			tmp_sshd=$(mktemp "$listen_dir/.solis-sshd.XXXXXX")
+			cp -p "$SSHD_LISTEN_CONF" "$orig_sshd"
+			sed 's/^[[:space:]]*ListenAddress 172\.16\.42\.1$/# ListenAddress 172.16.42.1  # disabled by solis setup (key-only SSH enabled on all interfaces)/' \
+				"$SSHD_LISTEN_CONF" > "$tmp_sshd"
+			chmod 644 "$tmp_sshd"
+			sync -- "$tmp_sshd" 2>/dev/null || sync
+			mv -f "$tmp_sshd" "$SSHD_LISTEN_CONF"
+			sync -f "$listen_dir" 2>/dev/null || sync
+			if ! verify_sshd_policy; then
+				echo "  ERROR: sshd policy verification failed (WLAN password auth not strictly blocked); restoring USB-only $SSHD_LISTEN_CONF" >&2
+				mv -f "$orig_sshd" "$SSHD_LISTEN_CONF"
+				sync -f "$listen_dir" 2>/dev/null || sync
+			elif ! "$SYSTEMCTL_CMD" reload-or-restart ssh.service >/dev/null 2>&1; then
+				echo "  ERROR: failed to reload ssh.service; restoring USB-only $SSHD_LISTEN_CONF" >&2
+				mv -f "$orig_sshd" "$SSHD_LISTEN_CONF"
+				sync -f "$listen_dir" 2>/dev/null || sync
+				"$SYSTEMCTL_CMD" reload-or-restart ssh.service >/dev/null 2>&1 || true
+			else
+				rm -f "$orig_sshd"
+				wip=$(ip -4 -o addr show dev wlan0 scope global 2>/dev/null | awk '{print $4; exit}' | cut -d/ -f1 || true)
+				printf '  Key-only SSH enabled on all interfaces (preserved across upgrades).'
+				[ -n "$wip" ] && printf ' Connect via: ssh solis@%s' "$wip"
+				printf '\n'
+			fi
+		fi
+	else
+		printf '  Skipping: no valid SSH public keys installed yet (add a key first so Wi-Fi stays key-only).\n'
+	fi
+else
+	printf '  SSH is currently configured to listen beyond USB (key-only on Wi-Fi).\n'
+	if [ -f "$SSHD_LISTEN_CONF" ] && ask_yn "Restrict SSH back to USB only (172.16.42.1)?" n; then
+		listen_dir=$(dirname "$SSHD_LISTEN_CONF")
+		orig_sshd=$(mktemp "$listen_dir/.solis-sshd-orig.XXXXXX")
+		tmp_sshd=$(mktemp "$listen_dir/.solis-sshd.XXXXXX")
+		cp -p "$SSHD_LISTEN_CONF" "$orig_sshd"
+		cat > "$tmp_sshd" <<'EOF'
+# SSH listener scope for Skyroam Solis Lite (preserved across solis-system upgrades).
+ListenAddress 172.16.42.1
+EOF
+		chmod 644 "$tmp_sshd"
+		sync -- "$tmp_sshd" 2>/dev/null || sync
+		mv -f "$tmp_sshd" "$SSHD_LISTEN_CONF"
+		sync -f "$listen_dir" 2>/dev/null || sync
+		if "$SSHD_CMD" -t 2>/dev/null && "$SYSTEMCTL_CMD" reload-or-restart ssh.service >/dev/null 2>&1; then
+			rm -f "$orig_sshd"
+			printf '  SSH restricted back to USB only (172.16.42.1).\n'
+		else
+			echo "  ERROR: failed reloading USB-only SSH listener; restoring previous $SSHD_LISTEN_CONF" >&2
+			mv -f "$orig_sshd" "$SSHD_LISTEN_CONF"
+			sync -f "$listen_dir" 2>/dev/null || sync
+		fi
+	fi
+fi
+printf '\n'
+
+# 5. Charging profile
+printf '[5/7] Battery charging profile\n'
+printf '  1) usb        4.352 V full capacity (default)\n'
+printf '  2) longevity  4.208 V cap (~80%% max, extends battery lifespan when plugged in)\n'
+printf '  Choose [1/2, Enter to keep current]: '
+IFS= read -r chg_choice || chg_choice=""
+case "$chg_choice" in
+1|usb)       /usr/sbin/solis-charge profile usb || true ;;
+2|longevity) /usr/sbin/solis-charge profile longevity || true ;;
+"")          ;;
+*)           echo "  (invalid choice; keeping current)" ;;
+esac
+printf '\n'
+
+# 6. Power button & LEDs
+printf '[6/7] Power button & idle LEDs\n'
+cur_hold=$(sed -n 's/^[[:space:]]*POWERBTN_HOLD_ACTION=\([^[:space:]#]*\).*/\1/p' "$POWER_CONF" 2>/dev/null | tail -n 1 || true)
+cur_led=$(sed -n 's/^[[:space:]]*LED_BATTERY_IDLE=\([^[:space:]#]*\).*/\1/p' "$POWER_CONF" 2>/dev/null | tail -n 1 || true)
+printf '  3 s power-button hold (current: %s): 1) poweroff  2) reboot  [Enter to keep]: ' "${cur_hold:-poweroff}"
+IFS= read -r hold_choice || hold_choice=""
+case "$hold_choice" in
+1|poweroff) update_kv "$POWER_CONF" POWERBTN_HOLD_ACTION poweroff 644 ;;
+2|reboot)   update_kv "$POWER_CONF" POWERBTN_HOLD_ACTION reboot 644 ;;
+"")         ;;
+*)          echo "  (invalid choice; keeping current)" ;;
+esac
+
+printf '  Battery LEDs while discharging (current: %s): 1) auto (dark >15%%)  2) dim  3) always  [Enter to keep]: ' "${cur_led:-auto}"
+IFS= read -r led_choice || led_choice=""
+case "$led_choice" in
+1|auto)   update_kv "$POWER_CONF" LED_BATTERY_IDLE auto 644 ;;
+2|dim)    update_kv "$POWER_CONF" LED_BATTERY_IDLE dim 644 ;;
+3|always) update_kv "$POWER_CONF" LED_BATTERY_IDLE always 644 ;;
+"")       ;;
+*)        echo "  (invalid choice; keeping current)" ;;
+esac
+printf '\n'
+
+# 7. Bluetooth
+printf '[7/7] Bluetooth\n'
+cur_bt=$(sed -n 's/^[[:space:]]*BT_MODE=\([^[:space:]#]*\).*/\1/p' "$BT_CONF" 2>/dev/null | tail -n 1 || true)
+printf '  Current: BT_MODE=%s\n' "${cur_bt:-off}"
+if [ "${cur_bt:-off}" = "off" ]; then
+	if ask_yn "Enable Bluetooth?" n; then
+		update_kv "$BT_CONF" BT_MODE on 600
+		echo "  Enabled BT_MODE=on in $BT_CONF (starts automatically on boot, or run: sudo systemctl start solis-bt)"
+	fi
+else
+	if ask_yn "Disable Bluetooth?" n; then
+		update_kv "$BT_CONF" BT_MODE off 600
+		systemctl stop solis-bt.service 2>/dev/null || true
+		echo "  Disabled Bluetooth."
+	fi
+fi
+
+printf '\n=== Setup complete ===\n'
+printf 'Useful next commands:\n'
+printf '  solis status                          check battery, Wi-Fi, disk, and kernel\n'
+printf '  sudo apt update && sudo apt full-upgrade   pull latest Debian + Solis updates\n\n'

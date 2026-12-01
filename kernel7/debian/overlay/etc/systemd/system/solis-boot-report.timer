@@ -1,9 +1,0 @@
-[Unit]
-Description=Solis: boot report once the system has settled
-
-[Timer]
-OnBootSec=45s
-AccuracySec=1s
-
-[Install]
-WantedBy=timers.target

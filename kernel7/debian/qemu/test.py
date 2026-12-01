@@ -590,10 +590,6 @@ echo guarded: zeroout_rc=$z discard_rc=$d blocks=$b0/$b1/$b2 unwritten=$u nonzer
         # --- watchdog, time, journal, periodic jobs
         rc, o = sh("cat /sys/class/watchdog/watchdog0/state /sys/class/watchdog/watchdog0/timeout; systemctl show -P RuntimeWatchdogUSec -P RebootWatchdogUSec")
         check("systemd holds the watchdog: active, 15 s, reboot watchdog 30 s", o.split() == ["active", "15", "15s", "30s"], o)
-        rc, o = sh("date -u -d @$((3688905213 - 4039286400)) '+%F %T'; grep -c RANGE=4039286400 /usr/local/lib/solis/rtc-clock; journalctl -b -o cat -u solis-rtc-clock | tail -n1")
-        check("RTC arithmetic: trial 4's reading 3688905213 is stored as 1958-11-24 15:53:33 (= 2026)",
-              o.splitlines()[0] == "1958-11-24 15:53:33" and o.splitlines()[1] == "1", o)
-        check("an RTC in native calendar range leaves the kernel hctosys clock intact", "leaving kernel hctosys clock intact" in o or "clock left alone" in o or "hctosys" in m.all, o)
         rc, o = sh("ls -d /var/log/journal 2>&1 | tail -n1; journalctl --header | grep -c 'File path: /run/log/journal'; journalctl --header | grep -c 'File path: /var'")
         check("journal is volatile (only in /run)", "No such file" in o and o.splitlines()[1] != "0" and o.splitlines()[2] == "0", o)
         rc, o = sh("for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer systemd-pstore.service systemd-networkd-wait-online.service; do systemctl is-enabled $u; done | sort -u | tr '\\n' ' '")
@@ -610,8 +606,8 @@ echo guarded: zeroout_rc=$z discard_rc=$d blocks=$b0/$b1/$b2 unwritten=$u nonzer
         rc, o = sh("cat /sys/class/udc/*/state; ip -4 -o addr show dev usb0 | awk '{print $4}'; ss -ltnH | awk '{print $4}' | grep ':22$'")
         check("gadget configured, usb0 172.16.42.1/24, sshd listening on 172.16.42.1:22 only",
               o.split() == ["configured", "172.16.42.1/24", "172.16.42.1:22"], o)
-        rc, o = sh("systemctl is-active serial-getty@ttyGS0 ssh systemd-networkd solis-status solis-failsafe | tr '\\n' ' '")
-        check("ttyGS0 getty, sshd, networkd, status and failsafe services active", o.split() == ["active"] * 5, o)
+        rc, o = sh("systemctl is-active serial-getty@ttyGS0 ssh systemd-networkd solis-status solis-grow-root | tr '\\n' ' '")
+        check("ttyGS0 getty, sshd, networkd, status and grow-root services active", o.split() == ["active"] * 5, o)
         rc, o = m.script("""
 A=$(ls /dev/ttyACM* | head -n1)
 stty -F $A raw -echo 115200
@@ -661,19 +657,13 @@ echo accepted=$(journalctl -b -o cat -u ssh | grep -c 'Accepted publickey for ro
               v.get("login") == "IN-0-solis" and v.get("accepted", "0") != "0", o)
         check("SSH: no personal keys or certificates embedded by default",
               v.get("shipped_certs") == "0" and v.get("shipped_keys") == "0", o)
-        rc, o = sh("su - solis -c 'echo IW=$(command -v iw); echo BAT=$(command -v solis-battery); echo CHG=$(command -v solis-charge); echo RTC=$(command -v solis-rtc); solis-battery | head -n1; solis-charge status | head -n1; ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && echo PING=ok || echo PING=fail'")
-        check("non-root 'solis' login shell has /usr/sbin/iw, solis-battery, solis-charge, solis-rtc in PATH and unprivileged ping works",
-              "IW=/usr/sbin/iw" in o and "BAT=/usr/local/sbin/solis-battery" in o and "CHG=/usr/local/sbin/solis-charge" in o and "RTC=/usr/local/sbin/solis-rtc" in o and "Battery: not present" in o and "Config:    CHARGE=on VREG=4352mV ICHG=480mA IINDPM=500mA" in o and "PING=ok" in o, o)
+        rc, o = sh("su - solis -c 'echo IW=$(command -v iw); echo SOLIS=$(command -v solis); echo BAT=$(command -v solis-battery); echo CHG=$(command -v solis-charge); echo RTC=$(command -v solis-rtc); solis-battery | head -n1; solis-charge status | head -n1; ping -c 1 -W 2 127.0.0.1 >/dev/null 2>&1 && echo PING=ok || echo PING=fail'")
+        check("non-root 'solis' login shell has /usr/sbin/iw, solis, solis-battery, solis-charge, solis-rtc in PATH and unprivileged ping works",
+              "IW=/usr/sbin/iw" in o and "SOLIS=/usr/bin/solis" in o and "BAT=/usr/bin/solis-battery" in o and "CHG=/usr/sbin/solis-charge" in o and "RTC=/usr/sbin/solis-rtc" in o and "Battery: not present" in o and "Config:    CHARGE=on VREG=4352mV ICHG=480mA IINDPM=500mA" in o and "PING=ok" in o, o)
 
-        # --- failsafe
-        rc, o = sh("journalctl -b -o cat -k | grep -c 'failsafe: ARMED'; touch /run/stay-up; sleep 6; systemctl is-active solis-failsafe; journalctl -b -o cat -k | grep -c 'failsafe: cancelled'")
-        check("failsafe was armed and /run/stay-up cancels it", o.split() == ["1", "inactive", "1"], o)
-
-        # --- boot report (to the kernel log)
-        rc, o = sh("systemctl start solis-boot-report; sleep 25; dmesg | grep 'report: ' | tail -n 12 | cut -c16-240", 240)
-        check("boot report: system running, only userdata writable",
-              re.search(r"report: systemd: running; failed units:\s*$", o, re.M) and "writable: mmcblk0 mmcblk0p33;" in o, o[-600:])
-        print("    " + "\n    ".join(o.splitlines()), flush=True)
+        # --- retired failsafe/boot-report units must not exist
+        rc, o = sh("test ! -e /etc/systemd/system/solis-failsafe.service && test ! -e /etc/systemd/system/solis-boot-report.timer && echo RETIRED_OK")
+        check("retired failsafe and boot-report units are absent", "RETIRED_OK" in o, o)
 
         # --- orderly reboot whose take-down is made to last 45 s: longer than
         # the 30 s the watchdog is set to at that point
@@ -1304,7 +1294,7 @@ solis-wifi enable >/dev/null
 sed -i 's/^WIFI_PREFLIGHT=always/WIFI_PREFLIGHT=never/' /etc/solis/wifi.conf
 # Directly exercise preflight_report_ok() inside Debian's ARM sh/grep on a complete silicon report vs bad mutations
 sh -c '
-  eval "$(sed -n "/^preflight_report_ok()/,/^}/p" /usr/local/lib/solis/wifi)"
+  eval "$(sed -n "/^preflight_report_ok()/,/^}/p" /usr/lib/solis/wifi)"
   cat > /run/pf.good <<PFEOF
 [    2.981056] mtk_wmt 18070000.consys: [CONSYS preflight] ---- begin (read only, before the first CONSYS write); pre-flight mode: nothing will be written ----
 [    2.981076] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x788 DCXO_CW00 = 0x4e1d: XO_EXTBUF2_MODE as [4:3] = 3, as [5:3] = 3; bit 5 (XO_EXTBUF2_EN_M) = 0

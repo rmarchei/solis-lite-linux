@@ -8,6 +8,7 @@
 #                           service's stop ran): stamp; CONN/rails stably as the other users need;
 #                           unload; unstamp
 #   reconcile  clear an unconfirmed Wi-Fi power-off once CONN and the rails show it off
+#   connect    configure country/SSID/passphrase and connect (interactive or flags)
 #   status | enable | disable | firmware   (by hand)
 #   preflight <first|always|never>         (for solis-bt, under its CONSYS lock)
 # Everything it does goes to the kernel log as "solis-debian: wifi: ..." (pstore).
@@ -17,7 +18,7 @@
 # lock, rails/CONN are checked against the other users, modules are removed
 # one at a time (rmmod) and the CONSYS base only when nothing can be on, and
 # every command keeps to one monotonic deadline (lib/solis/consys).
-SOLIS_LIB=${SOLIS_LIB:-/usr/local/lib/solis}
+SOLIS_LIB=${SOLIS_LIB:-/usr/lib/solis}
 # shellcheck disable=SC1091  # installed files, sourced on the device
 . "$SOLIS_LIB/functions"
 # shellcheck disable=SC1091
@@ -44,21 +45,63 @@ BAD_OFF='WMT turn off WIFI fail|CONN power-off NOT confirmed|fault latched|delib
 # the reserve the waits of the step running now keep (up: RESERVE; else none)
 QRES=0
 
-WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
-WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto
-WIFI_LOG_LEVEL=0xff:0x03 WIFI_UNLOAD=no
-[ -r "$CONF" ] && . "$CONF"
-# time budgets (s; one monotonic deadline per command) and the part of the up
-# budget always kept for a rollback; the unit timeouts are set above them
-WIFI_CHECK_BUDGET=240 WIFI_UP_BUDGET=600 WIFI_DOWN_BUDGET=180 RESERVE=90
-# settings that are checked, not guessed (WHY_CONF): check skips, up refuses
-WHY_CONF=
-case "$WIFI_SETTLE_SECS" in
-'' | *[!0-9]*) WHY_CONF="WIFI_SETTLE_SECS=$WIFI_SETTLE_SECS is not a number of seconds (0..120)" ;;
-*) [ "$WIFI_SETTLE_SECS" -le 120 ] || WHY_CONF="WIFI_SETTLE_SECS=$WIFI_SETTLE_SECS above the 120 s limit" ;;
-esac
-case "$WIFI_PREFLIGHT" in first | always | never) ;; *) WHY_CONF="WIFI_PREFLIGHT=$WIFI_PREFLIGHT unknown (first | always | never)" ;; esac
-case "$WIFI_UNLOAD" in yes | no) ;; *) WHY_CONF="WIFI_UNLOAD=$WIFI_UNLOAD unknown (yes | no)" ;; esac
+load_wifi_conf() {
+	WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
+	WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto
+	WIFI_LOG_LEVEL=0xff:0x03 WIFI_UNLOAD=no
+	[ -r "$CONF" ] && . "$CONF"
+	# time budgets (s; one monotonic deadline per command) and the part of the up
+	# budget always kept for a rollback; the unit timeouts are set above them
+	WIFI_CHECK_BUDGET=240 WIFI_UP_BUDGET=600 WIFI_DOWN_BUDGET=180 RESERVE=90
+	# settings that are checked, not guessed (WHY_CONF): check skips, up refuses
+	WHY_CONF=
+	case "$WIFI_SETTLE_SECS" in
+	'' | *[!0-9]*) WHY_CONF="WIFI_SETTLE_SECS=$WIFI_SETTLE_SECS is not a number of seconds (0..120)" ;;
+	*) [ "$WIFI_SETTLE_SECS" -le 120 ] || WHY_CONF="WIFI_SETTLE_SECS=$WIFI_SETTLE_SECS above the 120 s limit" ;;
+	esac
+	case "$WIFI_PREFLIGHT" in first | always | never) ;; *) WHY_CONF="WIFI_PREFLIGHT=$WIFI_PREFLIGHT unknown (first | always | never)" ;; esac
+	case "$WIFI_UNLOAD" in yes | no) ;; *) WHY_CONF="WIFI_UNLOAD=$WIFI_UNLOAD unknown (yes | no)" ;; esac
+}
+
+# Recover an interrupted two-file commit from 'solis-wifi connect' (crash between
+# moving wpa_supplicant config and moving wifi.conf). Rolls forward if the live
+# wpa_conf already matches the staged SHA-256; rolls back otherwise.
+recover_pending_commit() {
+	rc_pending="${CONF}.pending"
+	rc_sha_f="${CONF}.pending.wpa-sha"
+	[ -e "$rc_pending" ] || [ -e "$rc_sha_f" ] || return 0
+	rc_wpa=${SOLIS_WIFI_WPA_CONF:-/etc/wpa_supplicant/wpa_supplicant-nl80211-wlan0.conf}
+	rc_conf_dir=$(dirname "$CONF")
+	rc_lock=${SOLIS_WIFI_CONNECT_LOCK:-/run/solis-wifi-connect.lock}
+	[ -w "$(dirname "$rc_lock")" ] || rc_lock="$rc_conf_dir/.solis-wifi-connect.lock"
+	if [ "${CONNECT_LOCK_HELD:-0}" != 1 ] && command -v flock >/dev/null 2>&1; then
+		exec 8>"$rc_lock" 2>/dev/null || return 0
+		flock -w 10 8 2>/dev/null || { exec 8>&-; return 0; }
+	fi
+	if [ -f "$rc_pending" ] && [ -s "$rc_pending" ] && [ -f "$rc_sha_f" ] && [ -f "$rc_wpa" ]; then
+		rc_want=$(cat "$rc_sha_f" 2>/dev/null || true)
+		rc_got=$(sha256sum "$rc_wpa" 2>/dev/null | cut -c1-64 || true)
+		if [ -n "$rc_want" ] && [ "$rc_got" = "$rc_want" ]; then
+			mv -T -f "$rc_pending" "$CONF" 2>/dev/null || true
+			rm -f "$rc_sha_f" 2>/dev/null || true
+			sync -f "$rc_conf_dir" 2>/dev/null || sync
+			say "recovered interrupted connect commit (rolled forward $CONF)"
+			load_wifi_conf
+		else
+			rm -f "$rc_pending" "$rc_sha_f" 2>/dev/null || true
+			sync -f "$rc_conf_dir" 2>/dev/null || sync
+			say "cleaned up uncommitted pending connect state ($CONF unchanged)"
+		fi
+	else
+		rm -f "$rc_pending" "$rc_sha_f" 2>/dev/null || true
+		sync -f "$rc_conf_dir" 2>/dev/null || sync
+	fi
+	if [ "${CONNECT_LOCK_HELD:-0}" != 1 ] && command -v flock >/dev/null 2>&1; then
+		exec 8>&-
+	fi
+}
+
+load_wifi_conf
 
 say() { log "wifi: $*"; }
 skip() { say "skipped: $*"; exit 1; }
@@ -279,6 +322,7 @@ check() {
 	consys_deadline "$WIFI_CHECK_BUDGET"
 	# the stamp is only ever read, written or converted under the lock
 	consys_lock "$(consys_budget 120 30)" || skip "CONSYS lock not taken within 120 s"
+	recover_pending_commit
 	install -d -m 700 "$STATE" || skip "no $STATE"
 	stale_attempt && exit 1
 	gate || skip "$WHY"
@@ -575,6 +619,7 @@ up() {
 	RADIO_ON_ATTEMPTED=0
 	QRES=$RESERVE
 	consys_lock "$(consys_budget 120 "$RESERVE")" || { say "FAILED: CONSYS lock not taken within 120 s"; exit 2; }
+	recover_pending_commit
 	install -d -m 700 "$STATE" || { say "FAILED: no $STATE"; exit 2; }
 	# a stamp found under the lock is an earlier run that never finished
 	stale_attempt && exit 2
@@ -769,6 +814,453 @@ reconcile() {
 	echo "ok: Wi-Fi off confirmed; solis-wifi enable allows it again"
 }
 
+# --- connect: simple guided (or scripted) Wi-Fi STA setup for first-time users
+regdb_has_country() { # regdb_has_country <db> <CC>
+	perl -e '
+		my ($db, $want) = @ARGV;
+		open my $fh, "<:raw", $db or exit 2;
+		read($fh, my $buf, 131072) or exit 2;
+		my ($magic, $ver) = unpack("a4N", $buf);
+		exit 2 unless defined $magic && $magic eq "RGDB" && ($ver == 19 || $ver == 20);
+		my $off = 8;
+		while ($off + 4 <= length($buf)) {
+			my ($cc, $ptr) = unpack("a2n", substr($buf, $off, 4));
+			last if $cc eq "\0\0" && $ptr == 0;
+			exit 0 if $cc eq $want;
+			$off += 4;
+		}
+		exit 1;
+	' "$1" "$2"
+}
+
+connect_check_assoc() { # connect_check_assoc <expected_ssid>
+	# Echoes one of: ok | no-iface | not-assoc | wrong-ssid | no-tool
+	want_ssid=$1
+	ip_cmd=${SOLIS_WIFI_IP:-ip}
+	wpa_cli_cmd=${SOLIS_WIFI_WPA_CLI:-wpa_cli}
+	iw_cmd=${SOLIS_WIFI_IW:-iw}
+	if ! "$ip_cmd" link show dev wlan0 >/dev/null 2>&1; then
+		echo "no-iface"
+		return 1
+	fi
+	if command -v "$wpa_cli_cmd" >/dev/null 2>&1; then
+		st=$("$wpa_cli_cmd" -i wlan0 status 2>/dev/null || true)
+		if [ -n "$st" ]; then
+			wstate=$(printf '%s\n' "$st" | sed -n 's/^wpa_state=//p' | head -n 1)
+			got_ssid=$(printf '%s\n' "$st" | sed -n 's/^ssid=//p' | head -n 1)
+			if [ "$wstate" != "COMPLETED" ]; then
+				echo "not-assoc"
+				return 1
+			fi
+			if [ "$got_ssid" != "$want_ssid" ]; then
+				echo "wrong-ssid"
+				return 1
+			fi
+			echo "ok"
+			return 0
+		fi
+	fi
+	if command -v "$iw_cmd" >/dev/null 2>&1; then
+		lnk=$("$iw_cmd" dev wlan0 link 2>/dev/null || true)
+		case "$lnk" in
+		*"Connected to "*)
+			got_ssid=$(printf '%s\n' "$lnk" | sed -n 's/^[[:space:]]*SSID: //p' | head -n 1)
+			if [ "$got_ssid" != "$want_ssid" ]; then
+				echo "wrong-ssid"
+				return 1
+			fi
+			echo "ok"
+			return 0 ;;
+		*)
+			echo "not-assoc"
+			return 1 ;;
+		esac
+	fi
+	echo "no-tool"
+	return 1
+}
+
+connect() {
+	cc=""
+	ssid=""
+	open_net=0
+	pass_stdin=0
+	no_start=0
+	replace_cfg=0
+	while [ $# -gt 0 ]; do
+		case "$1" in
+		--country)
+			[ $# -ge 2 ] || { echo "usage: solis-wifi connect [--country CC] [--ssid NAME] [--passphrase-stdin|--open] [--replace] [--no-start]" >&2; exit 2; }
+			cc=$2; shift 2 ;;
+		--ssid)
+			[ $# -ge 2 ] || { echo "usage: solis-wifi connect [--country CC] [--ssid NAME] [--passphrase-stdin|--open] [--replace] [--no-start]" >&2; exit 2; }
+			ssid=$2; shift 2 ;;
+		--passphrase-stdin) pass_stdin=1; shift ;;
+		--open) open_net=1; shift ;;
+		--replace) replace_cfg=1; shift ;;
+		--no-start) no_start=1; shift ;;
+		-h|--help)
+			cat >&2 <<'EOF'
+Usage: solis-wifi connect [options]
+  Interactive (recommended): prompts for 2-letter country code, SSID, and hidden passphrase.
+  Options:
+    --country CC         2-letter ISO country code (e.g. US, DE, IT)
+    --ssid NAME          Wi-Fi network name (1..32 bytes)
+    --passphrase-stdin   Read WPA passphrase from stdin (avoids shell history)
+    --open               Configure an open network (no passphrase)
+    --replace            Overwrite an existing unmanaged wpa_supplicant config (backup saved)
+    --no-start           Save configs only; do not clear disable markers or start Wi-Fi
+EOF
+			exit 0 ;;
+		*) echo "solis-wifi connect: unknown option '$1' (try --help)" >&2; exit 2 ;;
+		esac
+	done
+
+	if [ "$(id -u)" != 0 ] && [ -z "${SOLIS_WIFI_CONF:-}" ]; then
+		echo "solis-wifi connect: must be run as root (use: sudo solis-wifi connect)" >&2
+		exit 1
+	fi
+	if [ "$open_net" = 1 ] && [ "$pass_stdin" = 1 ]; then
+		echo "solis-wifi connect: --open and --passphrase-stdin conflict" >&2
+		exit 2
+	fi
+
+	# 1. Country code
+	if [ -z "$cc" ]; then
+		if [ -n "${WIFI_COUNTRY:-}" ]; then
+			printf 'Country code (2 letters, e.g. US, DE, IT) [%s]: ' "$WIFI_COUNTRY"
+			IFS= read -r cc || { echo "solis-wifi connect: aborted reading country code" >&2; exit 1; }
+			[ -n "$cc" ] || cc="$WIFI_COUNTRY"
+		else
+			printf 'Country code (2 letters, e.g. US, DE, IT): '
+			IFS= read -r cc || { echo "solis-wifi connect: aborted reading country code" >&2; exit 1; }
+		fi
+	fi
+	cc=$(printf '%s' "$cc" | tr '[:lower:]' '[:upper:]')
+	case "$cc" in
+	[A-Z][A-Z]) ;;
+	*) echo "solis-wifi connect: country code must be 2 letters (e.g. US, DE, IT), got '$cc'" >&2; exit 1 ;;
+	esac
+	if [ -r "$REGDB" ]; then
+		regdb_has_country "$REGDB" "$cc"
+		rc_cc=$?
+		if [ "$rc_cc" -eq 1 ]; then
+			echo "solis-wifi connect: country code '$cc' is not in regulatory database ($REGDB)" >&2
+			exit 1
+		fi
+	fi
+
+	# 2. SSID (1..32 bytes, byte-preserving hex encoding with od -v)
+	if [ -z "$ssid" ]; then
+		printf 'Wi-Fi SSID: '
+		IFS= read -r ssid || { echo "solis-wifi connect: aborted reading SSID" >&2; exit 1; }
+	fi
+	ssid_len=$(printf '%s' "$ssid" | LC_ALL=C wc -c | tr -d ' ')
+	if [ "$ssid_len" -lt 1 ] || [ "$ssid_len" -gt 32 ]; then
+		echo "solis-wifi connect: SSID must be 1..32 bytes" >&2
+		exit 1
+	fi
+	nl='
+'
+	cr=$(printf '\r')
+	case "$ssid" in
+	*"$nl"*|*"$cr"*) echo "solis-wifi connect: SSID must not contain newlines" >&2; exit 1 ;;
+	esac
+	ssid_hex=$(printf '%s' "$ssid" | od -An -v -tx1 | tr -d ' \n')
+	if [ "${#ssid_hex}" -ne $((ssid_len * 2)) ]; then
+		echo "solis-wifi connect: internal error encoding SSID" >&2
+		exit 1
+	fi
+
+	# 3. Passphrase (never passed on argv, never silently downgraded to open)
+	pass=""
+	psk_hex=""
+	if [ "$open_net" = 0 ]; then
+		if [ "$pass_stdin" = 1 ]; then
+			if ! IFS= read -r pass; then
+				echo "solis-wifi connect: failed to read passphrase from stdin (use --open for an open network)" >&2
+				exit 1
+			fi
+			if [ -z "$pass" ]; then
+				echo "solis-wifi connect: empty passphrase on stdin (use --open for an open network)" >&2
+				exit 1
+			fi
+		else
+			if [ ! -t 0 ]; then
+				echo "solis-wifi connect: non-interactive stdin requires --passphrase-stdin or --open" >&2
+				exit 1
+			fi
+			saved_stty=$(stty -g) || { echo "solis-wifi connect: failed to query terminal settings" >&2; exit 1; }
+			trap 'stty "$saved_stty" 2>/dev/null || true; printf "\n" >&2; exit 130' INT TERM
+			trap 'stty "$saved_stty" 2>/dev/null || true' EXIT
+			stty -echo || { echo "solis-wifi connect: failed to disable terminal echo" >&2; exit 1; }
+			printf 'Wi-Fi passphrase (hidden): '
+			read_ok=1
+			IFS= read -r pass || read_ok=0
+			stty "$saved_stty" 2>/dev/null || true
+			trap - EXIT INT TERM
+			printf '\n'
+			if [ "$read_ok" != 1 ]; then
+				echo "solis-wifi connect: aborted reading passphrase" >&2
+				exit 1
+			fi
+			if [ -z "$pass" ]; then
+				printf 'Empty passphrase. Configure an OPEN (unencrypted) network? [y/N]: '
+				IFS= read -r ans || { echo "solis-wifi connect: aborted" >&2; exit 1; }
+				case "$ans" in
+				y|Y|yes|YES) open_net=1 ;;
+				*) echo "solis-wifi connect: aborted (no changes made)" >&2; exit 1 ;;
+				esac
+			fi
+		fi
+	fi
+
+	# Derive WPA PSK before touching any config file on disk
+	if [ "$open_net" = 0 ]; then
+		command -v wpa_passphrase >/dev/null 2>&1 || {
+			echo "solis-wifi connect: wpa_passphrase not found (install wpasupplicant)" >&2
+			exit 1
+		}
+		wpa_out=$(printf '%s\n' "$pass" | wpa_passphrase "$ssid") || {
+			echo "solis-wifi connect: wpa_passphrase failed (WPA passphrase must be 8..63 characters)" >&2
+			exit 1
+		}
+		psk_hex=$(printf '%s\n' "$wpa_out" | sed -n 's/^[[:space:]]*psk=\([0-9a-fA-F]\{64\}\)$/\1/p' | head -n 1)
+		if [ "${#psk_hex}" -ne 64 ]; then
+			echo "solis-wifi connect: failed to derive 64-hex WPA PSK" >&2
+			exit 1
+		fi
+	fi
+
+	wpa_conf=${SOLIS_WIFI_WPA_CONF:-/etc/wpa_supplicant/wpa_supplicant-nl80211-wlan0.conf}
+	if [ -d "$wpa_conf" ] || [ -d "$CONF" ]; then
+		echo "solis-wifi connect: config target path is a directory" >&2
+		exit 1
+	fi
+	wpa_dir=$(dirname "$wpa_conf")
+	conf_dir=$(dirname "$CONF")
+
+	# Guard against silently wiping an existing unmanaged/multi-network config
+	if [ -f "$wpa_conf" ] && [ "$replace_cfg" = 0 ]; then
+		first_line=""
+		IFS= read -r first_line < "$wpa_conf" 2>/dev/null || true
+		net_count=$(grep -c '^[[:space:]]*network={' "$wpa_conf" 2>/dev/null || true)
+		if [ "$first_line" != "# managed by solis-wifi connect" ] || [ "${net_count:-0}" -gt 1 ]; then
+			if [ -t 0 ] && [ "$pass_stdin" = 0 ]; then
+				printf 'Existing custom config at %s will be replaced (backup saved to %s.bak). Continue? [y/N]: ' "$wpa_conf" "$wpa_conf"
+				IFS= read -r ans || { echo "solis-wifi connect: aborted" >&2; exit 1; }
+				case "$ans" in
+				y|Y|yes|YES) ;;
+				*) echo "solis-wifi connect: aborted (existing config preserved)" >&2; exit 1 ;;
+				esac
+			else
+				echo "solis-wifi connect: refusing to overwrite unmanaged $wpa_conf (pass --replace to overwrite; backup will be saved)" >&2
+				exit 1
+			fi
+		fi
+	fi
+
+	# Ensure parent directories exist WITHOUT altering permissions of existing dirs
+	[ -d "$wpa_dir" ] || mkdir -p "$wpa_dir" || { echo "solis-wifi connect: cannot create $wpa_dir" >&2; exit 1; }
+	[ -d "$conf_dir" ] || mkdir -p "$conf_dir" || { echo "solis-wifi connect: cannot create $conf_dir" >&2; exit 1; }
+
+	# Serialize concurrent connect calls
+	connect_lock=${SOLIS_WIFI_CONNECT_LOCK:-/run/solis-wifi-connect.lock}
+	lock_dir=$(dirname "$connect_lock")
+	if [ ! -w "$lock_dir" ]; then
+		connect_lock="$conf_dir/.solis-wifi-connect.lock"
+	fi
+	if command -v flock >/dev/null 2>&1; then
+		exec 9>"$connect_lock" || { echo "solis-wifi connect: cannot open lock $connect_lock" >&2; exit 1; }
+		flock -w 30 9 || { echo "solis-wifi connect: another solis-wifi connect is already running" >&2; exit 1; }
+	fi
+	CONNECT_LOCK_HELD=1
+	recover_pending_commit
+
+	wpa_tmp=""
+	conf_tmp=""
+	pending_conf="${CONF}.pending"
+	pending_sha="${CONF}.pending.wpa-sha"
+	cleanup_connect_tmps() {
+		[ -n "$wpa_tmp" ] && rm -f "$wpa_tmp" 2>/dev/null || true
+		[ -n "$conf_tmp" ] && rm -f "$conf_tmp" 2>/dev/null || true
+	}
+	trap cleanup_connect_tmps EXIT
+
+	# Stage wpa_supplicant config in a private 0600 temp file (byte-preserving hex SSID + hashed PSK only)
+	wpa_tmp=$(umask 077 && mktemp "$wpa_dir/.wpa-solis.XXXXXX") || {
+		echo "solis-wifi connect: cannot create temporary file in $wpa_dir" >&2
+		exit 1
+	}
+	(
+		umask 077
+		{
+			printf '# managed by solis-wifi connect\n'
+			printf 'ctrl_interface=/run/wpa_supplicant\n'
+			printf 'update_config=0\n'
+			printf 'country=%s\n\n' "$cc"
+			if [ "$open_net" = 1 ]; then
+				printf 'network={\n\tssid=%s\n\tkey_mgmt=NONE\n}\n' "$ssid_hex"
+			else
+				printf 'network={\n\tssid=%s\n\tpsk=%s\n}\n' "$ssid_hex" "$psk_hex"
+			fi
+		} > "$wpa_tmp"
+	) || { echo "solis-wifi connect: failed writing $wpa_tmp" >&2; exit 1; }
+	chmod 600 "$wpa_tmp" || { echo "solis-wifi connect: failed setting mode 0600 on $wpa_tmp" >&2; exit 1; }
+
+	# Stage updated wifi.conf BEFORE modifying any live file
+	conf_tmp=$(mktemp "$conf_dir/.wifi-conf.XXXXXX") || {
+		echo "solis-wifi connect: cannot create temporary file in $conf_dir" >&2
+		exit 1
+	}
+	if [ -f "$CONF" ]; then
+		awk -v cc="$cc" '
+			BEGIN { m=0; c=0 }
+			/^[[:space:]]*WIFI_MODE=/ { print "WIFI_MODE=sta            # off | sta | ap"; m=1; next }
+			/^[[:space:]]*WIFI_COUNTRY=/ { print "WIFI_COUNTRY=" cc "          # ISO 3166-1 alpha-2"; c=1; next }
+			{ print }
+			END {
+				if (!m) print "WIFI_MODE=sta"
+				if (!c) print "WIFI_COUNTRY=" cc
+			}
+		' "$CONF" > "$conf_tmp" || { echo "solis-wifi connect: failed staging $CONF" >&2; exit 1; }
+	else
+		printf 'WIFI_MODE=sta\nWIFI_COUNTRY=%s\n' "$cc" > "$conf_tmp" || {
+			echo "solis-wifi connect: failed staging $CONF" >&2
+			exit 1
+		}
+	fi
+	chmod 644 "$conf_tmp" || { echo "solis-wifi connect: failed setting mode 0644 on $conf_tmp" >&2; exit 1; }
+
+	# If --no-start was requested, durably place the off-switch BEFORE touching
+	# live configs so the 90 s solis-wifi.timer can NEVER activate the radio.
+	if [ "$no_start" = 1 ]; then
+		sw_dir=$(dirname "$SWITCH")
+		[ -d "$sw_dir" ] || mkdir -p "$sw_dir" || { echo "solis-wifi connect: cannot create $sw_dir" >&2; exit 1; }
+		: > "$SWITCH" || { echo "solis-wifi connect: cannot create off-switch $SWITCH" >&2; exit 1; }
+		sync -- "$SWITCH" 2>/dev/null || sync
+		sync -f "$sw_dir" 2>/dev/null || sync
+	fi
+
+	# Record write-ahead pending commit (target wpa_conf SHA-256 + staged CONF)
+	# BEFORE touching either live file so an interrupted commit auto-recovers.
+	wpa_new_sha=$(sha256sum "$wpa_tmp" | cut -c1-64)
+	printf '%s\n' "$wpa_new_sha" > "${pending_sha}.tmp" || { echo "solis-wifi connect: failed writing commit journal" >&2; exit 1; }
+	chmod 600 "${pending_sha}.tmp"
+	sync -- "$wpa_tmp" "$conf_tmp" "${pending_sha}.tmp" 2>/dev/null || sync
+	mv -T -f "${pending_sha}.tmp" "$pending_sha" || { rm -f "${pending_sha}.tmp"; echo "solis-wifi connect: failed installing commit journal" >&2; exit 1; }
+	mv -T -f "$conf_tmp" "$pending_conf" || { rm -f "$pending_sha"; echo "solis-wifi connect: failed staging $pending_conf" >&2; exit 1; }
+	conf_tmp=""
+	sync -f "$conf_dir" 2>/dev/null || sync
+
+	# Preserve backup of existing wpa_conf and CONF before replacing
+	had_wpa_prev=0
+	wpa_bak="${wpa_conf}.bak"
+	if [ -f "$wpa_conf" ]; then
+		had_wpa_prev=1
+		(umask 077 && cp -p "$wpa_conf" "$wpa_bak" && chmod 600 "$wpa_bak") || {
+			rm -f "$pending_conf" "$pending_sha"
+			echo "solis-wifi connect: failed backing up existing $wpa_conf to $wpa_bak" >&2
+			exit 1
+		}
+	fi
+	if [ -f "$CONF" ]; then
+		cp -p "$CONF" "${CONF}.bak" 2>/dev/null || true
+	fi
+
+	# Commit wpa_conf, then wifi.conf (write-ahead journal guarantees atomic recovery)
+	if ! mv -T -f "$wpa_tmp" "$wpa_conf"; then
+		rm -f "$pending_conf" "$pending_sha"
+		echo "solis-wifi connect: failed installing $wpa_conf" >&2
+		exit 1
+	fi
+	wpa_tmp=""
+	sync -f "$wpa_dir" 2>/dev/null || sync
+	if ! mv -T -f "$pending_conf" "$CONF"; then
+		echo "solis-wifi connect: failed installing $CONF; restoring prior $wpa_conf" >&2
+		if [ "$had_wpa_prev" = 1 ] && [ -f "$wpa_bak" ]; then
+			cp -p "$wpa_bak" "$wpa_conf" 2>/dev/null && chmod 600 "$wpa_conf" 2>/dev/null || true
+		else
+			rm -f "$wpa_conf" 2>/dev/null || true
+		fi
+		rm -f "$pending_conf" "$pending_sha" 2>/dev/null || true
+		exit 1
+	fi
+	rm -f "$pending_sha"
+	sync -f "$wpa_dir" "$conf_dir" 2>/dev/null || sync
+	trap - EXIT
+
+	if [ "$no_start" = 1 ]; then
+		echo "solis-wifi: saved STA settings (country $cc) to $CONF and $wpa_conf (mode 0600)"
+		echo "solis-wifi: Wi-Fi kept disabled via $SWITCH (will not auto-start on boot timer; run 'sudo solis wifi enable && sudo systemctl start solis-wifi' to connect)"
+		return 0
+	fi
+	echo "solis-wifi: saved STA settings (country $cc) to $CONF and $wpa_conf (mode 0600)"
+
+	# Clear sticky disable markers only when actually activating Wi-Fi
+	if [ -e "$STATE/disabled" ]; then
+		prev_reason=$(cat "$STATE/disabled" 2>/dev/null || echo "unknown")
+		echo "solis-wifi: clearing previous fault-disable marker ($prev_reason)"
+		rm -f "$STATE/disabled" || { echo "solis-wifi connect: failed removing $STATE/disabled" >&2; exit 1; }
+	fi
+	if [ -e "$SWITCH" ]; then
+		rm -f "$SWITCH" || { echo "solis-wifi connect: failed removing $SWITCH" >&2; exit 1; }
+	fi
+	sync -f "$conf_dir" 2>/dev/null || sync
+
+	# Respect the 90 s early-boot safety window before starting CONSYS
+	if [ -z "${SOLIS_WIFI_SKIP_BOOT_WAIT:-}" ]; then
+		up_now=$(uptime_s 2>/dev/null || echo 90)
+		case "$up_now" in
+		''|*[!0-9]*) up_now=90 ;;
+		esac
+		if [ "$up_now" -lt 90 ]; then
+			wait_boot=$((90 - up_now))
+			echo "solis-wifi: uptime is ${up_now}s (< 90 s); waiting ${wait_boot}s before radio bring-up..."
+			sleep "$wait_boot"
+		fi
+	fi
+
+	sctl=${SOLIS_WIFI_SYSTEMCTL:-systemctl}
+	ip_cmd=${SOLIS_WIFI_IP:-ip}
+	echo "solis-wifi: starting solis-wifi.service (first bring-up takes ~35-45 s)..."
+	if ! "$sctl" restart solis-wifi.service; then
+		echo "solis-wifi: settings saved, but solis-wifi.service failed to start; inspect with: sudo solis-wifi status" >&2
+		exit 1
+	fi
+	if ! "$sctl" is-active --quiet solis-wifi.service; then
+		echo "solis-wifi: settings saved, but solis-wifi.service did not activate (skipped by off-switch or precondition); inspect with: sudo solis-wifi status" >&2
+		exit 1
+	fi
+
+	timeout_s=${SOLIS_WIFI_CONNECT_TIMEOUT:-30}
+	echo "solis-wifi: waiting up to ${timeout_s}s for association and IPv4 address on wlan0..."
+	n=0
+	last_assoc="no-iface"
+	while [ "$n" -lt "$timeout_s" ]; do
+		last_assoc=$(connect_check_assoc "$ssid" || true)
+		ip4=$("$ip_cmd" -4 -o addr show dev wlan0 scope global 2>/dev/null | awk '{print $4; exit}')
+		if [ "$last_assoc" = "ok" ] && [ -n "$ip4" ]; then
+			echo "solis-wifi: connected to '$ssid'! wlan0 IP: $ip4"
+			return 0
+		fi
+		sleep 1
+		n=$((n + 1))
+	done
+
+	case "$last_assoc" in
+	no-iface)   why_conn="wlan0 interface did not appear" ;;
+	not-assoc)  why_conn="wlan0 did not associate (check SSID/passphrase and signal)" ;;
+	wrong-ssid) why_conn="wlan0 associated to a different SSID than '$ssid'" ;;
+	ok)         why_conn="wlan0 associated to '$ssid' but did not receive an IPv4 DHCP lease" ;;
+	*)          why_conn="could not verify wlan0 association" ;;
+	esac
+	echo "solis-wifi: settings saved, but connection was not confirmed within ${timeout_s}s: $why_conn" >&2
+	echo "  Check with: sudo solis-wifi status" >&2
+	echo "              journalctl -u wpa_supplicant-nl80211@wlan0 -n 20 --no-pager" >&2
+	exit 1
+}
+
 case "${1:-}" in
 check) check ;;
 up) up ;;
@@ -779,6 +1271,7 @@ down)	# down [--unload]; anything else is refused (nothing done)
 	*) echo "usage: solis-wifi down [--unload]" >&2; exit 2 ;;
 	esac ;;
 reconcile) reconcile ;;
+connect) shift; connect "$@" ;;
 firmware) consys_deadline 150
 	consys_lock "$(consys_budget 120)" || { echo "no: CONSYS lock not taken within 120 s"; exit 1; }
 	firmware && echo "ok: $RUN/firmware" || { echo "no: $WHY"; exit 1; } ;;

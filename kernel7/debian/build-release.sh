@@ -87,6 +87,9 @@ done
 [ -n "$DEB_DIR" ] && [ -n "$OUT_DIR" ] || usage
 [ -d "$DEB_DIR" ] || die "--deb-dir does not exist: $DEB_DIR"
 DEB_DIR=$(cd "$DEB_DIR" && pwd)
+OUT_DIR=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$OUT_DIR")
+[ -z "$KEEP_RAW" ] || KEEP_RAW=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$KEEP_RAW")
+[ -z "$GPG_KEYRING" ] || GPG_KEYRING=$(python3 -c 'import os, sys; print(os.path.abspath(sys.argv[1]))' "$GPG_KEYRING")
 if [ -L "$OUT_DIR" ] || { [ -e "$OUT_DIR" ] && [ ! -d "$OUT_DIR" ]; }; then
 	die "--out exists and is not a directory: $OUT_DIR"
 fi
@@ -173,8 +176,8 @@ def parse_control(deb_path):
     die(f"{os.path.basename(deb_path)}: missing control file")
 
 debs = sorted(f for f in os.listdir(deb_dir) if f.endswith(".deb"))
-if len(debs) != 5:
-    die(f"expected exactly 5 .deb packages in {deb_dir}, found {len(debs)}: {debs}")
+if len(debs) != 4:
+    die(f"expected exactly 4 .deb packages in {deb_dir}, found {len(debs)}: {debs}")
 
 pkgs = {}
 safe_name = re.compile(r"[A-Za-z0-9][A-Za-z0-9._+~-]{0,127}")
@@ -188,7 +191,7 @@ for fname in debs:
         die(f"invalid or duplicate Package in {fname}: {name!r}")
     pkgs[name] = (fname, kv)
 
-required = ("solis-archive-keyring", "solis-boot-tools", "solis-system", "linux-image-solis")
+required = ("solis-archive-keyring", "solis-system", "linux-image-solis")
 for req in required:
     if req not in pkgs:
         die(f"missing required package: {req}")
@@ -201,18 +204,17 @@ krel = ki_pkg[len("linux-image-"):]
 if not re.fullmatch(r"[0-9][a-z0-9.+-]{0,63}", krel) or ".." in krel:
     die(f"invalid kernel release in package name: {ki_pkg}")
 
-bt_ver = pkgs["solis-boot-tools"][1].get("Version", "")
-m = re.fullmatch(r"1\.0-solis([0-9]+)", bt_ver)
+sys_ver = pkgs["solis-system"][1].get("Version", "")
+m = re.fullmatch(r"1\.0-solis([0-9]+)", sys_ver)
 if not m:
-    die(f"unexpected solis-boot-tools Version: {bt_ver!r}")
+    die(f"unexpected solis-system Version: {sys_ver!r}")
 rev = m.group(1)
 if want_rev and want_rev != rev:
-    die(f"--rev {want_rev} does not match solis-boot-tools version {bt_ver}")
+    die(f"--rev {want_rev} does not match solis-system version {sys_ver}")
 
-for p in ("solis-system", "solis-archive-keyring"):
-    v = pkgs[p][1].get("Version", "")
-    if v != bt_ver:
-        die(f"{p} Version {v!r} does not match solis-boot-tools {bt_ver!r}")
+kr_ver = pkgs["solis-archive-keyring"][1].get("Version", "")
+if kr_ver != sys_ver:
+    die(f"solis-archive-keyring Version {kr_ver!r} does not match solis-system {sys_ver!r}")
 
 ki_ver = pkgs[ki_pkg][1].get("Version", "")
 meta_ver = pkgs["linux-image-solis"][1].get("Version", "")
@@ -244,7 +246,6 @@ print(f"REV={rev}")
 print(f"KREL={krel}")
 print(f"PKG_VER={ki_ver}")
 print(f"KR_DEB={pkgs['solis-archive-keyring'][0]}")
-print(f"BT_DEB={pkgs['solis-boot-tools'][0]}")
 print(f"SYS_DEB={pkgs['solis-system'][0]}")
 print(f"KI_DEB={pkgs[ki_pkg][0]}")
 print(f"META_DEB={pkgs['linux-image-solis'][0]}")
@@ -291,10 +292,10 @@ mkdir -p "$R" "$STAGE"
 # ---------------------------------------------------------------------------
 # 5. Independently build & LK-verify the boot image on the host from the .debs
 # ---------------------------------------------------------------------------
-say "building & verifying $BOOT_NAME from $BT_DEB + $KI_DEB"
+say "building & verifying $BOOT_NAME from $SYS_DEB + $KI_DEB"
 BR="$WORK/boot-root"
 mkdir -p "$BR"
-for deb in "$BT_DEB" "$KI_DEB"; do
+for deb in "$SYS_DEB" "$KI_DEB"; do
 	rm -rf "$WORK/unpack"
 	mkdir -p "$WORK/unpack"
 	(
@@ -337,16 +338,15 @@ say "applying overlay and configure.sh"
 "$NS" chroot "$R" sh -e /root/.solis-configure.sh
 "$NS" run rm -f "$R/root/.solis-configure.sh"
 
-say "installing the 5 Solis .deb packages inside the ARM32 chroot"
+say "installing the 4 Solis .deb packages inside the ARM32 chroot"
 "$NS" run mkdir -p "$R/root/.solis-debs"
-for deb in "$KR_DEB" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"; do
+for deb in "$KR_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"; do
 	"$NS" run cp "$DEB_DIR/$deb" "$R/root/.solis-debs/$deb"
 done
-# Install tooling & system packages first so solis-boot-tools is configured
-# before linux-image-<krel> postinst triggers /etc/kernel/postinst.d/zz-solis-bootimg.
+# Install keyring & unified solis-system first so zz-solis-bootimg hook is ready
+# before linux-image-<krel> postinst triggers it.
 "$NS" chroot "$R" dpkg -i \
 	"/root/.solis-debs/$KR_DEB" \
-	"/root/.solis-debs/$BT_DEB" \
 	"/root/.solis-debs/$SYS_DEB"
 "$NS" chroot "$R" dpkg -i \
 	"/root/.solis-debs/$KI_DEB" \
@@ -409,13 +409,16 @@ say "verifying installed packages, configs, and hygiene inside chroot"
 "$NS" chroot "$R" sh -eu -c '
 	krel=$1
 	[ -z "$(dpkg --audit)" ] || { echo "dpkg --audit not empty" >&2; exit 1; }
-	v=$(dpkg --verify solis-archive-keyring solis-boot-tools solis-system "linux-image-$krel" linux-image-solis)
+	v=$(dpkg --verify solis-archive-keyring solis-system "linux-image-$krel" linux-image-solis)
 	[ -z "$v" ] || { echo "dpkg --verify reported mismatches:" >&2; echo "$v" >&2; exit 1; }
-	solis-bootimg verify /var/lib/solis/pending-boot/candidate.img >/dev/null
+	solis help >/dev/null
+	solis boot verify /var/lib/solis/pending-boot/candidate.img >/dev/null
 	visudo -cf /etc/sudoers.d/solis >/dev/null
 	sudo -l -U solis | grep -q "NOPASSWD: ALL" || { echo "solis lacks passwordless sudo" >&2; exit 1; }
-	perl -c /usr/local/sbin/solis-grow-root >/dev/null 2>&1
-	/usr/local/sbin/solis-cutover-check --help >/dev/null
+	perl -c /usr/sbin/solis-grow-root >/dev/null 2>&1
+	[ ! -e /etc/systemd/system/solis-failsafe.service ] || { echo "retired solis-failsafe.service still present" >&2; exit 1; }
+	[ ! -e /etc/systemd/system/solis-boot-report.timer ] || { echo "retired solis-boot-report.timer still present" >&2; exit 1; }
+	[ ! -e /usr/local/sbin/solis-cutover-check ] && [ ! -e /usr/sbin/solis-cutover-check ] || { echo "retired solis-cutover-check still present" >&2; exit 1; }
 	apt-get indextargets >/dev/null
 	grep -qx "URIs: http://deb.debian.org/debian" /etc/apt/sources.list.d/debian.sources || { echo "missing deb.debian.org in debian.sources" >&2; exit 1; }
 	grep -qx "URIs: https://rmarchei.github.io/solis-lite-linux/" /etc/apt/sources.list.d/solis.sources || { echo "missing solis apt repo in solis.sources" >&2; exit 1; }
@@ -445,7 +448,9 @@ cmp -s "$R/usr/share/keyrings/solis-archive-keyring.pgp" "$REPO_KEYRING" ||
 		{ echo "systemd-gpt-auto-generator mask missing" >&2; exit 1; }
 	[ -f usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -s usr/share/solis-system/gpt-auto-generator.mask ] ||
 		{ echo "gpt-auto-generator.mask missing or non-empty" >&2; exit 1; }
-	[ -x usr/local/sbin/solis-grow-root ] || { echo "solis-grow-root missing" >&2; exit 1; }
+	[ -x usr/sbin/solis-grow-root ] || { echo "solis-grow-root missing" >&2; exit 1; }
+	[ -x usr/bin/solis-battery ] || { echo "solis-battery missing" >&2; exit 1; }
+	[ ! -e usr/local/lib/solis ] && [ ! -e usr/local/sbin/solis-wifi ] || { echo "legacy /usr/local solis files present" >&2; exit 1; }
 ' sh "$R"
 
 # Double-check none of the pinned vendor blob SHA-256s appear anywhere in the tree
@@ -511,12 +516,12 @@ echo "  ok   $ZST_NAME ($ZST_BYTES B, sha256 $ZST_SHA256)"
 install -m 644 "$WORK/$BOOT_NAME" "$STAGE/$BOOT_NAME"
 install -m 644 "$REPO_KEYRING" "$STAGE/solis-archive-keyring.pgp"
 
-# Bundle the 5 .deb packages + their SHA256SUMS into a deterministic tarball so
+# Bundle the 4 .deb packages + their SHA256SUMS into a deterministic tarball so
 # GitHub Releases never mangles Debian '~' version characters in asset names.
 DEBS_TAR="solis-debs-r${REV}.tar"
 DEBS_STAGE="$WORK/debs-stage"
 mkdir -p "$DEBS_STAGE"
-for deb in "$KR_DEB" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"; do
+for deb in "$KR_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"; do
 	install -m 644 "$DEB_DIR/$deb" "$DEBS_STAGE/$deb"
 done
 (
@@ -526,7 +531,7 @@ done
 )
 tar --format=gnu --sort=name --mtime="@$IMG_EPOCH" --owner=0 --group=0 --numeric-owner \
 	-cf "$STAGE/$DEBS_TAR" -C "$DEBS_STAGE" \
-	SHA256SUMS "$KR_DEB" "$BT_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"
+	SHA256SUMS "$KR_DEB" "$SYS_DEB" "$KI_DEB" "$META_DEB"
 DEBS_TAR_SHA256=$(sha256sum "$STAGE/$DEBS_TAR" | cut -c1-64)
 DEBS_TAR_BYTES=$(wc -c < "$STAGE/$DEBS_TAR" | tr -d ' ')
 
@@ -577,7 +582,6 @@ DEBS_TAR=$DEBS_TAR
 DEBS_TAR_BYTES=$DEBS_TAR_BYTES
 DEBS_TAR_SHA256=$DEBS_TAR_SHA256
 KR_DEB=$KR_DEB
-BT_DEB=$BT_DEB
 SYS_DEB=$SYS_DEB
 KI_DEB=$KI_DEB
 META_DEB=$META_DEB

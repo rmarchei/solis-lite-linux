@@ -1,6 +1,6 @@
 [Unit]
 Description=Solis: USB composite gadget (RNDIS usb0 172.16.42.1 + CDC ACM ttyGS0)
-Documentation=file:/usr/local/lib/solis/usb-gadget
+Documentation=file:/usr/lib/solis/usb-gadget
 DefaultDependencies=no
 Requires=sys-kernel-config.mount
 After=sys-kernel-config.mount systemd-udevd.service
@@ -11,8 +11,8 @@ Conflicts=shutdown.target
 [Service]
 Type=oneshot
 RemainAfterExit=yes
-ExecStart=/usr/local/lib/solis/usb-gadget start
-ExecStop=/usr/local/lib/solis/usb-gadget stop
+ExecStart=/usr/lib/solis/usb-gadget start
+ExecStop=/usr/lib/solis/usb-gadget stop
 
 [Install]
 WantedBy=sysinit.target

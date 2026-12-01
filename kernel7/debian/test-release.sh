@@ -114,21 +114,22 @@ fi
 mkdir -p "$WORK/debs-untar"
 tar -xf "$WORK/rel1"/solis-debs-r*.tar -C "$WORK/debs-untar"
 if (cd "$WORK/debs-untar" && sha256sum --strict -c SHA256SUMS >/dev/null 2>&1); then
-	ok "solis-debs tarball unpacks and verifies all 5 .deb packages"
+	ok "solis-debs tarball unpacks and verifies all 4 .deb packages"
 else
 	bad "solis-debs tarball internal SHA256SUMS check failed"
 fi
 
 echo "== 3. Release notes rendering check"
-python3 "$HERE/format-release-notes.py" --meta "$WORK/rel1/RELEASE_META" --tag r25 > "$WORK/notes.md"
-if grep -q 'gpgv --keyring ./solis-archive-keyring.pgp SHA256SUMS.asc SHA256SUMS' "$WORK/notes.md" &&
-	grep -q 'mtk.py w recovery solis-boot-' "$WORK/notes.md" &&
-	grep -q 'mtk.py w boot solis-boot-' "$WORK/notes.md" &&
-	grep -q 'mtk.py w userdata solis-debian-13-armhf-' "$WORK/notes.md" &&
-	grep -q 'unplug USB for ~2 s and hold Power ~3 s' "$WORK/notes.md" &&
-	grep -q 'sudo solis-grow-root' "$WORK/notes.md" &&
+python3 "$HERE/format-release-notes.py" --meta "$WORK/rel1/RELEASE_META" --tag r26 > "$WORK/notes.md"
+if grep -q './install.sh --tag r26' "$WORK/notes.md" &&
+	grep -q 'make backup' "$WORK/notes.md" &&
+	grep -q 'gpgv --keyring ./solis-archive-keyring.pgp SHA256SUMS.asc SHA256SUMS' "$WORK/notes.md" &&
+	grep -q 'cmp -n ' "$WORK/notes.md" &&
+	grep -q ' --length 0x' "$WORK/notes.md" &&
+	grep -q 'sudo solis setup' "$WORK/notes.md" &&
+	! grep -q -- '--ignore-missing' "$WORK/notes.md" &&
 	python3 -c 'import sys; s=open(sys.argv[1]).read(); assert "\u2014" not in s and "\u2013" not in s' "$WORK/notes.md"; then
-	ok "format-release-notes.py rendered valid Markdown with verify/flash/grow steps"
+	ok "format-release-notes.py rendered valid Markdown with installer, fail-fast manual fallback, and solis setup"
 else
 	bad "format-release-notes.py output missing expected sections"
 fi
@@ -156,7 +157,7 @@ else
 fi
 
 if cmp -s "$WORK/rel1/SHA256SUMS" "$WORK/rel2/SHA256SUMS"; then
-	ok "SHA256SUMS (boot img + .img.zst + keyring + 5 debs) is byte-for-byte reproducible"
+	ok "SHA256SUMS (boot img + .img.zst + keyring + 4 debs tarball) is byte-for-byte reproducible"
 else
 	bad "SHA256SUMS differed between runs"
 	diff -u "$WORK/rel1/SHA256SUMS" "$WORK/rel2/SHA256SUMS" || true
@@ -167,6 +168,87 @@ if cmp -s "$WORK/rel1/RELEASE_META" "$WORK/rel2/RELEASE_META"; then
 else
 	bad "RELEASE_META differed between runs"
 	diff -u "$WORK/rel1/RELEASE_META" "$WORK/rel2/RELEASE_META" || true
+fi
+
+# Relative --out path (as documented in docs/building.md) must work identically
+ABS_DEB_DIR=$(cd "$DEB_DIR" && pwd)
+(
+	cd "$WORK"
+	"$HERE/build-release.sh" \
+		--deb-dir "$ABS_DEB_DIR" \
+		--out "./rel-relative" \
+		--overwrite \
+		--zstd-level 3
+) >/dev/null
+if cmp -s "$WORK/rel1/SHA256SUMS" "$WORK/rel-relative/SHA256SUMS"; then
+	ok "build-release.sh handles relative --out path identically"
+else
+	bad "build-release.sh relative --out differed from absolute --out"
+fi
+
+# Rendered manual fallback block must abort BEFORE any write on bad GPT,
+# and abort BEFORE boot/userdata/reset on a failed or silent-exit-0 write!
+python3 "$HERE/format-release-notes.py" --meta "$WORK/rel1/RELEASE_META" --tag "r26" > "$WORK/notes.md"
+python3 - "$WORK/notes.md" "$WORK/manual-flash.sh" <<'PY'
+import re, sys
+text = open(sys.argv[1], "r", encoding="utf-8").read()
+blocks = re.findall(r"```bash\n(.*?)```", text, re.S)
+flash_blocks = [b for b in blocks if "w recovery" in b and "reset" in b]
+assert len(flash_blocks) == 1, f"expected 1 manual flash block, found {len(flash_blocks)}"
+open(sys.argv[2], "w", encoding="utf-8").write(flash_blocks[0])
+PY
+mkdir -p "$WORK/man-test"
+cp "$WORK/rel1"/solis-boot-*.img "$WORK/man-test/"
+cp "$WORK/raw1.img" "$WORK/man-test/$(basename "$(ls "$WORK/rel1"/solis-debian-*.img.zst)" .zst)"
+cat > "$WORK/man-test/stub-mtk" <<'SH'
+#!/bin/sh
+echo "$*" >> "$MAN_LOG"
+case "$1" in
+printgpt)
+	if [ "$MAN_FAULT" = "bad_gpt" ]; then
+		echo "other_part: Offset 0x0000000000008000, Length 0x0000000000100000, Flags 0x0"
+		exit 0
+	fi
+	for i in $(seq 1 31); do
+		printf 'part%02d: Offset 0x%016x, Length 0x0000000000100000, Flags 0x0\n' "$i" $((i * 0x100000))
+	done
+	echo "recovery: Offset 0x0000000000108000, Length 0x0000000001800000, Flags 0x0"
+	echo "boot: Offset 0x0000000010e20000, Length 0x0000000001800000, Flags 0x0"
+	echo "userdata: Offset 0x0000000078800000, Length 0x00000001587fbe00, Flags 0x0"
+	exit 0 ;;
+w)
+	# Simulate pinned mtkclient returning exit 0 on failed write
+	exit 0 ;;
+r)
+	# Return all-zeros readback (mismatches written image!)
+	dd if=/dev/zero of="$3" bs=1024 count=4 2>/dev/null
+	exit 0 ;;
+reset)
+	exit 0 ;;
+esac
+SH
+chmod 755 "$WORK/man-test/stub-mtk"
+sed 's|^MTK=.*|MTK=("$WORK/man-test/stub-mtk")|' "$WORK/manual-flash.sh" > "$WORK/man-test/run.sh"
+
+# Test A: unrecognized GPT -> non-zero exit, ZERO writes, ZERO reset
+rm -f "$WORK/man-a.log"
+rc=0
+(cd "$WORK/man-test" && WORK="$WORK" MAN_LOG="$WORK/man-a.log" MAN_FAULT="bad_gpt" bash ./run.sh >/dev/null 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && [ -f "$WORK/man-a.log" ] && ! grep -q '^w ' "$WORK/man-a.log" && ! grep -q '^reset' "$WORK/man-a.log"; then
+	ok "rendered manual fallback aborts on unrecognized GPT with ZERO writes and ZERO reset"
+else
+	bad "rendered manual fallback failed bad-GPT test (rc=$rc log=$(cat "$WORK/man-a.log" 2>/dev/null || true))"
+fi
+
+# Test B: valid GPT + silent exit-0 failed recovery write -> cmp catches mismatch, ZERO w boot, ZERO w userdata, ZERO reset
+rm -f "$WORK/man-b.log"
+rc=0
+(cd "$WORK/man-test" && WORK="$WORK" MAN_LOG="$WORK/man-b.log" MAN_FAULT="silent_fail" bash ./run.sh >/dev/null 2>&1) || rc=$?
+if [ "$rc" -ne 0 ] && [ -f "$WORK/man-b.log" ] && grep -q '^w recovery ' "$WORK/man-b.log" &&
+	! grep -q '^w boot ' "$WORK/man-b.log" && ! grep -q '^w userdata ' "$WORK/man-b.log" && ! grep -q '^reset' "$WORK/man-b.log"; then
+	ok "rendered manual fallback catches silent exit-0 failed recovery write and aborts BEFORE boot/userdata/reset"
+else
+	bad "rendered manual fallback failed write-error test (rc=$rc log=$(cat "$WORK/man-b.log" 2>/dev/null || true))"
 fi
 
 [ "$fail" = 0 ] && echo "ALL RELEASE TESTS PASSED" || echo "SOME RELEASE TESTS FAILED"

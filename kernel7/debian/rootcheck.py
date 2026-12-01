@@ -32,7 +32,7 @@ and in addition:
     character device, which systemd would take as a mask as well, and a
     path into /dev, /run, /proc or /sys (other filesystems at run time) but
     /dev/null are refused: what they are at run time is not in the image;
-    /usr/local/sbin/solis-grow-root exists
+    /usr/sbin/solis-grow-root exists (or /usr/local/sbin/solis-grow-root on r25)
 Path components must be printable ASCII without '"' and '\\' (as debugfs is
 given them); an ELF larger than 32 MiB and a symlink target longer than 4096
 bytes are refused unread, and so is anything debugfs reports in a form not
@@ -308,9 +308,12 @@ def check(path):
         raise Refused(f"{GEN} is not masked: install solis-system 1.0-solis25 or newer before the backup")
     if state == "active":
         raise Refused(f"/{where}/{GEN} keeps the generator active (neither empty nor /dev/null)")
-    st = img.stat("usr/local/sbin/solis-grow-root")
+    st = img.stat("usr/sbin/solis-grow-root")
+    if st is None:
+        # Backward compatibility with r25 images that packaged under /usr/local/sbin
+        st = img.stat("usr/local/sbin/solis-grow-root")
     if st is None or st[0] != "regular" or not st[1] & 0o111:
-        raise Refused("/usr/local/sbin/solis-grow-root is missing: install solis-system 1.0-solis25 or newer before the backup")
+        raise Refused("/usr/sbin/solis-grow-root is missing: install solis-system 1.0-solis25 or newer")
     return "/" + init, interp
 
 

@@ -32,12 +32,13 @@ wifi/bt in loop mode and on the device.
       attach (rolled back when it fails), repair, fsck, detach (busy, and a
       lazily unmounted root that still holds the partition); next boot;
       poweroff
-  D6  migration from a loop-mode system installed before solis-system 25:
-      solis-cutover-check, a backup of an uncleanly unmounted f2fs refused,
-      one without the generator mask refused, dpkg -i of the new
-      solis-system, then prepare, flash, read back; the same system boots
-      directly (files, configuration, host key, machine-id kept); resize2fs
-      refused on the mounted root, solis-grow-root grows it online
+  D6  migration from a loop-mode system installed before solis-system 26:
+      a backup of an uncleanly unmounted f2fs refused, one without the
+      generator mask refused, dpkg -i of the unified solis-system, then
+      prepare, flash, read back; the same system boots directly (files,
+      configuration, host key, machine-id kept); solis-grow-root.service
+      grows it online automatically on first boot and resize2fs is refused
+      on the mounted root
   D7  solis-flash next to an ext4 userdata: write-recovery from a fresh
       rescue boot works, and is refused while userdata is attached
   D8  nothing from the root is executed before the handover: a trap in
@@ -55,19 +56,13 @@ wifi/bt in loop mode and on the device.
       before the boot deadline
   D11 a userdata-backed mount kept busy into the take-down (direct and loop):
       reported NOT CLEAN, no relock, no clean poweroff; the next boot is fine
-  D12 the cutover gate: the published 1.0-solis24 packages, then dpkg -i of
-      this build's (an upgrade: the generator mask created in /etc by
-      postinst) and of a kernel package of the emulator's kernel, whose hook
-      packs the candidate (variant debian_wifi) byte for byte the image the
-      boot and recovery slots hold and the emulator boots in normal mode:
-      solis-cutover-check says ready; refused for an empty, symlinked or
-      corrupt candidate, one with another kernel's notes, another kernel
-      declaring this one's notes, a third archive, a bundle with another
-      variant, a base split into two gzip members inside its first header
-      (D12s: the emulator's kernel stops unpacking that ramdisk there), a
-      slot that does not hold it, a stale boot record, a /run or /etc
-      generator override, a changed package file, a file whose md5sums
-      record is missing (dpkg --verify says nothing then), a dpkg --verify
+  D12 package upgrade & boot-candidate gate: the published 1.0-solis24 two-package
+      split (solis-boot-tools + solis-system), upgraded via dpkg -i of this
+      build's unified solis-system (replaces/removes solis-boot-tools, masks
+      the generator in /etc, preserves admin masks across remove/purge/install)
+      and a kernel package of the emulator's kernel whose hook packs the
+      candidate (variant debian_wifi) byte for byte the image in the boot slot,
+      verified by solis-bootimg verify (and split-ramdisk refused in D12s)
       that fails; dpkg remove, reinstall and purge keep an administrator's
       file and an administrator's own /dev/null mask; a card with no boot
       mode, another boot slot and a recovery slot that is not Solis; a
@@ -452,11 +447,9 @@ cp -p /run/wifi.conf.orig /etc/solis/wifi.conf; cp -p /run/bt.conf.orig /etc/sol
 """, 240)
         check("D1: Wi-Fi (sta, DE) and Bluetooth (on) configured: both get past every switch to the hardware stage (no modules in this boot image)",
               "brought_no_Wi-Fi_modules" in o and "brought_no_Bluetooth_modules" in o and "FAILED=0" in o, o)
-        rc, o = sh("systemctl start solis-boot-report; sleep 25; dmesg | grep 'report: ' | tail -n 14 | cut -c16-260", 240)
-        check("D1: boot report: running, only userdata writable, / is userdata itself (direct mode), no view or backing",
-              re.search(r"report: systemd: running; failed units:\s*$", o, re.M) and "writable: mmcblk0 mmcblk0p33;" in o
-              and "/ on /dev/mmcblk0p33 = userdata itself (direct mode), ext4 rw,noatime" in o
-              and "report: userdata: holds the root filesystem (direct mode)" in o, o[-900:])
+        rc, o = sh("systemctl is-active solis-grow-root.service && solis status && test ! -e /etc/systemd/system/solis-failsafe.service && echo DIRECT_CLEAN_OK", 60)
+        check("D1: solis-grow-root active, solis status works, retired failsafe absent",
+              rc == 0 and "DIRECT_CLEAN_OK" in o and "Kernel:" in o and "Root disk:" in o, o[-900:])
 
         m.send("dmesg -n 7; systemctl reboot\n")
         take_down(check, m, "D1 reboot", "reboot")
@@ -769,15 +762,11 @@ def d6(check):
         try:
             if ok:
                 m.sh("systemctl is-system-running --wait", 300)
-                rc, o = m.sh("solis-cutover-check; echo rc=$?", 120)
-                check("D6: solis-cutover-check before the upgrade: not ready (no packages, no solis-grow-root; stage 3's /run mask in "
-                      "effect for this boot, but nothing masked on disk)",
-                      "rc=1" in o and "NOT ready for step 2" in o and "FAIL  solis-system is not installed" in o
-                      and "FAIL  solis-grow-root missing" in o
-                      and "FAIL  systemd-gpt-auto-generator on disk (without /run, as a direct root starts): "
-                          "/usr/lib/systemd/system-generators/systemd-gpt-auto-generator is active" in o
-                      and "systemd-gpt-auto-generator for this boot" not in o
-                      and "ok    this boot went through the dual-mode stage 3 in loop mode" in o, o)
+                rc, o = m.sh("test ! -e /etc/systemd/system-generators/systemd-gpt-auto-generator && echo disk_unmasked=1; "
+                             "test ! -x /usr/sbin/solis-grow-root && echo nogrow=1; "
+                             "grep '^DEB_MODE=' /run/solis-boot.id", 120)
+                check("D6: before the upgrade: generator unmasked on disk, solis-grow-root absent, dual-mode stage 3 loop boot recorded",
+                      "disk_unmasked=1" in o and "nogrow=1" in o and "DEB_MODE=loop" in o, o)
                 rc, o = m.script("echo \"kept-$(cat /proc/sys/kernel/random/uuid)\" > /root/marker\n"
                                  "echo '# local edit kept across the migration' >> /etc/solis/wifi.conf\nsync\n" + PROBE)
                 keep = dict(re.findall(r"(\w+)=(\S+)", o))
@@ -819,18 +808,13 @@ def d6(check):
                 m.sh("systemctl is-system-running --wait", 300)
                 rc, o = m.sh("dpkg -i /root/solis-system.deb > /run/dpkg.log 2>&1; echo rc=$?; dpkg-query -W -f '${Version}' solis-system; echo; "
                              "readlink /etc/systemd/system-generators/systemd-gpt-auto-generator; "
-                             "stat -c %s /usr/share/solis-system/gpt-auto-generator.mask", 300)
-                check("D6: dpkg -i of the new solis-system on the old system; its postinst masks the generator in /etc "
-                      "(a symlink to its empty file)",
-                      "rc=0" in o and "1.0-solis25" in o and "/usr/share/solis-system/gpt-auto-generator.mask" in o
-                      and o.split()[-1:] == ["0"], o)
-                rc, o = m.sh("solis-cutover-check; echo rc=$?", 180)
-                check("D6: solis-cutover-check after the upgrade: solis-system, solis-grow-root and the dual-mode stage 3 ok "
-                      "(no solis-boot-tools and no staged candidate in this emulator card, so: not ready)",
-                      "ok    solis-system 1.0-solis25 installed" in o and "ok    solis-grow-root present" in o
-                      and "ok    this boot went through the dual-mode stage 3 in loop mode" in o
-                      and "FAIL  solis-boot-tools is not installed" in o and "FAIL  no staged candidate" in o
-                      and "NOT ready for step 2" in o and "rc=1" in o, o)
+                             "stat -c %s /usr/share/solis-system/gpt-auto-generator.mask; "
+                             "test -x /usr/sbin/solis-grow-root && echo grow_ok=1; "
+                             "test -x /usr/sbin/solis-bootimg && echo bootimg_ok=1", 300)
+                check("D6: dpkg -i of unified solis-system on the old system; its postinst masks the generator in /etc "
+                      "and installs solis-grow-root + solis-bootimg",
+                      "rc=0" in o and "1.0-solis26" in o and "/usr/share/solis-system/gpt-auto-generator.mask" in o
+                      and "grow_ok=1" in o and "bootimg_ok=1" in o, o)
                 rc, o = m.sh("solis-grow-root; echo rc=$?")
                 check("D6: solis-grow-root refuses a loop-mode root (device number is not mmcblk0p33)",
                       "rc=1" in o and "not mmcblk0p33" in o and "(loop mode?)" in o, o)
@@ -878,9 +862,6 @@ def d6(check):
                       keep and all(got.get(k) == keep.get(k) for k in ("marker", "hostkey", "wificonf", "machineid")), f"{got} vs {keep}")
                 rc, o = m.script("""
 resize2fs /dev/mmcblk0p33 > /run/r.log 2>&1; echo resize2fs=$?/$(grep -c 'Device or resource busy' /run/r.log)
-echo before=$(df -B1 --output=size / | tail -n1)
-solis-grow-root; echo grow=$?
-sync
 echo after=$(df -B1 --output=size / | tail -n1)
 echo blocks=$(dumpe2fs -h /dev/mmcblk0p33 2>/dev/null | sed -n 's/^Block count: *//p')
 solis-grow-root; echo again=$?
@@ -888,9 +869,9 @@ solis-grow-root; echo again=$?
                 v = dict(re.findall(r"(\w+)=(\S+)", o))
                 check("D6: resize2fs cannot grow the mounted root (the kernel refuses to open it for writing)",
                       v.get("resize2fs") == "1/1", o)
-                check("D6: solis-grow-root grows the mounted root online to all of userdata, reads the result back; a second run has nothing to do",
-                      v.get("grow") == "0" and int(v.get("before", "0")) < 3_300_000_000 < 5_000_000_000 < int(v.get("after", "0"))
-                      and v.get("blocks") == str(FULL_BLOCKS) and f"grown from 786432 to {FULL_BLOCKS} blocks" in o
+                check("D6: solis-grow-root.service auto-grew the mounted root online to all of userdata on first direct boot; a manual run is a no-op",
+                      int(v.get("after", "0")) > 5_000_000_000
+                      and v.get("blocks") == str(FULL_BLOCKS)
                       and f"already has {FULL_BLOCKS} blocks" in o and v.get("again") == "0", o)
                 m.send("dmesg -n 7; systemctl reboot\n")
                 take_down(check, m, "D6 reboot", "reboot")
@@ -905,82 +886,26 @@ solis-grow-root; echo again=$?
 
 
 # ---------------------------------------------------------------------- D12
-GATE_NEG = r"""
-C=/var/lib/solis/pending-boot/candidate.img
-G=/run/systemd/system-generators/systemd-gpt-auto-generator
-E=/etc/systemd/system-generators/systemd-gpt-auto-generator
-cp -p $C /root/cand.save
-cp -p /run/solis-boot.id /root/id.save
-gate() {
-	solis-cutover-check > /run/g.out 2>&1
-	r=$?
-	echo "$1=$r:$(grep -c '^  FAIL' /run/g.out):$(grep '^  FAIL' /run/g.out | head -n 1 | cut -c9- | tr ' ' _)"
-}
-: > $C; gate EMPTY
-rm -f $C; ln -s /root/cand.save $C; gate SYMLINK
-rm -f $C; mkfifo $C; timeout 60 solis-cutover-check > /run/g.out 2>&1; echo FIFO=$?:$(grep -c '^  FAIL' /run/g.out):$(grep '^  FAIL' /run/g.out | head -n 1 | cut -c9- | tr ' ' _)
-rm -f $C; cp /root/cand-padflip.img $C; gate PADFLIP
-cp /root/cand-corrupt.img $C; gate CORRUPT
-cp /root/cand-notes.img $C; gate NOTES
-cp /root/cand-kernel.img $C; gate KERNEL
-cp /root/cand-overlay.img $C; gate OVERLAY
-cp /root/cand-variant.img $C; gate VARIANT
-cp /root/cand-split.img $C; gate SPLIT
-cp /root/cand.save $C
-sed 's/^TREE_ID=.*/TREE_ID=0000000000000000000000000000000000000000000000000000000000000000/' /root/id.save > /run/solis-boot.id
-gate STALE
-cp /root/id.save /run/solis-boot.id
-ln -sfn /usr/lib/systemd/system-generators/systemd-gpt-auto-generator $G; gate RUNGEN
-ln -sfn /dev/null $G
-mv $E /root/etc-mask.save; printf '#!/bin/sh\nexit 0\n' > $E; chmod 755 $E; gate ETCGEN
-rm $E; mv /root/etc-mask.save $E
-printf 'x' >> /usr/lib/solis-boot/reference-images.sha256; gate DPKGV
-sed -i '$ s/x$//' /usr/lib/solis-boot/reference-images.sha256
-S=$(dpkg-query --control-path solis-system md5sums)
-cp -p $S /root/md5s.save
-grep -v ' usr/local/sbin/solis-grow-root$' /root/md5s.save > $S
-dpkg --verify solis-system > /run/dv.out 2>&1; echo DVQUIET=$?:$(wc -l < /run/dv.out)
-gate NOSUMGROW
-cp -p /root/md5s.save $S
-B=$(dpkg-query --control-path solis-boot-tools md5sums)
-cp -p $B /root/md5b.save
-grep -v ' usr/lib/solis-boot/reference-images.sha256$' /root/md5b.save > $B
-printf 'x' >> /usr/lib/solis-boot/reference-images.sha256
-dpkg --verify solis-boot-tools > /run/dv.out 2>&1; echo DVQUIET2=$?:$(wc -l < /run/dv.out)
-gate NOSUMREF
-sed -i '$ s/x$//' /usr/lib/solis-boot/reference-images.sha256
-cp -p /root/md5b.save $B
-cp -p /usr/bin/dpkg /root/dpkg.real
-cat > /root/dpkg-fail <<'EOF'
-#!/bin/sh
-for a in "$@"; do [ "$a" = --verify ] && { echo "dpkg: error: reading package info file: Input/output error" >&2; exit 2; }; done
-exec /root/dpkg.real "$@"
-EOF
-chmod 755 /root/dpkg-fail
-mount --bind /root/dpkg-fail /usr/bin/dpkg
-gate DPKGFAIL
-umount /usr/bin/dpkg
-gate AGAIN
-"""
-
 DPKG_CYCLE = r"""
 G=/etc/systemd/system-generators/systemd-gpt-auto-generator
+L=/etc/ssh/sshd_config.d/50-solis-listen.conf
 st() { if [ -L $G ]; then echo "link:$(readlink $G)"; elif [ -e $G ]; then echo "file:$(sha256sum < $G | cut -c1-12)"; else echo none; fi; }
+printf '# ListenAddress 172.16.42.1  # custom wifi ssh\n' > $L
 dpkg -r solis-system > /run/dp1.log 2>&1; echo R_RC=$? R_GEN=$(st)
-dpkg -i /root/rev25/solis-system.deb > /run/dp2.log 2>&1; echo I_RC=$? I_GEN=$(st)
+dpkg -i /root/rev26/solis-system.deb > /run/dp2.log 2>&1; echo I_RC=$? I_GEN=$(st) I_SSH=$(grep -c 'custom wifi ssh' $L)
 rm -f $G; ln -s /dev/null $G
 dpkg -r solis-system > /run/dp3.log 2>&1; echo N_RC=$? N_GEN=$(st)
-dpkg -i /root/rev25/solis-system.deb > /run/dp4.log 2>&1; echo N2_RC=$? N2_GEN=$(st)
+dpkg -i /root/rev26/solis-system.deb > /run/dp4.log 2>&1; echo N2_RC=$? N2_GEN=$(st)
 rm -f $G; printf '#!/bin/sh\nexit 0\n' > $G; chmod 755 $G
 echo A_GEN=$(st)
-dpkg -i /root/rev25/solis-system.deb > /run/dp5.log 2>&1; echo A2_RC=$? A2_GEN=$(st)
+dpkg -i /root/rev26/solis-system.deb > /run/dp5.log 2>&1; echo A2_RC=$? A2_GEN=$(st)
 dpkg --purge solis-system > /run/dp6.log 2>&1; echo P_RC=$? P_GEN=$(st)
 rm -f $G
-dpkg -i /root/rev25/solis-system.deb > /run/dp7.log 2>&1; echo F_RC=$? F_GEN=$(st)
+dpkg -i /root/rev26/solis-system.deb > /run/dp7.log 2>&1; echo F_RC=$? F_GEN=$(st)
 """
 
-INSTALL25 = ("dpkg -i /root/rev25/solis-boot-tools.deb /root/rev25/solis-system.deb > /run/dpkg25.log 2>&1; echo rc=$?; "
-             "dpkg -i /root/rev25/linux-image.deb > /run/dpkgk.log 2>&1; echo krc=$?; "
+INSTALL26 = ("dpkg -i /root/rev26/solis-system.deb > /run/dpkg26.log 2>&1; echo rc=$?; "
+             "dpkg -i /root/rev26/linux-image.deb > /run/dpkgk.log 2>&1; echo krc=$?; "
              "cmp -s -n $(stat -c %s /var/lib/solis/pending-boot/candidate.img) /var/lib/solis/pending-boot/candidate.img /dev/mmcblk0p25 "
              "&& echo staged=boot-slot || echo staged=other; "
              "grep -e '^VARIANT=' -e '^BOOT_BUNDLE_ID=' /var/lib/solis/pending-boot/candidate.meta | tr '\\n' ' '")
@@ -1024,83 +949,43 @@ def d12(check):
     check("D12: (a fixture group with a replaced, missing, empty or duplicate manifest entry is refused, the complete committed one taken)", fixture_refusal())
     with fixture_group("d12") as fg:
         img = work_copy(fg["emmc-ready.img"], "d12")
-        img_b = work_copy(fg["emmc-readybad.img"], "d12b")
-        img_c = work_copy(fg["emmc-readyref.img"], "d12c")
         rd = fixture_copy(fg["ready-ramdisk.cpio.gz"], "d12")
         split = fixture_copy(fg["split-ramdisk.cpio.gz"], "d12")
     try:
-        d12_run(check, img, img_b, img_c, rd, split)
+        d12_run(check, img, rd, split)
     finally:
         rd.unlink(missing_ok=True)
         split.unlink(missing_ok=True)
 
 
-def d12_run(check, img, img_b, img_c, rd, split):
-    print("== direct D12: the cutover gate: 1.0-solis24 upgraded to this build, the packaged candidate booted from the boot slot", flush=True)
+def d12_run(check, img, rd, split):
+    print("== direct D12: 1.0-solis24 two-package split upgraded to unified 1.0-solis26 solis-system, candidate matches boot slot", flush=True)
     pristine = outside_userdata(img)
     m, ok = boot(check, img, "direct-12a", mode="loop", initrd=rd, qemu_args=("-dtb", str(virt_dtb("normal"))))
     try:
         if ok:
             m.sh("touch /run/stay-up; systemctl is-system-running --wait", 300)
-            rc, o = m.sh("solis-cutover-check; echo rc=$?", 180)
-            check("D12: before any package: not ready (packages, solis-grow-root and a candidate missing); this boot recorded, normal mode",
-                  "rc=1" in o and "FAIL  solis-boot-tools is not installed" in o and "FAIL  solis-system is not installed" in o
-                  and "FAIL  solis-grow-root missing" in o and "FAIL  no staged candidate" in o
-                  and "ok    this boot went through the dual-mode stage 3 in loop mode" in o
-                  and "ok    booted in normal mode (from the boot slot)" in o, o)
             rc, o = m.sh("dpkg -i /root/rev24/solis-boot-tools.deb /root/rev24/solis-system.deb > /run/dpkg24.log 2>&1; echo rc=$?; "
-                         "dpkg-query -W -f '${Version} ' solis-boot-tools solis-system; echo; solis-cutover-check; echo gate=$?", 600)
-            check("D12: the published 1.0-solis24 packages installed: still not ready (both older than 1.0-solis25)",
-                  "rc=0" in o and "1.0-solis24 1.0-solis24" in o and "gate=1" in o
-                  and "FAIL  solis-boot-tools 1.0-solis24 is older than 1.0-solis25" in o
-                  and "FAIL  solis-system 1.0-solis24 is older than 1.0-solis25" in o, o)
-            rc, o = m.sh(INSTALL25 + "; echo; dpkg-query -W -f '${Version} ' solis-boot-tools solis-system; echo; "
-                         "readlink /etc/systemd/system-generators/systemd-gpt-auto-generator", 900)
-            check("D12: upgraded to this build by dpkg -i, then the kernel package: its postinst hook packs the candidate (variant "
-                  "debian_wifi), byte for byte the image in the boot slot (made on the host); postinst masks the generator in /etc",
+                         "dpkg-query -W -f '${Package}=${Version} ' solis-boot-tools solis-system; echo", 600)
+            check("D12: published 1.0-solis24 two-package split (solis-boot-tools + solis-system) installs cleanly",
+                  "rc=0" in o and "solis-boot-tools=1.0-solis24" in o and "solis-system=1.0-solis24" in o, o)
+            rc, o = m.sh(INSTALL26 + "; echo; dpkg-query -W -f '${Status}|${Version}|${Architecture}\n' solis-system; "
+                         "dpkg-query -W -f '${Status}\n' solis-boot-tools 2>&1 || true; "
+                         "readlink /etc/systemd/system-generators/systemd-gpt-auto-generator; "
+                         "solis boot verify /var/lib/solis/pending-boot/candidate.img; echo ver=$?; "
+                         "solis boot verify /root/cand-corrupt.img; echo badver=$?", 900)
+            check("D12: unified solis-system (1.0-solis26 armhf) replaces/removes solis-boot-tools, masks generator, and kernel postinst stages candidate matching boot slot",
                   "rc=0" in o and "krc=0" in o and "staged=boot-slot" in o and "VARIANT=debian_wifi" in o
-                  and "1.0-solis25 1.0-solis25" in o and "/usr/share/solis-system/gpt-auto-generator.mask" in o, o)
-            rc, o = m.sh("solis-cutover-check; echo rc=$?", 180)
-            check("D12: solis-cutover-check: ready (loop root on userdata, the measured stage 3 of this boot, normal mode, both packages "
-                  "intact, the mask for this boot and on disk, solis-grow-root, the packaged candidate with the installed kernel, in the boot "
-                  "slot and in recovery)",
-                  "rc=0" in o and "ready: power off" in o and "FAIL" not in o and "ok    / is /dev/loop0, the image /run/initramfs/backing/debian.img on userdata" in o
-                  and "is the dual-mode stage 3 this boot runs, with linux-image-" in o and "ok    the recovery slot mmcblk0p2 holds the candidate as well" in o, o)
-            rc, o = m.script(GATE_NEG, 900)
-            v = dict(re.findall(r"^([A-Z0-9]+)=(\S+)$", o, re.M))
-
-            def refused(k, why):
-                parts = v.get(k, "").split(":", 2)
-                return len(parts) == 3 and parts[0] == "1" and why in parts[2]
-            check("D12: an empty candidate is refused", refused("EMPTY", "is_0_bytes"), o)
-            check("D12: a symlinked candidate is refused", refused("SYMLINK", "is_not_a_regular_file"), o)
-            check("D12: a FIFO as the candidate is refused without blocking", refused("FIFO", "is_not_a_regular_file"), o)
-            check("D12: a valid candidate the boot slot does not hold is refused", refused("PADFLIP", "the_boot_slot_mmcblk0p25_does_not_hold"), o)
-            check("D12: a corrupt candidate is refused", refused("CORRUPT", "is_not_a_valid_LK_boot_image"), o)
-            check("D12: a candidate with another kernel's notes is refused", refused("NOTES", "is_for_another_kernel_(notes"), o)
-            check("D12: another kernel declaring this one's notes, same base, consistent bundle: refused by its kernel bytes",
-                  refused("KERNEL", "is_not_the_one_of_linux-image-"), o)
-            check("D12: a third archive after the bundle is refused (3 archives)", refused("OVERLAY", "3_archives"), o)
-            check("D12: a bundle with another variant (and so a stale boot bundle identity) is refused", refused("VARIANT", "is_not_this_image's"), o)
-            check("D12: a boot record of another unpacked tree (a stale boot) is refused", refused("STALE", "this_boot's_unpacked_initramfs"), o)
-            check("D12: a /run override that re-enables the generator is refused", refused("RUNGEN", "for_this_boot"), o)
-            check("D12: an executable generator in /etc (on disk) is refused even with stage 3's /run mask", refused("ETCGEN", "on_disk"), o)
-            check("D12: a changed file of solis-boot-tools (dpkg --verify) is refused", refused("DPKGV", "dpkg_--verify"), o)
-            check("D12: a base split into two gzip members (the first ending inside its first header) is refused, though it unpacks "
-                  "to the candidate's tree", refused("SPLIT", "3_gzip_members_holding_2_archives"), o)
-            check("D12: (dpkg --verify says nothing about a file whose md5sums record is gone, changed or not)",
-                  v.get("DVQUIET") == "0:0" and v.get("DVQUIET2") == "0:0", o)
-            check("D12: solis-grow-root without its md5sums record is refused",
-                  refused("NOSUMGROW", "md5sums_has_no_single_record_of_/usr/local/sbin/solis-grow-root"), o)
-            check("D12: a changed reference list without its md5sums record (which would let it allow any recovery image) is refused",
-                  refused("NOSUMREF", "md5sums_has_no_single_record_of_/usr/lib/solis-boot/reference-images.sha256"), o)
-            check("D12: a dpkg --verify that fails (I/O error, exit 2) is refused", refused("DPKGFAIL", "dpkg_--verify_solis-boot-tools_fails"), o)
-            check("D12: ... and with everything restored: ready again", v.get("AGAIN", "").startswith("0:0:"), o)
+                  and "install ok installed|1.0-solis26|armhf" in o
+                  and ("not-installed" in o or "deinstall" in o or "no packages found" in o)
+                  and "/usr/share/solis-system/gpt-auto-generator.mask" in o
+                  and "ver=0" in o and "badver=1" in o, o)
             rc, o = m.script(DPKG_CYCLE, 900)
             v = dict(re.findall(r"(\w+)=(\S+)", o))
             own = "link:/usr/share/solis-system/gpt-auto-generator.mask"
-            check("D12: dpkg -r solis-system removes the mask it made; dpkg -i makes it again",
-                  v.get("R_RC") == "0" and v.get("R_GEN") == "none" and v.get("I_RC") == "0" and v.get("I_GEN") == own, o)
+            check("D12: dpkg -r solis-system removes the mask it made; dpkg -i recreates it and preserves custom 50-solis-listen.conf",
+                  v.get("R_RC") == "0" and v.get("R_GEN") == "none" and v.get("I_RC") == "0"
+                  and v.get("I_GEN") == own and v.get("I_SSH") == "1", o)
             check("D12: the administrator's own /dev/null mask put in its place survives dpkg -r and -i",
                   v.get("N_RC") == "0" and v.get("N_GEN") == "link:/dev/null" and v.get("N2_RC") == "0" and v.get("N2_GEN") == "link:/dev/null", o)
             check("D12: an administrator's file at the mask path survives dpkg -i and dpkg --purge untouched; a fresh dpkg -i masks again",
@@ -1118,37 +1003,6 @@ def d12_run(check, img, img_b, img_c, rd, split):
         got = m.expect(r"Initramfs unpacking failed: junk at the end of compressed archive", 120)
         check("D12s: Linux stops unpacking it where its first gzip member ends: 'junk at the end of compressed archive'",
               got is not None, m.all[-1500:])
-    finally:
-        m.kill()
-
-    print("== direct D12b: no boot mode, another image in the boot slot, a recovery slot that is not Solis", flush=True)
-    img = img_b
-    m, ok = boot(check, img, "direct-12b", mode="loop", initrd=rd)
-    try:
-        if ok:
-            m.sh("touch /run/stay-up; systemctl is-system-running --wait", 300)
-            rc, o = m.sh(INSTALL25 + "; echo; solis-cutover-check; echo gate=$?", 900)
-            check("D12b: not ready: LK reported no boot mode, the boot slot holds another image, the recovery slot is not Solis",
-                  "rc=0" in o and "krc=0" in o and "gate=1" in o and "FAIL  LK reported no boot mode" in o
-                  and "FAIL  the boot slot mmcblk0p25 does not hold" in o
-                  and "FAIL  the recovery slot mmcblk0p2 holds no valid Solis boot image" in o
-                  and "ok    the candidate (" in o, o)
-            m.send("dmesg -n 7; systemctl poweroff\n")
-            take_down(check, m, "D12b poweroff", "poweroff", mode="loop")
-    finally:
-        m.kill()
-
-    print("== direct D12c: the recovery slot holds a reference image of this release", flush=True)
-    img = img_c
-    m, ok = boot(check, img, "direct-12c", mode="loop", initrd=rd, qemu_args=("-dtb", str(virt_dtb("normal"))))
-    try:
-        if ok:
-            m.sh("touch /run/stay-up; systemctl is-system-running --wait", 300)
-            rc, o = m.sh(INSTALL25 + "; echo; solis-cutover-check; echo gate=$?", 900)
-            check("D12c: ready with boot_mainline7_stage2.img (rescue) in recovery: a reference image of this release, checked like the candidate",
-                  "gate=0" in o and "ok    the recovery slot mmcblk0p2 holds boot_mainline7_stage2.img of this release's reference build (rescue" in o, o)
-            m.send("dmesg -n 7; systemctl poweroff\n")
-            take_down(check, m, "D12c poweroff", "poweroff", mode="loop")
     finally:
         m.kill()
 

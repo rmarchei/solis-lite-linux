@@ -11,9 +11,9 @@
 # It never prints or stores the unit's Bluetooth address: the NVRAM record is
 # copied into /run (RAM, 0600), classified without being shown, read by the
 # kernel only, and removed from RAM again whenever Bluetooth is not up.
-# Installed as /usr/local/lib/solis/bt (CLI: solis-bt). The SOLIS_* variables
+# Installed as /usr/lib/solis/bt (CLI: solis-bt). The SOLIS_* variables
 # below are test hooks; the service sets none of them.
-SOLIS_LIB=${SOLIS_LIB:-/usr/local/lib/solis}
+SOLIS_LIB=${SOLIS_LIB:-/usr/lib/solis}
 # shellcheck disable=SC1091  # installed files, sourced on the device
 . "$SOLIS_LIB/functions"
 # shellcheck disable=SC1091

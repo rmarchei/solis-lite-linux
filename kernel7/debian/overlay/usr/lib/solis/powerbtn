@@ -5,9 +5,10 @@
 #     and kmsg summary. NEVER writes to state_red (solis-status is the strict
 #     single authority for fault/low-battery red so animations cannot clear it).
 #   - Hold (>= 3 s): drains pending events first, verifies live kernel key
-#     state via evtest --query, latches reboot state and requests
-#     `systemctl --no-block reboot` BEFORE displaying the rapid red
-#     confirmation blink (so releasing on red never cancels reboot and a
+#     state via evtest --query, latches shutdown state and requests
+#     `systemctl --no-block poweroff` (or `reboot` if configured via
+#     POWERBTN_HOLD_ACTION in /etc/solis/power.conf) BEFORE displaying the
+#     rapid red confirmation blink (so releasing on red never cancels it and a
 #     failed request restores LED control).
 #   - SYN_DROPPED resync: cancels any active deadline, discards events through
 #     the next SYN_REPORT, then queries live key state and starts a fresh full
@@ -26,7 +27,25 @@ my $KMSG_PATH   = $ENV{SOLIS_POWERBTN_KMSG}       // '/dev/kmsg';
 my $UPTIME_PATH = $ENV{SOLIS_POWERBTN_UPTIME}     // '/proc/uptime';
 my $EVTEST      = $ENV{SOLIS_POWERBTN_EVTEST}     // 'evtest';
 my $SYSTEMCTL   = $ENV{SOLIS_POWERBTN_SYSTEMCTL}  // 'systemctl';
+my $POWER_CONF  = $ENV{SOLIS_POWERBTN_CONF}       // '/etc/solis/power.conf';
 my $HOLD_SECS   = defined $ENV{SOLIS_POWERBTN_HOLD_SECS} ? 0 + $ENV{SOLIS_POWERBTN_HOLD_SECS} : 3.0;
+
+sub read_hold_action {
+	my ($path) = @_;
+	$path //= $POWER_CONF;
+	my $action = 'poweroff';
+	if (open my $fh, '<', $path) {
+		while (my $line = <$fh>) {
+			$line =~ s/#.*//;
+			$line =~ s/^\s+|\s+$//g;
+			if ($line =~ /^POWERBTN_HOLD_ACTION=(poweroff|reboot)$/) {
+				$action = $1;
+			}
+		}
+		close $fh;
+	}
+	return $action;
+}
 
 sub log_msg {
 	my ($msg) = @_;
@@ -147,7 +166,7 @@ if (!defined $ev_pid) {
 my $flags = fcntl($ev_fh, F_GETFL, 0);
 fcntl($ev_fh, F_SETFL, $flags | O_NONBLOCK) if defined $flags;
 
-log_msg("powerbtn: listening on $dev (short press = battery gauge, ${HOLD_SECS}s hold = reboot)");
+log_msg("powerbtn: listening on $dev (short press = battery gauge, ${HOLD_SECS}s hold = " . read_hold_action() . ")");
 
 my $pressed = 0;
 my $resyncing = 0;
@@ -240,13 +259,14 @@ sub trigger_hold_reboot {
 	$rebooting = 1;
 	$pressed = 0;
 	$resyncing = 0;
+	my $action = read_hold_action();
 	write_file_str($FLASH_LOCK, "hold\n");
 	$flash_active = 1;
-	log_msg("powerbtn: ${HOLD_SECS}s hold confirmed -> initiating clean reboot");
+	log_msg("powerbtn: ${HOLD_SECS}s hold confirmed -> initiating clean $action");
 
-	my $rc = system($SYSTEMCTL, '--no-block', 'reboot');
+	my $rc = system($SYSTEMCTL, '--no-block', $action);
 	if ($rc != 0) {
-		log_msg("powerbtn: reboot request failed (rc=$rc); restoring LED control");
+		log_msg("powerbtn: $action request failed (rc=$rc); restoring LED control");
 		$rebooting = 0;
 		release_flash_lock();
 		return;

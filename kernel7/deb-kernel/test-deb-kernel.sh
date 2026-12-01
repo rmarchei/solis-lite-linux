@@ -66,13 +66,15 @@ for s in \
 	"$HERE/solis-boot-tools/usr/sbin/solis-bootimg" \
 	"$HERE/solis-boot-tools/etc/kernel/postinst.d/zz-solis-bootimg" \
 	"$HERE/solis-boot-tools/etc/kernel/postrm.d/zz-solis-bootimg" \
+	"$K7/debian/overlay/usr/bin/solis" \
+	"$K7/debian/overlay/usr/lib/solis/setup" \
+	"$K7/debian/overlay/usr/lib/solis/ssh-keys" \
 	"$K7/debian/overlay/etc/update-motd.d/20-solis" \
-	"$K7/debian/overlay/usr/local/sbin/solis-cutover-check" \
 	"$HERE/fetch-published.sh" \
 	"$HERE/pack-linux-image.sh"; do
 	sh -n "$s"
 done
-perl -c "$K7/debian/overlay/usr/local/sbin/solis-grow-root" 2>/dev/null
+perl -c "$K7/debian/overlay/usr/sbin/solis-grow-root" 2>/dev/null
 ok "all shell scripts sh -n, solis-grow-root perl -c"
 
 echo "== 2. Pure perl-base mkbootimg_solis byte-identity vs mkbootimg_solis.py"
@@ -416,9 +418,9 @@ ok "build-deb.sh --make-repo refuses to run without --gpg-key or --unsigned"
 diff -u "$WORK/deb1/SHA256SUMS" "$WORK/deb2/SHA256SUMS"
 diff -r "$WORK/deb1/repo" "$WORK/deb2/repo"
 ok "2x clean build-deb.sh produces byte-identical .deb archives and apt repository"
-SYS_DEB=$(basename "$WORK"/deb1/solis-system_*_all.deb)
+SYS_DEB=$(basename "$WORK"/deb1/solis-system_*_armhf.deb)
 SYS_VER=${SYS_DEB#solis-system_}
-SYS_VER=${SYS_VER%_all.deb}
+SYS_VER=${SYS_VER%_armhf.deb}
 
 echo "== 5. Simulate on-device dpkg install + postinst.d hook + DKMS extra module + postrm.d"
 SIM="$WORK/root"
@@ -432,9 +434,9 @@ for deb in "$WORK/deb1"/*.deb; do
 		tar -xJf data.tar.xz -C "$SIM"
 	)
 done
-ok "all 5 .deb packages (solis-boot-tools, solis-system, solis-archive-keyring, linux-image, linux-image-solis) have valid ar/control/data layout"
+ok "all 4 .deb packages (solis-system, solis-archive-keyring, linux-image, linux-image-solis) have valid ar/control/data layout"
 
-# Verify linux-image-solis metapackage pins the built linux-image-<krel> and solis-boot-tools
+# Verify linux-image-solis metapackage pins the built linux-image-<krel> and solis-system
 KREL=$(cat "$KW/include/config/kernel.release")
 (
 	cd "$WORK"
@@ -442,9 +444,9 @@ KREL=$(cat "$KW/include/config/kernel.release")
 	ar x "$WORK/deb1"/linux-image-solis_*_armhf.deb
 	tar -xzf control.tar.gz
 	grep -qx "Package: linux-image-solis" control
-	grep -q "^Depends: linux-image-${KREL} (= .*), solis-boot-tools$" control
+	grep -q "^Depends: linux-image-${KREL} (= .*), solis-system (>= ${SYS_VER})$" control
 )
-ok "linux-image-solis metapackage depends on exact linux-image-${KREL} version and solis-boot-tools"
+ok "linux-image-solis metapackage depends on exact linux-image-${KREL} version and solis-system"
 
 # Verify solis-archive-keyring ships public-only keyring, DEB822 source, and conffiles
 (
@@ -468,14 +470,22 @@ if GNUPGHOME="$WORK/kr-chk" gpg --list-packets "$SIM/usr/share/keyrings/solis-ar
 fi
 ok "solis-archive-keyring ships public-only keyring (95DC...999B), DEB822 solis.sources, and conffiles"
 
-# Verify solis-system postinst preserves user-edited configs and migrates only legacy MOTD
-mkdir -p "$SIM/etc/solis" "$SIM/etc"
+# Verify solis-system postinst preserves user-edited configs, migrates only legacy MOTD,
+# cleans retired r24/r25 failsafe/boot-report/rtc-clock enablement links and old /usr/local/sbin symlinks,
+# while leaving admin-owned files in /usr/local untouched.
+mkdir -p "$SIM/etc/solis" "$SIM/etc/systemd/system/sysinit.target.wants" "$SIM/etc/systemd/system/timers.target.wants" "$SIM/usr/local/sbin"
 printf 'CUSTOM_WIFI=keep\n' > "$SIM/etc/solis/wifi.conf"
 printf 'CUSTOM_MOTD\n' > "$SIM/etc/motd"
+ln -sf /etc/systemd/system/solis-failsafe.service "$SIM/etc/systemd/system/sysinit.target.wants/solis-failsafe.service"
+ln -sf /etc/systemd/system/solis-rtc-clock.service "$SIM/etc/systemd/system/sysinit.target.wants/solis-rtc-clock.service"
+ln -sf /etc/systemd/system/solis-boot-report.timer "$SIM/etc/systemd/system/timers.target.wants/solis-boot-report.timer"
+ln -sf /usr/local/lib/solis/wifi "$SIM/usr/local/sbin/solis-wifi"
+ln -sf /usr/local/lib/solis/bt "$SIM/usr/local/sbin/solis-bt"
+printf '#!/bin/sh\necho admin\n' > "$SIM/usr/local/sbin/my-admin-tool"
 (
 	cd "$WORK"
 	rm -rf unpack_sys && mkdir unpack_sys && cd unpack_sys
-	ar x "$WORK/deb1"/solis-system_*_all.deb
+	ar x "$WORK/deb1/$SYS_DEB"
 	tar -xzf control.tar.gz
 	SOLIS_ROOT="$SIM" sh ./postinst configure
 )
@@ -483,8 +493,14 @@ grep -q '^CUSTOM_WIFI=keep$' "$SIM/etc/solis/wifi.conf"
 [ -f "$SIM/etc/solis/charge.conf" ]
 [ "$(stat -c '%a' "$SIM/etc/solis/bt.conf")" = "600" ]
 grep -q '^CUSTOM_MOTD$' "$SIM/etc/motd"
-[ -L "$SIM/usr/local/sbin/solis-wifi" ] && [ -L "$SIM/usr/local/sbin/solis-bt" ]
-ok "solis-system postinst preserved user wifi.conf + custom /etc/motd, seeded missing defaults, kept bt.conf 0600"
+[ -L "$SIM/usr/sbin/solis-wifi" ] && [ -L "$SIM/usr/sbin/solis-bt" ]
+[ ! -L "$SIM/etc/systemd/system/sysinit.target.wants/solis-failsafe.service" ]
+[ ! -L "$SIM/etc/systemd/system/sysinit.target.wants/solis-rtc-clock.service" ]
+[ ! -L "$SIM/etc/systemd/system/timers.target.wants/solis-boot-report.timer" ]
+[ ! -L "$SIM/usr/local/sbin/solis-wifi" ] && [ ! -L "$SIM/usr/local/sbin/solis-bt" ]
+[ -f "$SIM/usr/local/sbin/my-admin-tool" ]
+[ -L "$SIM/etc/systemd/system/multi-user.target.wants/solis-grow-root.service" ]
+ok "solis-system postinst preserved user configs, retired old r24/r25 unit links & /usr/local symlinks, enabled solis-grow-root, kept admin /usr/local files"
 
 APT_T="$SIM/usr/share/solis-system/solis-apt.sources.example"
 for line in 'Types: deb' 'URIs: https://rmarchei.github.io/solis-lite-linux/' 'Suites: trixie' \
@@ -495,16 +511,17 @@ done
 (
 	cd "$WORK"
 	rm -rf unpack_sys_list && mkdir unpack_sys_list && cd unpack_sys_list
-	ar x "$WORK/deb1"/solis-system_*_all.deb
+	ar x "$WORK/deb1/$SYS_DEB"
 	if tar -tJf data.tar.xz | grep -qE 'etc/apt/sources\.list\.d/|usr/share/keyrings/'; then
 		fail "solis-system must not enable apt sources or install keyrings itself"
 	fi
 )
 ok "solis-system ships the inactive DEB822 template solis-apt.sources.example and enables nothing"
 
-# What direct mode needs from solis-system: solis-grow-root, the cutover
-# check and the mode-aware boot report as files; the generator mask is no
-# file of the package (dpkg never owns or replaces anything at the mask path)
+# What direct mode needs from solis-system: /usr/sbin/solis-grow-root,
+# /usr/bin/solis-battery, standard /usr FHS paths (nothing under /usr/local);
+# the generator mask is no file of the package (dpkg never owns or replaces
+# anything at the mask path).
 (
 	cd "$WORK"
 	rm -rf unpack_payload && mkdir unpack_payload && cd unpack_payload
@@ -512,17 +529,25 @@ ok "solis-system ships the inactive DEB822 template solis-apt.sources.example an
 	tar -xJf data.tar.xz
 	tar -xzf control.tar.gz
 	if tar -tJf data.tar.xz | grep -q 'system-generators'; then exit 1; fi
-	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/local/sbin/solis-grow-root$'
-	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/local/sbin/solis-cutover-check$'
+	if tar -tJf data.tar.xz | grep -q '\./usr/local/'; then exit 1; fi
+	if tar -tJf data.tar.xz | grep -qE 'solis-failsafe|solis-cutover-check|solis-boot-report|solis-rtc-clock'; then exit 1; fi
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/bin/solis$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/lib/solis/setup$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/lib/solis/ssh-keys$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/sbin/solis-bootimg$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/sbin/solis-grow-root$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/bin/solis-battery$'
+	tar -tvJf data.tar.xz | grep -q '^-rw-r--r-- .* \./etc/systemd/system/solis-grow-root\.service$'
 	tar -tvJf data.tar.xz | grep -q '^drwxr-x--- .* \./etc/sudoers\.d/$'
 	tar -tvJf data.tar.xz | grep -q '^-r--r----- .* \./etc/sudoers\.d/solis$'
+	grep -qx "Provides: solis-boot-tools (= ${SYS_VER})" control
+	grep -qx "Replaces: solis-boot-tools (<< ${SYS_VER})" control
+	grep -qx "Conflicts: solis-boot-tools (<< ${SYS_VER})" control
 	grep -qx '/etc/sudoers.d/solis' conffiles
 	grep -qx 'solis ALL=(ALL:ALL) NOPASSWD: ALL' etc/sudoers.d/solis
-	grep -q 'userdata itself (direct mode)' usr/local/lib/solis/boot-report
-	grep -q '/sys/class/block/mmcblk0p33/dev' usr/local/lib/solis/boot-report
 	[ -x postinst ] && [ -x postrm ]
 )
-ok "solis-system $SYS_VER payload: no file at any generator path, solis-grow-root and solis-cutover-check 0755, mode-aware boot-report, postinst and postrm"
+ok "solis-system $SYS_VER payload: unified armhf package replacing solis-boot-tools, standard /usr paths (no /usr/local), 'solis' CLI + setup + ssh-keys, no retired failsafe/cutover/boot-report/rtc-clock"
 
 # The mask as postinst and postrm keep it, run against test roots: made in
 # /etc only where nothing is, as a symlink to the package's empty file (a mask
@@ -573,10 +598,49 @@ SOLIS_ROOT="$MR" sh "$CTL/postrm" purge
 [ "$(readlink "$MR/$G")" = /dev/null ]
 ok "solis-system postinst masks the generator in /etc where nothing is (a symlink to its empty file), postrm removes only that; an administrator's file, own mask, or a /dev/null mask put in its place later stays"
 
+# 50-solis-listen.conf is seeded by postinst if absent and preserved across reinstall/upgrade
+SH=$(mask_root ssh-listen)
+mkdir -p "$SH/usr/share/solis-system/defaults/sshd"
+cp "$K7/debian/overlay/etc/ssh/sshd_config.d/50-solis-listen.conf" "$SH/usr/share/solis-system/defaults/sshd/50-solis-listen.conf"
+SOLIS_ROOT="$SH" sh "$CTL/postinst" configure
+grep -qx 'ListenAddress 172.16.42.1' "$SH/etc/ssh/sshd_config.d/50-solis-listen.conf"
+printf '# ListenAddress 172.16.42.1  # disabled by solis setup\n' > "$SH/etc/ssh/sshd_config.d/50-solis-listen.conf"
+SOLIS_ROOT="$SH" sh "$CTL/postinst" configure 1.0-solis26
+! grep -qx 'ListenAddress 172.16.42.1' "$SH/etc/ssh/sshd_config.d/50-solis-listen.conf"
+grep -q 'disabled by solis setup' "$SH/etc/ssh/sshd_config.d/50-solis-listen.conf"
+ok "solis-system postinst seeds 50-solis-listen.conf when absent and preserves custom Wi-Fi SSH choice across upgrades"
+
+# Debian backports resolver in build-deb.sh selects epoch-prefixed multi-series latest without host dpkg
+python3 - "$HERE/make-apt-repo.py" "$WORK" <<'PY2'
+import functools, importlib.machinery, importlib.util, lzma, pathlib, re, sys
+loader = importlib.machinery.SourceFileLoader("make_apt_repo", sys.argv[1])
+spec = importlib.util.spec_from_loader("make_apt_repo", loader)
+mar = importlib.util.module_from_spec(spec)
+loader.exec_module(mar)
+idx = pathlib.Path(sys.argv[2]) / "Packages-mock.xz"
+with lzma.open(idx, "wt", encoding="utf-8") as fh:
+    fh.write(
+        "Package: linux-source-7.3\nVersion: 7.3.4-1~bpo13+1\nFilename: pool/main/l/linux/linux-source-7.3.deb\nSHA256: " + "a"*64 + "\n\n"
+        "Package: linux-source-7.4\nVersion: 1:7.4.1-1~bpo13+1\nFilename: pool/main/l/linux/linux-source-7.4.deb\nSHA256: " + "b"*64 + "\n\n"
+    )
+text = lzma.open(idx, "rt", encoding="utf-8").read()
+pkg_re = re.compile(r"^linux-source-[0-9]+\.[0-9]+$")
+cands = []
+for stanza in text.split("\n\n"):
+    kv = dict(line.split(": ", 1) for line in stanza.splitlines() if ": " in line and not line.startswith(" "))
+    if pkg_re.match(kv.get("Package", "")):
+        cands.append(kv)
+cands.sort(key=functools.cmp_to_key(lambda a, b: mar.version_cmp(a["Version"], b["Version"])))
+pick = cands[-1]
+assert pick["Package"] == "linux-source-7.4" and pick["Version"] == "1:7.4.1-1~bpo13+1", pick
+assert ":" not in pick["Version"].split(":", 1)[-1]
+PY2
+ok "backports version resolver uses pure-Python version_cmp (no host dpkg) and handles epoch-prefixed multi-series Packages.xz"
+
 # solis-grow-root's decisions: an error of the resize or of the flush is a
 # failure whatever the block count says, partial growth is exit 2, and the
 # board checks and superblock rules refuse what is not the pinned userdata
-perl -I"$K7/debian/overlay/usr/local/sbin" -e '
+perl -I"$K7/debian/overlay/usr/sbin" -e '
 	use strict; use warnings;
 	require "solis-grow-root";
 	my %b = (cur => 786432, want => 1411067, bs => 4096);
@@ -633,7 +697,7 @@ ok "solis-grow-root: resize, flush or read-back errors never reported as success
 (
 	cd "$WORK"
 	rm -rf unpack_bt && mkdir unpack_bt && cd unpack_bt
-	ar x "$WORK"/deb1/solis-boot-tools_*_armhf.deb
+	ar x "$WORK"/deb1/solis-system_*_armhf.deb
 	tar -xJf data.tar.xz
 	cmp -s usr/lib/solis-boot/initramfs_debian.cpio.gz "$K7/out/initramfs_debian.cpio.gz"
 	cmp -s usr/lib/solis-boot/reference-images.sha256 "$K7/SHA256SUMS"
@@ -667,17 +731,16 @@ for n in ("etc/solis/kernel-notes.sha256", "etc/solis/initramfs-variant", "etc/s
 assert not any(n.startswith("lib/modules/") for n in members)
 PY2
 )
-ok "solis-boot-tools ships out/initramfs_debian.cpio.gz (solis-guard 0755 ARM ELF, initramfs-id equal to its identity, /init measuring the tree, nothing bound to a kernel) and SHA256SUMS as reference-images.sha256"
+ok "solis-system ships out/initramfs_debian.cpio.gz (solis-guard 0755 ARM ELF, initramfs-id equal to its identity, /init measuring the tree, nothing bound to a kernel) and SHA256SUMS as reference-images.sha256"
 
-# Dynamic MOTD shows warning when failsafe is armed and hides it when disabled
-SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "FAILSAFE ARMED"
-touch "$SIM/etc/solis/disable-failsafe"
+# Dynamic MOTD never shows retired FAILSAFE ARMED warning and lists everyday commands
 if SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "FAILSAFE ARMED"; then
-	echo "FAIL: 20-solis still printed FAILSAFE ARMED after disable-failsafe" >&2
+	echo "FAIL: 20-solis still printed retired FAILSAFE ARMED warning" >&2
 	exit 1
 fi
-SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis-bootimg status"
-ok "dynamic /etc/update-motd.d/20-solis adapts to failsafe state and lists solis-bootimg + solis-bt"
+SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "sudo solis setup"
+SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis status"
+ok "dynamic /etc/update-motd.d/20-solis has no failsafe nag and lists solis setup + solis status"
 
 KREL=$(cat "$KW/include/config/kernel.release")
 [ ! -e "$SIM/usr/lib/solis-kernel/$KREL/modules_wifi.cpio.gz" ] || fail "the kernel package still ships a prebuilt modules archive"
@@ -689,7 +752,7 @@ cmp -s "$REF_IMG" "$SIM/var/lib/solis/pending-boot/candidate.img"
 cmp -s "$WORK/cand.id" "$WORK/boot_mainline7_debian_wifi.img.id"
 grep -qx "BOOT_BUNDLE_ID=$(grep '^BOOT_BUNDLE_ID=' "$WORK/cand.id" | cut -d= -f2)" "$SIM/var/lib/solis/pending-boot/candidate.meta"
 grep -qx "VARIANT=debian_wifi" "$SIM/var/lib/solis/pending-boot/candidate.meta"
-ok "postinst.d hook (the packaged kernel and solis-boot-tools) produced candidate.img BYTE-FOR-BYTE identical to boot_mainline7_debian_wifi.img: variant debian_wifi, its boot bundle in candidate.meta"
+ok "postinst.d hook (the packaged kernel and unified solis-system) produced candidate.img BYTE-FOR-BYTE identical to boot_mainline7_debian_wifi.img: variant debian_wifi, its boot bundle in candidate.meta"
 
 # Non-Solis kernel must be skipped cleanly (exit 0)
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "6.12.0-armmp" "/boot/vmlinuz-6.12.0-armmp" >/dev/null
@@ -839,7 +902,7 @@ for f in dists/trixie/main/binary-armhf/Packages dists/trixie/main/binary-armhf/
 	solis-archive-keyring.pgp index.html; do
 	[ -f "$R/$f" ] || fail "signed repository lacks $f"
 done
-[ "$(find "$R/pool" -type f | wc -l)" = 5 ]
+[ "$(find "$R/pool" -type f | wc -l)" = 4 ]
 for deb in "$WORK"/deb1/*.deb; do
 	cmp -s "$deb" "$R/pool/main/$(basename "$deb")"
 done
@@ -872,8 +935,8 @@ for a in armhf all; do
 	awk '/^Filename:/ { f = $2 } /^MD5sum:/ { print $2 "  " f }' "$D/main/binary-$a/Packages" > "$WORK/pool-md5-$a.list"
 	(cd "$R" && sha256sum -c --quiet "$WORK/pool-$a.list" && md5sum -c --quiet "$WORK/pool-md5-$a.list")
 done
-[ "$(grep -c '^Package:' "$D/main/binary-armhf/Packages")" = 5 ]
-[ "$(grep -c '^Package:' "$D/main/binary-all/Packages")" = 2 ]
+[ "$(grep -c '^Package:' "$D/main/binary-armhf/Packages")" = 4 ]
+[ "$(grep -c '^Package:' "$D/main/binary-all/Packages")" = 1 ]
 grep -qx 'Architectures: all armhf' "$D/Release"
 grep -qx 'No-Support-for-Architecture-all: Packages' "$D/Release"
 ok "every Release MD5Sum/SHA256/size and every Packages MD5sum/SHA256 matches (checked with md5sum/sha256sum)"
@@ -908,7 +971,7 @@ mkold solis9
 )
 signed --repo "$WORK/r-merged" --merge "$WORK/r-old" "$WORK"/deb1/*.deb >/dev/null
 RM="$WORK/r-merged"
-[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 7 ]
+[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
 for deb in "$WORK"/old/*.deb "$WORK"/deb1/*.deb; do
 	cmp -s "$deb" "$RM/pool/main/$(basename "$deb")"
 done
@@ -920,13 +983,13 @@ ok "incremental merge keeps both older kernels byte-identical, sorts versions as
 REL_SHA=$(sha "$RM/dists/trixie/Release")
 signed --repo "$RM" --merge "$RM" "$WORK"/deb1/*.deb "$WORK"/old/*.deb >/dev/null
 [ "$(sha "$RM/dists/trixie/Release")" = "$REL_SHA" ]
-[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 7 ]
+[ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
 ok "re-merging the same .deb files deduplicates exact filenames and leaves Release byte-identical"
 
 CS="$WORK/conflict-stage"
 mkdir -p "$CS/DEBIAN" "$CS/usr/share/doc/solis-system"
 printf 'changed without a new version\n' > "$CS/usr/share/doc/solis-system/README"
-printf 'Package: solis-system\nVersion: %s\nArchitecture: all\nMaintainer: Solis test <test@example.invalid>\nDescription: conflicting rebuild\n' "$SYS_VER" > "$CS/DEBIAN/control"
+printf 'Package: solis-system\nVersion: %s\nArchitecture: armhf\nMaintainer: Solis test <test@example.invalid>\nDescription: conflicting rebuild\n' "$SYS_VER" > "$CS/DEBIAN/control"
 python3 "$HERE/mkdeb.py" "$CS" "$WORK/conflict/$SYS_DEB" >/dev/null
 IN_SHA=$(sha "$RM/dists/trixie/InRelease")
 if signed --repo "$RM" --merge "$RM" "$WORK/conflict/$SYS_DEB" >/dev/null 2>&1; then
@@ -1064,7 +1127,7 @@ RU="$WORK/upgrade"
 signed --repo "$RU" "$WORK"/deb24/*.deb >/dev/null
 signed --repo "$RU" --merge "$RU" "$WORK"/deb1/*.deb >/dev/null
 repo verify --repo "$RU" --keyring "$WORK/expected.pgp" >/dev/null
-[ "$(find "$RU/pool/main" -name '*.deb' | wc -l)" = 10 ]
+[ "$(find "$RU/pool/main" -name '*.deb' | wc -l)" = 9 ]
 python3 - "$REPO_PY" "$RU/dists/trixie/main/binary-armhf/Packages" "$WORK/deb24" "$WORK/deb1" <<'PY2'
 import importlib.machinery, importlib.util, pathlib, sys
 loader = importlib.machinery.SourceFileLoader("make_apt_repo", sys.argv[1])
@@ -1087,7 +1150,7 @@ def ver(d, pkg):
 def names(d):
     return {f.name.split("_")[0] for f in pathlib.Path(d).glob("*.deb")}
 both = names(sys.argv[3]) & names(sys.argv[4])
-assert {"solis-system", "solis-boot-tools", "solis-archive-keyring", "linux-image-solis"} <= both, both
+assert {"solis-system", "solis-archive-keyring", "linux-image-solis"} <= both, both
 for pkg in both:
     old, new = ver(sys.argv[3], pkg), ver(sys.argv[4], pkg)
     assert "solis24" in old, (pkg, old)

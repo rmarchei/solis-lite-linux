@@ -1,0 +1,14 @@
+[Unit]
+Description=Solis: expand root filesystem to fill userdata on first boot
+After=local-fs.target systemd-remount-fs.service
+ConditionPathExists=/dev/mmcblk0p33
+ConditionPathExists=!/etc/solis/no-auto-grow
+ConditionFileIsExecutable=/usr/sbin/solis-grow-root
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/solis-grow-root --auto
+
+[Install]
+WantedBy=multi-user.target

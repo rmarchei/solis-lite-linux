@@ -40,12 +40,13 @@ t "systemd --version" inroot sh -c '/usr/lib/systemd/systemd --version'
 head -n 1 "$out/verify.last" | sed 's/^/        /'
 t "sshd -t (configuration valid; with a throw-away host key)" inroot sh -c \
 	'mkdir -p /run/sshd && ssh-keygen -q -t ed25519 -N "" -f /tmp/k && sshd -t -h /tmp/k'
-t "sshd effective settings: USB address only, password only for solis on 172.16.42.0/24" inroot sh -c \
+t "sshd effective settings: USB address only, password only for solis on USB endpoint 172.16.42.1" inroot sh -c \
 	'mkdir -p /run/sshd && ssh-keygen -q -t ed25519 -N "" -f /tmp/k &&
 	 [ "$(sshd -T -h /tmp/k | grep -x -c -e "listenaddress 172.16.42.1:22" -e "passwordauthentication no" -e "permitrootlogin without-password")" = 3 ] &&
-	 sshd -T -h /tmp/k -C user=solis,addr=172.16.42.2 | grep -qx "passwordauthentication yes" &&
-	 sshd -T -h /tmp/k -C user=solis,addr=192.168.1.5 | grep -qx "passwordauthentication no" &&
-	 sshd -T -h /tmp/k -C user=root,addr=172.16.42.2 | grep -qx "passwordauthentication no"'
+	 sshd -T -h /tmp/k -C user=solis,addr=172.16.42.2,laddr=172.16.42.1 | grep -qx "passwordauthentication yes" &&
+	 sshd -T -h /tmp/k -C user=solis,addr=172.16.42.2,laddr=192.168.1.10 | grep -qx "passwordauthentication no" &&
+	 sshd -T -h /tmp/k -C user=solis,addr=192.168.1.5,laddr=192.168.1.10 | grep -qx "passwordauthentication no" &&
+	 sshd -T -h /tmp/k -C user=root,addr=172.16.42.2,laddr=172.16.42.1 | grep -qx "passwordauthentication no"'
 t "default sudo user 'solis' exists (uid 1000, in sudo group, NOPASSWD sudoers valid)" inroot sh -c \
 	'[ "$(id -u solis)" = 1000 ] && id -nG solis | grep -qw sudo && sudo -V > /dev/null && visudo -cf /etc/sudoers.d/solis > /dev/null && sudo -l -U solis | grep -q "NOPASSWD: ALL"'
 t "systemd-analyze verify: the solis units" inroot sh -c \
@@ -53,13 +54,39 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/local/lib/solis/usb-gadget /usr/local/lib/solis/status /usr/local/lib/solis/failsafe /usr/local/lib/solis/rtc-clock /usr/local/lib/solis/boot-report /usr/local/lib/solis/wifi /usr/local/sbin/solis-uplink /usr/local/sbin/solis-battery /usr/local/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/local/lib/solis/powerbtn && perl -c /usr/local/sbin/solis-rtc && perl -c /usr/local/sbin/solis-grow-root'
-t "solis-rtc and rtc-clock capability checks (native 1968/s32, base-only s32 cap, legacy/unknown/malformed refusal)" inroot sh -eu -c \
+	'for f in /usr/bin/solis /usr/lib/solis/setup /usr/lib/solis/ssh-keys /usr/lib/solis/usb-gadget /usr/lib/solis/status /usr/lib/solis/wifi /usr/lib/solis/bt /usr/lib/solis/consys /usr/sbin/solis-uplink /usr/bin/solis-battery /usr/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/lib/solis/powerbtn && perl -c /usr/sbin/solis-rtc && perl -c /usr/sbin/solis-grow-root'
+t "solis unified CLI and GitHub SSH key import (valid key, option/cert rejection, dedup, bad username)" inroot sh -eu -c \
+	'd=$(mktemp -d /tmp/sk-test.XXXXXX)
+	 trap "rm -rf \"$d\"" EXIT
+	 /usr/bin/solis help | grep -q "setup"
+	 ssh-keygen -q -t ed25519 -N "" -f "$d/k1"
+	 pub1=$(awk "{print \$1 \" \" \$2}" "$d/k1.pub")
+	 {
+	   printf "command=\"/bin/sh\" %s\n" "$pub1"
+	   printf "ssh-ed25519-cert-v01@openssh.com AAAAfake\n"
+	   printf "%s\n" "$pub1"
+	   printf "not-a-valid-key\n"
+	 } > "$d/gh.keys"
+	 SOLIS_GH_KEYS_URL="file://$d/gh.keys" SOLIS_SSH_AUTHKEYS="$d/ssh/authorized_keys" \
+	   /usr/bin/solis ssh-keys github octocat --yes >/dev/null
+	 [ "$(stat -c %a "$d/ssh")" = "700" ]
+	 [ "$(stat -c %a "$d/ssh/authorized_keys")" = "600" ]
+	 [ "$(wc -l < "$d/ssh/authorized_keys")" = "1" ]
+	 grep -qxF "$pub1 github:octocat" "$d/ssh/authorized_keys"
+	 if grep -q "command=" "$d/ssh/authorized_keys"; then exit 1; fi
+	 # Re-import deduplicates cleanly
+	 SOLIS_GH_KEYS_URL="file://$d/gh.keys" SOLIS_SSH_AUTHKEYS="$d/ssh/authorized_keys" \
+	   /usr/bin/solis ssh-keys github octocat --yes >/dev/null
+	 [ "$(wc -l < "$d/ssh/authorized_keys")" = "1" ]
+	 # Invalid username rejected
+	 if SOLIS_GH_KEYS_URL="file://$d/gh.keys" SOLIS_SSH_AUTHKEYS="$d/ssh/authorized_keys" \
+	   /usr/bin/solis ssh-keys github "bad--user" --yes >/dev/null 2>&1; then exit 1; fi'
+t "solis-rtc capability checks (native 1968/s32, base-only s32 cap, legacy/unknown/malformed refusal)" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sr-test.XXXXXX)
 	 trap "rm -rf \"$d\"" EXIT
 	 # 1. Sysfs fallback read + usage error
 	 printf "1795765935\n" > "$d/since_epoch"
-	 mkdir -p "$d/of-native" "$d/of-baseonly" "$d/of-legacy" "$d/of-malformed" "$d/of-emptycompat" "$d/of-generic" "$d/bin"
+	 mkdir -p "$d/of-native" "$d/of-baseonly" "$d/of-legacy" "$d/of-malformed" "$d/of-emptycompat" "$d/of-generic"
 	 printf "mediatek,mt6357-rtc\0" > "$d/of-native/compatible"
 	 printf "\000\000\007\260" > "$d/of-native/mediatek,base-year"
 	 : > "$d/of-native/skyroam,stock-s32-limit"
@@ -71,60 +98,41 @@ t "solis-rtc and rtc-clock capability checks (native 1968/s32, base-only s32 cap
 	 : > "$d/of-emptycompat/compatible"
 	 printf "mt6357-rtc\n" > "$d/mtk-name"
 	 printf "arm,pl031\0arm,primecell\0" > "$d/of-generic/compatible"
-	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-native" /usr/local/sbin/solis-rtc read)
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-native" /usr/sbin/solis-rtc read)
 	 printf "%s\n" "$out" | grep -q "^Mode:   native-mtk-s32 (writable)$"
 	 printf "%s\n" "$out" | grep -q "^RTC:    2026-11-27 07:52:15 UTC (epoch 1795765935)$"
-	 rc=0; /usr/local/sbin/solis-rtc bogus >/dev/null 2>&1 || rc=$?
+	 rc=0; /usr/sbin/solis-rtc bogus >/dev/null 2>&1 || rc=$?
 	 [ "$rc" = 2 ]
 	 # 2. Legacy Rev 18, malformed base-year, empty-compat+mtk-name, and totally unknown RTCs MUST refuse writes/hctosys
-	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/sbin/solis-rtc read)
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/sbin/solis-rtc read)
 	 printf "%s\n" "$out" | grep -q "^Mode:   legacy-mtk (read-only/legacy)$"
-	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
-	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/sbin/solis-rtc hctosys >/dev/null 2>&1; then exit 1; fi
-	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-malformed" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
-	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-emptycompat" SOLIS_RTC_NAME="$d/mtk-name" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
-	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/no-such-of" SOLIS_RTC_NAME="$d/no-such-name" /usr/local/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
-	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/no-such-of" SOLIS_RTC_NAME="$d/no-such-name" /usr/local/sbin/solis-rtc read)
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/sbin/solis-rtc hctosys >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-malformed" /usr/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/of-emptycompat" SOLIS_RTC_NAME="$d/mtk-name" /usr/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_RTC_DEV=/dev/null SOLIS_RTC_OF_NODE="$d/no-such-of" SOLIS_RTC_NAME="$d/no-such-name" /usr/sbin/solis-rtc sync >/dev/null 2>&1; then exit 1; fi
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/no-such-of" SOLIS_RTC_NAME="$d/no-such-name" /usr/sbin/solis-rtc read)
 	 printf "%s\n" "$out" | grep -q "^Mode:   unknown (read-only/legacy)$"
 	 # 2b. Base-1968 without stock-s32-limit MUST still cap writes at S32_MAX (2147483647); explicit generic (arm,pl031) is writable
-	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-baseonly" /usr/local/sbin/solis-rtc read)
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-baseonly" /usr/sbin/solis-rtc read)
 	 printf "%s\n" "$out" | grep -q "^Mode:   native-mtk-1968-s32 (writable)$"
-	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-generic" SOLIS_RTC_NAME="$d/no-such-name" /usr/local/sbin/solis-rtc read)
+	 out=$(SOLIS_RTC_DEV=/nonexistent SOLIS_RTC_SYS_EPOCH="$d/since_epoch" SOLIS_RTC_OF_NODE="$d/of-generic" SOLIS_RTC_NAME="$d/no-such-name" /usr/sbin/solis-rtc read)
 	 printf "%s\n" "$out" | grep -q "^Mode:   generic (writable)$"
 	 perl -e '\''
 	   $ENV{SOLIS_RTC_OF_NODE} = shift;
-	   open my $fh, "<", "/usr/local/sbin/solis-rtc" or die $!;
+	   open my $fh, "<", "/usr/sbin/solis-rtc" or die $!;
 	   local $/; my $src = <$fh>; close $fh;
 	   $src =~ s/my \(\$mode, \$writable, \$max_epoch\) = detect_rtc_mode\(\);.*//s;
 	   eval $src; die $@ if $@;
 	   my ($m, $w, $mx) = detect_rtc_mode();
 	   die "baseonly mode=$m w=$w mx=$mx" unless $m eq "native-mtk-1968-s32" && $w == 1 && $mx == 2147483647;
-	 '\'' "$d/of-baseonly"
-	 # 3. rtc-clock with intercepted date -u -s: native base-year=1968 AND malformed base-year reading 2086 MUST leave clock untouched; legacy MT6357 reading 2086 MUST shift to 2026
-	 cat > "$d/bin/date" <<EOF
-#!/bin/sh
-for a in "\$@"; do
-  if [ "\$a" = "-s" ]; then
-    printf "%s\n" "\$*" >> "$d/date-set.log"
-    exit 0
-  fi
-done
-exec /bin/date "\$@"
-EOF
-	 chmod 0755 "$d/bin/date"
-	 printf "3688905213\n" > "$d/epoch2086"
-	 PATH="$d/bin:$PATH" SOLIS_RTC_SYS_EPOCH="$d/epoch2086" SOLIS_RTC_OF_NODE="$d/of-native" /usr/local/lib/solis/rtc-clock
-	 [ ! -e "$d/date-set.log" ]
-	 PATH="$d/bin:$PATH" SOLIS_RTC_SYS_EPOCH="$d/epoch2086" SOLIS_RTC_OF_NODE="$d/of-malformed" /usr/local/lib/solis/rtc-clock
-	 [ ! -e "$d/date-set.log" ]
-	 PATH="$d/bin:$PATH" SOLIS_RTC_SYS_EPOCH="$d/epoch2086" SOLIS_RTC_OF_NODE="$d/of-legacy" /usr/local/lib/solis/rtc-clock
-	 grep -q "2026-11-24 15:53:33" "$d/date-set.log"'
+	 '\'' "$d/of-baseonly"'
 t "solis-charge config parsing, managed/legacy/partial modes, session-only wall, and lock serialization" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sc-test.XXXXXX)
 	 cleanup() { umount "$d/etc/charge.conf" 2>/dev/null || true; umount "$d/etc" 2>/dev/null || true; rm -rf "$d"; }
 	 trap cleanup EXIT
 	 mkdir -p "$d/etc" "$d/chg"
-	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/local/sbin/solis-charge > "$d/sc"
+	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/sbin/solis-charge > "$d/sc"
 	 chmod 0755 "$d/sc"
 	 # 1. Strict fail-closed config parser (persistent currents strictly <= 480/500 mA)
 	 printf "CHARGE=on=off\n" > "$d/etc/charge.conf"; "$d/sc" status | grep -q "^Config:    CHARGE=off "
@@ -199,9 +207,9 @@ t "solis-status single-authority fault-red (mid-FIFO arrival, active WDT health,
 	     -e "s|^TELEM_CHG=.*|TELEM_CHG=$d/telem-chg|" -e "s|^TELEM_BAT=.*|TELEM_BAT=$d/telem-bat|" \
 	     -e "s|/sys/class/leds/|$d/leds/|g" -e "s|/run/solis-led-flash|$d/flash-lock|g" \
 	     -e "s|sleep 1|sleep 0.1|g" -e "s|sleep 5|sleep 0.1|g" -e "s|sleep 2|sleep 0.1|g" \
-	     /usr/local/lib/solis/status > "$d/status-run"
-	 sed -e "s|/sys/class/leds/|$d/leds/|g" /usr/local/lib/solis/functions > "$d/functions"
-	 sed -i "s|\\. /usr/local/lib/solis/functions|. $d/functions|" "$d/status-run"
+	     /usr/lib/solis/status > "$d/status-run"
+	 sed -e "s|/sys/class/leds/|$d/leds/|g" /usr/lib/solis/functions > "$d/functions"
+	 sed -i "s|\\. /usr/lib/solis/functions|. $d/functions|" "$d/status-run"
 	 chmod 0755 "$d/status-run"
 	 wait_eq() {
 	   f=$1; want=$2; n=0
@@ -311,7 +319,7 @@ MVEOF2
 	   $ENV{SOLIS_POWERBTN_UPTIME}     = shift;
 	   $ENV{SOLIS_POWERBTN_KMSG}       = "/dev/null";
 	   our ($pressed, $hold_deadline, $rebooting, $flash_active, @anim_steps, $anim_due, $flash_seq);
-	   my $src2 = do { open my $f2, "<", "/usr/local/lib/solis/powerbtn" or die $!; local $/; <$f2> };
+	   my $src2 = do { open my $f2, "<", "/usr/lib/solis/powerbtn" or die $!; local $/; <$f2> };
 	   $src2 =~ s/my \$dev = find_pwr_dev\(\);.*?sub cancel_anim/(\$pressed, \$hold_deadline, \$rebooting, \$flash_active, \@anim_steps, \$anim_due, \$flash_seq) = (0, undef, 0, 0, (), undef, 0);\nsub cancel_anim/s;
 	   $src2 =~ s/sub trigger_hold_reboot.*//s;
 	   eval $src2; die $@ if $@;
@@ -334,13 +342,207 @@ MVEOF2
 	   for my $step (@anim_steps) { $step->[1]->(); }
 	 '\'' "$d/bat" "$d/chg" "$d/leds" "$d/flash-lock" "$d/uptime"
 	 chmod 0644 "$d/leds/state_red/brightness" "$d/leds/state_red/trigger"
+	 # 6. powerbtn hold action config parser (missing/legacy/default -> poweroff, reboot -> reboot, bogus -> poweroff)
+	 printf "LED_BATTERY_IDLE=auto\n" > "$d/p-legacy.conf"
+	 printf "LED_BATTERY_IDLE=auto\nPOWERBTN_HOLD_ACTION=reboot\n" > "$d/p-reboot.conf"
+	 printf "POWERBTN_HOLD_ACTION=bogus\n" > "$d/p-bogus.conf"
+	 perl -e '\''
+	   my ($c_def, $c_leg, $c_reb, $c_bog, $c_miss) = @ARGV;
+	   my $src3 = do { open my $f3, "<", "/usr/lib/solis/powerbtn" or die $!; local $/; <$f3> };
+	   $src3 =~ s/sub log_msg \{.*//s;
+	   eval $src3; die $@ if $@;
+	   die "def" unless read_hold_action($c_def) eq "poweroff";
+	   die "leg" unless read_hold_action($c_leg) eq "poweroff";
+	   die "reb" unless read_hold_action($c_reb) eq "reboot";
+	   die "bog" unless read_hold_action($c_bog) eq "poweroff";
+	   die "miss" unless read_hold_action($c_miss) eq "poweroff";
+	 '\'' "/etc/solis/power.conf" "$d/p-legacy.conf" "$d/p-reboot.conf" "$d/p-bogus.conf" "$d/nonexistent.conf"
 	 grep -qx "20" "$d/leds/state_red/brightness"'
+t "solis-wifi connect hardened: PSK/open, repeated SSID hex, regdb CC, fail-closed errors, and activation checks" inroot sh -eu -c \
+	'd=$(mktemp -d /tmp/sw-test.XXXXXX)
+	 cleanup_sw() { chmod 0755 "$d/ro" 2>/dev/null || true; rm -rf "$d"; }
+	 trap cleanup_sw EXIT
+	 cp /etc/solis/wifi.conf "$d/wifi.conf"
+	 mkdir -p "$d/state" "$d/wpadir" "$d/bin"
+	 chmod 0750 "$d/wpadir"
+	 printf "old-fault\n" > "$d/state/disabled"
+	 : > "$d/wifi-disable"
+	 # 1. WPA-PSK: lower-case country uppercased, hashed PSK only (no plaintext), 0600, preserves parent dir perms, --no-start does NOT clear disable markers
+	 printf "supersecretpass\n" | SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpadir/wpa.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country it --ssid "Test Net" --passphrase-stdin --no-start >/dev/null
+	 grep -q "^WIFI_MODE=sta" "$d/wifi.conf"
+	 grep -q "^WIFI_COUNTRY=IT" "$d/wifi.conf"
+	 [ "$(stat -c %a "$d/wpadir")" = "750" ]
+	 [ "$(stat -c %a "$d/wpadir/wpa.conf")" = "600" ]
+	 grep -qx "country=IT" "$d/wpadir/wpa.conf"
+	 grep -q "psk=[0-9a-f]\{64\}" "$d/wpadir/wpa.conf"
+	 if grep -q "supersecretpass" "$d/wpadir/wpa.conf"; then echo "plaintext passphrase leaked" >&2; exit 1; fi
+	 [ -e "$d/state/disabled" ]
+	 [ -e "$d/wifi-disable" ]
+	 # 2. 32-byte repeated-character open SSID MUST hex-encode all 32 bytes (64 hex chars, no od * abbreviation!)
+	 rep32="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+	 SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-open.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "$rep32" --open --no-start >/dev/null
+	 grep -q "key_mgmt=NONE" "$d/wpa-open.conf"
+	 grep -q "ssid=4141414141414141414141414141414141414141414141414141414141414141" "$d/wpa-open.conf"
+	 [ "$(stat -c %a "$d/wpa-open.conf")" = "600" ]
+	 # 3. Empty/EOF --passphrase-stdin MUST fail (never silently downgrade to open!)
+	 if printf "" | SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-eof.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "ClosedNet" --passphrase-stdin --no-start >/dev/null 2>&1; then exit 1; fi
+	 [ ! -e "$d/wpa-eof.conf" ]
+	 if printf "\n" | SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-empty.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "ClosedNet" --passphrase-stdin --no-start >/dev/null 2>&1; then exit 1; fi
+	 [ ! -e "$d/wpa-empty.conf" ]
+	 # 4. Rejects bad/unassigned country codes (ZZZ and ZZ not in regulatory.db) and short WPA passphrase
+	 if printf "supersecretpass\n" | SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-bad.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country ZZZ --ssid "Test" --passphrase-stdin --no-start >/dev/null 2>&1; then exit 1; fi
+	 if printf "supersecretpass\n" | SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-bad.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country ZZ --ssid "Test" --passphrase-stdin --no-start >/dev/null 2>&1; then exit 1; fi
+	 if printf "short\n" | SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-bad.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country DE --ssid "Test" --passphrase-stdin --no-start >/dev/null 2>&1; then exit 1; fi
+	 # 5. Unmanaged wpa.conf refused without --replace (non-interactive); allowed with --replace and backed up to .bak
+	 printf "ctrl_interface=/run/wpa_supplicant\nnetwork={\n\tssid=\"Custom\"\n\tkey_mgmt=NONE\n}\n" > "$d/wpa-custom.conf"
+	 if SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-custom.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "NewNet" --open --no-start </dev/null >/dev/null 2>&1; then exit 1; fi
+	 grep -q "Custom" "$d/wpa-custom.conf"
+	 SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-custom.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "NewNet" --open --replace --no-start </dev/null >/dev/null
+	 grep -q "Custom" "$d/wpa-custom.conf.bak"
+	 [ "$(stat -c %a "$d/wpa-custom.conf.bak")" = "600" ]
+	 # 6. Failed persistence (e.g. target conf is a directory) MUST fail nonzero and preserve prior wpa.conf
+	 mkdir -p "$d/badconf-dir"
+	 prev_wpa=$(cat "$d/wpa-custom.conf")
+	 if SOLIS_WIFI_CONF="$d/badconf-dir" SOLIS_WIFI_WPA_CONF="$d/wpa-custom.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "Other" --open --no-start </dev/null >/dev/null 2>&1; then exit 1; fi
+	 [ "$(cat "$d/wpa-custom.conf")" = "$prev_wpa" ]
+	 # 7. Activation verification: skipped unit, wrong SSID, missing DHCP MUST fail nonzero; confirmed SSID+IPv4 succeeds and clears markers
+	 cat > "$d/bin/sctl-skip" <<EOF
+#!/bin/sh
+[ "\$1" = "restart" ] && exit 0
+[ "\$1" = "is-active" ] && exit 3
+exit 1
+EOF
+	 cat > "$d/bin/sctl-ok" <<EOF
+#!/bin/sh
+exit 0
+EOF
+	 cat > "$d/bin/ip-ok" <<EOF
+#!/bin/sh
+if [ "\$1" = "link" ]; then exit 0; fi
+echo "3: wlan0    inet 192.0.2.55/24 brd 192.0.2.255 scope global dynamic wlan0"
+EOF
+	 cat > "$d/bin/ip-nolease" <<EOF
+#!/bin/sh
+[ "\$1" = "link" ] && exit 0
+exit 0
+EOF
+	 cat > "$d/bin/wpacli-wrong" <<EOF
+#!/bin/sh
+printf "wpa_state=COMPLETED\nssid=OtherNet\n"
+EOF
+	 cat > "$d/bin/wpacli-right" <<EOF
+#!/bin/sh
+printf "wpa_state=COMPLETED\nssid=LiveNet\n"
+EOF
+	 chmod 0755 "$d/bin/"*
+	 if SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-live.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   SOLIS_WIFI_SKIP_BOOT_WAIT=1 SOLIS_WIFI_CONNECT_TIMEOUT=1 \
+	   SOLIS_WIFI_SYSTEMCTL="$d/bin/sctl-skip" SOLIS_WIFI_IP="$d/bin/ip-ok" SOLIS_WIFI_WPA_CLI="$d/bin/wpacli-right" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "LiveNet" --open </dev/null >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-live.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   SOLIS_WIFI_SKIP_BOOT_WAIT=1 SOLIS_WIFI_CONNECT_TIMEOUT=1 \
+	   SOLIS_WIFI_SYSTEMCTL="$d/bin/sctl-ok" SOLIS_WIFI_IP="$d/bin/ip-ok" SOLIS_WIFI_WPA_CLI="$d/bin/wpacli-wrong" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "LiveNet" --open </dev/null >/dev/null 2>&1; then exit 1; fi
+	 if SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-live.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   SOLIS_WIFI_SKIP_BOOT_WAIT=1 SOLIS_WIFI_CONNECT_TIMEOUT=1 \
+	   SOLIS_WIFI_SYSTEMCTL="$d/bin/sctl-ok" SOLIS_WIFI_IP="$d/bin/ip-nolease" SOLIS_WIFI_WPA_CLI="$d/bin/wpacli-right" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "LiveNet" --open </dev/null >/dev/null 2>&1; then exit 1; fi
+	 : > "$d/state/disabled"
+	 : > "$d/wifi-disable"
+	 SOLIS_WIFI_CONF="$d/wifi.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-live.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   SOLIS_WIFI_SKIP_BOOT_WAIT=1 SOLIS_WIFI_CONNECT_TIMEOUT=2 \
+	   SOLIS_WIFI_SYSTEMCTL="$d/bin/sctl-ok" SOLIS_WIFI_IP="$d/bin/ip-ok" SOLIS_WIFI_WPA_CLI="$d/bin/wpacli-right" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "LiveNet" --open </dev/null >/dev/null
+	 [ ! -e "$d/state/disabled" ]
+	 [ ! -e "$d/wifi-disable" ]
+	 # 11. --no-start MUST leave off-switch present so 90s boot timer cannot activate Wi-Fi
+	 rm -f "$d/wifi-disable"
+	 SOLIS_WIFI_CONF="$d/wifi-nostart.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-nostart.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable" \
+	   /usr/sbin/solis-wifi connect --country US --ssid "StagedNet" --open --no-start </dev/null >/dev/null
+	 [ -e "$d/wifi-disable" ]
+	 # 12. Interrupted two-file commit recovery: matching wpa_sha rolls forward, mismatched rolls back
+	 cp "$d/wpa-nostart.conf" "$d/wpa-rec.conf"
+	 printf "WIFI_MODE=off\nWIFI_COUNTRY=DE\n" > "$d/wifi-rec.conf"
+	 printf "WIFI_MODE=sta\nWIFI_COUNTRY=US\n" > "$d/wifi-rec.conf.pending"
+	 sha256sum "$d/wpa-rec.conf" | cut -c1-64 > "$d/wifi-rec.conf.pending.wpa-sha"
+	 SOLIS_WIFI_CONF="$d/wifi-rec.conf" SOLIS_WIFI_WPA_CONF="$d/wpa-rec.conf" \
+	   SOLIS_WIFI_STATE_DIR="$d/state" SOLIS_WIFI_SWITCH="$d/wifi-disable-rec" \
+	   /usr/sbin/solis-wifi connect --country IT --ssid "NextNet" --open --no-start </dev/null >/dev/null
+	 [ ! -e "$d/wifi-rec.conf.pending" ]
+	 grep -q "^WIFI_COUNTRY=IT" "$d/wifi-rec.conf"'
+t "SSH Wi-Fi policy forbids password auth on WLAN even from 172.16.42.0/24, and setup rolls back on reload failure" inroot sh -eu -c \
+	'mkdir -p /run/sshd
+	 d=$(mktemp -d /tmp/ssh-policy.XXXXXX)
+	 trap "rm -rf \"$d\"" EXIT
+	 ssh-keygen -q -t ed25519 -N "" -f "$d/host_ed25519"
+	 ssh-keygen -q -t ed25519 -N "" -f "$d/u1"
+	 ssh-keygen -q -t ed25519 -N "" -f "$d/u2"
+	 # Test effective sshd -T policy when Wi-Fi SSH is enabled (50-solis-listen.conf commented out)
+	 cp /etc/ssh/sshd_config "$d/sshd_config"
+	 mkdir -p "$d/sshd_config.d"
+	 cp /etc/ssh/sshd_config.d/solis.conf "$d/sshd_config.d/solis.conf"
+	 printf "# ListenAddress 172.16.42.1\n" > "$d/sshd_config.d/50-solis-listen.conf"
+	 sed -i "s|^Include /etc/ssh/sshd_config.d/\*.conf|Include $d/sshd_config.d/*.conf|" "$d/sshd_config"
+	 printf "HostKey %s/host_ed25519\n" "$d" >> "$d/sshd_config"
+	 sshd -t -f "$d/sshd_config"
+	 # WLAN connection from 172.16.42.2 MUST forbid password auth!
+	 out_spoof=$(sshd -T -f "$d/sshd_config" -C user=solis,host=localhost,addr=172.16.42.2,laddr=192.168.1.10,lport=22)
+	 printf "%s\n" "$out_spoof" | grep -qx "passwordauthentication no"
+	 printf "%s\n" "$out_spoof" | grep -qx "kbdinteractiveauthentication no"
+	 # USB connection to 172.16.42.1 from 172.16.42.2 retains password auth for solis
+	 out_usb=$(sshd -T -f "$d/sshd_config" -C user=solis,host=localhost,addr=172.16.42.2,laddr=172.16.42.1,lport=22)
+	 printf "%s\n" "$out_usb" | grep -qx "passwordauthentication yes"
+	 # solis setup step 4: failing ssh.service reload MUST roll back 50-solis-listen.conf to USB-only
+	 cp /etc/ssh/sshd_config.d/50-solis-listen.conf "$d/sshd_config.d/50-solis-listen.conf"
+	 cp "$d/u1.pub" "$d/authorized_keys"
+	 printf "#!/bin/sh\nexec sshd -f %s/sshd_config \"\$@\"\n" "$d" > "$d/sshd-wrap"
+	 printf "#!/bin/sh\nexit 1\n" > "$d/sctl-fail"
+	 chmod 755 "$d/sshd-wrap" "$d/sctl-fail"
+	 # Answers: 1:pw=n, 2:wifi=n, 3:gh=n, 4:wifissh=y, 5:chg="", 6:hold="", 6b:led="", 7:bt=n
+	 printf "n\nn\nn\ny\n\n\n\nn\n" | \
+	   SOLIS_SETUP_TEST=1 SOLIS_SETUP_SSHD_LISTEN_CONF="$d/sshd_config.d/50-solis-listen.conf" \
+	   SOLIS_SETUP_SSHD="$d/sshd-wrap" SOLIS_SETUP_SYSTEMCTL="$d/sctl-fail" \
+	   SOLIS_SSH_AUTHKEYS="$d/authorized_keys" SOLIS_SETUP_WIFI_CONF="$d/w.conf" \
+	   SOLIS_SETUP_POWER_CONF="$d/p.conf" SOLIS_SETUP_BT_CONF="$d/b.conf" \
+	   /usr/lib/solis/setup > "$d/setup.out" 2>&1
+	 grep -qx "ListenAddress 172.16.42.1" "$d/sshd_config.d/50-solis-listen.conf"
+	 grep -q "ERROR: failed to reload ssh.service" "$d/setup.out"
+	 # solis ssh-keys github: existing authorized_keys WITHOUT trailing newline MUST keep both keys valid
+	 tr -d "\n" < "$d/u1.pub" > "$d/auth-nonl"
+	 SOLIS_SSH_AUTHKEYS="$d/auth-nonl" SOLIS_GH_KEYS_URL="file://$d/u2.pub" \
+	   /usr/lib/solis/ssh-keys github octocat --yes >/dev/null
+	 [ "$(ssh-keygen -l -f "$d/auth-nonl" | wc -l | tr -d " ")" = "2" ]'
 t "solis-charge persistence errors and lock serialization" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sc-test2.XXXXXX)
 	 cleanup() { umount "$d/etc/charge.conf" 2>/dev/null || true; umount "$d/etc" 2>/dev/null || true; rm -rf "$d"; }
 	 trap cleanup EXIT
 	 mkdir -p "$d/etc" "$d/chg"
-	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/local/sbin/solis-charge > "$d/sc"
+	 sed -e "s|^CONF=.*|CONF=$d/etc/charge.conf|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^LOCK=.*|LOCK=$d/lock|" /usr/sbin/solis-charge > "$d/sc"
 	 chmod 0755 "$d/sc"
 	 : > "$d/chg/constant_charge_voltage"
 	 : > "$d/chg/constant_charge_current"
@@ -448,8 +650,8 @@ t "apt can read its configuration and sources (deb.debian.org, no snapshot)" inr
 echo "== configuration"
 en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
 for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
-	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-charge.service solis-failsafe.service solis-rtc-clock.service \
-	solis-boot-report.timer solis-sshd-keygen.service solis-wifi.timer solis-bt.timer; do
+	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-charge.service solis-grow-root.service \
+	solis-sshd-keygen.service solis-wifi.timer solis-bt.timer; do
 	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
 done
 for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer \
@@ -472,14 +674,15 @@ c "resolv.conf is systemd-resolved's stub" "[ \"\$(readlink etc/resolv.conf)\" =
 c "no hwclock, no fdisk/parted/sgdisk, no mmc-utils" "! ls usr/sbin/hwclock sbin/hwclock usr/sbin/fdisk usr/sbin/parted usr/sbin/sgdisk usr/bin/mmc 2>/dev/null | grep -q ."
 c "container leftovers of the base tree removed" "! ls etc/apt/apt.conf.d/docker-* etc/dpkg/dpkg.cfg.d/docker-* usr/sbin/policy-rc.d 2>/dev/null | grep -q ."
 c "fstab: / by label, userdata noauto,nofail" "grep -q '^LABEL=solis-debian  */ ' etc/fstab && grep -q '^/dev/mmcblk0p33 .*noauto,nofail' etc/fstab"
-c "direct mode: systemd-gpt-auto-generator masked in /etc (as solis-system's postinst does: a symlink to its empty file), nothing below /usr/local, /mnt/userdata an empty mount point, solis-grow-root" "[ \"\$(readlink etc/systemd/system-generators/systemd-gpt-auto-generator)\" = /usr/share/solis-system/gpt-auto-generator.mask ] && [ -f usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -s usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -e var/lib/solis/gpt-auto-generator.masked ] && [ ! -e usr/local/lib/systemd/system-generators ] && [ -d mnt/userdata ] && [ -z \"\$(ls -A mnt/userdata)\" ] && [ -x usr/local/sbin/solis-grow-root ]"
+c "direct mode: systemd-gpt-auto-generator masked in /etc (as solis-system's postinst does: a symlink to its empty file), nothing below /usr/local, /mnt/userdata an empty mount point, /usr/sbin/solis-grow-root" "[ \"\$(readlink etc/systemd/system-generators/systemd-gpt-auto-generator)\" = /usr/share/solis-system/gpt-auto-generator.mask ] && [ -f usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -s usr/share/solis-system/gpt-auto-generator.mask ] && [ ! -e var/lib/solis/gpt-auto-generator.masked ] && [ ! -e usr/local/lib/systemd/system-generators ] && [ ! -e usr/local/lib/solis ] && [ -d mnt/userdata ] && [ -z \"\$(ls -A mnt/userdata)\" ] && [ -x usr/sbin/solis-grow-root ]"
+c "retired bring-up units absent (no failsafe, boot-report, rtc-clock, cutover-check)" "[ ! -e etc/systemd/system/solis-failsafe.service ] && [ ! -e etc/systemd/system/solis-boot-report.timer ] && [ ! -e etc/systemd/system/solis-rtc-clock.service ] && [ ! -e usr/sbin/solis-cutover-check ] && [ ! -e usr/local/sbin/solis-cutover-check ]"
 c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "grep -q SYSTEMD_WANTS etc/udev/rules.d/91-solis-ttygs0.rules && grep -q -- '--autologin root' 'etc/systemd/system/serial-getty@.service.d/autologin.conf'"
 c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
 c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
 	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
-c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED policy, and solis-rtc" \
-	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && [ -x usr/local/sbin/solis-charge ] && [ -x usr/local/sbin/solis-rtc ]"
+c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, and /usr CLI paths" \
+	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
 c "Bluetooth off by default (BT_MODE=off), bt.conf 0600 root, state directory empty, mode 700" \
@@ -493,8 +696,8 @@ if grep -q '^wifi firmware: none' "$out/release.txt"; then
 	awk '{print $1}' "$R/etc/solis/wifi-firmware.pins" > "$out/verify.pins" 2>/dev/null
 	t "none of the pinned vendor blobs is in the tree (rootfs.sha256)" sh -c "! grep -q -F -f '$out/verify.pins' '$out/rootfs.sha256'"
 fi
-t "no globally administered MAC address in etc/, usr/local/, var/lib/solis/" "$ns" run sh -c "cd '$R' &&
-	! grep -r -h -o -i -E '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}' etc usr/local var/lib/solis 2>/dev/null |
+t "no globally administered MAC address in etc/, usr/lib/solis/, usr/local/, var/lib/solis/" "$ns" run sh -c "cd '$R' &&
+	! grep -r -h -o -i -E '([0-9a-f]{2}[:-]){5}[0-9a-f]{2}' etc usr/lib/solis usr/local var/lib/solis 2>/dev/null |
 	  awk '{ v = tolower(substr(\$0,1,2)); n = index(\"0123456789abcdef\", substr(v,2,1)) - 1;
 	         if (\$0 !~ /^(00[:-]){5}00\$/ && tolower(\$0) !~ /^(ff[:-]){5}ff\$/ && n % 4 < 2) print }' | grep -q ."
 nk=$(grep -c . "$out/authorized_keys" 2>/dev/null || true)

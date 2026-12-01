@@ -213,7 +213,7 @@ def _draft_files(drafts):
     with tempfile.TemporaryDirectory(prefix="solis-bt-draft-") as td:
         w = Path(td) / "kernel7" / "debian" / "overlay" / "usr" / "local" / "lib" / "solis"
         w.mkdir(parents=True)
-        shutil.copy(ov / "usr/local/lib/solis/wifi", w / "wifi")
+        shutil.copy(ov / "usr/lib/solis/wifi", w / "wifi")
         # the diff also carries solis-wifi.service; once the tree is integrated it no longer applies and
         # the tree's own (already patched) files are what the image needs
         u = Path(td) / "kernel7" / "debian" / "overlay" / "etc" / "systemd" / "system"
@@ -223,7 +223,7 @@ def _draft_files(drafts):
                             capture_output=True, text=True)
         if r_.returncode != 0:
             print("  note  draft mode: solis-wifi.diff does not apply to the tree (already integrated?): using the tree's files", flush=True)
-            shutil.copy(ov / "usr/local/lib/solis/wifi", w / "wifi")
+            shutil.copy(ov / "usr/lib/solis/wifi", w / "wifi")
             shutil.copy(ov / "etc/systemd/system/solis-wifi.service", u / "solis-wifi.service")
         wifi = (w / "wifi").read_bytes()
         wifi_unit = (u / "solis-wifi.service").read_bytes()
@@ -233,11 +233,11 @@ def _draft_files(drafts):
     r = "t/btdraft/root/"
     return {
         "etc/solis/debian-lib": ("mode", 0o644, lib),
-        r + "usr/local/lib/solis/bt": (d / "solis-bt").read_bytes(),
-        r + "usr/local/lib/solis/consys": (d / "consys").read_bytes(),
-        r + "usr/local/lib/solis/wifi": wifi,
+        r + "usr/lib/solis/bt": (d / "solis-bt").read_bytes(),
+        r + "usr/lib/solis/consys": (d / "consys").read_bytes(),
+        r + "usr/lib/solis/wifi": wifi,
         r + "etc/systemd/system/solis-wifi.service": ("mode", 0o644, wifi_unit),
-        r + "usr/local/sbin/solis-bt": ("link", "/usr/local/lib/solis/bt"),
+        r + "usr/sbin/solis-bt": ("link", "/usr/lib/solis/bt"),
         r + "usr/local/sbin/btmgmt": "#!/bin/sh\n# TEST stand-in (test_bt.py draft mode): this image has no bluez\nexit 0\n",
         r + "etc/solis/bt.conf": ("mode", 0o600, (d / "bt.conf").read_bytes()),      # as configure.sh leaves it
         r + "etc/modprobe.d/solis-bt.conf": ("mode", 0o644, (d / "modprobe.d" / "solis-bt.conf").read_bytes()),
@@ -282,7 +282,7 @@ class _Env:
             m.expect(r"root@solis:~# ", 30)
             if self.drafts:
                 ok = self.check(f"{logname}: draft mode: the Rev 22 drafts are in the Debian root",
-                                "FAILED" not in m.all.split("TEST: ")[-1] and m.sh("test -x /usr/local/lib/solis/bt")[0] == 0)
+                                "FAILED" not in m.all.split("TEST: ")[-1] and m.sh("test -x /usr/lib/solis/bt")[0] == 0)
         return m, ok
 
     def shutdown(self, m, label, img, pristine):
@@ -549,23 +549,23 @@ def _boot_main(env):
         rc, o = sh("( BT_MODE=unset BT_ADDRESS=unset; . /etc/solis/bt.conf; echo \"CONF=$BT_MODE|$BT_ADDRESS|\" )")
         check("B1: bt.conf defaults to BT_MODE=off with an empty BT_ADDRESS", "CONF=off||" in o, o)
         rc, o = sh("echo DIR=$(stat -c '%a:%U:%G' /var/lib/solis/bt) N=$(ls -A /var/lib/solis/bt | wc -l); "
-                   "echo CLI=$(readlink /usr/local/sbin/solis-bt); "
-                   "sh -n /usr/local/lib/solis/bt && sh -n /usr/local/lib/solis/consys && echo SYNTAX=ok; "
+                   "echo CLI=$(readlink /usr/sbin/solis-bt); "
+                   "sh -n /usr/lib/solis/bt && sh -n /usr/lib/solis/consys && echo SYNTAX=ok; "
                    "echo TMPF=$(grep -c '^d /var/lib/solis/bt 0700 root root' /etc/tmpfiles.d/solis.conf)")
         check("B1: /var/lib/solis/bt is 0700 root, empty, kept by tmpfiles; solis-bt CLI and consys in place",
-              "DIR=700:root:root N=0" in o and "CLI=/usr/local/lib/solis/bt" in o and "SYNTAX=ok" in o and "TMPF=1" in o, o)
+              "DIR=700:root:root N=0" in o and "CLI=/usr/lib/solis/bt" in o and "SYNTAX=ok" in o and "TMPF=1" in o, o)
         rc, o = sh("echo MODE=$(stat -c '%a:%U:%G' /etc/solis/bt.conf)")
         check("B1: /etc/solis/bt.conf is 0600 root:root (it is where BT_ADDRESS goes)", "MODE=600:root:root" in o, o)
         # Is the Debian image on this card the one the tree builds now?  A note, not a check: the cards are
         # made by mkdisk.sh and are not rebuilt when debian.img is.
         ov = K7 / "debian" / "overlay"
         tree = {}
-        for sub in ("usr/local/lib/solis", "usr/local/sbin", "etc/systemd/system"):
+        for sub in ("usr/lib/solis", "usr/bin", "usr/sbin", "etc/systemd/system"):
             for f in sorted((ov / sub).glob("*")):
                 if f.is_file() and not f.is_symlink():
                     tree["/" + str(f.relative_to(ov))] = hashlib.sha256(f.read_bytes()).hexdigest()
         if draft:
-            tree.pop("/usr/local/lib/solis/wifi", None)         # replaced by the patched draft
+            tree.pop("/usr/lib/solis/wifi", None)         # replaced by the patched draft
         rc, o = sh("sha256sum " + " ".join(tree) + " 2>/dev/null", 120)
         got = {b: a for a, b in re.findall(r"^([0-9a-f]{64})\s+(\S+)$", o, re.M)}
         diff = sorted(p_ for p_, h in tree.items() if got.get(p_) != h)

@@ -14,7 +14,7 @@
 #   - data_white: USB host connected (UDC configured + charger online).
 # Runs under systemd (solis-status.service).  Uses shell built-ins for sysfs
 # reads to minimize idle CPU wakeups.
-. /usr/local/lib/solis/functions
+. /usr/lib/solis/functions
 
 BAT=/sys/class/power_supply/battery
 CHG=/sys/class/power_supply/bq256xx-charger

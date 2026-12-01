@@ -161,9 +161,9 @@ wait "$rp" 2>/dev/null || true
 # the same trees as an ext4 image through debian/rootcheck.py, the host-side
 # check of migrate-to-ext4.sh: it must decide as the guard does on the device
 rootcheck() { # rootcheck <tree>: its verdict on an ext4 image of the tree
-	mkdir -p "$1/usr/local/sbin"
-	printf '#!/bin/sh\n' > "$1/usr/local/sbin/solis-grow-root"
-	chmod 755 "$1/usr/local/sbin/solis-grow-root"
+	mkdir -p "$1/usr/sbin"
+	printf '#!/bin/sh\n' > "$1/usr/sbin/solis-grow-root"
+	chmod 755 "$1/usr/sbin/solis-grow-root"
 	rm -f "$W/rootcheck.img"
 	mke2fs -q -F -t ext4 -d "$1" "$W/rootcheck.img" 64M
 	python3 -I "$K7/debian/rootcheck.py" "$W/rootcheck.img" 2>&1

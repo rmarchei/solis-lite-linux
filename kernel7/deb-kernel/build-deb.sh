@@ -11,8 +11,7 @@
 #       [--backports-version VER] [--rev r24] [--make-repo ...]
 #
 # Outputs (in kernel7/out/deb/ by default, or --out DIR):
-#   - solis-boot-tools_<rev>_armhf.deb
-#   - solis-system_<rev>_all.deb
+#   - solis-system_<rev>_armhf.deb (userspace tools, units, MOTD, boot image hooks + initramfs)
 #   - solis-archive-keyring_<rev>_all.deb
 #   - linux-image-<krel>_<pkgver>_armhf.deb
 #   - linux-image-solis_<pkgver>_armhf.deb
@@ -26,13 +25,18 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 K7=$(cd "$HERE/.." && pwd)
 # shellcheck disable=SC1091
 . "$K7/env.sh"
+if [ -r "$HERE/pins.env" ]; then
+	# shellcheck disable=SC1091
+	. "$HERE/pins.env"
+fi
 
 SOURCE_MODE="local"
-REV="25"
+REV="26"
 OUT_DIR="$K7/out/deb"
-BP_SUITE="trixie-backports"
-BP_PKG="linux-source-7.3"
-BP_VER=""
+BP_SUITE="${BACKPORTS_SUITE:-trixie-backports}"
+BP_PKG=""
+BP_VER="${BACKPORTS_VERSION:-}"
+BP_VER_EXPLICIT=0
 BP_MIRROR="https://deb.debian.org/debian"
 MAKE_REPO=0
 REPO_DIR=""
@@ -45,11 +49,11 @@ usage() {
 	cat >&2 <<'EOF'
 Usage: build-deb.sh [options]
   --source local|debian-backports   Kernel source mode (default: local)
-  --rev N                           Solis revision suffix (default: 25)
+  --rev N                           Solis revision suffix (default: 26)
   --out DIR                         Output directory (default: kernel7/out/deb)
-  --backports-suite SUITE           Debian suite (default: trixie-backports)
-  --backports-pkg PKG               Debian linux-source package (default: linux-source-7.3)
-  --backports-version VER           Pin exact Debian package version (default: latest)
+  --backports-suite SUITE           Debian suite (default: from pins.env)
+  --backports-pkg PKG               Debian linux-source package (default: derived from version)
+  --backports-version VER           Pin exact Debian package version, or 'latest' (default: from pins.env)
   --mirror URL                      Debian mirror URL (default: https://deb.debian.org/debian)
   --offline                         Use cached Packages.xz and .deb in kernel7/out/deb-backports/dl/
   --make-repo                       Also write the apt repository (needs --gpg-key or --unsigned)
@@ -69,7 +73,7 @@ while [ $# -gt 0 ]; do
 	--out)               OUT_DIR=$2; shift 2 ;;
 	--backports-suite)   BP_SUITE=$2; shift 2 ;;
 	--backports-pkg)     BP_PKG=$2; shift 2 ;;
-	--backports-version) BP_VER=$2; shift 2 ;;
+	--backports-version) BP_VER=$2; BP_VER_EXPLICIT=1; shift 2 ;;
 	--mirror)            BP_MIRROR=$2; shift 2 ;;
 	--offline)           OFFLINE=1; shift ;;
 	--make-repo)         MAKE_REPO=1; shift ;;
@@ -138,10 +142,33 @@ else
 		[ -f "$PKG_IDX" ] || { echo "offline mode: missing $PKG_IDX" >&2; exit 1; }
 	fi
 
-	META=$(python3 - "$PKG_IDX" "$BP_PKG" "$BP_VER" <<'PY'
-import lzma, sys
-idx_path, want_pkg, want_ver = sys.argv[1], sys.argv[2], sys.argv[3]
+	# Resolve package name and version cleanly (supports pinned, latest-in-series,
+	# suite-wide latest, and epoch-prefixed Debian versions).
+	if [ "$BP_VER" = "latest" ]; then
+		BP_VER=""
+	fi
+	if [ -z "$BP_PKG" ] && [ -n "$BP_VER" ]; then
+		ver_no_epoch=${BP_VER#*:}
+		series=$(printf '%s\n' "$ver_no_epoch" | sed -nE 's/^([0-9]+\.[0-9]+).*/\1/p')
+		[ -n "$series" ] || { echo "cannot derive linux-source-<major>.<minor> from '$BP_VER'" >&2; exit 1; }
+		BP_PKG="linux-source-${series}"
+	fi
+	if [ -z "$BP_PKG" ] && [ "$BP_VER_EXPLICIT" = 0 ]; then
+		echo "missing BACKPORTS_VERSION in pins.env and no --backports-pkg/--backports-version given" >&2
+		exit 1
+	fi
+
+	META=$(python3 - "$PKG_IDX" "$BP_PKG" "$BP_VER" "$HERE/make-apt-repo.py" <<'PY'
+import functools, importlib.machinery, importlib.util, lzma, re, sys
+
+idx_path, want_pkg, want_ver, repo_py = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+loader = importlib.machinery.SourceFileLoader("make_apt_repo", repo_py)
+spec = importlib.util.spec_from_loader("make_apt_repo", loader)
+mar = importlib.util.module_from_spec(spec)
+loader.exec_module(mar)
+
 text = lzma.open(idx_path, "rt", encoding="utf-8", errors="replace").read()
+pkg_re = re.compile(r"^linux-source-[0-9]+\.[0-9]+$")
 cands = []
 for stanza in text.split("\n\n"):
     kv = {}
@@ -149,18 +176,26 @@ for stanza in text.split("\n\n"):
         if ": " in line and not line.startswith(" "):
             k, v = line.split(": ", 1)
             kv[k] = v.strip()
-    if kv.get("Package") == want_pkg:
-        if want_ver and kv.get("Version") != want_ver:
+    pkg = kv.get("Package", "")
+    if want_pkg:
+        if pkg != want_pkg:
             continue
-        cands.append(kv)
+    else:
+        if not pkg_re.match(pkg):
+            continue
+    if want_ver and kv.get("Version") != want_ver:
+        continue
+    cands.append(kv)
+
 if not cands:
-    sys.exit(f"package {want_pkg} (version={want_ver or 'latest'}) not found in index")
-# Pick the last (highest) version stanza in Debian index
+    sys.exit(f"package {want_pkg or 'linux-source-*'} (version={want_ver or 'latest'}) not found in index")
+
+cands.sort(key=functools.cmp_to_key(lambda a, b: mar.version_cmp(a["Version"], b["Version"])))
 pick = cands[-1]
-print(pick["Version"], pick["Filename"], pick["SHA256"])
+print(pick["Package"], pick["Version"], pick["Filename"], pick["SHA256"])
 PY
 	)
-	IFS=' ' read -r DEB_VER DEB_REL_PATH DEB_SHA256 <<EOF
+	IFS=' ' read -r BP_PKG DEB_VER DEB_REL_PATH DEB_SHA256 <<EOF
 $META
 EOF
 	DEB_FILE="$BP_CACHE/dl/$(basename "$DEB_REL_PATH")"
@@ -263,58 +298,32 @@ if [ "$SOURCE_MODE" = "local" ] && ! cmp -s "$BASE_INITRD" "$K7/out/initramfs_de
 fi
 
 # ---------------------------------------------------------------------------
-# 2. Package solis-boot-tools_<ver>_armhf.deb
-# ---------------------------------------------------------------------------
-BT_VER="1.0-solis${REV}"
-BT_STAGE="$WORK/solis-boot-tools"
-mkdir -p "$BT_STAGE/DEBIAN" \
-	"$BT_STAGE/usr/lib/solis-boot" \
-	"$BT_STAGE/usr/sbin" \
-	"$BT_STAGE/etc/kernel/postinst.d" \
-	"$BT_STAGE/etc/kernel/postrm.d"
-
-install -m 755 "$HERE/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis" \
-	"$BT_STAGE/usr/lib/solis-boot/mkbootimg_solis"
-install -m 644 "$BASE_INITRD" \
-	"$BT_STAGE/usr/lib/solis-boot/initramfs_debian.cpio.gz"
-# this release's reference boot images (build.sh), the ones solis-cutover-check
-# accepts in the recovery slot besides the candidate
-install -m 644 "$K7/SHA256SUMS" "$BT_STAGE/usr/lib/solis-boot/reference-images.sha256"
-install -m 755 "$HERE/solis-boot-tools/usr/sbin/solis-bootimg" \
-	"$BT_STAGE/usr/sbin/solis-bootimg"
-install -m 755 "$HERE/solis-boot-tools/etc/kernel/postinst.d/zz-solis-bootimg" \
-	"$BT_STAGE/etc/kernel/postinst.d/zz-solis-bootimg"
-install -m 755 "$HERE/solis-boot-tools/etc/kernel/postrm.d/zz-solis-bootimg" \
-	"$BT_STAGE/etc/kernel/postrm.d/zz-solis-bootimg"
-
-cat > "$BT_STAGE/DEBIAN/control" <<EOF
-Package: solis-boot-tools
-Version: $BT_VER
-Architecture: armhf
-Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
-Section: admin
-Priority: optional
-Depends: perl-base, gzip, coreutils
-Description: Skyroam Solis Lite (MT6739) LK boot image tools and kernel hooks
- Provides the /etc/kernel/postinst.d/zz-solis-bootimg hook, stage-3 base
- initramfs, and solis-bootimg CLI so installing or upgrading a Solis Linux
- kernel package automatically packs, LK-validates, and stages a verified
- ANDROID! boot image under /var/lib/solis/pending-boot/ for safe A/B
- promotion via solis-flash.
-EOF
-
-BT_DEB="$OUT_DIR/solis-boot-tools_${BT_VER}_armhf.deb"
-python3 "$HERE/mkdeb.py" "$BT_STAGE" "$BT_DEB"
-
-# ---------------------------------------------------------------------------
-# 2b. Package solis-system_<ver>_all.deb (Solis userspace tools, units, MOTD)
+# 2. Package unified solis-system_<ver>_armhf.deb
+#    (all Solis userspace tools, unified 'solis' CLI, systemd units, MOTD,
+#     stage-3 base initramfs, solis-bootimg, and kernel postinst/postrm hooks;
+#     replaces legacy separate solis-boot-tools cleanly on upgrade)
 # ---------------------------------------------------------------------------
 SYS_VER="1.0-solis${REV}"
 SYS_STAGE="$WORK/solis-system"
 OV="$K7/debian/overlay"
 mkdir -p "$SYS_STAGE/DEBIAN" \
 	"$SYS_STAGE/usr/share/solis-system/defaults" \
-	"$SYS_STAGE/usr/local/sbin"
+	"$SYS_STAGE/usr/lib/solis-boot" \
+	"$SYS_STAGE/usr/sbin" \
+	"$SYS_STAGE/etc/kernel/postinst.d" \
+	"$SYS_STAGE/etc/kernel/postrm.d"
+
+install -m 755 "$HERE/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis" \
+	"$SYS_STAGE/usr/lib/solis-boot/mkbootimg_solis"
+install -m 644 "$BASE_INITRD" \
+	"$SYS_STAGE/usr/lib/solis-boot/initramfs_debian.cpio.gz"
+install -m 644 "$K7/SHA256SUMS" "$SYS_STAGE/usr/lib/solis-boot/reference-images.sha256"
+install -m 755 "$HERE/solis-boot-tools/usr/sbin/solis-bootimg" \
+	"$SYS_STAGE/usr/sbin/solis-bootimg"
+install -m 755 "$HERE/solis-boot-tools/etc/kernel/postinst.d/zz-solis-bootimg" \
+	"$SYS_STAGE/etc/kernel/postinst.d/zz-solis-bootimg"
+install -m 755 "$HERE/solis-boot-tools/etc/kernel/postrm.d/zz-solis-bootimg" \
+	"$SYS_STAGE/etc/kernel/postrm.d/zz-solis-bootimg"
 
 (
 	cd "$OV"
@@ -329,6 +338,9 @@ mkdir -p "$SYS_STAGE/DEBIAN" \
 			mode=644
 			[ "$base" = "bt.conf" ] && mode=600
 			install -D -m "$mode" "$OV/$rel" "$SYS_STAGE/usr/share/solis-system/defaults/$base"
+			;;
+		etc/ssh/sshd_config.d/50-solis-listen.conf)
+			install -D -m 644 "$OV/$rel" "$SYS_STAGE/usr/share/solis-system/defaults/sshd/50-solis-listen.conf"
 			;;
 		etc/sudoers.d/solis)
 			install -d -m 750 "$SYS_STAGE/etc/sudoers.d"
@@ -346,8 +358,8 @@ mkdir -p "$SYS_STAGE/DEBIAN" \
 install -m 644 "$HERE/solis-system/usr/share/solis-system/solis-apt.sources.example" \
 	"$SYS_STAGE/usr/share/solis-system/solis-apt.sources.example"
 
-ln -sf /usr/local/lib/solis/wifi "$SYS_STAGE/usr/local/sbin/solis-wifi"
-ln -sf /usr/local/lib/solis/bt "$SYS_STAGE/usr/local/sbin/solis-bt"
+ln -sf /usr/lib/solis/wifi "$SYS_STAGE/usr/sbin/solis-wifi"
+ln -sf /usr/lib/solis/bt "$SYS_STAGE/usr/sbin/solis-bt"
 
 cat > "$SYS_STAGE/DEBIAN/conffiles" <<'EOF'
 /etc/sudoers.d/solis
@@ -356,20 +368,22 @@ EOF
 cat > "$SYS_STAGE/DEBIAN/control" <<EOF
 Package: solis-system
 Version: $SYS_VER
-Architecture: all
+Architecture: armhf
 Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
 Section: admin
 Priority: optional
-Depends: systemd, udev, coreutils
-Recommends: solis-boot-tools
-Description: Skyroam Solis Lite userspace tools, systemd units, and hardware configs
- Installs the Solis Lite hardware integration scripts (solis-battery,
- solis-charge, solis-rtc, solis-wifi, solis-bt, solis-uplink,
- solis-grow-root, powerbtn, USB gadget, failsafe, dynamic MOTD), systemd
+Depends: systemd, udev, coreutils, perl-base, gzip
+Provides: solis-boot-tools (= $SYS_VER)
+Replaces: solis-boot-tools (<< $SYS_VER)
+Conflicts: solis-boot-tools (<< $SYS_VER)
+Description: Skyroam Solis Lite userspace tools, boot hooks, systemd units, and configs
+ Single unified system package for the Skyroam Solis Lite (MT6739):
+ provides the 'solis' CLI (setup, status, wifi, bt, battery, charge, rtc,
+ ssh-keys, boot, uplink, grow-root), LK boot image tools and kernel hooks
+ (solis-bootimg, mkbootimg_solis, stage-3 initramfs), hardware systemd
  units, udev rules, networkd profiles, and modprobe rules. Preserves
- existing user-edited /etc/solis/*.conf files and custom /etc/motd banners
- across upgrades. Ships an inactive apt sources template for the signed
- Solis Lite repository.
+ user-edited /etc/solis/*.conf files and custom /etc/motd banners across
+ upgrades.
 EOF
 
 cat > "$SYS_STAGE/DEBIAN/postinst" <<'EOF'
@@ -393,6 +407,12 @@ if [ "${1:-}" = configure ]; then
 	if [ -f "$R/etc/solis/bt.conf" ]; then
 		chmod 600 "$R/etc/solis/bt.conf"
 	fi
+	# Seed USB-only SSH listener drop-in only if absent, preserving user Wi-Fi SSH choice across upgrades
+	ssh_listen="$R/etc/ssh/sshd_config.d/50-solis-listen.conf"
+	if [ ! -e "$ssh_listen" ] && [ -f "$R/usr/share/solis-system/defaults/sshd/50-solis-listen.conf" ]; then
+		install -d -m 755 "$R/etc/ssh/sshd_config.d"
+		install -m 644 "$R/usr/share/solis-system/defaults/sshd/50-solis-listen.conf" "$ssh_listen"
+	fi
 	# Direct mode: / is an eMMC partition, and no unit may be generated from
 	# the type GUIDs of Android's partitions.  Masked in /etc unless something
 	# is there already (an administrator's file is left alone), by a symlink
@@ -403,6 +423,27 @@ if [ "${1:-}" = configure ]; then
 		install -d -m 755 "$R/etc/systemd/system-generators"
 		ln -s /usr/share/solis-system/gpt-auto-generator.mask "$gen"
 	fi
+	# Retire legacy bring-up units removed in solis26+ when upgrading older roots
+	for want in \
+		"$R/etc/systemd/system/sysinit.target.wants/solis-failsafe.service" \
+		"$R/etc/systemd/system/sysinit.target.wants/solis-rtc-clock.service" \
+		"$R/etc/systemd/system/timers.target.wants/solis-boot-report.timer"; do
+		[ -L "$want" ] && rm -f "$want"
+	done
+	# Remove obsolete package-created /usr/local/sbin symlinks only if they
+	# still point to the retired /usr/local/lib/solis targets.
+	for cmd in wifi bt; do
+		old="$R/usr/local/sbin/solis-$cmd"
+		if [ -L "$old" ] && [ "$(readlink "$old")" = "/usr/local/lib/solis/$cmd" ]; then
+			rm -f "$old"
+		fi
+	done
+	# Ensure first-boot rootfs auto-expansion unit is enabled unless masked
+	grow_want="$R/etc/systemd/system/multi-user.target.wants/solis-grow-root.service"
+	if [ -f "$R/etc/systemd/system/solis-grow-root.service" ] && [ ! -e "$grow_want" ] && [ ! -L "$grow_want" ]; then
+		install -d -m 755 "$R/etc/systemd/system/multi-user.target.wants"
+		ln -s /etc/systemd/system/solis-grow-root.service "$grow_want"
+	fi
 	if [ -f "$R/etc/motd" ]; then
 		cur_sha=$(sha256sum "$R/etc/motd" | cut -c1-64)
 		if [ "$cur_sha" = "$LEGACY_MOTD_SHA" ]; then
@@ -411,7 +452,16 @@ if [ "${1:-}" = configure ]; then
 	fi
 	if [ -z "$R" ] && [ -d /run/systemd/system ]; then
 		if command -v systemctl >/dev/null 2>&1; then
+			for old_u in solis-failsafe.service solis-boot-report.timer solis-boot-report.service solis-rtc-clock.service; do
+				systemctl stop "$old_u" >/dev/null 2>&1 || true
+			done
 			systemctl daemon-reload || true
+			if systemctl is-active --quiet solis-powerbtn.service 2>/dev/null; then
+				systemctl restart solis-powerbtn.service || true
+			fi
+			if systemctl is-active --quiet ssh.service 2>/dev/null && command -v sshd >/dev/null 2>&1 && sshd -t >/dev/null 2>&1; then
+				systemctl reload ssh.service || true
+			fi
 		fi
 		if command -v udevadm >/dev/null 2>&1; then
 			udevadm control --reload || true
@@ -439,7 +489,9 @@ exit 0
 EOF
 chmod 755 "$SYS_STAGE/DEBIAN/postrm"
 
-SYS_DEB="$OUT_DIR/solis-system_${SYS_VER}_all.deb"
+SYS_DEB="$OUT_DIR/solis-system_${SYS_VER}_armhf.deb"
+rm -f "$OUT_DIR"/solis-boot-tools_*.deb "$OUT_DIR"/solis-system_*.deb \
+	"$OUT_DIR"/solis-archive-keyring_*.deb "$OUT_DIR"/linux-image-*.deb
 python3 "$HERE/mkdeb.py" "$SYS_STAGE" "$SYS_DEB"
 
 # ---------------------------------------------------------------------------
@@ -468,7 +520,7 @@ Architecture: all
 Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
 Section: misc
 Priority: optional
-Recommends: solis-boot-tools, solis-system
+Recommends: solis-system
 Description: OpenPGP archive key and APT source for Skyroam Solis Lite Linux
  Installs the public OpenPGP archive signing key at
  /usr/share/keyrings/solis-archive-keyring.pgp and enables the signed
@@ -484,7 +536,8 @@ python3 "$HERE/mkdeb.py" "$KR_STAGE" "$KR_DEB"
 # 3. Package linux-image-<krel>_<pkgver>_armhf.deb
 # ---------------------------------------------------------------------------
 KI_PKG="linux-image-${KREL}"
-KI_DEB="$OUT_DIR/${KI_PKG}_${PKG_VER}_armhf.deb"
+PKG_VER_FN=${PKG_VER#*:}
+KI_DEB="$OUT_DIR/${KI_PKG}_${PKG_VER_FN}_armhf.deb"
 "$HERE/pack-linux-image.sh" "$KREL" "$PKG_VER" "$K_ZIMAGE" "$K_SYSMAP" "$K_CONFIG" "$K_DTB_WIFI" "$K_DTB_S2" \
 	"$K_NOTES_BIN" "$K_MOD_RAW/lib/modules/$KREL" "$K_SRC_DESC" "$KI_DEB"
 
@@ -496,7 +549,7 @@ mkdir -p "$META_STAGE/DEBIAN" "$META_STAGE/usr/share/doc/linux-image-solis"
 
 cat > "$META_STAGE/usr/share/doc/linux-image-solis/README.Debian" <<EOF
 linux-image-solis is a metapackage that depends on the latest Skyroam Solis Lite
-kernel package ($KI_PKG $PKG_VER) and solis-boot-tools, so 'apt full-upgrade'
+kernel package ($KI_PKG $PKG_VER) and solis-system, so 'apt full-upgrade'
 automatically pulls new kernel releases when published to the Solis apt archive.
 EOF
 chmod 644 "$META_STAGE/usr/share/doc/linux-image-solis/README.Debian"
@@ -508,19 +561,19 @@ Architecture: armhf
 Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
 Section: kernel
 Priority: optional
-Depends: $KI_PKG (= $PKG_VER), solis-boot-tools
+Depends: $KI_PKG (= $PKG_VER), solis-system (>= $SYS_VER)
 Description: Linux kernel metapackage for Skyroam Solis Lite (MT6739)
  This metapackage depends on the latest Solis Lite Linux kernel image
- ($KI_PKG) and solis-boot-tools, allowing 'apt full-upgrade' to track
+ ($KI_PKG) and solis-system, allowing 'apt full-upgrade' to track
  new kernel releases automatically.
 EOF
 
-META_DEB="$OUT_DIR/linux-image-solis_${PKG_VER}_armhf.deb"
+META_DEB="$OUT_DIR/linux-image-solis_${PKG_VER_FN}_armhf.deb"
 python3 "$HERE/mkdeb.py" "$META_STAGE" "$META_DEB"
 
 # ---------------------------------------------------------------------------
 # 3c. The boot candidate these packages make, as the device makes it: the
-#     kernel package and solis-boot-tools unpacked into an empty root and
+#     kernel package and solis-system unpacked into an empty root and
 #     solis-bootimg build run there.  It must pass the LK checks (with the
 #     stock ODM overlay, if there is one) and the full ramdisk verification:
 #     the dual-mode stage 3 with variant debian_wifi and this kernel.  In
@@ -528,7 +581,7 @@ python3 "$HERE/mkdeb.py" "$META_STAGE" "$META_DEB"
 # ---------------------------------------------------------------------------
 echo "== Checking the boot candidate of these packages..."
 CR="$WORK/candidate-root"
-for deb in "$BT_DEB" "$KI_DEB"; do
+for deb in "$SYS_DEB" "$KI_DEB"; do
 	rm -rf "$WORK/unpack"
 	mkdir -p "$WORK/unpack" "$CR"
 	(cd "$WORK/unpack" && ar x "$deb" && tar -xJf data.tar.xz -C "$CR")
@@ -562,7 +615,8 @@ echo "  ok   $(printf '%s\n' "$ID" | grep -e '^VARIANT=' -e '^BOOT_BUNDLE_ID=' |
 # ---------------------------------------------------------------------------
 (
 	cd "$OUT_DIR"
-	sha256sum ./*.deb | sed 's| \./| |' | LC_ALL=C sort > SHA256SUMS
+	sha256sum "$(basename "$SYS_DEB")" "$(basename "$KR_DEB")" "$(basename "$KI_DEB")" "$(basename "$META_DEB")" \
+		| LC_ALL=C sort > SHA256SUMS
 )
 
 if [ "$MAKE_REPO" = 1 ]; then
@@ -573,7 +627,7 @@ if [ "$MAKE_REPO" = 1 ]; then
 	else
 		set -- "$@" --gpg-key "$GPG_KEY" --require-sign --passphrase-env SOLIS_APT_GPG_PASSPHRASE
 	fi
-	python3 "$HERE/make-apt-repo.py" "$@" "$BT_DEB" "$SYS_DEB" "$KR_DEB" "$KI_DEB" "$META_DEB"
+	python3 "$HERE/make-apt-repo.py" "$@" "$SYS_DEB" "$KR_DEB" "$KI_DEB" "$META_DEB"
 fi
 
 echo "== Built Debian packages in $OUT_DIR:"

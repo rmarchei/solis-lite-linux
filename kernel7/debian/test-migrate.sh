@@ -312,7 +312,7 @@ res "... nothing published" "$(nothing_new "$W/r1" && echo 0 || echo 1)"
 f=$(fixture override "rm /etc/systemd/system-generators/$G" "mkdir /etc/systemd/system-generators" \
 	"symlink /etc/systemd/system-generators/$G /usr/lib/systemd/system-generators/$G")
 refused "an /etc override of the mask" "keeps the generator active" -- prepare --from-image "$f" --out "$W/r2"
-f=$(fixture nogrow "rm /usr/local/sbin/solis-grow-root")
+f=$(fixture nogrow "rm /usr/sbin/solis-grow-root" "rm /usr/local/sbin/solis-grow-root")
 refused "no solis-grow-root" "solis-grow-root is missing" -- prepare --from-image "$f" --out "$W/r3"
 : > "$W/empty"
 f=$(fixture disabled "write $W/empty .disable-debian")

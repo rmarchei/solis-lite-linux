@@ -399,7 +399,7 @@ def index_html(debs: list[Deb], url: str, suite: str, arch: str, date: str, fpr:
 </head>
 <body>
 <h1>{e(ORIGIN)} apt repository</h1>
-<p>{e(DESCRIPTION)}: Debian {e(suite)} {e(arch)} kernels, solis-boot-tools, solis-system and solis-archive-keyring. Updated {e(date)}.</p>
+<p>{e(DESCRIPTION)}: Debian {e(suite)} {e(arch)} kernels, solis-system and solis-archive-keyring. Updated {e(date)}.</p>
 {key}
 <h2>Use it on the Solis Lite</h2>
 <pre>{setup}</pre>
@@ -706,7 +706,16 @@ def cmd_check_upgrade(args) -> None:
         if (d.package, d.arch) in seen:
             bad.append(f"{d.package} ({d.arch}) twice: {seen[(d.package, d.arch)]} and {path}")
         seen[(d.package, d.arch)] = path
-        for old in published.get((d.package, d.arch), []):
+        # Also compare against arch='all' (or any arch when d.arch == 'all') so
+        # an Architecture: all -> armhf package transition still enforces monotonic versions.
+        old_vers = list(published.get((d.package, d.arch), []))
+        if d.arch != "all":
+            old_vers += published.get((d.package, "all"), [])
+        else:
+            for (pkg_name, pkg_arch), vers in published.items():
+                if pkg_name == d.package and pkg_arch != "all":
+                    old_vers += vers
+        for old in old_vers:
             if version_cmp(d.version, old) <= 0:
                 bad.append(f"{d.package} {d.version} ({d.arch}) is not newer than the published {old}")
     if bad:

@@ -61,15 +61,19 @@
 #   SOLIS_MIGRATE_TOOLS=DIR: e2fsprogs from DIR rather than the system's.
 #
 # Cutover order (each step verified before the next one):
-#   1. Boot image with the dual-mode stage 3 initramfs flashed and booted while
-#      the root is still debian.img (loop mode); solis-system and
-#      solis-boot-tools 1.0-solis25 or newer; solis-cutover-check says ready.
-#   2. Debian powered off cleanly; userdata backed up with mtkclient and
-#      sealed (seal-backup).
-#   3. This script: prepare, then flash, read back, verify-readback.
+#   1. Flash a verified dual-mode stage-3 boot image (r25 or newer) to BOTH
+#      recovery and boot via './install.sh --mode boot-only' (which verifies
+#      exact readback on both slots), boot it once in loop mode, and install
+#      solis-system 1.0-solis26 or newer (which masks systemd-gpt-auto-generator
+#      and installs solis-grow-root + solis-bootimg). Confirm /run/solis-boot.id
+#      records DEB_MODE=loop and 'solis boot status' shows a valid boot bundle.
+#   2. Power Debian off cleanly ('sudo systemctl poweroff'); back up userdata
+#      with mtkclient and seal it (seal-backup).
+#   3. This script: prepare (verifies clean unmount, ext4 integrity, generator
+#      mask, and solis-grow-root), then flash, read back, and verify-readback.
 #   4. Boot: stage 3 finds ext4 'solis-debian' on userdata and mounts it
-#      directly.  Way back: write the backup to userdata again and
-#      verify-restore it.
+#      directly (first boot auto-grows '/' via solis-grow-root.service).
+#      Way back: write the backup to userdata again and verify-restore it.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 UD_SECTORS=11288543
