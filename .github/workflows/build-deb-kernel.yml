@@ -31,6 +31,22 @@ on:
         description: "First publication only: no repository on GitHub Pages yet (an empty one is accepted)"
         type: boolean
         default: false
+      build_images:
+        description: "Build ready-to-flash boot + native ext4 Debian images from the built .deb packages"
+        type: boolean
+        default: false
+      publish_release:
+        description: "Sign and publish a GitHub Release with ready-to-flash images and .deb packages (main branch only)"
+        type: boolean
+        default: false
+      release_tag:
+        description: "Optional GitHub Release tag (blank = r<rev>, e.g. r25)"
+        type: string
+        default: ""
+      prerelease:
+        description: "Mark the GitHub Release as a prerelease"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -203,3 +219,262 @@ jobs:
       - name: Deploy to GitHub Pages
         id: deploy
         uses: actions/deploy-pages@v5
+
+  # Build ready-to-flash LK boot image + native ext4 Debian 13 rootfs from the
+  # exact .deb packages produced by build-deb (zero double kernel compile, zero
+  # drift between the GitHub Pages apt repo and GitHub Release assets).
+  build-images:
+    name: Build ready-to-flash boot and Debian ext4 images
+    needs: build-deb
+    if: ${{ inputs.build_images == true || (inputs.publish_release == true && github.ref == 'refs/heads/main') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install host dependencies for Debian rootfs build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            attr binutils coreutils curl e2fsprogs gcc libblkid-dev libc6-dev make \
+            perl pkg-config python3 qemu-user-static rsync tar uidmap \
+            util-linux uuid-dev xz-utils zstd
+
+      - name: Configure unprivileged user namespaces and ARM32 binfmt_misc
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          user=$(id -un)
+          if ! grep -q "^${user}:" /etc/subuid 2>/dev/null; then
+            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$user"
+          fi
+          if [ ! -f /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+            sudo systemctl restart systemd-binfmt || sudo update-binfmts --enable qemu-arm || true
+          fi
+          cat /proc/sys/fs/binfmt_misc/qemu-arm
+          grep -q 'flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm
+
+      - name: Cache e2fsprogs 1.47.4 for reproducible ext4 layout
+        uses: actions/cache@v5
+        with:
+          path: ~/.cache/solis-e2fsprogs-1.47.4
+          key: solis-e2fsprogs-1.47.4-x86_64-v1
+
+      - name: Ensure e2fsprogs 1.47.4 is installed
+        run: |
+          prefix="$HOME/.cache/solis-e2fsprogs-1.47.4"
+          if [ ! -x "$prefix/sbin/mke2fs" ]; then
+            tarball="$RUNNER_TEMP/e2fsprogs-1.47.4.tar.xz"
+            curl -fsSL --retry 3 \
+              https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz \
+              -o "$tarball"
+            echo "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b  $tarball" | sha256sum -c -
+            src="$RUNNER_TEMP/e2fsprogs-src"
+            mkdir -p "$src"
+            tar -xJf "$tarball" --strip-components=1 -C "$src"
+            (
+              cd "$src"
+              ./configure --prefix="$prefix" --disable-elf-shlibs --disable-nls \
+                --disable-uuidd --disable-fsck --disable-defrag --disable-e2initrd-helper
+              make -j"$(nproc)"
+              make install
+            )
+          fi
+          # Install regular binaries (not symlinks into $HOME) into /usr/local/bin
+          # so sandbox.sh (which bind-mounts /usr without /home) finds e2fsprogs 1.47.4.
+          for tool in mke2fs e2fsck dumpe2fs debugfs resize2fs; do
+            sudo install -m 755 "$prefix/sbin/$tool" "/usr/local/bin/$tool"
+          done
+          mke2fs -V
+
+      - name: Cache Debian 13 stage-base rootfs
+        uses: actions/cache@v5
+        with:
+          path: |
+            kernel7/out/debian/stage-base.tar
+            kernel7/out/debian/stage-base.tar.sha256
+            kernel7/out/debian/stage-base.inputs
+          key: solis-debian-stage-base-${{ hashFiles('kernel7/debian/pins.sh', 'kernel7/debian/packages.txt') }}
+
+      - name: Download the built packages
+        uses: actions/download-artifact@v8
+        with:
+          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          path: ${{ runner.temp }}/debs
+
+      - name: Build and verify ready-to-flash release images
+        env:
+          REV: ${{ inputs.rev }}
+        run: |
+          ./kernel7/debian/build-release.sh \
+            --deb-dir "$RUNNER_TEMP/debs" \
+            --out "$RUNNER_TEMP/release" \
+            --rev "$REV"
+
+      - name: Upload ready-to-flash release assets
+        uses: actions/upload-artifact@v7
+        with:
+          name: solis-release-images-${{ inputs.source }}-r${{ inputs.rev }}
+          path: ${{ runner.temp }}/release/*
+          if-no-files-found: error
+
+  # Sign SHA256SUMS with the archive signing key (verified against the pinned
+  # keyring), cross-check every artifact, and publish a GitHub Release on main.
+  publish-release:
+    name: Sign and publish GitHub Release
+    needs: [build-deb, build-images]
+    if: ${{ inputs.publish_release == true && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    concurrency:
+      group: solis-github-release
+      cancel-in-progress: false
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install verification and signing tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends gnupg gpgv python3 zstd
+
+      - name: Validate release tag and refuse overwriting an existing release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REV: ${{ inputs.rev }}
+          RAW_TAG: ${{ inputs.release_tag }}
+        run: |
+          tag="${RAW_TAG:-r${REV}}"
+          if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]] || [[ "$tag" == *".."* ]]; then
+            echo "::error::invalid release tag: $tag"
+            exit 1
+          fi
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "::error::GitHub Release '$tag' already exists: bump rev or choose a new release_tag instead of overwriting a signed release"
+            exit 1
+          fi
+          if gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${tag}" >/dev/null 2>&1; then
+            echo "::error::Git tag '$tag' already exists on origin: refusing to retag"
+            exit 1
+          fi
+          echo "RELEASE_TAG=$tag" >> "$GITHUB_ENV"
+          echo "release tag: $tag"
+
+      - name: Download built packages and release images
+        uses: actions/download-artifact@v8
+        with:
+          name: solis-release-images-${{ inputs.source }}-r${{ inputs.rev }}
+          path: ${{ runner.temp }}/release
+
+      - name: Download built .deb packages for cross-check
+        uses: actions/download-artifact@v8
+        with:
+          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          path: ${{ runner.temp }}/debs
+
+      - name: Verify release staging integrity and cross-check artifacts
+        run: |
+          stage="$RUNNER_TEMP/release"
+          debs="$RUNNER_TEMP/debs"
+          (cd "$debs" && sha256sum --strict -c SHA256SUMS)
+          (cd "$stage" && sha256sum --strict -c SHA256SUMS)
+          for f in "$debs"/*.deb; do
+            cmp -s "$f" "$stage/$(basename "$f")"
+          done
+          cmp -s "$stage/solis-archive-keyring.pgp" \
+            kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
+          boot_img=$(sed -n 's/^BOOT_IMG=//p' "$stage/RELEASE_META")
+          rootfs_zst=$(sed -n 's/^ROOTFS_ZST=//p' "$stage/RELEASE_META")
+          python3 kernel7/tools/mkbootimg_solis.py check "$stage/$boot_img"
+          zstd -q -t "$stage/$rootfs_zst"
+
+      - name: Import the archive signing key
+        env:
+          SOLIS_APT_GPG_PRIVATE_KEY: ${{ secrets.SOLIS_APT_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$SOLIS_APT_GPG_PRIVATE_KEY" ]; then
+            echo "::error::secret SOLIS_APT_GPG_PRIVATE_KEY is not set: refusing to publish"
+            exit 1
+          fi
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          install -d -m 700 "$GNUPGHOME"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          printf '%s\n' "$SOLIS_APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+          keys=$(gpg --batch --with-colons --list-secret-keys)
+          if [ "$(grep -c '^sec:' <<< "$keys")" != 1 ]; then
+            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY must hold exactly one secret key"
+            exit 1
+          fi
+          fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$keys")
+          gpg --batch --export --export-options export-minimal "$fpr" > "$RUNNER_TEMP/archive-keyring.pgp"
+          if ! cmp -s "$RUNNER_TEMP/archive-keyring.pgp" \
+            kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp; then
+            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY does not match kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
+            exit 1
+          fi
+          echo "SOLIS_APT_KEY=$fpr" >> "$GITHUB_ENV"
+          echo "archive signing key: $fpr"
+
+      - name: Sign and verify SHA256SUMS.asc
+        env:
+          SOLIS_APT_GPG_PASSPHRASE: ${{ secrets.SOLIS_APT_GPG_PASSPHRASE }}
+        run: |
+          stage="$RUNNER_TEMP/release"
+          keyring="$RUNNER_TEMP/archive-keyring.pgp"
+          if [ -n "${SOLIS_APT_GPG_PASSPHRASE:-}" ]; then
+            printf '%s' "$SOLIS_APT_GPG_PASSPHRASE" | \
+              gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+                --digest-algo SHA512 --local-user "$SOLIS_APT_KEY" \
+                --armor --detach-sign --output "$stage/SHA256SUMS.asc" "$stage/SHA256SUMS"
+          else
+            gpg --batch --yes --digest-algo SHA512 --local-user "$SOLIS_APT_KEY" \
+              --armor --detach-sign --output "$stage/SHA256SUMS.asc" "$stage/SHA256SUMS"
+          fi
+          gpgv --keyring "$keyring" "$stage/SHA256SUMS.asc" "$stage/SHA256SUMS"
+
+      - name: Remove the signing key
+        if: always()
+        run: |
+          if [ -n "${GNUPGHOME:-}" ]; then
+            gpgconf --kill all || true
+            rm -rf "${GNUPGHOME:?}"
+          fi
+
+      - name: Render notes and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          stage="$RUNNER_TEMP/release"
+          python3 kernel7/debian/format-release-notes.py \
+            --meta "$stage/RELEASE_META" \
+            --tag "$RELEASE_TAG" > "$RUNNER_TEMP/notes.md"
+          assets=()
+          while read -r _hash fname; do
+            assets+=("$stage/$fname")
+          done < "$stage/SHA256SUMS"
+          assets+=("$stage/SHA256SUMS" "$stage/SHA256SUMS.asc")
+          flags=()
+          if [ "$PRERELEASE" = true ]; then
+            flags+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" "${assets[@]}" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$GITHUB_SHA" \
+            --title "Solis Lite Debian 13 (${RELEASE_TAG})" \
+            --notes-file "$RUNNER_TEMP/notes.md" \
+            "${flags[@]}"

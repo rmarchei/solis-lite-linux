@@ -78,9 +78,9 @@ SRC
 	pk=$(grep -v '^#' "$here/packages.txt" | tr -s '\n' ' ')
 	say "installing: $pk"
 	"$ns" chroot "$R" sh -e -c "
-		apt-get -q update
-		apt-get -q -y dist-upgrade
-		apt-get -q -y --no-install-recommends install $pk
+		apt-get -q -o Acquire::Retries=5 -o Acquire::http::Timeout=30 update
+		apt-get -q -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 dist-upgrade
+		apt-get -q -y -o Acquire::Retries=5 -o Acquire::http::Timeout=30 --no-install-recommends install $pk
 		apt-get clean
 	"
 	"$ns" chroot "$R" dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' \

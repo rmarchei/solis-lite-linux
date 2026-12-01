@@ -151,6 +151,29 @@ gh run watch --repo rmarchei/solis-lite-linux
 
 `publish_pages` defaults to `false`, and the publish job runs only on `main`. It holds the only `pages: write` / `id-token: write` permissions (the workflow default stays `contents: read`) and runs one at a time. It checks the built packages against `SHA256SUMS`, imports the key into an ephemeral `0700` `GNUPGHOME`, fetches and verifies the published pool, merges the new packages (`SOURCE_DATE_EPOCH` = commit time), signs `InRelease` and `Release.gpg`, exports `solis-archive-keyring.pgp`, verifies both signatures with `gpgv` and every `Release` and `Packages` hash, deletes the key, and deploys.
 
+### Ready-to-flash GitHub Releases (`build-release.sh`)
+
+The same workflow can also build reproducible, GPG-signed initial-install images from the exact `.deb` packages built in `build-deb` and publish them as a GitHub Release (`publish_release=true`, `main` branch only; `publish-release` is the only job with `contents: write` and refuses to overwrite an existing tag or release):
+
+```bash
+# Publish both the GitHub Pages apt repo and a signed GitHub Release from one build:
+gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
+    -f source=debian-backports -f rev=26 -f publish_pages=true -f publish_release=true
+
+# Or publish only a signed GitHub Release (e.g. for an already-published rev):
+gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
+    -f source=debian-backports -f rev=25 -f publish_pages=false -f publish_release=true
+```
+
+To build or test release images locally without root or `dpkg-deb`:
+
+```bash
+./kernel7/debian/build-release.sh --deb-dir kernel7/out/deb --out kernel7/out/release
+./kernel7/debian/test-release.sh kernel7/out/deb
+```
+
+`build-release.sh` installs all five built `.deb` packages (`solis-archive-keyring`, `solis-boot-tools`, `solis-system`, `linux-image-<krel>`, `linux-image-solis`) inside the pinned Debian 13 `armhf` rootfs, asserts that the host-packed `solis-boot-<krel>-r<rev>.img`, `/boot/solis-boot-<krel>.img`, and `/var/lib/solis/pending-boot/candidate.img` are byte-for-byte identical, runs `dpkg --audit`, `dpkg --verify`, hygiene checks (zero vendor blobs, zero SSH host keys, empty `/etc/machine-id`, `bt.conf` `0600`), packs a reproducible 1024 MiB native ext4 image (`e2fsprogs 1.47.4`), verifies it with `e2fsck -fn` and sandboxed `rootcheck.py`, compresses to `solis-debian-13-armhf-r<rev>.img.zst` with round-trip SHA-256 verification, and writes `SHA256SUMS` (plus `SHA256SUMS.asc` when signed with `--gpg-key` or in `publish-release`). On first boot, `sudo solis-grow-root` expands `/` online to all 5.3 GiB of `userdata`.
+
 ### Use it on the Solis Lite
 
 Option A (recommended, installs the keyring package so future key renewals arrive via `apt`):

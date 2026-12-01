@@ -84,8 +84,19 @@ See [`kernel7/deb-kernel/README.md`](kernel7/deb-kernel/README.md) for signing/p
 
 1. **Back up factory partitions first** via `mtkclient` (hold Power ~12-15 s or cold-plug USB to hit MediaTek Preloader `0e8d:2000`; never publish `dump/`).
 2. **Unlock bootloader:** `sudo ./venv/bin/python mtkclient/mtk.py da seccfg unlock`
-3. **Install `/data/debian.img`** onto `userdata` (via `kernel7/debian/install-on-device.sh` on rooted Stock Android, or directly on `userdata`).
-4. **Flash boot image:** start safely on `recovery` (`mtk.py w recovery ...`, Option B leaves Stock Android on `boot`), then promote to `boot` (`mtk.py w boot ...`) with readback SHA-256 verification once confirmed.
+3. **Flash Debian (recommended: prebuilt GitHub Releases, native ext4 on `userdata`):** download `solis-boot-*.img`, `solis-debian-13-armhf-*.img.zst`, `solis-archive-keyring.pgp`, `SHA256SUMS`, and `SHA256SUMS.asc` from [GitHub Releases](https://github.com/rmarchei/solis-lite-linux/releases), verify the signature and checksums against the pinned keyring SHA-256 above, decompress (`zstd -d`), and flash both boot slots plus `userdata` (replaces Android's `/data`, no Stock Android rooting required):
+   ```bash
+   gpgv --keyring ./solis-archive-keyring.pgp SHA256SUMS.asc SHA256SUMS
+   sha256sum --strict -c SHA256SUMS
+   zstd -d solis-debian-13-armhf-r25.img.zst
+
+   sudo ./venv/bin/python mtkclient/mtk.py w recovery solis-boot-7.3.4+deb13-solis-r25.img
+   sudo ./venv/bin/python mtkclient/mtk.py w boot solis-boot-7.3.4+deb13-solis-r25.img
+   sudo ./venv/bin/python mtkclient/mtk.py w userdata solis-debian-13-armhf-r25.img
+   sudo ./venv/bin/python mtkclient/mtk.py reset
+   ```
+   On first boot, connect via `ssh solis@172.16.42.1` (password `solis`) and run `sudo solis-grow-root` to expand `/` online from 1 GiB to all 5.3 GiB of `userdata`. The signed APT repository is already pre-configured, so `sudo apt update && sudo apt full-upgrade` works immediately.
+4. **Alternative (Option B trial boot keeping Stock Android on `boot`):** install `/data/debian.img` onto `userdata` via `kernel7/debian/install-on-device.sh` on rooted Stock Android, flash a boot image to `recovery` (`mtk.py w recovery ...`), and promote to `boot` (`mtk.py w boot ...`) with readback SHA-256 verification once confirmed.
 
 > **Note on exiting `mtkclient`:** `mtk.py reset` sends a Download Agent shutdown while USB VBUS stays supplied (`Disconnect usb cable to power off`), so the board does not auto-boot out of DA mode. Unplug USB for ~2 s and hold Power ~3 s (or hold Power ~12-15 s for a PMIC reset) to boot normally. Once Debian is running, `sudo systemctl reboot` reboots unattended via the hardware watchdog.
 
@@ -131,7 +142,7 @@ mkdir userdata-restore &&
 | Path | Description |
 | :--- | :--- |
 | `kernel7/deb-kernel/` | `.deb` builder (`build-deb.sh`, `mkdeb.py`), signed `apt` repo tool (`make-apt-repo.py`), `solis-boot-tools`, `solis-archive-keyring`, and offline test suite |
-| `.github/workflows/build-deb-kernel.yml` | Manual GitHub Actions workflow to build `.deb` packages and publish the signed `apt` repo to GitHub Pages |
+| `.github/workflows/build-deb-kernel.yml` | Manual GitHub Actions workflow to build `.deb` packages, publish the signed `apt` repo to GitHub Pages, and publish GPG-signed ready-to-flash GitHub Releases |
 | `kernel7/` | Base MT6739 Linux `7.3` port (`patches/0001`-`0073` + `wifi.series`, `config/`, `initramfs/`, `debian/`, `tools/`, `PORT_NOTES.md`) |
 | `wifi7/` | MT6739 CONSYS / MT6625LN Wi-Fi & Bluetooth driver patches (`0017`-`0179`) and `WIFI_PORT_NOTES.md` |
 | `docs/stock-android-root.md` | Detailed `mtkclient` backup, Stock Android 8.1 root (`patch_solis.py`, `solis_adb.py`), and factory restore steps |
