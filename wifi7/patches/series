@@ -161,3 +161,4 @@
 0177-misc-mediatek-connectivity-RCU-STP-callbacks-persist.patch
 0178-Bluetooth-mediatek-add-btmtkstp-HCI-driver-over-CONS.patch
 0179-ARM-configs-solis_wifi-enable-MTK_LK_CCCI_RECLAIM.patch
+0180-wlan_gen2-demote-TX-backpressure-and-filled-RX-bubble-logs.patch

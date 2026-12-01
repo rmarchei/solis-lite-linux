@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Tue, 01 Dec 2026 23:42:09 +0100
+Subject: [PATCH] wlan_gen2: demote TX backpressure and filled RX bubble logs
+
+TX credits can run out while frames are still pending. Log that case at
+INFO and retain the rate limit.
+
+An RX reorder gap can close before the queued Block Ack check runs. Log
+both the cleared bubble flag and the empty reorder queue at TRACE, as
+the timeout handler does for a filled gap. Keep missing or invalid RX
+Block Ack entries at WARN. This quiets normal traffic on r26 with
+WIFI_LOG_LEVEL=0xff:0x03.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+---
+ .../connectivity/wlan/gen2/common/wlan_lib.c        |  2 +-
+ .../mediatek/connectivity/wlan/gen2/nic/que_mgt.c   | 11 +++++++++--
+ 2 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index bfeeb3acb78f5679a757935a5f69c65902b2f609..324b96a0964368c856b3197d6361beb2cc44845e 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -4437,7 +4437,7 @@ WLAN_STATUS wlanTxPendingPackets(IN P_ADAPTER_T prAdapter, IN OUT PBOOLEAN pfgHw
+ 			wlanProcessQueuedMsduInfo(prAdapter, prMsduInfo); /* free the packet */
+ 	} else {
+ 		if (prAdapter->prGlueInfo->i4TxPendingFrameNum > 0)
+-			DBGLOGLIMITED(INIT, WARN, "prMsduInfo is Null and PendingPKT(%u)\n"
++			DBGLOGLIMITED(INIT, INFO, "prMsduInfo is Null and PendingPKT(%u)\n"
+ 			, prAdapter->prGlueInfo->i4TxPendingFrameNum);
+ 	}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+index 62f6120fc3741a84ef18b215fb0ab92b99a85e0f..4230234f3f9c18f79b1ee4ed2003d8ca77a1a669 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+@@ -5275,7 +5275,7 @@ VOID qmHandleEventCheckReorderBubble(IN P_ADAPTER_T prAdapter, IN P_WIFI_EVENT_T
+ 	prReorderQueParm = qmLookupRxBaEntry(prAdapter, prCheckReorderEvent->ucStaRecIdx, prCheckReorderEvent->ucTid);
+ 
+ 	/* Sanity Check */
+-	if (!prReorderQueParm || !prReorderQueParm->fgIsValid || !prReorderQueParm->fgHasBubble) {
++	if (!prReorderQueParm || !prReorderQueParm->fgIsValid) {
+ 		if (!prReorderQueParm) {
+ 			DBGLOG(QM, WARN, "QM:Bub Check Cancel STA[%u] TID[%u]. QueParm is NULL.",
+ 				prCheckReorderEvent->ucStaRecIdx, prCheckReorderEvent->ucTid);
+@@ -5288,12 +5288,19 @@ VOID qmHandleEventCheckReorderBubble(IN P_ADAPTER_T prAdapter, IN P_WIFI_EVENT_T
+ 		return;
+ 	}
+ 
++	if (!prReorderQueParm->fgHasBubble) {
++		DBGLOG(QM, TRACE,
++		       "QM:Bub Check Cancel STA[%u] TID[%u], Bubble has been filled\n",
++		       prCheckReorderEvent->ucStaRecIdx, prCheckReorderEvent->ucTid);
++		return;
++	}
++
+ 	prReorderQue = &(prReorderQueParm->rReOrderQue);
+ 
+ 	if (QUEUE_IS_EMPTY(prReorderQue)) {
+ 		prReorderQueParm->fgHasBubble = FALSE;
+ 
+-		DBGLOG(QM, WARN,
++		DBGLOG(QM, TRACE,
+ 		       "QM:Bub Check Cancel STA[%u] TID[%u], Bubble has been filled\n",
+ 			prReorderQueParm->ucStaRecIdx, prReorderQueParm->ucTid);
+ 
