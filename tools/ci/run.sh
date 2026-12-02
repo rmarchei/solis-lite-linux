@@ -187,6 +187,12 @@ release_tag_free() {
 	echo "no GitHub Release r$1 yet"
 }
 
+# solis_guard: test-solis-guard.sh in /var/tmp: its unix socket paths must
+# stay under 108 bytes, and /tmp may be a small tmpfs
+solis_guard() {
+	TMPDIR=/var/tmp "$K7/tools/test-solis-guard.sh"
+}
+
 fast() {
 	step lint-shellcheck "$HERE/lint.sh" shellcheck
 	step lint-sh "$HERE/lint.sh" sh
@@ -214,8 +220,7 @@ offline_builds() {
 # offline_suites <online 0|1>
 offline_suites() {
 	if [ "$1" = 1 ]; then off=0; else off=1; fi
-	# its unix sockets need a path under 108 bytes
-	step solis-guard env TMPDIR=/tmp "$K7/tools/test-solis-guard.sh"
+	step solis-guard solis_guard
 	step deb-kernel env SOLIS_OFFLINE_ONLY=$off "$K7/deb-kernel/test-deb-kernel.sh"
 	step verify-debian-image "$K7/debian/verify.sh"
 	step verify-release-image "$K7/debian/verify.sh" --release "$WORK/release"
