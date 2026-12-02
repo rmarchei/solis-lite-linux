@@ -3,9 +3,26 @@
 # Offline checks of the Debian image and of the tree it was packed from
 # (out/debian/rootfs).  Programs of the image run under qemu-user in the same
 # unprivileged namespace the build uses.  Exit status 0 = all passed.
+#
+#   verify.sh                 the image of debian/build.sh
+#   verify.sh --release DIR   a release (build-release.sh --out DIR, or its
+#                             downloaded assets): checksums, signature, boot
+#                             image, then the same checks on the tree unpacked
+#                             from its ext4 image
 here=$(cd "$(dirname "$0")" && pwd)
-out=${SOLIS_DEBIAN_OUT:-$(cd "$here/.." && pwd)/out/debian}
 ns="$here/ns.sh"
+rel=""
+case "$#:${1:-}" in
+0:) ;;
+2:--release) rel=$(cd "$2" && pwd) || exit 2 ;;
+*) sed -n '7,11p' "$0" >&2; exit 2 ;;
+esac
+if [ -z "$rel" ]; then
+	out=${SOLIS_DEBIAN_OUT:-$(cd "$here/.." && pwd)/out/debian}
+else
+	out=$(mktemp -d "${TMPDIR:-/tmp}/solis-verify-release.XXXXXX")
+	trap '"$ns" run rm -rf --one-file-system "$out"; rm -rf "$out"' EXIT
+fi
 R="$out/rootfs"
 img="$out/debian.img"
 fail=0
@@ -18,20 +35,138 @@ t() { # t <description> <command...>
 	if "$@" > "$out/verify.last" 2>&1; then ok "$d"; else bad "$d: $(tail -n 2 "$out/verify.last" | tr '\n' ' ')"; fi
 }
 inroot() { "$ns" chroot "$R" "$@"; }
+meta() { [ ! -f "$rel/RELEASE_META" ] || sed -n "s/^$1=//p" "$rel/RELEASE_META"; }
+one() { # one <glob in $rel>: the single file name that matches
+	n=0
+	for f in "$rel"/$1; do
+		[ -e "$f" ] || continue
+		n=$((n + 1))
+		m=${f##*/}
+	done
+	[ "$n" = 1 ] && echo "$m"
+}
+
+# unpack: the image's tree in $R, every entry's mode and owner as in the
+# image (debugfs rdump chowns after chmod, which drops setuid and setgid)
+unpack() {
+	"$ns" run python3 -I - "$img" "$R" <<'PY'
+import os, re, stat, subprocess, sys
+img, root = sys.argv[1:3]
+os.mkdir(root)
+r = subprocess.run(["debugfs", "-R", f'rdump / "{root}"', img], capture_output=True, text=True)
+errs = [ln for ln in r.stderr.splitlines() if ln and not ln.startswith("debugfs ")]
+if r.returncode or errs:
+    sys.exit("rdump: " + " / ".join(errs[:3]))
+dirs = ["/" + os.path.relpath(d, root) if d != root else "/" for d, _, _ in os.walk(root)]
+cmds = "".join(f'ls -l -p "{d}"\n' for d in dirs)
+listing = subprocess.run(["debugfs", "-f", "-", img], input=cmds, capture_output=True, text=True, check=True).stdout
+cur, seen, fixed, bad = None, 0, 0, []
+for ln in listing.splitlines():
+    if ln.startswith('debugfs: ls -l -p "'):
+        cur = ln[len('debugfs: ls -l -p "'):-1]
+        continue
+    m = re.fullmatch(r"/(\d+)/([0-7]+)/(\d+)/(\d+)/(.*)/(\d*)/", ln)
+    if not m or cur is None or m.group(1) == "0" or m.group(5) in ("", ".", ".."):
+        continue
+    mode, uid, gid = int(m.group(2), 8), int(m.group(3)), int(m.group(4))
+    path = os.path.join(root, cur.lstrip("/"), m.group(5))
+    seen += 1
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        bad.append(f"{path[len(root):]}: not unpacked")
+        continue
+    if stat.S_IFMT(st.st_mode) != stat.S_IFMT(mode) or (st.st_uid, st.st_gid) != (uid, gid):
+        bad.append(f"{path[len(root):]}: {st.st_mode:o} {st.st_uid}:{st.st_gid}, image {mode:o} {uid}:{gid}")
+    elif not stat.S_ISLNK(mode) and stat.S_IMODE(st.st_mode) != stat.S_IMODE(mode):
+        if stat.S_IMODE(st.st_mode) | 0o7000 != stat.S_IMODE(mode) | 0o7000:
+            bad.append(f"{path[len(root):]}: mode {st.st_mode:o}, image {mode:o}")
+        else:
+            os.chmod(path, stat.S_IMODE(mode))
+            fixed += 1
+print(f"{seen} entries as in the image, {fixed} setuid/setgid/sticky bits restored")
+if bad or seen < 1000:
+    sys.exit("\n".join(bad[:10]) or f"only {seen} entries")
+PY
+}
+
+if [ -n "$rel" ]; then
+	echo "== release $rel"
+	BOOT=$(meta BOOT_IMG)
+	[ -n "$BOOT" ] || BOOT=$(one 'solis-boot-*.img') || { echo "$rel: not one solis-boot-*.img" >&2; exit 1; }
+	ZST=$(meta ROOTFS_ZST)
+	[ -n "$ZST" ] || ZST=$(one 'solis-debian-13-armhf-r*.img.zst') || { echo "$rel: not one solis-debian-13-armhf-r*.img.zst" >&2; exit 1; }
+	REV=${ZST#solis-debian-13-armhf-r}
+	REV=${REV%.img.zst}
+	[ -z "$(meta REV)" ] || [ "$(meta REV)" = "$REV" ] || { echo "$rel: RELEASE_META REV $(meta REV) is not $ZST's" >&2; exit 1; }
+	keyring=$(cd "$here/.." && pwd)/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
+	t "SHA256SUMS verifies" sh -c "cd '$rel' && sha256sum --strict -c SHA256SUMS"
+	if [ -f "$rel/SHA256SUMS.asc" ]; then
+		t "SHA256SUMS.asc is a signature of the archive key" gpgv --keyring "$keyring" "$rel/SHA256SUMS.asc" "$rel/SHA256SUMS"
+	else
+		echo "  --    no SHA256SUMS.asc (an unsigned local build)"
+	fi
+	t "solis-archive-keyring.pgp is the repository's keyring" cmp "$rel/solis-archive-keyring.pgp" "$keyring"
+	t "$BOOT passes the LK checks" python3 "$here/../tools/mkbootimg_solis.py" check "$rel/$BOOT"
+	if [ -n "$(meta ROOTFS_RAW_SHA256)" ]; then
+		t "$ZST decompresses to ROOTFS_RAW_SHA256" sh -c \
+			"zstd -q -dc '$rel/$ZST' > '$img' && [ \"\$(sha256sum < '$img' | cut -c1-64)\" = '$(meta ROOTFS_RAW_SHA256)' ]"
+	else
+		t "$ZST decompresses (no RELEASE_META: its raw SHA-256 is not known)" sh -c "zstd -q -dc '$rel/$ZST' > '$img'"
+	fi
+	if ! unpack > "$out/unpack.log" 2>&1; then
+		bad "unpacking the image's tree: $(tail -n 3 "$out/unpack.log" | tr '\n' ' ')"
+		exit 1
+	fi
+	ok "the image's tree unpacked: $(tail -n 1 "$out/unpack.log")"
+	KREL=$(meta KREL)
+	[ -n "$KREL" ] || KREL=$(cd "$R/boot" && ls solis-boot-*.img 2>/dev/null | sed 's/^solis-boot-//; s/\.img$//')
+	cp "$R/etc/solis/release" "$out/release.txt"
+	: > "$out/authorized_keys"
+	"$ns" run "$here/hash-tree.sh" "$R" > "$out/rootfs.sha256"
+	inroot dpkg-query -W -f '${Package} ${Version} ${Architecture}\n' | sort > "$out/packages.manifest"
+	"$ns" run find "$R" -xdev > "$out/rootfs.files"
+	sz=$(meta SIZE_MIB)
+	if [ -n "$sz" ]; then
+		blocks=$((sz * 256))
+	else
+		blocks=$(dumpe2fs -h "$img" 2>/dev/null | sed -n 's/^Block count: *//p')
+	fi
+	want_release="Solis Lite Debian release image"
+else
+	blocks=786432
+	want_release="Solis Lite Debian image"
+fi
 
 echo "== image"
-t "sha256 matches debian.img.sha256" sh -c "cd '$out' && sha256sum -c debian.img.sha256"
-t "gzip copy decompresses to the same image" sh -c "[ \"\$(gzip -dc '$out/debian.img.gz' | sha256sum | cut -d' ' -f1)\" = \"\$(cut -d' ' -f1 '$out/debian.img.sha256')\" ]"
+if [ -z "$rel" ]; then
+	t "sha256 matches debian.img.sha256" sh -c "cd '$out' && sha256sum -c debian.img.sha256"
+	t "gzip copy decompresses to the same image" sh -c "[ \"\$(gzip -dc '$out/debian.img.gz' | sha256sum | cut -d' ' -f1)\" = \"\$(cut -d' ' -f1 '$out/debian.img.sha256')\" ]"
+fi
 t "e2fsck -fn: clean" e2fsck -fn "$img"
 f=$(dumpe2fs -h "$img" 2>/dev/null)
 echo "$f" | grep -q '^Filesystem volume name: *solis-debian$' && ok "label solis-debian" || bad "label"
 echo "$f" | grep -q '^Filesystem state: *clean$' && ok "state clean" || bad "state"
 echo "$f" | grep -q 'has_journal' && ok "journal present" || bad "no journal"
-[ "$(echo "$f" | sed -n 's/^Block count: *//p')" = 786432 ] && ok "3072 MiB (786432 blocks of 4096)" || bad "size"
+[ "$(echo "$f" | sed -n 's/^Block count: *//p')" = "$blocks" ] && ok "$((blocks / 256)) MiB ($blocks blocks of 4096)" || bad "size"
 [ "$(echo "$f" | sed -n 's/^Reserved GDT blocks: *//p')" -gt 0 ] 2>/dev/null && ok "reserved GDT blocks: can grow online to all of userdata (direct mode)" || bad "no reserved GDT blocks"
-[ "$(debugfs -R 'cat /etc/solis/release' "$img" 2>/dev/null | head -n1)" = "Solis Lite Debian image" ] && ok "image holds the tree (/etc/solis/release readable)" || bad "release file not in the image"
+[ "$(debugfs -R 'cat /etc/solis/release' "$img" 2>/dev/null | head -n1)" = "$want_release" ] && ok "image holds the tree (/etc/solis/release readable)" || bad "release file not in the image"
 n=$(debugfs -R 'ls -l /dev' "$img" 2>/dev/null | grep . | grep -c -v ' \.\.\? *$')
 [ "$n" = 0 ] && ok "/dev is empty in the image (devtmpfs at run time)" || bad "/dev holds $n entries"
+if [ -n "$rel" ]; then
+	t "stage 3 boots it in direct mode (rootcheck.py, sandboxed)" "$here/sandbox.sh" --file "$img" --ro "$here" -- \
+		python3 "$here/rootcheck.py" /work/debian.img
+	grep -qx "revision: r$REV" "$out/release.txt" && grep -q "^kernel: $KREL " "$out/release.txt" &&
+		ok "/etc/solis/release names r$REV and $KREL" || bad "/etc/solis/release does not name r$REV and $KREL"
+	t "/boot/solis-boot-$KREL.img and the staged candidate are $BOOT" sh -c \
+		"cmp '$rel/$BOOT' '$R/boot/solis-boot-$KREL.img' && cmp '$rel/$BOOT' '$R/var/lib/solis/pending-boot/candidate.img'"
+	t "dpkg --verify: the 4 Solis packages as installed" inroot sh -c \
+		'[ -z "$(dpkg --verify solis-archive-keyring solis-system "linux-image-$1" linux-image-solis)" ]' sh "$KREL"
+	pv=$(meta PKG_VER)
+	pv=${pv:-$(awk '$1 == "linux-image-solis" { print $2 }' "$out/packages.manifest")}
+	t "solis-system 1.0-solis$REV and linux-image-solis $pv (solis$REV) installed" sh -c \
+		"grep -qx 'solis-system 1.0-solis$REV armhf' '$out/packages.manifest' && grep -qx 'linux-image-solis $pv armhf' '$out/packages.manifest' && case '$pv' in *solis$REV) ;; *) exit 1 ;; esac"
+fi
 
 echo "== programs of the image under qemu-user"
 # through a shell: started directly it would be PID 1 of the namespace and
@@ -749,8 +884,9 @@ if [ "$nk" != 0 ]; then
 else
 	ok "no personal SSH keys embedded by default (USB password login as solis + /dev/ttyACM0)"
 fi
-echo "        SSH public keys installed for solis/root: $nk (out/debian/authorized_keys; not printed)"
-echo "        packages: $(wc -l < "$out/packages.manifest"), tree: $(wc -l < "$out/rootfs.files") entries, $(du -sh "$out/debian.img.gz" | cut -f1) compressed"
+echo "        SSH public keys installed for solis/root: $nk (not printed)"
+if [ -n "$rel" ]; then z=$rel/$ZST; else z=$out/debian.img.gz; fi
+echo "        packages: $(wc -l < "$out/packages.manifest"), tree: $(wc -l < "$out/rootfs.files") entries, $(du -sh "$z" | cut -f1) compressed"
 
 rm -f "$out/verify.last" "$out/verify.pins"
 [ "$fail" = 0 ] && echo "ALL CHECKS PASSED" || echo "SOME CHECKS FAILED"
