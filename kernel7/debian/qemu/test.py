@@ -965,7 +965,7 @@ def test_wifi():
     virt_rel = rel_path.read_text().strip()
     ko_rel = f"lib/modules/{virt_rel}/kernel/drivers/misc/mediatek/connectivity/wlan/gen2/wlan_drv_gen2.ko"
 
-    print("== wifi: W1-W8, W13, W14a (packaging, regdb, timer/skip, off switches, pre-seeded stamp)", flush=True)
+    print("== wifi: W1-W8, W13, W14a (packaging, regdb, post-boot service/skip, off switches, pre-seeded stamp)", flush=True)
     img = work_copy("normal", "wifi1")
     pristine = outside_userdata(img)
     m, ok = boot_debian(img, "wifi-1")
@@ -973,12 +973,15 @@ def test_wifi():
         if not ok:
             return
         sh = m.sh
-        # W4: boot not held by Wi-Fi (reaches 'running' cleanly and solis-wifi.timer is active)
-        rc, o = sh("systemctl is-system-running --wait && cut -d. -f1 /proc/uptime && systemctl show -P ActiveState solis-wifi.timer", 300)
-        lines = o.splitlines()
-        up_s = int(lines[1]) if len(lines) >= 2 and lines[1].isdigit() else 999
-        check("W4: system reaches running cleanly and solis-wifi.timer is active",
-              len(lines) >= 3 and lines[0] == "running" and up_s < 90 and lines[2].strip() == "active", o)
+        # W4: boot reaches 'running' cleanly and solis-wifi.service is a non-blocking post-boot unit
+        rc, o = sh("echo STATE=$(systemctl is-system-running --wait); echo UP=$(cut -d. -f1 /proc/uptime); "
+                   "echo DEFDEP=$(systemctl show -P DefaultDependencies solis-wifi.service); "
+                   "echo AFTER=$(systemctl show -P After solis-wifi.service)", 300)
+        kv = dict(line.split("=", 1) for line in o.splitlines() if "=" in line)
+        up_s = int(kv["UP"]) if kv.get("UP", "").isdigit() else 999
+        check("W4: system reaches running cleanly and solis-wifi.service runs post-boot after multi-user.target",
+              kv.get("STATE") == "running" and up_s < 90
+              and kv.get("DEFDEP") == "no" and "multi-user.target" in kv.get("AFTER", "").split(), o)
 
         # W1: packages installed
         rc, o = sh("dpkg-query -W -f '${Package}=${db:Status-Abbrev}\\n' iw wpasupplicant wireless-regdb hostapd rfkill kmod | sort")
@@ -992,10 +995,10 @@ def test_wifi():
               len(rl) == 2 and rl[0].endswith("/regulatory.db-upstream") and rl[1].endswith("/regulatory.db.p7s-upstream"), o)
 
         # W3: units enabled/static/masked + systemd-analyze verify
-        rc, o = sh("for u in solis-wifi.timer solis-wifi.service hostapd.service solis-wifi-ap.service; do systemctl is-enabled $u 2>/dev/null || true; done")
-        check("W3a: unit enable states (timer enabled, service static, hostapd masked, ap static)",
-              o.splitlines() == ["enabled", "static", "masked", "static"], o)
-        rc, o = sh("systemd-analyze verify --man=no /etc/systemd/system/solis-wifi*.service /etc/systemd/system/solis-wifi.timer 2>&1 | grep -v -e 'Failed to connect' -e 'proceeding' -e 'not found' -e '^$' || true")
+        rc, o = sh("for u in solis-wifi.service hostapd.service solis-wifi-ap.service; do systemctl is-enabled $u 2>/dev/null || true; done; test ! -e /etc/systemd/system/solis-wifi.timer && echo NO_TIMER=1")
+        check("W3a: unit enable states (service enabled, no timer, hostapd masked, ap static)",
+              o.splitlines() == ["enabled", "masked", "static", "NO_TIMER=1"], o)
+        rc, o = sh("systemd-analyze verify --man=no /etc/systemd/system/solis-wifi*.service 2>&1 | grep -v -e 'Failed to connect' -e 'proceeding' -e 'not found' -e '^$' || true")
         check("W3b: systemd-analyze verify clean for solis-wifi units", o == "", o)
 
         # W13: default image is blob-free
@@ -1003,11 +1006,11 @@ def test_wifi():
         check("W13: default image has no mediatek/mt6739 files and release says 'wifi firmware: none'",
               o.splitlines() == ["1"], o)
 
-        # W5: wait for 5 s OnActiveSec timer -> clean skip under default WIFI_MODE=off
+        # W5: post-boot service start -> clean skip under default WIFI_MODE=off
         rc, o = sh("n=0; while [ $n -lt 60 ]; do "
-                   "ts=$(systemctl show -P SubState solis-wifi.timer 2>/dev/null); "
                    "sa=$(systemctl is-active solis-wifi.service 2>/dev/null); "
-                   "[ \"$ts\" = elapsed ] && [ \"$sa\" != activating ] && break; "
+                   "res=$(systemctl show -P Result solis-wifi.service 2>/dev/null); "
+                   "[ \"$sa\" != activating ] && [ \"$res\" = exec-condition ] && break; "
                    "sleep 1; n=$((n + 1)); done; "
                    "systemctl show -P ActiveState -P Result solis-wifi.service; "
                    "echo FAILED=$(systemctl --failed --no-legend --plain | wc -l); "
@@ -1016,7 +1019,7 @@ def test_wifi():
                    "echo FWPATH=$(cat /sys/module/firmware_class/parameters/path); "
                    "echo STATEDIR=$(ls -A /var/lib/solis/wifi | tr '\\n' ' '); "
                    "dmesg | grep 'wifi: skipped' | tail -n1", 150)
-        check("W5: timer fires after boot and skips cleanly (WIFI_MODE=off, 0 failed, 0 mods, empty path, no stamp)",
+        check("W5: post-boot service skips cleanly (WIFI_MODE=off, 0 failed, 0 mods, empty path, no stamp)",
               "inactive" in o and "exec-condition" in o and "FAILED=0" in o and "STATE=running" in o
               and "MODS=0" in o and "FWPATH=" in o and "STATEDIR=" in o and "skipped: WIFI_MODE=off" in o, o)
 
@@ -1136,7 +1139,7 @@ Environment=SOLIS_WIFI_REG_ROOT=/run/qemu-reg
 Environment=SOLIS_WIFI_GENPD_SUMMARY=/run/qemu-genpd
 EOF
 systemctl daemon-reload
-systemctl stop solis-wifi.timer solis-bt.timer 2>/dev/null || true
+systemctl stop solis-wifi.service solis-bt.service 2>/dev/null || true
 cat > /etc/solis/wifi.conf <<'EOF'
 WIFI_MODE=sta
 WIFI_COUNTRY=DE
@@ -1183,9 +1186,9 @@ echo STARTED""")
             rc, o = m2.sh("cat /var/lib/solis/wifi/modprobe.calls 2>/dev/null | wc -l")
             calls_before = o.strip()
             rc, o = m2.sh("n=0; while [ $n -lt 60 ]; do "
-                          "ts=$(systemctl show -P SubState solis-wifi.timer 2>/dev/null); "
                           "sa=$(systemctl is-active solis-wifi.service 2>/dev/null); "
-                          "[ \"$ts\" = elapsed ] && [ \"$sa\" != activating ] && break; "
+                          "res=$(systemctl show -P Result solis-wifi.service 2>/dev/null); "
+                          "[ \"$sa\" != activating ] && [ \"$res\" = exec-condition ] && break; "
                           "sleep 1; n=$((n + 1)); done; "
                           "echo RES=$(systemctl show -P Result solis-wifi.service); "
                           "echo DIS=$(cat /var/lib/solis/wifi/disabled 2>/dev/null); "
@@ -1196,7 +1199,7 @@ echo STARTED""")
                           "dmesg | grep 'wifi: DISABLED:' | tail -n1; "
                           "systemctl start solis-wifi.service || true; "
                           "echo NEXT_COND=$(systemctl show -P ConditionResult solis-wifi.service)", 150)
-            check("W9g: post-crash boot timer auto-disables Wi-Fi, does NOT re-call modprobe, 0 failed units",
+            check("W9g: post-crash boot service auto-disables Wi-Fi, does NOT re-call modprobe, 0 failed units",
                   "RES=exec-condition" in o and "the up step of an earlier run never finished" in o
                   and "ATT=no" in o and f"CALLS={calls_before}" in o and "STATE=running" in o
                   and "FAILED=0" in o and "wifi: DISABLED:" in o and "NEXT_COND=no" in o, o)
@@ -1217,7 +1220,7 @@ echo STARTED""")
     try:
         if ok:
             rc, o = m.script(f"""
-systemctl stop solis-wifi.timer solis-bt.timer 2>/dev/null || true
+systemctl stop solis-wifi.service solis-bt.service 2>/dev/null || true
 echo '{pins_b64}' | base64 -d > /etc/solis/wifi-firmware.pins
 echo '{unit_b64}' | base64 -d > /run/expected.unit.rec
 cat > /etc/solis/wifi.conf <<'EOF'

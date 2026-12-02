@@ -1169,7 +1169,7 @@ EOF
 	chmod 644 "$conf_tmp" || { echo "solis-wifi connect: failed setting mode 0644 on $conf_tmp" >&2; exit 1; }
 
 	# If --no-start was requested, durably place the off-switch BEFORE touching
-	# live configs so solis-wifi.timer can NEVER activate the radio.
+	# live configs so solis-wifi.service can NEVER activate the radio on boot.
 	if [ "$no_start" = 1 ]; then
 		sw_dir=$(dirname "$SWITCH")
 		[ -d "$sw_dir" ] || mkdir -p "$sw_dir" || { echo "solis-wifi connect: cannot create $sw_dir" >&2; exit 1; }
@@ -1228,7 +1228,7 @@ EOF
 
 	if [ "$no_start" = 1 ]; then
 		echo "solis-wifi: saved STA settings (country $cc) to $CONF and $wpa_conf (mode 0600)"
-		echo "solis-wifi: Wi-Fi kept disabled via $SWITCH (will not auto-start on boot timer; run 'sudo solis wifi enable && sudo systemctl start solis-wifi' to connect)"
+		echo "solis-wifi: Wi-Fi kept disabled via $SWITCH (will not auto-start on boot; run 'sudo solis wifi enable && sudo systemctl start solis-wifi' to connect)"
 		return 0
 	fi
 	echo "solis-wifi: saved STA settings (country $cc) to $CONF and $wpa_conf (mode 0600)"
@@ -1320,7 +1320,7 @@ enable) rm -f "$STATE/disabled" "$SWITCH"; sync -f "${SWITCH%/*}"
 		echo "Wi-Fi allowed again, but blocked this boot: $WHY"
 	fi ;;
 disable) touch "$SWITCH"; sync -f "${SWITCH%/*}"; systemctl stop solis-wifi ;;
-status) systemctl --no-pager status solis-wifi solis-wifi.timer | head -n 20
+status) systemctl --no-pager status solis-wifi | head -n 20
 	for f in attempt disabled preflight-ok; do [ -e "$STATE/$f" ] && echo "$f: $(cat "$STATE/$f")"; done
 	echo "CONSYS users: $(consys_users); unconfirmed off this boot: $(consys_unconfirmed); kernel Bluetooth state: $(consys_bt_state)"
 	ls "$NET" | grep -E '^(wlan0|ap0|p2p0)$' || true; iw reg get 2>/dev/null | sed -n '1,3p' ;;

@@ -1085,7 +1085,7 @@ enable)
 disable) touch "$SWITCH" && sync -f "${SWITCH%/*}"; systemctl stop solis-bt ;;
 # status: exit 1 when a record cannot be looked up (the state is not known
 # then: "unconfirmed off this boot" names every service it may hold)
-status) systemctl --no-pager status solis-bt solis-bt.timer | head -n 20
+status) systemctl --no-pager status solis-bt | head -n 20
 	st_rc=0
 	for f in attempt disabled retire-pending; do
 		consys_path_state "$STATE/$f"

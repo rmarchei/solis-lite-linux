@@ -185,7 +185,7 @@ t "sshd effective settings: USB address only, password only for solis on USB end
 t "default sudo user 'solis' exists (uid 1000, in sudo group, NOPASSWD sudoers valid)" inroot sh -c \
 	'[ "$(id -u solis)" = 1000 ] && id -nG solis | grep -qw sudo && sudo -V > /dev/null && visudo -cf /etc/sudoers.d/solis > /dev/null && sudo -l -U solis | grep -q "NOPASSWD: ALL"'
 t "systemd-analyze verify: the solis units" inroot sh -c \
-	'o=$(systemd-analyze verify --man=no /etc/systemd/system/solis-*.service /etc/systemd/system/solis-*.timer 2>&1 | grep -v -e "Failed to connect" -e "proceeding" -e "not found" -e "^$"); [ -z "$o" ] || { echo "$o"; exit 1; }'
+	'o=$(systemd-analyze verify --man=no /etc/systemd/system/solis-*.service 2>&1 | grep -v -e "Failed to connect" -e "proceeding" -e "not found" -e "^$"); [ -z "$o" ] || { echo "$o"; exit 1; }'
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "syntax of the solis scripts" inroot sh -c \
@@ -341,6 +341,7 @@ t "solis-status single-authority fault-red (mid-FIFO arrival, active WDT health,
 	 sed -e "s|^BAT=.*|BAT=$d/bat|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^POWER_CONF=.*|POWER_CONF=$d/power.conf|" \
 	     -e "s|^TELEM_CHG=.*|TELEM_CHG=$d/telem-chg|" -e "s|^TELEM_BAT=.*|TELEM_BAT=$d/telem-bat|" \
 	     -e "s|^MANUAL_LOCK=.*|MANUAL_LOCK=$d/manual-lock|" \
+	     -e "s|^RESTORE_REQ=.*|RESTORE_REQ=$d/restore-req|" \
 	     -e "s|/sys/class/leds/|$d/leds/|g" -e "s|/run/solis-led-flash|$d/flash-lock|g" \
 	     -e "s|sleep 1|sleep 0.1|g" -e "s|sleep 5|sleep 0.1|g" -e "s|sleep 2|sleep 0.1|g" \
 	     /usr/lib/solis/status > "$d/status-run"
@@ -460,11 +461,17 @@ MVEOF2
 	 grep -qx "9" "$d/leds/state_red/brightness"
 	 printf "hot\n" > "$d/chg/charge_guard"
 	 wait_eq "$d/leds/state_red/brightness" "20"
-	 printf "ok\n" > "$d/chg/charge_guard"
-	 wait_eq "$d/leds/state_red/brightness" "0"
-	 rm -f "$d/manual-lock"
+	 # Fast set+auto between polls during a continuing fault MUST still restore state_red=20!
+	 printf "20\n" > "$d/leds/state_red/max_brightness"
+	 SOLIS_LED_DIR="$d/leds" SOLIS_LED_MANUAL="$d/manual-lock" SOLIS_LED_RESTORE="$d/restore-req" \
+	   SOLIS_LED_POWER_CONF="$d/power.conf" /usr/sbin/solis-led set state_red 0 >/dev/null
+	 SOLIS_LED_DIR="$d/leds" SOLIS_LED_MANUAL="$d/manual-lock" SOLIS_LED_RESTORE="$d/restore-req" \
+	   SOLIS_LED_POWER_CONF="$d/power.conf" /usr/sbin/solis-led auto >/dev/null
+	 wait_eq "$d/leds/state_red/brightness" "20"
 	 wait_eq "$d/leds/state_bar0/brightness" "6"
 	 wait_eq "$d/leds/state_bar6/brightness" "6"
+	 printf "ok\n" > "$d/chg/charge_guard"
+	 wait_eq "$d/leds/state_red/brightness" "0"
 	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
 	 printf "0\n" > "$d/chg/online"
 	 # 5. powerbtn strict single-authority isolation: short-press animations (both known AND unknown capacity) MUST NEVER write state_red!
@@ -815,7 +822,7 @@ echo "== configuration"
 en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
 for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
 	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-charge.service solis-grow-root.service \
-	solis-boot-finalize.service solis-sshd-keygen.service solis-wifi.timer solis-bt.timer; do
+	solis-boot-finalize.service solis-sshd-keygen.service solis-wifi.service solis-bt.service; do
 	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
 done
 for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer \
@@ -843,15 +850,15 @@ c "retired bring-up units absent (no failsafe, boot-report, rtc-clock, cutover-c
 c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "grep -q SYSTEMD_WANTS etc/udev/rules.d/91-solis-ttygs0.rules && grep -q -- '--autologin root' 'etc/systemd/system/serial-getty@.service.d/autologin.conf'"
 c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
-c "Wi-Fi off by default (WIFI_MODE=off), OnActiveSec=5s timer, state directory empty, mode 700" \
-	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && grep -qx 'OnActiveSec=5s' etc/systemd/system/solis-wifi.timer && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+c "Wi-Fi off by default (WIFI_MODE=off), direct post-boot service (no timer), state directory empty, mode 700" \
+	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ ! -e etc/systemd/system/solis-wifi.timer ] && grep -qx 'DefaultDependencies=no' etc/systemd/system/solis-wifi.service && grep -q '^After=.*multi-user\.target' etc/systemd/system/solis-wifi.service && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
 c "no trial-boot SSH hold drop-in shipped" "[ ! -e etc/systemd/system/ssh.service.d/10-solis-trial.conf ]"
 c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, auto-apply boot default, and /usr CLI paths" \
 	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && grep -qx 'AUTO_APPLY=yes' etc/solis/boot.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-led ] && [ -x usr/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
-c "Bluetooth off by default (BT_MODE=off), OnActiveSec=10s timer, bt.conf 0600 root, state directory empty, mode 700" \
-	"grep -qx 'BT_MODE=off *#.*' etc/solis/bt.conf && grep -qx 'OnActiveSec=10s' etc/systemd/system/solis-bt.timer && [ \"\$(stat -c '%a %u %g' etc/solis/bt.conf)\" = '600 0 0' ] && [ -z \"\$(ls -A var/lib/solis/bt)\" ] && [ \"\$(stat -c %a var/lib/solis/bt)\" = 700 ]"
+c "Bluetooth off by default (BT_MODE=off), direct post-boot service (no timer), bt.conf 0600 root, state directory empty, mode 700" \
+	"grep -qx 'BT_MODE=off *#.*' etc/solis/bt.conf && [ ! -e etc/systemd/system/solis-bt.timer ] && grep -qx 'DefaultDependencies=no' etc/systemd/system/solis-bt.service && grep -q '^After=.*multi-user\.target.*solis-wifi\.service' etc/systemd/system/solis-bt.service && [ \"\$(stat -c '%a %u %g' etc/solis/bt.conf)\" = '600 0 0' ] && [ -z \"\$(ls -A var/lib/solis/bt)\" ] && [ \"\$(stat -c %a var/lib/solis/bt)\" = 700 ]"
 c "bluetooth.service disabled, btmtkstp blacklisted, no Bluetooth address record outside RAM" \
 	"[ \"\$(readlink etc/systemd/system/dbus-org.bluez.service 2>/dev/null)\" = '' ] && ! ls etc/systemd/system/*.wants/bluetooth.service 2>/dev/null | grep -q . && grep -qx 'blacklist btmtkstp' etc/modprobe.d/solis-bt.conf && ! find . -xdev -path '*nvram/BT_Addr' | grep -q ."
 c "modprobe.d blacklists the five vendor modules" \

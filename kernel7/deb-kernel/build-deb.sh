@@ -485,6 +485,30 @@ if [ "${1:-}" = configure ]; then
 			ln -s "/etc/systemd/system/$u" "$uw"
 		fi
 	done
+	# Migrate solis-wifi / solis-bt from retired timers to direct post-boot services:
+	# create the replacement service link BEFORE removing the old timer link so an
+	# interrupted upgrade never loses enablement, and do not enable if the old timer
+	# was masked (/dev/null) or if an admin later disabled the service.
+	for u in solis-wifi solis-bt; do
+		tw="$R/etc/systemd/system/timers.target.wants/${u}.timer"
+		sw="$R/etc/systemd/system/multi-user.target.wants/${u}.service"
+		tm="$R/etc/systemd/system/${u}.timer"
+		had_timer=0
+		timer_masked=0
+		[ -L "$tw" ] && had_timer=1
+		if [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; then
+			timer_masked=1
+		fi
+		if [ -f "$R/etc/systemd/system/${u}.service" ] && [ ! -e "$sw" ] && [ ! -L "$sw" ]; then
+			if { [ "$had_timer" = 1 ] && [ "$timer_masked" = 0 ]; } || [ -z "${2:-}" ]; then
+				install -d -m 755 "$R/etc/systemd/system/multi-user.target.wants"
+				ln -s "/etc/systemd/system/${u}.service" "$sw"
+			fi
+		fi
+		if [ "$had_timer" = 1 ]; then
+			rm -f "$tw"
+		fi
+	done
 	if [ -f "$R/etc/motd" ]; then
 		cur_sha=$(sha256sum "$R/etc/motd" | cut -c1-64)
 		if [ "$cur_sha" = "$LEGACY_MOTD_SHA" ]; then
@@ -493,7 +517,7 @@ if [ "${1:-}" = configure ]; then
 	fi
 	if [ -z "$R" ] && [ -d /run/systemd/system ]; then
 		if command -v systemctl >/dev/null 2>&1; then
-			for old_u in solis-failsafe.service solis-boot-report.timer solis-boot-report.service solis-rtc-clock.service; do
+			for old_u in solis-failsafe.service solis-boot-report.timer solis-boot-report.service solis-rtc-clock.service solis-wifi.timer solis-bt.timer; do
 				systemctl stop "$old_u" >/dev/null 2>&1 || true
 			done
 			systemctl daemon-reload || true
@@ -582,7 +606,12 @@ if [ ! -f "$KR_VER_FILE" ]; then
 	echo "missing keyring version file: $KR_VER_FILE" >&2
 	exit 1
 fi
-KR_VER=$(tr -d '\r\n' < "$KR_VER_FILE")
+if [ "$(awk 'END { print NR }' "$KR_VER_FILE")" != 1 ]; then
+	echo "invalid multi-line or empty version in $KR_VER_FILE" >&2
+	exit 1
+fi
+IFS= read -r KR_VER < "$KR_VER_FILE" || true
+KR_VER=$(printf '%s' "$KR_VER" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
 if ! printf '%s\n' "$KR_VER" | grep -qE '^[0-9][A-Za-z0-9.+~-]{0,63}$' ||
 	printf '%s\n' "$KR_VER" | grep -q '\.\.' ||
 	printf '%s\n' "$KR_VER" | grep -q -- '-$'; then

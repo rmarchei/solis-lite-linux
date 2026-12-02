@@ -17,8 +17,8 @@ systemctl enable \
 	solis-grow-root.service \
 	solis-boot-finalize.service \
 	solis-sshd-keygen.service \
-	solis-wifi.timer \
-	solis-bt.timer
+	solis-wifi.service \
+	solis-bt.service
 # (the getty on the USB serial port is started by udev when ttyGS0 appears:
 # /etc/udev/rules.d/91-solis-ttygs0.rules)
 # headless: no display manager will ever want graphical.target
@@ -129,7 +129,5 @@ systemd-analyze verify --man=no \
 	/etc/systemd/system/solis-boot-finalize.service \
 	/etc/systemd/system/solis-sshd-keygen.service \
 	/etc/systemd/system/solis-wifi.service \
-	/etc/systemd/system/solis-wifi.timer \
 	/etc/systemd/system/solis-bt.service \
-	/etc/systemd/system/solis-bt.timer \
 	/etc/systemd/system/solis-wifi-ap.service 2>&1 | grep -v 'Failed to connect\|does not exist, proceeding\|Unit .* not found' || true

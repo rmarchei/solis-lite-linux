@@ -9,9 +9,13 @@ ConditionPathExists=!/var/lib/solis/bt/disabled
 # a firmware source exists: this unit's vendor partition, or an image built with blobs
 ConditionPathExists=|/dev/disk/by-partlabel/vendor
 ConditionPathExists=|/usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg
-# CONSYS steps are serialised by /run/solis-consys.lock; the ordering only
-# makes a shutdown take Bluetooth down before Wi-Fi
-After=local-fs.target systemd-udevd.service systemd-udev-trigger.service dbus.service solis-wifi.service
+# CONSYS steps are serialised by /run/solis-consys.lock; ordering runs
+# Bluetooth right after Wi-Fi on boot and stops it before Wi-Fi on shutdown,
+# without delaying multi-user.target itself (DefaultDependencies=no).
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service dbus.service multi-user.target solis-wifi.service
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
@@ -26,3 +30,6 @@ ExecStop=/usr/lib/solis/bt down
 TimeoutStartSec=1260
 TimeoutStopSec=240
 Restart=no
+
+[Install]
+WantedBy=multi-user.target

@@ -1,9 +1,0 @@
-[Unit]
-Description=Solis: Wi-Fi bring-up right after boot
-
-[Timer]
-OnActiveSec=5s
-AccuracySec=1s
-
-[Install]
-WantedBy=timers.target

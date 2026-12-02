@@ -22,6 +22,7 @@ POWER_CONF=/etc/solis/power.conf
 TELEM_CHG=/run/solis-status-chg
 TELEM_BAT=/run/solis-status-bat
 MANUAL_LOCK=/run/solis-led-manual
+RESTORE_REQ=/run/solis-led-restore
 
 rd1() {
 	_v=
@@ -290,22 +291,58 @@ while :; do
 		restore_red=1
 		restore_chg=1
 		restore_bat=1
+	elif [ -e "$RESTORE_REQ" ]; then
+		rm -f "$RESTORE_REQ" 2>/dev/null || true
+		restore_red=1
+		restore_chg=1
+		restore_bat=1
 	fi
 
 	# 4. Strict single authority for state_red: apply immediately regardless of
 	#    /run/solis-led-flash or battery telemetry readiness. In manual LED mode
 	#    (solis led ...), real safety faults STILL override state_red=20 while
 	#    non-fault manual edits are left untouched until 'solis led auto'.
+	#    During an active fault, always verify state_red stays solid 20 even if
+	#    something cleared it between polls.
 	if [ "$manual" = 0 ]; then
+		need_red=0
 		if [ "$red" != "$prev_red" ] || [ "$restore_red" = 1 ]; then
+			need_red=1
+		elif [ "$red" = fault ]; then
+			rd1 /sys/class/leds/state_red/brightness
+			if [ "$_v" != 20 ]; then
+				need_red=1
+			else
+				rd1 /sys/class/leds/state_red/trigger
+				case "$_v" in
+				none|*'['none']'*) ;;
+				*) need_red=1 ;;
+				esac
+			fi
+		fi
+		if [ "$need_red" = 1 ]; then
 			apply_red_led "$red"
 			prev_red=$red
 			restore_red=0
 		fi
 	else
 		if [ "$red" = fault ]; then
-			rd1 /sys/class/leds/state_red/brightness
-			if [ "$prev_red" != fault ] || [ "$_v" != 20 ]; then
+			need_red=0
+			if [ "$prev_red" != fault ]; then
+				need_red=1
+			else
+				rd1 /sys/class/leds/state_red/brightness
+				if [ "$_v" != 20 ]; then
+					need_red=1
+				else
+					rd1 /sys/class/leds/state_red/trigger
+					case "$_v" in
+					none|*'['none']'*) ;;
+					*) need_red=1 ;;
+					esac
+				fi
+			fi
+			if [ "$need_red" = 1 ]; then
 				apply_red_led fault
 				prev_red=fault
 			fi

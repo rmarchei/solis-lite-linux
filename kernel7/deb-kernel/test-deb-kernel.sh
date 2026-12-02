@@ -512,6 +512,8 @@ printf 'CUSTOM_MOTD\n' > "$SIM/etc/motd"
 ln -sf /etc/systemd/system/solis-failsafe.service "$SIM/etc/systemd/system/sysinit.target.wants/solis-failsafe.service"
 ln -sf /etc/systemd/system/solis-rtc-clock.service "$SIM/etc/systemd/system/sysinit.target.wants/solis-rtc-clock.service"
 ln -sf /etc/systemd/system/solis-boot-report.timer "$SIM/etc/systemd/system/timers.target.wants/solis-boot-report.timer"
+ln -sf /etc/systemd/system/solis-wifi.timer "$SIM/etc/systemd/system/timers.target.wants/solis-wifi.timer"
+ln -sf /etc/systemd/system/solis-bt.timer "$SIM/etc/systemd/system/timers.target.wants/solis-bt.timer"
 ln -sf /usr/local/lib/solis/wifi "$SIM/usr/local/sbin/solis-wifi"
 ln -sf /usr/local/lib/solis/bt "$SIM/usr/local/sbin/solis-bt"
 printf '#!/bin/sh\necho admin\n' > "$SIM/usr/local/sbin/my-admin-tool"
@@ -520,7 +522,7 @@ printf '#!/bin/sh\necho admin\n' > "$SIM/usr/local/sbin/my-admin-tool"
 	rm -rf unpack_sys && mkdir unpack_sys && cd unpack_sys
 	ar x "$DEB1/$SYS_DEB"
 	tar -xzf control.tar.gz
-	SOLIS_ROOT="$SIM" sh ./postinst configure
+	SOLIS_ROOT="$SIM" sh ./postinst configure 1.0-solis31
 )
 grep -q '^CUSTOM_WIFI=keep$' "$SIM/etc/solis/wifi.conf"
 [ -f "$SIM/etc/solis/charge.conf" ]
@@ -530,10 +532,33 @@ grep -q '^CUSTOM_MOTD$' "$SIM/etc/motd"
 [ ! -L "$SIM/etc/systemd/system/sysinit.target.wants/solis-failsafe.service" ]
 [ ! -L "$SIM/etc/systemd/system/sysinit.target.wants/solis-rtc-clock.service" ]
 [ ! -L "$SIM/etc/systemd/system/timers.target.wants/solis-boot-report.timer" ]
+[ ! -L "$SIM/etc/systemd/system/timers.target.wants/solis-wifi.timer" ]
+[ ! -L "$SIM/etc/systemd/system/timers.target.wants/solis-bt.timer" ]
+[ "$(readlink "$SIM/etc/systemd/system/multi-user.target.wants/solis-wifi.service")" = "/etc/systemd/system/solis-wifi.service" ]
+[ "$(readlink "$SIM/etc/systemd/system/multi-user.target.wants/solis-bt.service")" = "/etc/systemd/system/solis-bt.service" ]
 [ ! -L "$SIM/usr/local/sbin/solis-wifi" ] && [ ! -L "$SIM/usr/local/sbin/solis-bt" ]
 [ -f "$SIM/usr/local/sbin/my-admin-tool" ]
 [ -L "$SIM/etc/systemd/system/multi-user.target.wants/solis-grow-root.service" ]
-ok "solis-system postinst preserved user configs, retired old r24/r25 unit links & /usr/local symlinks, enabled solis-grow-root, kept admin /usr/local files"
+# Subsequent upgrade respects admin disabling solis-wifi.service
+rm -f "$SIM/etc/systemd/system/multi-user.target.wants/solis-wifi.service"
+(
+	cd "$WORK/unpack_sys"
+	SOLIS_ROOT="$SIM" sh ./postinst configure 1.0-solis32
+)
+[ ! -L "$SIM/etc/systemd/system/multi-user.target.wants/solis-wifi.service" ]
+# Masked old timer (/dev/null) with wants-link must NOT enable the new service
+MKMASK="$WORK/sim-masked-timer"
+mkdir -p "$MKMASK/etc/systemd/system/timers.target.wants"
+cp "$SIM/etc/systemd/system/solis-bt.service" "$MKMASK/etc/systemd/system/solis-bt.service"
+ln -sf /dev/null "$MKMASK/etc/systemd/system/solis-bt.timer"
+ln -sf /etc/systemd/system/solis-bt.timer "$MKMASK/etc/systemd/system/timers.target.wants/solis-bt.timer"
+(
+	cd "$WORK/unpack_sys"
+	SOLIS_ROOT="$MKMASK" sh ./postinst configure 1.0-solis31
+)
+[ ! -L "$MKMASK/etc/systemd/system/timers.target.wants/solis-bt.timer" ]
+[ ! -L "$MKMASK/etc/systemd/system/multi-user.target.wants/solis-bt.service" ]
+ok "solis-system postinst preserved user configs, retired old unit/timer links, migrated wifi/bt to direct services (respecting masked timers and later disable), kept admin /usr/local files"
 
 APT_T="$SIM/usr/share/solis-system/solis-apt.sources.example"
 for line in 'Types: deb' 'URIs: https://rmarchei.github.io/solis-lite-linux/' 'Suites: trixie' \
@@ -602,9 +627,14 @@ for _l in signal_white signal_red data_white data_red wifi_white wifi_red; do
 	printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/$_l/trigger"
 	for _a in delay_on delay_off pattern repeat device_name link tx rx; do : > "$LEDT/leds/$_l/$_a"; done
 done
+mkdir -p "$LEDT/leds/other_drv"
+printf '1\n' > "$LEDT/leds/other_drv/brightness"
+printf '1\n' > "$LEDT/leds/other_drv/max_brightness"
+printf 'none [default-on]\n' > "$LEDT/leds/other_drv/trigger"
 solis_led_run() {
 	SOLIS_LED_DIR="$LEDT/leds" \
 	SOLIS_LED_MANUAL="$LEDT/manual" \
+	SOLIS_LED_RESTORE="$LEDT/restore" \
 	SOLIS_LED_POWER_CONF="$LEDT/etc/power.conf" \
 	SOLIS_LED_NET_DIR="$LEDT/net" \
 	SOLIS_LED_WIFI_DISABLED="$LEDT/wifi-disabled" \
@@ -652,19 +682,27 @@ solis_led_run netdev signal_red wlan0 traffic 25% >/dev/null
 [ "$(cat "$LEDT/leds/signal_red/tx")" = 1 ]
 [ "$(cat "$LEDT/leds/signal_red/rx")" = 1 ]
 [ "$(cat "$LEDT/leds/signal_red/brightness")" = 64 ]
+printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/signal_white/trigger"
+solis_led_run heartbeat signal_white 40% >/dev/null
+[ "$(cat "$LEDT/leds/signal_white/trigger")" = heartbeat ]
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 102 ]
 # Idle policy read/write preserves other keys in power.conf
 solis_led_run idle dim >/dev/null
 [ "$(solis_led_run idle)" = "LED_BATTERY_IDLE=dim" ]
 grep -qx 'POWERBTN_HOLD_ACTION=poweroff' "$LEDT/etc/power.conf"
-# Auto restores triggers, clears unmanaged LEDs, restores wifi_white=64, removes manual lock
+# Auto restores Solis triggers only (leaves unrelated LEDs alone), requests status restore, removes manual lock
+printf 'none [default-on]\n' > "$LEDT/leds/other_drv/trigger"
 solis_led_run auto >/dev/null
 [ ! -e "$LEDT/manual" ]
+[ -e "$LEDT/restore" ]
+[ "$(cat "$LEDT/leds/other_drv/trigger")" = "none [default-on]" ]
 [ "$(cat "$LEDT/leds/signal_white/brightness")" = 0 ]
 [ "$(cat "$LEDT/leds/signal_red/brightness")" = 0 ]
 [ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
 [ "$(cat "$LEDT/leds/wifi_red/brightness")" = 0 ]
-# Interactive test sweep walks all 15 LEDs and restores auto mode on exit
-solis_led_run test 0.02 | grep -q 'wifi_red'
+# Interactive test sweep walks all 15 LEDs and restores auto mode on exit (capture full output to avoid SIGPIPE)
+LED_TEST_OUT=$(solis_led_run test 0.02)
+printf '%s\n' "$LED_TEST_OUT" | grep -q 'wifi_red'
 [ ! -e "$LEDT/manual" ]
 [ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
 # Negative fail-closed checks (rejects bad values/targets without touching LEDs)
@@ -1111,10 +1149,20 @@ ok "signed repository has pool/main, dists/trixie/main/binary-{armhf,all}/Packag
 
 gpgv --keyring "$WORK/expected.pgp" "$D/InRelease" 2>/dev/null
 gpgv --keyring "$WORK/expected.pgp" "$D/Release.gpg" "$D/Release" 2>/dev/null
-gpgv --keyring "$WORK/expected.pgp" --output - "$D/InRelease" 2>/dev/null | cmp -s - "$D/Release"
+gpgv --keyring "$WORK/expected.pgp" --output "$WORK/inrel.txt" "$D/InRelease" 2>/dev/null
+python3 - "$HERE/make-apt-repo.py" "$WORK/inrel.txt" "$D/Release" <<'PY'
+import runpy, sys
+m = runpy.run_path(sys.argv[1])
+fn = m["_inrelease_matches_release"]
+ir, rel = open(sys.argv[2], "rb").read(), open(sys.argv[3], "rb").read()
+assert fn(ir, rel), "InRelease plaintext differs from Release"
+assert fn(rel, rel) and fn(rel[:-1], rel), "exact and single-omitted-LF must pass"
+assert not fn(rel[:-2], rel), "two omitted bytes must fail"
+assert not fn(b"X" + rel[1:], rel), "modified byte must fail"
+PY
 cmp -s "$WORK/expected.pgp" "$R/solis-archive-keyring.pgp"
 grep -q -- '-----BEGIN PGP SIGNATURE-----' "$D/Release.gpg"
-ok "gpgv accepts InRelease (signing exactly Release) and Release.gpg with the independently exported keyring"
+ok "gpgv accepts InRelease (matching Release with GnuPG single-LF interop) and Release.gpg with the independently exported keyring"
 
 INDICES='main/binary-all/Packages
 main/binary-all/Packages.gz
@@ -1151,14 +1199,15 @@ cmp -s "$D/Release" "$UNSIGNED/dists/trixie/Release"
 diff -r "$R/pool" "$UNSIGNED/pool"
 ok "make-apt-repo.py verify passes; signing leaves Release byte-identical to the unsigned dry run"
 
-# an older kernel, two revisions of it, already published
+# an older kernel, two revisions of it, already published (strictly older than
+# both Debian trixie-backports 7.3.x and local 7.3.6 candidates)
 mkold() {
 	st="$WORK/old-stage-$1"
 	mkdir -p "$st/DEBIAN" "$st/boot"
-	printf 'older kernel %s\n' "$1" > "$st/boot/vmlinuz-7.3.5-solis-wifi7"
+	printf 'older kernel %s\n' "$1" > "$st/boot/vmlinuz-6.12.0-solis-wifi7"
 	cat > "$st/DEBIAN/control" <<EOF
-Package: linux-image-7.3.5-solis-wifi7
-Version: 7.3.5-$1
+Package: linux-image-6.12.0-solis-wifi7
+Version: 6.12.0-$1
 Architecture: armhf
 Maintainer: Solis test <test@example.invalid>
 Section: kernel
@@ -1166,7 +1215,7 @@ Priority: optional
 Description: older Solis Lite test kernel
  Kept in the pool across releases.
 EOF
-	python3 "$HERE/mkdeb.py" "$st" "$WORK/old/linux-image-7.3.5-solis-wifi7_7.3.5-$1_armhf.deb" >/dev/null
+	python3 "$HERE/mkdeb.py" "$st" "$WORK/old/linux-image-6.12.0-solis-wifi7_6.12.0-$1_armhf.deb" >/dev/null
 }
 mkold solis10
 mkold solis9
@@ -1180,7 +1229,7 @@ RM="$WORK/r-merged"
 for deb in "$WORK"/old/*.deb "$DEB1"/*.deb; do
 	cmp -s "$deb" "$RM/pool/main/$(basename "$deb")"
 done
-[ "$(grep '^Version: 7.3.5-' "$RM/dists/trixie/main/binary-armhf/Packages" | tr '\n' ' ')" = "Version: 7.3.5-solis9 Version: 7.3.5-solis10 " ]
+[ "$(grep '^Version: 6.12.0-' "$RM/dists/trixie/main/binary-armhf/Packages" | tr '\n' ' ')" = "Version: 6.12.0-solis9 Version: 6.12.0-solis10 " ]
 [ "$(grep '^Date:' "$RM/dists/trixie/Release")" = "$(grep '^Date:' "$WORK/r-old/dists/trixie/Release")" ]
 repo verify --repo "$RM" --keyring "$WORK/expected.pgp" >/dev/null
 ok "incremental merge keeps both older kernels byte-identical, sorts versions as dpkg does, never moves Date back"
@@ -1292,11 +1341,11 @@ cmp -s "$RM/dists/trixie/Release" "$WORK/r-pub/dists/trixie/Release"
 repo verify --repo "$WORK/r-pub" --keyring "$WORK/expected.pgp" >/dev/null
 ok "fetch over loopback HTTP verifies InRelease, Release.gpg, every index and pool file, and keeps the signed metadata (verify passes on the copy offline); the merged republish keeps all 7 packages"
 
-printf 'x' >> "$SITE/pool/main/linux-image-7.3.5-solis-wifi7_7.3.5-solis9_armhf.deb"
+printf 'x' >> "$SITE/pool/main/linux-image-6.12.0-solis-wifi7_6.12.0-solis9_armhf.deb"
 if repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-bad" >/dev/null 2>&1; then
 	fail "fetch accepted a tampered published .deb"
 fi
-cp "$RM/pool/main/linux-image-7.3.5-solis-wifi7_7.3.5-solis9_armhf.deb" "$SITE/pool/main/"
+cp "$RM/pool/main/linux-image-6.12.0-solis-wifi7_6.12.0-solis9_armhf.deb" "$SITE/pool/main/"
 printf '%s\n' "$SOLIS_TEST_PASSPHRASE" | GNUPGHOME="$GH" gpg --batch --quiet --pinentry-mode loopback \
 	--passphrase-fd 0 --quick-gen-key 'Solis Lite other key <other@example.invalid>' ed25519 sign 1d 2>/dev/null
 OTHER=$(GNUPGHOME="$GH" gpg --batch --with-colons --list-secret-keys 'other@example.invalid' 2>/dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
@@ -1335,7 +1384,7 @@ mkdir -p "$WORK/old2"
 mkold_pkg solis-system 1.0-solis24 all
 mkold_pkg solis-boot-tools 1.0-solis24 armhf
 mkold_pkg solis-archive-keyring 1.0-solis24 all
-mkold_pkg linux-image-solis 7.3.5-solis10 armhf "linux-image-7.3.5-solis-wifi7 (= 7.3.5-solis10), solis-system (>= 1.0-solis24)"
+mkold_pkg linux-image-solis 6.12.0-solis10 armhf "linux-image-6.12.0-solis-wifi7 (= 6.12.0-solis10), solis-system (>= 1.0-solis24)"
 signed --repo "$WORK/r-multi" --merge "$RM" "$WORK"/old2/*.deb >/dev/null
 [ "$(find "$WORK/r-multi/pool/main" -name '*.deb' | wc -l)" = 10 ]
 GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-multi" --keyring "$WORK/expected.pgp" \
@@ -1349,7 +1398,7 @@ done
 repo verify --repo "$WORK/r-pruned" --keyring "$WORK/expected.pgp" >/dev/null
 # Offline positive + negative check-upgrade & prune-latest guard tests against
 # a synthetic populated older signed repository (no network required).
-signed --repo "$WORK/r-old-full" "$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb "$WORK"/old2/*.deb >/dev/null
+signed --repo "$WORK/r-old-full" "$WORK"/old/linux-image-6.12.0-solis-wifi7_6.12.0-solis10_armhf.deb "$WORK"/old2/*.deb >/dev/null
 repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null
 if repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WORK"/old2/solis-system_1.0-solis24_all.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted a republished older package"
@@ -1360,9 +1409,9 @@ fi
 # downgraded keyring, all-unchanged set, and unchanged non-keyring fail closed.
 KR_DEB_PATH=$(echo "$DEB1"/solis-archive-keyring_*_all.deb)
 signed --repo "$WORK/r-same-kr" \
-	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
+	"$WORK"/old/linux-image-6.12.0-solis-wifi7_6.12.0-solis10_armhf.deb \
 	"$WORK"/old2/solis-system_1.0-solis24_all.deb \
-	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
+	"$WORK"/old2/linux-image-solis_6.12.0-solis10_armhf.deb \
 	"$KR_DEB_PATH" >/dev/null
 repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null
 if repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$KR_DEB_PATH" >/dev/null 2>&1; then
@@ -1379,31 +1428,31 @@ if repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" \
 fi
 mkold_pkg solis-archive-keyring 9999.1 all
 signed --repo "$WORK/r-newer-kr" \
-	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
+	"$WORK"/old/linux-image-6.12.0-solis-wifi7_6.12.0-solis10_armhf.deb \
 	"$WORK"/old2/solis-system_1.0-solis24_all.deb \
-	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
+	"$WORK"/old2/linux-image-solis_6.12.0-solis10_armhf.deb \
 	"$WORK"/old2/solis-archive-keyring_9999.1_all.deb >/dev/null
 if repo check-upgrade --repo "$WORK/r-newer-kr" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted a downgraded solis-archive-keyring"
 fi
 signed --repo "$WORK/r-same-sys" \
-	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
-	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
+	"$WORK"/old/linux-image-6.12.0-solis-wifi7_6.12.0-solis10_armhf.deb \
+	"$WORK"/old2/linux-image-solis_6.12.0-solis10_armhf.deb \
 	"$DEB1"/solis-system_*_armhf.deb \
 	"$KR_DEB_PATH" >/dev/null
 if repo check-upgrade --repo "$WORK/r-same-sys" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted an unchanged solis-system package"
 fi
 # prune-latest succeeds when solis-archive-keyring has an independent version (!= Solis rev)
-mkold_pkg solis-archive-keyring 2026.1 all
-signed --repo "$WORK/r-indep-kr" --merge "$WORK/r-multi" "$WORK"/old2/solis-archive-keyring_2026.1_all.deb >/dev/null
+mkold_pkg solis-archive-keyring 2027.1 all
+signed --repo "$WORK/r-indep-kr" --merge "$WORK/r-multi" "$WORK"/old2/solis-archive-keyring_2027.1_all.deb >/dev/null
 GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-indep-kr" --keyring "$WORK/expected.pgp" \
 	--repo "$WORK/r-pruned-indep" --url "https://example.invalid/solis/" \
 	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null
 [ "$(find "$WORK/r-pruned-indep/pool/main" -name '*.deb' | wc -l)" = 4 ]
-cmp -s "$WORK"/old2/solis-archive-keyring_2026.1_all.deb "$WORK/r-pruned-indep/pool/main/solis-archive-keyring_2026.1_all.deb"
+cmp -s "$WORK"/old2/solis-archive-keyring_2027.1_all.deb "$WORK/r-pruned-indep/pool/main/solis-archive-keyring_2027.1_all.deb"
 repo verify --repo "$WORK/r-pruned-indep" --keyring "$WORK/expected.pgp" >/dev/null
-rm -f "$WORK"/old2/solis-archive-keyring_9999.1_all.deb "$WORK"/old2/solis-archive-keyring_2026.1_all.deb
+rm -f "$WORK"/old2/solis-archive-keyring_9999.1_all.deb "$WORK"/old2/solis-archive-keyring_2027.1_all.deb
 
 if GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-old-full" --keyring "$WORK/expected.pgp" \
 	--repo "$WORK/r-bad-mixed" --url "https://example.invalid/solis/" \

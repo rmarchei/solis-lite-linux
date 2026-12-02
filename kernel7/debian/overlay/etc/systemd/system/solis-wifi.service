@@ -8,7 +8,13 @@ ConditionPathExists=!/var/lib/solis/wifi/disabled
 # a firmware source exists: this unit's vendor partition, or an image built with blobs
 ConditionPathExists=|/dev/disk/by-partlabel/vendor
 ConditionPathExists=|/usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg
-After=local-fs.target systemd-udevd.service systemd-udev-trigger.service systemd-networkd.service
+# Start right after multi-user.target (USB gadget, networkd, sshd already up)
+# without delaying multi-user.target itself (DefaultDependencies=no prevents
+# multi-user.target from adding an implicit After=solis-wifi.service).
+DefaultDependencies=no
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service systemd-networkd.service multi-user.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
@@ -24,3 +30,6 @@ ExecStop=/usr/lib/solis/wifi down
 TimeoutStartSec=900
 TimeoutStopSec=210
 Restart=no
+
+[Install]
+WantedBy=multi-user.target

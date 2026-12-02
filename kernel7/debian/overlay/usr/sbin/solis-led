@@ -5,6 +5,7 @@ set -eu
 
 LED_DIR=${SOLIS_LED_DIR:-/sys/class/leds}
 MANUAL_LOCK=${SOLIS_LED_MANUAL:-/run/solis-led-manual}
+RESTORE_REQ=${SOLIS_LED_RESTORE:-/run/solis-led-restore}
 POWER_CONF=${SOLIS_LED_POWER_CONF:-/etc/solis/power.conf}
 NET_DIR=${SOLIS_LED_NET_DIR:-/sys/class/net}
 WIFI_DISABLED=${SOLIS_LED_WIFI_DISABLED:-/var/lib/solis/wifi/disabled}
@@ -305,9 +306,9 @@ read_idle_policy() {
 }
 
 restore_auto() {
-	rm -f "$MANUAL_LOCK"
-	_ra_all=$(discover_all_leds)
-	for _ra_l in $_ra_all; do
+	# Reset only the 15 Solis ET6034A LEDs BEFORE releasing MANUAL_LOCK so we
+	# never touch unrelated LED drivers and never race with solis-status.
+	for _ra_l in $ALL_LEDS; do
 		_ra_p="$LED_DIR/$_ra_l"
 		if [ -w "$_ra_p/trigger" ]; then
 			printf 'none\n' > "$_ra_p/trigger" 2>/dev/null || true
@@ -330,6 +331,14 @@ restore_auto() {
 			if [ -w "$LED_DIR/wifi_red/brightness" ]; then printf '0\n' > "$LED_DIR/wifi_red/brightness" 2>/dev/null || true; fi
 		fi
 	fi
+	# Signal solis-status explicitly so even a fast set+auto between two polls
+	# always forces a full restore of state_red, data_white, and state_bar0..7.
+	_ra_rdir=$(dirname "$RESTORE_REQ")
+	if [ ! -d "$_ra_rdir" ]; then
+		mkdir -p "$_ra_rdir" 2>/dev/null || true
+	fi
+	printf 'restore\n' > "$RESTORE_REQ" 2>/dev/null || true
+	rm -f "$MANUAL_LOCK"
 }
 
 cmd_status() {
@@ -522,8 +531,10 @@ cmd_heartbeat() {
 	enter_manual_if_needed
 	for c_l in $TARGETS; do
 		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
-		set_steady_one "$c_l" "$c_v"
+		# Activate heartbeat first, then write brightness so ledtrig-heartbeat's
+		# LED_BLINK_SW path applies the requested blink_brightness cleanly.
 		write_sysfs "$LED_DIR/$c_l/trigger" heartbeat
+		write_sysfs "$LED_DIR/$c_l/brightness" "$c_v"
 	done
 }
 
