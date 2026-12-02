@@ -16,9 +16,10 @@
 # serve exactly this revision.  --verify downloads a release's assets and runs
 # debian/verify.sh --release on them (signature, checksums, boot image, the
 # image's tree, as this tree expects it: run it from the commit the release
-# was built from), then fetches the apt repository anew: it must verify
-# against the archive key and serve this revision or, for an older release, a
-# newer one (a warning); --no-pages leaves the repository out.
+# was built from); a tag r<N> must hold revision N.  Then it fetches the apt
+# repository anew: it must verify against the archive key and serve this
+# revision or, for an older release, a newer one (a warning); --no-pages
+# leaves the repository out.  After a dispatch the release must hold --rev.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -33,7 +34,7 @@ YES=0
 VERIFY=""
 
 usage() {
-	sed -n '3,21p' "$0" >&2
+	sed -n '3,22p' "$0" >&2
 	exit 2
 }
 
@@ -59,7 +60,7 @@ die() {
 command -v gh > /dev/null || die "gh is not installed"
 gh auth status > /dev/null 2>&1 || die "gh is not logged in (gh auth login)"
 
-# verify <tag> <pages: exact|newer-ok|skip>
+# verify <tag> <pages: exact|newer-ok|skip> [<revision the assets must be>]
 verify() {
 	case "$1" in '' | -* | *[!A-Za-z0-9._+-]*) die "invalid release tag '$1'" ;; esac
 	mkdir -p "$REPO/out/ci" || die "cannot create $REPO/out/ci"
@@ -75,6 +76,7 @@ verify() {
 		rev=${rev%.img.zst}
 	done
 	case "$rev" in '' | *[!0-9]*) die "$1 has no solis-debian-13-armhf-r<rev>.img.zst" ;; esac
+	[ -z "${3:-}" ] || [ "$rev" = "$3" ] || die "release $1 holds r$rev, not r$3"
 	if [ "$2" = skip ]; then
 		echo "ok: release $1 (r$rev) verifies; the apt repository was not checked (--no-pages)"
 		rm -rf "$W"
@@ -99,7 +101,11 @@ verify() {
 }
 
 if [ -n "$VERIFY" ]; then
-	if [ "$PAGES" = true ]; then verify "$VERIFY" newer-ok; else verify "$VERIFY" skip; fi
+	case "$VERIFY" in
+	r[1-9] | r[1-9][0-9] | r[1-9][0-9][0-9] | r[1-9][0-9][0-9][0-9]) want=${VERIFY#r} ;;
+	*) want="" ;;
+	esac
+	if [ "$PAGES" = true ]; then verify "$VERIFY" newer-ok "$want"; else verify "$VERIFY" skip "$want"; fi
 	exit 0
 fi
 
@@ -136,4 +142,4 @@ done
 [ -n "$run" ] || die "the dispatched run did not show up: gh run list --workflow $WF"
 echo "run $run: $(gh run view "$run" --json url --jq .url)"
 gh run watch "$run" --exit-status || die "run $run failed"
-if [ "$PAGES" = true ]; then verify "$TAG" exact; else verify "$TAG" skip; fi
+if [ "$PAGES" = true ]; then verify "$TAG" exact "$REV"; else verify "$TAG" skip "$REV"; fi

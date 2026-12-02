@@ -12,14 +12,16 @@
 #                             the archive key's signature of SHA256SUMS (only
 #                             --allow-unsigned, for a local build, accepts no
 #                             .asc), SHA256SUMS lists exactly the boot image,
-#                             the rootfs .img.zst, the keyring (and the .deb
-#                             archive) and every one matches; RELEASE_META,
-#                             unsigned, only adds expectations.  Then the same
-#                             checks on the tree unpacked from its ext4 image.
+#                             the rootfs .img.zst, the .deb archive
+#                             solis-debs-r<rev>.tar and the keyring, every one
+#                             matches, and no other .deb archive is there;
+#                             RELEASE_META, unsigned, only adds expectations.
+#                             Then the same checks on the tree unpacked from
+#                             its ext4 image.
 here=$(cd "$(dirname "$0")" && pwd)
 ns="$here/ns.sh"
 usage() {
-	sed -n '7,17p' "$0" >&2
+	sed -n '7,20p' "$0" >&2
 	exit 2
 }
 rel=""
@@ -140,15 +142,19 @@ if [ -n "$rel" ]; then
 		*) refuse "SHA256SUMS lists $name, which is not a release asset" ;;
 		esac
 	done < "$rel/SHA256SUMS"
-	[ -n "$BOOT" ] && [ -n "$ZST" ] && [ "$KEYS" = 1 ] ||
-		refuse "SHA256SUMS does not list exactly one boot image, one rootfs .img.zst and solis-archive-keyring.pgp"
+	[ -n "$BOOT" ] && [ -n "$ZST" ] && [ -n "$DEBS" ] && [ "$KEYS" = 1 ] ||
+		refuse "SHA256SUMS does not list exactly one boot image, one rootfs .img.zst, one solis-debs-r<rev>.tar and solis-archive-keyring.pgp"
 	REV=${ZST#solis-debian-13-armhf-r}
 	REV=${REV%.img.zst}
 	valid "$REV" '[1-9][0-9]{0,5}' || refuse "$ZST does not name a revision"
-	[ -z "$DEBS" ] || [ "$DEBS" = "solis-debs-r$REV.tar" ] || refuse "$DEBS is not r$REV's"
+	[ "$DEBS" = "solis-debs-r$REV.tar" ] || refuse "$DEBS is not r$REV's"
+	for f in "$rel"/solis-debs-*.tar; do
+		[ -e "$f" ] || [ -L "$f" ] || continue
+		[ "${f##*/}" = "$DEBS" ] || refuse "$rel holds ${f##*/}, which SHA256SUMS does not list"
+	done
 	(cd "$rel" && sha256sum --strict --quiet -c SHA256SUMS) > "$out/verify.last" 2>&1 ||
 		refuse "SHA256SUMS does not verify: $(tail -n 2 "$out/verify.last" | tr '\n' ' ')"
-	ok "SHA256SUMS lists exactly $BOOT, $ZST, ${DEBS:+$DEBS, }solis-archive-keyring.pgp, and all of them match"
+	ok "SHA256SUMS lists exactly $BOOT, $ZST, $DEBS, solis-archive-keyring.pgp, and all of them match"
 	cmp -s "$rel/solis-archive-keyring.pgp" "$keyring" || refuse "solis-archive-keyring.pgp is not the repository's keyring"
 	ok "solis-archive-keyring.pgp is the repository's keyring"
 	for k in BOOT_IMG ROOTFS_ZST REV KREL PKG_VER ROOTFS_RAW_SHA256 SIZE_MIB; do

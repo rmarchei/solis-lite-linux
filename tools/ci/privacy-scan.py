@@ -61,7 +61,7 @@ def load_allow():
             parts = line.split()
             if len(parts) not in (2, 3):
                 sys.exit(f"privacy-allow.txt:{n}: expected '<check> <path glob> [<value>]'")
-            rules.append((parts[0], parts[1], parts[2].lower() if len(parts) == 3 else None))
+            rules.append((parts[0], parts[1], parts[2].lower() if len(parts) == 3 else None, n))
     return rules
 
 
@@ -100,7 +100,7 @@ def main():
     used = set()
 
     def allowed(check, path, value=None):
-        for i, (c, glob, v) in enumerate(allow):
+        for i, (c, glob, v, _) in enumerate(allow):
             if c == check and fnmatch.fnmatchcase(path, glob) and (v is None or (value is not None and v == value.lower())):
                 used.add(i)
                 return True
@@ -176,9 +176,9 @@ def main():
 
     for check, path, line, what in sorted(set(findings)):
         print(f"FAIL {check:8} {path}{':%d' % line if line else ''}: {what}")
-    for i, (c, glob, v) in enumerate(allow):
+    for i, (c, glob, v, n) in enumerate(allow):
         if i not in used and not args.staged:
-            print(f"note: privacy-allow.txt entry '{c} {glob}{' ' + v if v else ''}' matched nothing: remove it")
+            print(f"note: privacy-allow.txt:{n}: the {c} entry for {glob}{' (with a value)' if v else ''} matched nothing: remove it")
     scope = "staged files" if args.staged else "files (tracked, or new and not ignored)"
     print(f"{len(paths)} {scope}; unit identifiers: " + ("checked" if ids else "SKIP (no hwparam.json)"))
     return 1 if findings else 0

@@ -18,3 +18,4 @@ home tools/ci/test-ci.sh alice
 email tools/ci/test-ci.sh corp.example.org
 imei tools/ci/test-ci.sh 356938035643809
 imei tools/ci/privacy-allow.txt 356938035643809
+mac tools/ci/test-ci.sh 00:de:ad:be:ef:01

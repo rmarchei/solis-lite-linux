@@ -96,21 +96,36 @@ fi
 q probe_end ok
 '
 
-# redact: MAC addresses, SSIDs, IPv6 addresses (compressed ones too) and every
-# IPv4 address but the USB link's 172.16.42.x, each token on its own
+# redact: every IPv4 address but the USB link's 172.16.42.x, then IPv6
+# addresses (compressed, full, or behind a "label:"), then MAC addresses (a
+# full IPv6 address holds MAC-like runs) and SSIDs, each token on its own
 redact() {
 	python3 -I -c '
 import re, sys
-mac = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
 v4 = re.compile(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9])")
-v6 = re.compile(r"(?<![0-9A-Za-z:.])(?=[0-9A-Fa-f:]*::|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f])[0-9A-Fa-f:]{2,39}(?![0-9A-Za-z:])")
+v6 = re.compile(r"(?<![0-9A-Za-z:.])(?:([A-Za-z][A-Za-z0-9_-]*:))??(?=[0-9A-Fa-f:]*::|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f])[0-9A-Fa-f:]{2,39}(?![0-9A-Za-z:.])")
+mac = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
 ssid = re.compile(r"(?i)(ssid[=: ]+)(\"[^\"]*\"|\x27[^\x27]*\x27|\S+)")
 for line in sys.stdin:
-    line = mac.sub("xx:xx:xx:xx:xx:xx", line)
     line = v4.sub(lambda m: m.group(0) if m.group(0).startswith("172.16.42.") else "x.x.x.x", line)
-    line = v6.sub("x:x::x", line)
+    line = v6.sub(lambda m: (m.group(1) or "") + "x:x::x", line)
+    line = mac.sub("xx:xx:xx:xx:xx:xx", line)
     sys.stdout.write(ssid.sub(lambda m: m.group(1) + "<ssid>", line))
 '
+}
+
+# ssh_reason <stderr file>: why ssh failed, without host names or addresses
+ssh_reason() {
+	for r in "Connection refused" "Connection timed out" "Operation timed out" "No route to host" \
+		"Network is unreachable" "Could not resolve hostname" "Permission denied" \
+		"Host key verification failed" "REMOTE HOST IDENTIFICATION HAS CHANGED" "Connection closed" \
+		"Connection reset"; do
+		if grep -qF "$r" "$1" 2> /dev/null; then
+			echo "$r"
+			return 0
+		fi
+	done
+	echo "ssh failed (run ssh -v by hand for details)"
 }
 
 get() { sed -n "s/^$1=//p" "$OUT" | tr '\037' '\n'; }
@@ -367,6 +382,24 @@ x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
 		echo "FAIL  self-test redact: $got"
 		fails=$((fails + 1))
 	fi
+	got=$(printf '%s\n' "full 2001:db8:11:22:33:44:55:66 peer:2001:db8::17 addr=fe80::7 dead:beef::1 mac 0a:1b:2c:3d:4e:5f" | redact)
+	want="full x:x::x peer:x:x::x addr=x:x::x x:x::x mac xx:xx:xx:xx:xx:xx"
+	if [ "$got" = "$want" ]; then
+		echo "ok    self-test redact (a full IPv6 address is not taken for a MAC address; label:IPv6)"
+	else
+		echo "FAIL  self-test redact: $got"
+		fails=$((fails + 1))
+	fi
+	printf 'ssh: connect to host box.lan port 22: Connection refused\n' > "$ST/ssh.err"
+	printf 'ssh: Could not resolve hostname 10.9.8.7: Name or service not known\n' > "$ST/ssh2.err"
+	printf 'Warning: Permanently added fe80::1%%usb0\nsomething odd at box.lan\n' > "$ST/ssh3.err"
+	if [ "$(ssh_reason "$ST/ssh.err")" = "Connection refused" ] && [ "$(ssh_reason "$ST/ssh2.err")" = "Could not resolve hostname" ] &&
+		[ "$(ssh_reason "$ST/ssh3.err")" = "ssh failed (run ssh -v by hand for details)" ]; then
+		echo "ok    self-test ssh_reason (only a known reason, never a host or address)"
+	else
+		echo "FAIL  self-test ssh_reason: $(ssh_reason "$ST/ssh.err") / $(ssh_reason "$ST/ssh2.err") / $(ssh_reason "$ST/ssh3.err")"
+		fails=$((fails + 1))
+	fi
 	if grep -q "printf '  INTEGRITY=%s" "$REPO/kernel7/deb-kernel/solis-boot-tools/usr/sbin/solis-bootimg"; then
 		echo "ok    self-test: the solis-bootimg stub prints INTEGRITY= indented as solis-bootimg status does"
 	else
@@ -379,10 +412,10 @@ x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
 	echo 4.4.146 > "$ST/stock/krel"
 	run_case stock-kernel 1 "$ST/stock" "kernel release 4.4.146"
 	cp -r "$ST/g2" "$ST/oldrev"
-	echo 30 > "$ST/oldrev/rev"
+	echo $((EXPECT_REV_T - 1)) > "$ST/oldrev/rev"
 	run_case old-kernel-revision 1 "$ST/oldrev" "kernel is r"
 	cp -r "$ST/g2" "$ST/oldsys"
-	echo 30 > "$ST/oldsys/sysrev"
+	echo $((EXPECT_REV_T - 1)) > "$ST/oldsys/sysrev"
 	run_case old-solis-system 1 "$ST/oldsys" "solis-system 1.0-solis"
 	cp -r "$ST/g2" "$ST/degraded"
 	echo degraded > "$ST/degraded/state"
@@ -437,16 +470,17 @@ while :; do
 		break
 	fi
 	if [ "$(date +%s)" -ge "$deadline" ]; then
-		echo "cannot reach $USER_NAME@$HOST: $(tail -n 1 "$CTL/err")" >&2
+		echo "cannot reach the device over SSH: $(ssh_reason "$CTL/err")" >&2
 		exit 1
 	fi
 	sleep 5
 done
 if ! printf '%s\n' "$PROBE" | sshc "PROBE_SUDO=$SUDO sh -s" > "$OUT" 2> "$CTL/err"; then
-	echo "the probe failed on $HOST: $(tail -n 3 "$CTL/err")" >&2
+	echo "the probe failed: $(ssh_reason "$CTL/err")" >&2
 fi
 {
-	echo "Solis smoke check of $USER_NAME@$HOST at $(date -u +%Y-%m-%dT%H:%M:%SZ) (tree $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null), expect r$EXPECT_REV)"
+	case "$HOST" in 172.16.42.*) shown=$HOST ;; *) shown="<host>" ;; esac
+	echo "Solis smoke check of $USER_NAME@$shown at $(date -u +%Y-%m-%dT%H:%M:%SZ) (tree $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null), expect r$EXPECT_REV)"
 	evaluate
 	echo "$NPASS PASS, $NFAIL FAIL, $NUNK UNKNOWN"
 } | redact | tee "$REPORT"

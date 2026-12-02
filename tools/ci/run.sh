@@ -76,13 +76,16 @@ die() {
 }
 
 if [ -n "$WORK" ]; then
+	case "$WORK" in /*) ;; *) WORK=./$WORK ;; esac
 	if [ -e "$WORK" ] || [ -L "$WORK" ]; then
 		[ -d "$WORK" ] && [ ! -L "$WORK" ] && [ -r "$WORK" ] || die "--work $WORK is not a readable directory"
-		[ -z "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ] || die "--work $WORK is not empty"
+		WORK=$(cd -- "$WORK" && pwd -P) || die "cannot enter --work $WORK"
+		entries=$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit) || die "cannot list --work $WORK"
+		[ -z "$entries" ] || die "--work $WORK is not empty"
 	else
 		mkdir -p -- "$WORK" || die "cannot create --work $WORK"
+		WORK=$(cd -- "$WORK" && pwd -P) || die "cannot enter --work $WORK"
 	fi
-	WORK=$(cd -- "$WORK" && pwd -P) || die "cannot enter --work $WORK"
 else
 	mkdir -p "$REPO/out/ci" || die "cannot create $REPO/out/ci"
 	WORK=$(mktemp -d "$REPO/out/ci/$TIER.XXXXXX") || die "cannot create a work directory in $REPO/out/ci"

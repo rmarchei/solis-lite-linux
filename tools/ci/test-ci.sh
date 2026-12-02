@@ -32,7 +32,6 @@ cleanup() {
 		GNUPGHOME="$T/gnupg" gpgconf --kill all 2> /dev/null || true
 		GNUPGHOME="$T/gnupg" gpgconf --remove-socketdir 2> /dev/null || true
 	fi
-	chmod -R u+w "$T" 2> /dev/null || true
 	rm -rf "$T"
 }
 trap cleanup EXIT
@@ -66,21 +65,20 @@ chmod 755 "$T/bin/rm"
 echo "== run.sh work directory"
 mkdir "$T/w1"
 echo keep > "$T/w1/keep"
-expect "a non-empty --work is refused" 1 "is not empty" -- "$HERE/run.sh" --work "$T/w1" fast
+expect "a non-empty --work is refused" 1 "is not empty" -- "$HERE/run.sh" --work "$T/w1" packages "$T/nothing"
 [ "$(ls -A "$T/w1")" = keep ] && [ "$(cat "$T/w1/keep")" = keep ] && ok "... and left as it was" || bad "a refused --work was changed"
 : > "$T/wfile"
-expect "a --work that is a file is refused" 1 "is not a readable directory" -- "$HERE/run.sh" --work "$T/wfile" fast
+expect "a --work that is a file is refused" 1 "is not a readable directory" -- "$HERE/run.sh" --work "$T/wfile" packages "$T/nothing"
 mkdir -p "$T/fake/tools/ci"
 cp "$HERE/run.sh" "$T/fake/tools/ci/"
 : > "$T/fake/out"
 RM_LOG=$T/rm1.log
 export RM_LOG
-expect "out/ci that cannot be made stops run.sh" 1 "cannot create" -- env PATH="$T/bin:$PATH" "$T/fake/tools/ci/run.sh" fast
+expect "out/ci that cannot be made stops run.sh" 1 "cannot create" -- env PATH="$T/bin:$PATH" "$T/fake/tools/ci/run.sh" packages "$T/nothing"
 [ ! -e "$RM_LOG" ] && ok "... before any rm" || bad "run.sh ran rm after a failed setup: $(tr '\n' ' ' < "$RM_LOG")"
-mkdir "$T/ro"
-chmod 555 "$T/ro"
+: > "$T/rofile"
 RM_LOG=$T/rm2.log
-expect "a --work that cannot be made stops run.sh" 1 "cannot create --work" -- env PATH="$T/bin:$PATH" "$HERE/run.sh" --work "$T/ro/w" fast
+expect "a --work that cannot be made (a file as its parent) stops run.sh" 1 "cannot create --work" -- env PATH="$T/bin:$PATH" "$HERE/run.sh" --work "$T/rofile/w" packages "$T/nothing"
 [ ! -e "$RM_LOG" ] && ok "... before any rm" || bad "run.sh ran rm after a failed setup: $(tr '\n' ' ' < "$RM_LOG")"
 RM_LOG=$T/rm3.log
 expect "a new --work runs the tier" 1 "packages: 0 passed, 1 failed" -- env PATH="$T/bin:$PATH" "$HERE/run.sh" --work "$T/w2" packages "$T/nothing"
@@ -89,6 +87,16 @@ if grep -qx "$T/w2/tmp" "$RM_LOG" && ! grep -v -e '^-' -e "^$T/" "$RM_LOG" | gre
 else
 	bad "cleanup rm arguments: $(tr '\n' ' ' < "$RM_LOG")"
 fi
+mkdir -p "$T/cwd1/-workspace" "$T/cwd2/-workspace"
+echo keep > "$T/cwd1/-workspace/keep"
+expect "a non-empty relative --work starting with '-' is refused" 1 "is not empty" -- \
+	sh -c 'cd "$1" && exec "$2" --work -workspace packages "$3"' sh "$T/cwd1" "$HERE/run.sh" "$T/nothing"
+[ "$(ls -A "$T/cwd1/-workspace")" = keep ] && ok "... and left as it was" || bad "a refused --work -workspace was changed"
+RM_LOG=$T/rm4.log
+expect "an empty relative --work starting with '-' runs the tier" 1 "packages: 0 passed, 1 failed" -- \
+	sh -c 'cd "$1" && exec env PATH="$2:$PATH" "$3" --work -workspace packages "$4"' sh "$T/cwd2" "$T/bin" "$HERE/run.sh" "$T/nothing"
+[ -f "$T/cwd2/-workspace/logs/deb-packages.log" ] && grep -qx "$T/cwd2/-workspace/tmp" "$RM_LOG" &&
+	ok "... in that directory, resolved to an absolute path" || bad "-workspace: $(ls -A "$T/cwd2/-workspace") rm: $(tr '\n' ' ' < "$RM_LOG" 2> /dev/null)"
 
 echo "== Makefile release"
 for y in "" 0 false no yes 11 "1 1"; do
@@ -117,7 +125,7 @@ echo "== privacy-scan.py output"
 P=$T/pscan
 mkdir -p "$P/tools/ci"
 cp "$HERE/privacy-scan.py" "$P/tools/ci/"
-: > "$P/tools/ci/privacy-allow.txt"
+printf 'mac nothing.txt 00:de:ad:be:ef:01\n' > "$P/tools/ci/privacy-allow.txt"
 (
 	cd "$P"
 	git init -q .
@@ -138,10 +146,15 @@ if [ "$rc" = 1 ] && grep -q '^FAIL mac      mac.txt:2: ' "$T/p.out" && grep -q '
 else
 	bad "privacy-scan.py output: $(tr '\n' ' ' < "$T/p.out")"
 fi
-if grep -qi -e '1a:2b' -e '1a-2b' -e alice -e corp.example -e 356938 -e aabbccddeeff "$T/p.out"; then
+if grep -q '^note: privacy-allow.txt:1: the mac entry for nothing.txt (with a value) matched nothing' "$T/p.out"; then
+	ok "an unused allowlist entry is named by its line, not by its value"
+else
+	bad "unused allowlist entry note: $(grep '^note' "$T/p.out")"
+fi
+if grep -qi -e '1a:2b' -e '1a-2b' -e alice -e corp.example -e 356938 -e aabbccddeeff -e 'de:ad:be:ef' "$T/p.out"; then
 	bad "privacy-scan.py printed a value it found"
 else
-	ok "no MAC address, user name, e-mail domain, IMEI or unit identifier in the output"
+	ok "no MAC address, user name, e-mail domain, IMEI, unit identifier or allowlisted value in the output"
 fi
 
 echo "== verify.sh --release refuses before unpacking"
@@ -152,12 +165,14 @@ for tool in zstd debugfs unshare e2fsck dumpe2fs; do
 done
 B=solis-boot-7.3.6-solis-wifi7-r31.img
 Z=solis-debian-13-armhf-r31.img.zst
-mkrel() { # mkrel <dir>: boot image, rootfs and keyring of r31, listed in SHA256SUMS
+A=solis-debs-r31.tar
+mkrel() { # mkrel <dir>: boot image, rootfs, .deb archive and keyring of r31, listed in SHA256SUMS
 	mkdir -p "$1"
 	head -c 4096 /dev/urandom > "$1/$B"
 	head -c 4096 /dev/urandom | zstd -q -c > "$1/$Z"
+	head -c 1024 /dev/urandom > "$1/$A"
 	cp "$KR" "$1/solis-archive-keyring.pgp"
-	(cd "$1" && sha256sum "$B" "$Z" solis-archive-keyring.pgp > SHA256SUMS)
+	(cd "$1" && sha256sum "$B" "$Z" "$A" solis-archive-keyring.pgp > SHA256SUMS)
 }
 vr() { # vr <dir> [--allow-unsigned]: verify.sh --release with no real zstd, debugfs or namespaces
 	rm -f "$T/exec.log"
@@ -186,6 +201,12 @@ refused "a SHA256SUMS.asc of another key, even with --allow-unsigned" "not the a
 mkrel "$T/r-nozst"
 sed -i "/ $Z\$/d" "$T/r-nozst/SHA256SUMS"
 refused "SHA256SUMS without the rootfs image" "does not list exactly one" -- "$T/r-nozst" --allow-unsigned
+mkrel "$T/r-nodebs"
+sed -i "/ $A\$/d" "$T/r-nodebs/SHA256SUMS"
+refused "SHA256SUMS without the .deb archive" "one solis-debs-r<rev>.tar" -- "$T/r-nodebs" --allow-unsigned
+mkrel "$T/r-olddebs"
+head -c 1024 /dev/urandom > "$T/r-olddebs/solis-debs-r30.tar"
+refused "an unlisted solis-debs-r30.tar next to the release" "solis-debs-r30.tar, which SHA256SUMS does not list" -- "$T/r-olddebs" --allow-unsigned
 mkrel "$T/r-extra"
 echo 'echo hi' > "$T/r-extra/run.sh"
 (cd "$T/r-extra" && sha256sum run.sh >> SHA256SUMS)
@@ -199,11 +220,11 @@ printf 'x' >> "$T/r-tamper/$Z"
 refused "a rootfs image that does not match SHA256SUMS" "SHA256SUMS does not verify" -- "$T/r-tamper" --allow-unsigned
 mkrel "$T/r-key"
 cp "$T/test-key.pgp" "$T/r-key/solis-archive-keyring.pgp"
-(cd "$T/r-key" && sha256sum "$B" "$Z" solis-archive-keyring.pgp > SHA256SUMS)
+(cd "$T/r-key" && sha256sum "$B" "$Z" "$A" solis-archive-keyring.pgp > SHA256SUMS)
 refused "a keyring that is not the repository's" "not the repository's keyring" -- "$T/r-key" --allow-unsigned
 mkrel "$T/r-quote"
 cp "$T/r-quote/$B" "$T/r-quote/solis-boot-x'y.img"
-(cd "$T/r-quote" && sha256sum "solis-boot-x'y.img" "$Z" solis-archive-keyring.pgp > SHA256SUMS)
+(cd "$T/r-quote" && sha256sum "solis-boot-x'y.img" "$Z" "$A" solis-archive-keyring.pgp > SHA256SUMS)
 refused "a SHA256SUMS name with a quote" "is not '<sha256>  <plain name>'" -- "$T/r-quote" --allow-unsigned
 mkrel "$T/r-meta1"
 printf "ROOTFS_ZST=x';touch %s/canary;'.img.zst\n" "$T" > "$T/r-meta1/RELEASE_META"
@@ -219,7 +240,7 @@ mkrel "$D"
 printf 'REV=31\nBOOT_IMG=%s\nROOTFS_ZST=%s\nROOTFS_RAW_SHA256=%064d\nKREL=7.3.6-solis-wifi7\n' "$B" "$Z" 0 > "$D/RELEASE_META"
 rc=0
 vr "$D" --allow-unsigned > "$T/out" 2>&1 || rc=$?
-if grep -q "ok    SHA256SUMS lists exactly $B, $Z, solis-archive-keyring.pgp" "$T/out" &&
+if grep -q "ok    SHA256SUMS lists exactly $B, $Z, $A, solis-archive-keyring.pgp" "$T/out" &&
 	[ "$(sed -n 2,5p "$T/exec.log" 2> /dev/null | tr '\n' '|')" = "-q|-dc|--|$D/$Z|" ] && [ ! -e "$T/canary" ]; then
 	ok "an authentic unsigned build in a directory with a space and a quote passes the preflight; zstd gets its path as one argument"
 else
@@ -232,14 +253,15 @@ RS=$T/rs
 mkdir -p "$RS/repo/tools/ci" "$RS/repo/kernel7/debian" "$RS/repo/kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings" \
 	"$RS/repo/kernel7/deb-kernel/solis-archive-keyring/etc/apt/sources.list.d" "$RS/bin" "$RS/site"
 cp "$HERE/release.sh" "$RS/repo/tools/ci/"
-cp "$K7/deb-kernel/pins.env" "$K7/deb-kernel/make-apt-repo.py" "$RS/repo/kernel7/deb-kernel/"
+cp "$K7/deb-kernel/make-apt-repo.py" "$RS/repo/kernel7/deb-kernel/"
+sed 's/^SOLIS_REV=.*/SOLIS_REV=31/' "$K7/deb-kernel/pins.env" > "$RS/repo/kernel7/deb-kernel/pins.env"
 cp "$T/test-key.pgp" "$RS/repo/kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
 printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/verify.log"\n' "$RS" > "$RS/repo/kernel7/debian/verify.sh"
 cat > "$RS/bin/gh" << EOF
 #!/bin/sh
 case "\$1 \$2" in
 "auth status") exit 0 ;;
-"release download") mkdir -p "\$5"; : > "\$5/solis-debian-13-armhf-r\${3#r}.img.zst"; exit 0 ;;
+"release download") mkdir -p "\$5"; : > "\$5/solis-debian-13-armhf-r\${GH_ASSET_REV:-\${3#r}}.img.zst"; exit 0 ;;
 "release view") exit 1 ;;
 "workflow run") printf '%s\n' "\$*" >> "$RS/dispatch.log"; exit 0 ;;
 "run list") echo 42 ;;
@@ -284,6 +306,12 @@ site 32
 expect "--verify of an older release: the repository has moved on (a warning)" 0 "warning: the apt repository has moved on to r32" -- rel --verify r31
 site 30
 expect "--verify of a release the repository does not serve yet" 1 "does not serve r31 (it serves r30)" -- rel --verify r31
+export GH_ASSET_REV=30
+site 31
+expect "--verify r31 of assets that hold r30" 1 "release r31 holds r30, not r31" -- rel --verify r31
+expect "--verify r31 --no-pages of assets that hold r30" 1 "release r31 holds r30, not r31" -- rel --verify r31 --no-pages
+expect "--verify of a tag that is not r<N> checks no revision against it" 0 "release v31-test (r30) verifies" -- rel --verify v31-test --no-pages
+unset GH_ASSET_REV
 (
 	cd "$RS/repo"
 	printf 'out/\n' > .gitignore
@@ -302,6 +330,11 @@ grep -q "source=$src" "$RS/dispatch.log" && grep -q 'publish_pages=true' "$RS/di
 	ok "... dispatched source=$src with publish_pages=true" || bad "dispatch: $(cat "$RS/dispatch.log")"
 site 32
 expect "after a dispatch, a repository on another revision fails" 1 "does not serve r31 (it serves r32)" -- rel --yes
+site 31
+export GH_ASSET_REV=30
+expect "after a dispatch of --rev 31, a release holding r30 fails" 1 "release r31 holds r30, not r31" -- rel --yes
+expect "... also with --tag, which does not name the revision" 1 "release custom-31 holds r30, not r31" -- rel --tag custom-31 --yes
+unset GH_ASSET_REV
 kill "$SRV" 2> /dev/null || true
 wait "$SRV" 2> /dev/null || true
 SRV=""
@@ -311,6 +344,20 @@ expect "a --no-pages dispatch verifies the release and leaves the repository out
 grep -q 'publish_pages=false' "$RS/dispatch.log" && ok "... dispatched with publish_pages=false" || bad "dispatch: $(cat "$RS/dispatch.log")"
 
 echo "== device-smoke.sh"
+mkdir -p "$T/ssh1" "$T/ssh2"
+printf '#!/bin/sh\necho "debug1: Connecting to secret-box.lan [192.168.77.5] port 22" >&2\necho "ssh: connect to host secret-box.lan port 22: Connection refused" >&2\nexit 255\n' > "$T/ssh1/ssh"
+printf '#!/bin/sh\nfor a; do last=$a; done\n[ "$last" = true ] && exit 0\ncase "$*" in *" -O exit "*) exit 0 ;; esac\necho "Connection closed by 192.168.77.5 port 22 (secret-box.lan)" >&2\nexit 255\n' > "$T/ssh2/ssh"
+chmod 755 "$T/ssh1/ssh" "$T/ssh2/ssh"
+expect "an unreachable device: the reason, not the host" 1 "cannot reach the device over SSH: Connection refused" -- \
+	env PATH="$T/ssh1:$PATH" "$HERE/device-smoke.sh" --host secret-box.lan --report "$T/smoke1.txt"
+grep -q -e secret-box -e '192\.168' "$T/out" && bad "... but the host or its address was printed" || ok "... no host name or address printed"
+expect "a failed probe: the reason, not the host" 1 "the probe failed: Connection closed" -- \
+	env PATH="$T/ssh2:$PATH" "$HERE/device-smoke.sh" --host secret-box.lan --report "$T/smoke2.txt"
+if grep -q -e secret-box -e '192\.168' "$T/out" "$T/smoke2.txt"; then
+	bad "... but the host or its address reached the output or the report"
+else
+	ok "... no host name or address in the output or the report ($(sed -n 1p "$T/smoke2.txt" | cut -d' ' -f4-5))"
+fi
 if "$HERE/device-smoke.sh" --self-test > "$T/out" 2>&1; then
 	ok "device-smoke.sh --self-test ($(grep -c '^ok' "$T/out") cases)"
 else
