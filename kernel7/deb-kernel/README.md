@@ -68,9 +68,10 @@ sudo solis boot verify /var/lib/solis/pending-boot/candidate.img
 
 ```bash
 ./kernel7/deb-kernel/test-deb-kernel.sh
+./kernel7/deb-kernel/test-deb-kernel.sh --debs kernel7/out/deb
 ```
 
-The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port); `TMPDIR` chooses where it works. Set `SOLIS_OFFLINE_ONLY=1` to skip the live GitHub Pages check at the end. When run online, `fetch-published.sh` fetches the live signed repository into `out/published/`, verifies every signature and hash before every use, gives a caller that reads several of its files a private verified copy (`--copy DIR`), and supports `SOLIS_PUBLISHED_FIXTURE=DIR` for offline copies. It also runs the ramdisk verifier under Debian 13's armhf `perl-base` when `out/debian/rootfs` (`debian/build.sh`) and the `qemu-arm` binfmt handler are there.
+The first form needs the local kernel build (`kernel7/build.sh`) and builds the packages itself; `--debs DIR` checks the 4 packages of any `build-deb.sh` output (either `--source`) and skips what compares with the local reference images. The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port); `TMPDIR` chooses where it works. Set `SOLIS_OFFLINE_ONLY=1` to skip the live GitHub Pages check at the end. When run online, `fetch-published.sh` fetches the live signed repository into `out/published/`, verifies every signature and hash before every use, gives a caller that reads several of its files a private verified copy (`--copy DIR`), and supports `SOLIS_PUBLISHED_FIXTURE=DIR` for offline copies. It also runs the ramdisk verifier under Debian 13's armhf `perl-base` when `out/debian/rootfs` (`debian/build.sh`) and the `qemu-arm` binfmt handler are there.
 
 ## Signed apt repository on GitHub Pages
 

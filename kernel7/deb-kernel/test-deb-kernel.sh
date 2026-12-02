@@ -22,6 +22,12 @@
 #      incremental merge, fetch over loopback HTTP, and fail-closed refusals,
 #      and the upgrade of the published previous release (fetched and verified
 #      against the archive key by fetch-published.sh) to this one.
+#
+#   test-deb-kernel.sh              everything, on the local 7.3.6 kernel build
+#                                   (kernel7/build.sh; build-deb.sh --source local)
+#   test-deb-kernel.sh --debs DIR   only what needs no local kernel build: 1, 4,
+#                                   6 and 7 on the 4 packages in DIR (build-deb.sh
+#                                   output of either --source)
 set -eu
 export PYTHONDONTWRITEBYTECODE=1
 
@@ -29,6 +35,16 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 K7=$(cd "$HERE/.." && pwd)
 # shellcheck disable=SC1091
 . "$K7/env.sh"
+
+DEBS=""
+case "$#:${1:-}" in
+0:) ;;
+2:--debs)
+	[ -d "$2" ] && [ -f "$2/SHA256SUMS" ] || { echo "--debs $2: not a build-deb.sh output directory" >&2; exit 2; }
+	DEBS=$(cd "$2" && pwd)
+	;;
+*) sed -n '26,30p' "$0" >&2; exit 2 ;;
+esac
 
 PASS=0
 ok() {
@@ -77,15 +93,22 @@ done
 perl -c "$K7/debian/overlay/usr/sbin/solis-grow-root" 2>/dev/null
 ok "all shell scripts sh -n, solis-grow-root perl -c"
 
-echo "== 2. Pure perl-base mkbootimg_solis byte-identity vs mkbootimg_solis.py"
-KW="$K7/out/build-arm-wifi"
-REF_IMG="$K7/boot_mainline7_debian_wifi.img"
-[ -f "$REF_IMG" ] || { echo "missing $REF_IMG; run ./kernel7/build.sh first" >&2; exit 1; }
 MKBOOT="$HERE/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis"
 chmod +x "$MKBOOT" "$HERE/build-deb.sh" \
 	"$HERE/solis-boot-tools/usr/sbin/solis-bootimg" \
 	"$HERE/solis-boot-tools/etc/kernel/postinst.d/zz-solis-bootimg" \
 	"$HERE/solis-boot-tools/etc/kernel/postrm.d/zz-solis-bootimg"
+KW="$K7/out/build-arm-wifi"
+
+if [ -n "$DEBS" ]; then
+	echo "== 2.-4. SKIP (--debs: they need the local kernel build)"
+	(cd "$DEBS" && sha256sum --strict -c --quiet SHA256SUMS) || fail "$DEBS/SHA256SUMS does not verify"
+	[ "$(find "$DEBS" -maxdepth 1 -name '*.deb' | wc -l)" = 4 ] || fail "$DEBS does not hold exactly 4 .deb packages"
+	DEB1=$DEBS
+else
+echo "== 2. Pure perl-base mkbootimg_solis byte-identity vs mkbootimg_solis.py"
+REF_IMG="$K7/boot_mainline7_debian_wifi.img"
+[ -f "$REF_IMG" ] || { echo "missing $REF_IMG; run ./kernel7/build.sh first" >&2; exit 1; }
 
 "$MKBOOT" pack \
 	--zimage "$KW/arch/arm/boot/zImage" \
@@ -300,38 +323,38 @@ while cut <= 4096:
     cut += -cut % 4 + f[6]
     cut += -cut % 4
 cases = {
-    "split": gz(parts[0][:1]) + gz(parts[0][1:]) + U,
-    "split2": gz(parts[0][:4]) + gz(parts[0][4:] + parts[1]),
-    "members3": B + gz(parts[1][:cut]) + gz(parts[1][cut:]),
-    "nulpad": B + b"\0\0\0\0" + U,
-    "trailzero": B + U + b"\0" * 8,
-    "oldmagic": B + U[:1] + b"\x9e" + U[2:],
-    "fextra": B + gz_flags(parts[1], 4, b"\x04\0SL\0\0"),
-    "fextrafirst": gz_flags(parts[0], 4, b"\x04\0SL\0\0") + U,
-    "devlink": gz(cpio(base + [["dev/x", 0o020600, 0, 0, 2, 1, 3, b""]])) + U,
-    "sameino": gz(cpio(base + [["dev/x1", 0o020600, 0, 0, 1, 1, 3, b"", 50000], ["dev/x2", 0o020600, 0, 0, 1, 1, 3, b"", 50000]])) + U,
-    "longlink": gz(cpio(base + [["etc/long", 0o120777, 0, 0, 1, 0, 0, b"a" * 4096 + b"\0"]])) + U,
-    "widemode": gz(cpio(base + [["etc/x", 0o200644 | 0o100000, 0, 0, 1, 0, 0, b"x"]])) + U,
-    "third": B + U + gz(cpio([["init", 0o100755, 0, 0, 1, 0, 0, b"#!/bin/sh\n"]])),
-    "overlap": B + gz(cpio(bundle + [["etc/solis/debian-lib", 0o100644, 0, 0, 1, 0, 0, b"x"]])),
-    "variant": B + gz(cpio([m if m[0] != "etc/solis/initramfs-variant" else m[:7] + [b"rescue\n"] for m in bundle])),
-    "module": B + gz(cpio([m if not m[0].endswith(".ko") else m[:7] + [m[7] + b"x"] for m in bundle])),
-    "basechanged": gz(cpio(base + [["etc/extra", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
-    "dup": gz(cpio(base + [base[1]])) + U,
-    "dotdot": gz(cpio(base + [["etc/../init2", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
-    "abs": gz(cpio(base + [["/init2", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
-    "hardlink": gz(cpio(base + [["etc/x", 0o100644, 0, 0, 2, 0, 0, b"x"]])) + U,
-    "fifo": gz(cpio(base + [["etc/fifo", 0o010644, 0, 0, 1, 0, 0, b""]])) + U,
-    "devnode": B + gz(cpio(bundle + [["etc/solis/disk", 0o060600, 0, 0, 1, 179, 0, b""]])),
-    "owner": gz(cpio(base + [["etc/x", 0o100644, 1000, 1000, 1, 0, 0, b"x"]])) + U,
-    "noparent": gz(cpio(base + [["nodir/x", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
-    "linkparent": gz(cpio(base + [["via", 0o120777, 0, 0, 1, 0, 0, b"etc\0"], ["via/x", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
-    "big": gz(cpio(base + [["etc/big", 0o100644, 0, 0, 1, 0, 0, b"\0" * (30 << 20)], ["etc/big2", 0o100644, 0, 0, 1, 0, 0, b"\0" * (30 << 20)]])) + U,
-    "garbage": B + U + b"junk",
-    "crc": gz(cpio(base, magic=b"070702")) + U,
-    "padding": gz(cpio(base, pad=b"\1")) + U,
+    "split": lambda: gz(parts[0][:1]) + gz(parts[0][1:]) + U,
+    "split2": lambda: gz(parts[0][:4]) + gz(parts[0][4:] + parts[1]),
+    "members3": lambda: B + gz(parts[1][:cut]) + gz(parts[1][cut:]),
+    "nulpad": lambda: B + b"\0\0\0\0" + U,
+    "trailzero": lambda: B + U + b"\0" * 8,
+    "oldmagic": lambda: B + U[:1] + b"\x9e" + U[2:],
+    "fextra": lambda: B + gz_flags(parts[1], 4, b"\x04\0SL\0\0"),
+    "fextrafirst": lambda: gz_flags(parts[0], 4, b"\x04\0SL\0\0") + U,
+    "devlink": lambda: gz(cpio(base + [["dev/x", 0o020600, 0, 0, 2, 1, 3, b""]])) + U,
+    "sameino": lambda: gz(cpio(base + [["dev/x1", 0o020600, 0, 0, 1, 1, 3, b"", 50000], ["dev/x2", 0o020600, 0, 0, 1, 1, 3, b"", 50000]])) + U,
+    "longlink": lambda: gz(cpio(base + [["etc/long", 0o120777, 0, 0, 1, 0, 0, b"a" * 4096 + b"\0"]])) + U,
+    "widemode": lambda: gz(cpio(base + [["etc/x", 0o200644 | 0o100000, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "third": lambda: B + U + gz(cpio([["init", 0o100755, 0, 0, 1, 0, 0, b"#!/bin/sh\n"]])),
+    "overlap": lambda: B + gz(cpio(bundle + [["etc/solis/debian-lib", 0o100644, 0, 0, 1, 0, 0, b"x"]])),
+    "variant": lambda: B + gz(cpio([m if m[0] != "etc/solis/initramfs-variant" else m[:7] + [b"rescue\n"] for m in bundle])),
+    "module": lambda: B + gz(cpio([m if not m[0].endswith(".ko") else m[:7] + [m[7] + b"x"] for m in bundle])),
+    "basechanged": lambda: gz(cpio(base + [["etc/extra", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "dup": lambda: gz(cpio(base + [base[1]])) + U,
+    "dotdot": lambda: gz(cpio(base + [["etc/../init2", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "abs": lambda: gz(cpio(base + [["/init2", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "hardlink": lambda: gz(cpio(base + [["etc/x", 0o100644, 0, 0, 2, 0, 0, b"x"]])) + U,
+    "fifo": lambda: gz(cpio(base + [["etc/fifo", 0o010644, 0, 0, 1, 0, 0, b""]])) + U,
+    "devnode": lambda: B + gz(cpio(bundle + [["etc/solis/disk", 0o060600, 0, 0, 1, 179, 0, b""]])),
+    "owner": lambda: gz(cpio(base + [["etc/x", 0o100644, 1000, 1000, 1, 0, 0, b"x"]])) + U,
+    "noparent": lambda: gz(cpio(base + [["nodir/x", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "linkparent": lambda: gz(cpio(base + [["via", 0o120777, 0, 0, 1, 0, 0, b"etc\0"], ["via/x", 0o100644, 0, 0, 1, 0, 0, b"x"]])) + U,
+    "big": lambda: gz(cpio(base + [["etc/big", 0o100644, 0, 0, 1, 0, 0, b"\0" * (30 << 20)], ["etc/big2", 0o100644, 0, 0, 1, 0, 0, b"\0" * (30 << 20)]])) + U,
+    "garbage": lambda: B + U + b"junk",
+    "crc": lambda: gz(cpio(base, magic=b"070702")) + U,
+    "padding": lambda: gz(cpio(base, pad=b"\1")) + U,
 }
-open(out, "wb").write(cases[want])
+open(out, "wb").write(cases[want]())
 PY2
 for spec in "split:3 gzip members holding 2 archives" "split2:archive 2 does not start where gzip member 2 does" \
 	"members3:3 gzip members holding 2 archives" "nulpad:not a valid gzip stream" \
@@ -418,14 +441,23 @@ ok "build-deb.sh --make-repo refuses to run without --gpg-key or --unsigned"
 diff -u "$WORK/deb1/SHA256SUMS" "$WORK/deb2/SHA256SUMS"
 diff -r "$WORK/deb1/repo" "$WORK/deb2/repo"
 ok "2x clean build-deb.sh produces byte-identical .deb archives and apt repository"
-SYS_DEB=$(basename "$WORK"/deb1/solis-system_*_armhf.deb)
+DEB1=$WORK/deb1
+fi
+SYS_DEB=$(basename "$DEB1"/solis-system_*_armhf.deb)
 SYS_VER=${SYS_DEB#solis-system_}
 SYS_VER=${SYS_VER%_armhf.deb}
+KI_DEB=$(find "$DEB1" -maxdepth 1 -name 'linux-image-*_armhf.deb' ! -name 'linux-image-solis_*' -printf '%f\n')
+KREL=${KI_DEB#linux-image-}
+KREL=${KREL%%_*}
+[ -n "$KREL" ] && [ -f "$DEB1/$KI_DEB" ] || fail "no single linux-image-<krel> package in $DEB1"
+if [ -z "$DEBS" ] && [ "$KREL" != "$(cat "$KW/include/config/kernel.release")" ]; then
+	fail "linux-image-$KREL is not the local kernel build $(cat "$KW/include/config/kernel.release")"
+fi
 
 echo "== 5. Simulate on-device dpkg install + postinst.d hook + DKMS extra module + postrm.d"
 SIM="$WORK/root"
 mkdir -p "$SIM"
-for deb in "$WORK/deb1"/*.deb; do
+for deb in "$DEB1"/*.deb; do
 	(
 		cd "$WORK"
 		rm -rf unpack && mkdir unpack && cd unpack
@@ -437,11 +469,10 @@ done
 ok "all 4 .deb packages (solis-system, solis-archive-keyring, linux-image, linux-image-solis) have valid ar/control/data layout"
 
 # Verify linux-image-solis metapackage pins the built linux-image-<krel> and solis-system
-KREL=$(cat "$KW/include/config/kernel.release")
 (
 	cd "$WORK"
 	rm -rf unpack_meta && mkdir unpack_meta && cd unpack_meta
-	ar x "$WORK/deb1"/linux-image-solis_*_armhf.deb
+	ar x "$DEB1"/linux-image-solis_*_armhf.deb
 	tar -xzf control.tar.gz
 	grep -qx "Package: linux-image-solis" control
 	grep -q "^Depends: linux-image-${KREL} (= .*), solis-system (>= ${SYS_VER})$" control
@@ -453,7 +484,7 @@ KR_PIN_VER=$(tr -d '\r\n' < "$HERE/solis-archive-keyring/VERSION")
 (
 	cd "$WORK"
 	rm -rf unpack_kr && mkdir unpack_kr && cd unpack_kr
-	ar x "$WORK/deb1"/solis-archive-keyring_*_all.deb
+	ar x "$DEB1"/solis-archive-keyring_*_all.deb
 	tar -xzf control.tar.gz
 	grep -qx "Package: solis-archive-keyring" control
 	grep -qx "Version: ${KR_PIN_VER}" control
@@ -487,7 +518,7 @@ printf '#!/bin/sh\necho admin\n' > "$SIM/usr/local/sbin/my-admin-tool"
 (
 	cd "$WORK"
 	rm -rf unpack_sys && mkdir unpack_sys && cd unpack_sys
-	ar x "$WORK/deb1/$SYS_DEB"
+	ar x "$DEB1/$SYS_DEB"
 	tar -xzf control.tar.gz
 	SOLIS_ROOT="$SIM" sh ./postinst configure
 )
@@ -513,7 +544,7 @@ done
 (
 	cd "$WORK"
 	rm -rf unpack_sys_list && mkdir unpack_sys_list && cd unpack_sys_list
-	ar x "$WORK/deb1/$SYS_DEB"
+	ar x "$DEB1/$SYS_DEB"
 	if tar -tJf data.tar.xz | grep -qE 'etc/apt/sources\.list\.d/|usr/share/keyrings/'; then
 		fail "solis-system must not enable apt sources or install keyrings itself"
 	fi
@@ -527,7 +558,7 @@ ok "solis-system ships the inactive DEB822 template solis-apt.sources.example an
 (
 	cd "$WORK"
 	rm -rf unpack_payload && mkdir unpack_payload && cd unpack_payload
-	ar x "$WORK/deb1/$SYS_DEB"
+	ar x "$DEB1/$SYS_DEB"
 	tar -xJf data.tar.xz
 	tar -xzf control.tar.gz
 	if tar -tJf data.tar.xz | grep -q 'system-generators'; then exit 1; fi
@@ -798,10 +829,10 @@ ok "solis-grow-root: resize, flush or read-back errors never reported as success
 (
 	cd "$WORK"
 	rm -rf unpack_bt && mkdir unpack_bt && cd unpack_bt
-	ar x "$WORK"/deb1/solis-system_*_armhf.deb
+	ar x "$DEB1"/solis-system_*_armhf.deb
 	tar -xJf data.tar.xz
-	cmp -s usr/lib/solis-boot/initramfs_debian.cpio.gz "$K7/out/initramfs_debian.cpio.gz"
-	cmp -s usr/lib/solis-boot/reference-images.sha256 "$K7/SHA256SUMS"
+	[ -n "$DEBS" ] || cmp -s usr/lib/solis-boot/initramfs_debian.cpio.gz "$K7/out/initramfs_debian.cpio.gz"
+	[ -n "$DEBS" ] || cmp -s usr/lib/solis-boot/reference-images.sha256 "$K7/SHA256SUMS"
 	id=$("$MKBOOT" cpio-id usr/lib/solis-boot/initramfs_debian.cpio.gz)
 	python3 -I - usr/lib/solis-boot/initramfs_debian.cpio.gz "$id" <<'PY2'
 import gzip, struct, sys
@@ -832,7 +863,8 @@ for n in ("etc/solis/kernel-notes.sha256", "etc/solis/initramfs-variant", "etc/s
 assert not any(n.startswith("lib/modules/") for n in members)
 PY2
 )
-ok "solis-system ships out/initramfs_debian.cpio.gz (solis-guard 0755 ARM ELF, initramfs-id equal to its identity, /init measuring the tree, nothing bound to a kernel) and SHA256SUMS as reference-images.sha256"
+ok "solis-system ships a stage 3 base initramfs (solis-guard 0755 ARM ELF, initramfs-id equal to its identity, /init measuring the tree, nothing bound to a kernel)"
+[ -n "$DEBS" ] || ok "solis-system's base initramfs is out/initramfs_debian.cpio.gz and its reference-images.sha256 is SHA256SUMS"
 
 # Dynamic MOTD never shows retired FAILSAFE ARMED warning and lists everyday commands
 if SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "FAILSAFE ARMED"; then
@@ -844,17 +876,24 @@ SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis status"
 SOLIS_ROOT="$SIM" "$SIM/etc/update-motd.d/20-solis" | grep -q "solis upgrade"
 ok "dynamic /etc/update-motd.d/20-solis has no failsafe nag and lists solis setup + solis status"
 
-KREL=$(cat "$KW/include/config/kernel.release")
 [ ! -e "$SIM/usr/lib/solis-kernel/$KREL/modules_wifi.cpio.gz" ] || fail "the kernel package still ships a prebuilt modules archive"
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "$KREL" "/boot/vmlinuz-$KREL" >/dev/null
-cmp -s "$REF_IMG" "$SIM/boot/solis-boot-$KREL.img"
-cmp -s "$REF_IMG" "$SIM/var/lib/solis/pending-boot/candidate.img"
+CAND_REF=$WORK/cand-ref.img
+cp "$SIM/var/lib/solis/pending-boot/candidate.img" "$CAND_REF"
+cmp -s "$CAND_REF" "$SIM/boot/solis-boot-$KREL.img"
 (cd "$SIM/var/lib/solis/pending-boot" && sha256sum -c --quiet candidate.sha256)
-"$MKBOOT" identity "$SIM/var/lib/solis/pending-boot/candidate.img" > "$WORK/cand.id"
-cmp -s "$WORK/cand.id" "$WORK/boot_mainline7_debian_wifi.img.id"
+"$MKBOOT" check "$CAND_REF" >/dev/null
+"$MKBOOT" identity "$CAND_REF" > "$WORK/cand.id"
+grep -qx "LAYOUT=dual" "$WORK/cand.id" && grep -qx "VARIANT=debian_wifi" "$WORK/cand.id" && grep -qx "KERNEL_RELEASE=$KREL" "$WORK/cand.id" ||
+	fail "candidate.img identity: $(tr '\n' ' ' < "$WORK/cand.id")"
 grep -qx "BOOT_BUNDLE_ID=$(grep '^BOOT_BUNDLE_ID=' "$WORK/cand.id" | cut -d= -f2)" "$SIM/var/lib/solis/pending-boot/candidate.meta"
 grep -qx "VARIANT=debian_wifi" "$SIM/var/lib/solis/pending-boot/candidate.meta"
-ok "postinst.d hook (the packaged kernel and unified solis-system) produced candidate.img BYTE-FOR-BYTE identical to boot_mainline7_debian_wifi.img: variant debian_wifi, its boot bundle in candidate.meta"
+ok "postinst.d hook (the packaged kernel and unified solis-system) staged a checked dual-layout candidate.img for $KREL: variant debian_wifi, the same image in /boot, its boot bundle in candidate.meta"
+if [ -z "$DEBS" ]; then
+	cmp -s "$REF_IMG" "$CAND_REF"
+	cmp -s "$WORK/cand.id" "$WORK/boot_mainline7_debian_wifi.img.id"
+	ok "candidate.img is BYTE-FOR-BYTE boot_mainline7_debian_wifi.img"
+fi
 
 # Non-Solis kernel must be skipped cleanly (exit 0)
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "6.12.0-armmp" "/boot/vmlinuz-6.12.0-armmp" >/dev/null
@@ -962,7 +1001,7 @@ rm -rf "${SIM:?}/boot/vmlinuz-$K2" "${SIM:?}/usr/lib/solis-kernel/$K2" "${SIM:?}
 rm "$PB"
 find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -type d -name '.pending-boot.*' -exec rm -rf {} +
 mkdir "$PB"
-cp "$REF_IMG" "$PB/candidate.img"
+cp "$CAND_REF" "$PB/candidate.img"
 (cd "$PB" && sha256sum candidate.img > candidate.sha256)
 printf 'KREL=legacy\n' > "$PB/candidate.meta"
 mkdir -p "$WORK/failln"
@@ -971,7 +1010,7 @@ printf '#!/bin/sh\nexit 1\n' > "$WORK/failln/ln"
 printf '#!/bin/sh\n[ "$1" = swap-path ] && exit 1\nexec %s "$@"\n' "$SIM/usr/lib/solis-boot/mkbootimg_solis" > "$WORK/failswap"
 chmod 755 "$WORK/failln/ln" "$WORK/failswap"
 legacy_kept() { # legacy_kept <what>: the plain directory, whole, and nothing else of a build
-	[ -d "$PB" ] && [ ! -L "$PB" ] && cmp -s "$REF_IMG" "$PB/candidate.img" &&
+	[ -d "$PB" ] && [ ! -L "$PB" ] && cmp -s "$CAND_REF" "$PB/candidate.img" &&
 		(cd "$PB" && sha256sum -c --quiet candidate.sha256) && grep -qx 'KREL=legacy' "$PB/candidate.meta" &&
 		[ "$(find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -name '.pending-boot.*' ! -name '.pending-boot.lock' | wc -l)" = 0 ] ||
 		fail "$1: the legacy staging directory was not left as it was: $(ls -A "$SIM/var/lib/solis")"
@@ -986,7 +1025,7 @@ fi
 legacy_kept "the exchange failing"
 grep -q 'cannot exchange the plain staging directory' "$WORK/f2.log" || fail "no word of the failed exchange: $(tail -n 2 "$WORK/f2.log")"
 SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" build "$KREL" --output "$WORK/f3.img" > /dev/null
-[ -L "$PB" ] && cmp -s "$REF_IMG" "$PB/candidate.img" && SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status | grep -q "INTEGRITY=OK" &&
+[ -L "$PB" ] && cmp -s "$CAND_REF" "$PB/candidate.img" && SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status | grep -q "INTEGRITY=OK" &&
 	[ "$(find "$SIM/var/lib/solis" -mindepth 1 -maxdepth 1 -type d -name '.pending-boot.*' | wc -l)" = 1 ] ||
 	fail "the plain staging directory was not exchanged for one generation: $(ls -A "$SIM/var/lib/solis")"
 rm -f "$WORK/f1.img" "$WORK/f2.img" "$WORK/f3.img"
@@ -1048,7 +1087,7 @@ sha() {
 	sha256sum "$1" | cut -c1-64
 }
 
-if repo build --repo "$WORK/r-none" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if repo build --repo "$WORK/r-none" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "make-apt-repo.py build ran without --gpg-key or --unsigned"
 fi
 [ ! -e "$WORK/r-none" ]
@@ -1056,7 +1095,7 @@ ok "make-apt-repo.py build refuses to run without --gpg-key or --unsigned"
 
 R="$WORK/repo"
 D="$R/dists/trixie"
-signed --repo "$R" "$WORK"/deb1/*.deb >/dev/null
+signed --repo "$R" "$DEB1"/*.deb >/dev/null
 for f in dists/trixie/main/binary-armhf/Packages dists/trixie/main/binary-armhf/Packages.gz \
 	dists/trixie/main/binary-all/Packages dists/trixie/main/binary-all/Packages.gz \
 	dists/trixie/Release dists/trixie/InRelease dists/trixie/Release.gpg \
@@ -1064,7 +1103,7 @@ for f in dists/trixie/main/binary-armhf/Packages dists/trixie/main/binary-armhf/
 	[ -f "$R/$f" ] || fail "signed repository lacks $f"
 done
 [ "$(find "$R/pool" -type f | wc -l)" = 4 ]
-for deb in "$WORK"/deb1/*.deb; do
+for deb in "$DEB1"/*.deb; do
 	cmp -s "$deb" "$R/pool/main/$(basename "$deb")"
 done
 grep -q "$(printf '%s' "$FPR" | cut -c1-4) $(printf '%s' "$FPR" | cut -c5-8)" "$R/index.html"
@@ -1103,8 +1142,13 @@ grep -qx 'No-Support-for-Architecture-all: Packages' "$D/Release"
 ok "every Release MD5Sum/SHA256/size and every Packages MD5sum/SHA256 matches (checked with md5sum/sha256sum)"
 
 repo verify --repo "$R" --keyring "$WORK/expected.pgp" >/dev/null
-cmp -s "$D/Release" "$WORK/deb1/repo/dists/trixie/Release"
-diff -r "$R/pool" "$WORK/deb1/repo/pool"
+UNSIGNED=$DEB1/repo
+if [ -n "$DEBS" ]; then
+	UNSIGNED=$WORK/r-unsigned
+	repo build --unsigned --repo "$UNSIGNED" "$DEB1"/*.deb >/dev/null
+fi
+cmp -s "$D/Release" "$UNSIGNED/dists/trixie/Release"
+diff -r "$R/pool" "$UNSIGNED/pool"
 ok "make-apt-repo.py verify passes; signing leaves Release byte-identical to the unsigned dry run"
 
 # an older kernel, two revisions of it, already published
@@ -1130,10 +1174,10 @@ mkold solis9
 	SOURCE_DATE_EPOCH=$((SOURCE_DATE_EPOCH + 86400))
 	signed --repo "$WORK/r-old" "$WORK"/old/*.deb >/dev/null
 )
-signed --repo "$WORK/r-merged" --merge "$WORK/r-old" "$WORK"/deb1/*.deb >/dev/null
+signed --repo "$WORK/r-merged" --merge "$WORK/r-old" "$DEB1"/*.deb >/dev/null
 RM="$WORK/r-merged"
 [ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
-for deb in "$WORK"/old/*.deb "$WORK"/deb1/*.deb; do
+for deb in "$WORK"/old/*.deb "$DEB1"/*.deb; do
 	cmp -s "$deb" "$RM/pool/main/$(basename "$deb")"
 done
 [ "$(grep '^Version: 7.3.5-' "$RM/dists/trixie/main/binary-armhf/Packages" | tr '\n' ' ')" = "Version: 7.3.5-solis9 Version: 7.3.5-solis10 " ]
@@ -1142,7 +1186,7 @@ repo verify --repo "$RM" --keyring "$WORK/expected.pgp" >/dev/null
 ok "incremental merge keeps both older kernels byte-identical, sorts versions as dpkg does, never moves Date back"
 
 REL_SHA=$(sha "$RM/dists/trixie/Release")
-signed --repo "$RM" --merge "$RM" "$WORK"/deb1/*.deb "$WORK"/old/*.deb >/dev/null
+signed --repo "$RM" --merge "$RM" "$DEB1"/*.deb "$WORK"/old/*.deb >/dev/null
 [ "$(sha "$RM/dists/trixie/Release")" = "$REL_SHA" ]
 [ "$(find "$RM/pool/main" -name '*.deb' | wc -l)" = 6 ]
 ok "re-merging the same .deb files deduplicates exact filenames and leaves Release byte-identical"
@@ -1157,7 +1201,7 @@ if signed --repo "$RM" --merge "$RM" "$WORK/conflict/$SYS_DEB" >/dev/null 2>&1; 
 	fail "make-apt-repo.py replaced a published package with different content under the same version"
 fi
 [ "$(sha "$RM/dists/trixie/InRelease")" = "$IN_SHA" ]
-cmp -s "$WORK/deb1/$SYS_DEB" "$RM/pool/main/$SYS_DEB"
+cmp -s "$DEB1/$SYS_DEB" "$RM/pool/main/$SYS_DEB"
 ok "same filename with different content is refused and the repository is left untouched"
 
 cp -r "$R" "$WORK/t-pkg"
@@ -1190,14 +1234,14 @@ if repo verify --repo "$WORK/t-pool" --keyring "$WORK/expected.pgp" >/dev/null 2
 fi
 ok "tampered pool .deb is rejected (Packages hash mismatch)"
 
-if repo build --repo "$WORK/r-nokey" --gpg-key "" --require-sign "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if repo build --repo "$WORK/r-nokey" --gpg-key "" --require-sign "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "--require-sign accepted an empty --gpg-key"
 fi
-if repo build --repo "$WORK/r-nokey" --require-sign "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if repo build --repo "$WORK/r-nokey" --require-sign "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "--require-sign ran without --gpg-key"
 fi
 if repo build --repo "$WORK/r-nokey" --gpg-key 0000000000000000000000000000000000000000 --require-sign \
-	"$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	"$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "build signed with a key that is not in the keyring"
 fi
 [ ! -e "$WORK/r-nokey" ]
@@ -1206,7 +1250,7 @@ ok "--require-sign with a missing or unknown signing key fails closed and writes
 IN_SHA=$(sha "$D/InRelease")
 unset SOLIS_TEST_NO_PASSPHRASE
 if repo build --repo "$R" --merge "$R" --gpg-key "$FPR" --require-sign \
-	--passphrase-env SOLIS_TEST_NO_PASSPHRASE "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	--passphrase-env SOLIS_TEST_NO_PASSPHRASE "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "build signed without the key passphrase"
 fi
 [ "$(sha "$D/InRelease")" = "$IN_SHA" ]
@@ -1232,10 +1276,10 @@ if repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-none" >
 fi
 repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-empty" --allow-empty >/dev/null
 [ -d "$WORK/f-empty/pool/main" ] && [ -z "$(ls -A "$WORK/f-empty/pool/main")" ]
-if repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted an empty repository without --allow-empty"
 fi
-repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" --allow-empty "$WORK"/deb1/*.deb >/dev/null
+repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" --allow-empty "$DEB1"/*.deb >/dev/null
 ok "a site with no repository (HTTP 404): fetch and check-upgrade refuse it, unless --allow-empty (the first publication)"
 
 cp -r "$RM/." "$SITE/"
@@ -1243,7 +1287,7 @@ repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-pub" >/dev
 diff -r "$RM/pool" "$WORK/f-pub/pool"
 diff -r "$RM/dists" "$WORK/f-pub/dists"
 repo verify --repo "$WORK/f-pub" --keyring "$WORK/expected.pgp" >/dev/null
-signed --repo "$WORK/r-pub" --merge "$WORK/f-pub" "$WORK"/deb1/*.deb >/dev/null
+signed --repo "$WORK/r-pub" --merge "$WORK/f-pub" "$DEB1"/*.deb >/dev/null
 cmp -s "$RM/dists/trixie/Release" "$WORK/r-pub/dists/trixie/Release"
 repo verify --repo "$WORK/r-pub" --keyring "$WORK/expected.pgp" >/dev/null
 ok "fetch over loopback HTTP verifies InRelease, Release.gpg, every index and pool file, and keeps the signed metadata (verify passes on the copy offline); the merged republish keeps all 7 packages"
@@ -1265,12 +1309,12 @@ ok "fetch fails closed on a tampered published .deb and on a repository signed b
 
 # Single-release publishing (--date-from) and prune-latest keep ONLY the newest
 # release's 4 .deb files while preserving monotonic Release Date and passing verify.
-if signed --repo "$WORK/r-both" --merge "$RM" --date-from "$RM" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if signed --repo "$WORK/r-both" --merge "$RM" --date-from "$RM" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "build accepted --merge and --date-from together"
 fi
-signed --repo "$WORK/r-latest" --date-from "$RM" "$WORK"/deb1/*.deb >/dev/null
+signed --repo "$WORK/r-latest" --date-from "$RM" "$DEB1"/*.deb >/dev/null
 [ "$(find "$WORK/r-latest/pool/main" -name '*.deb' | wc -l)" = 4 ]
-for deb in "$WORK"/deb1/*.deb; do
+for deb in "$DEB1"/*.deb; do
 	cmp -s "$deb" "$WORK/r-latest/pool/main/$(basename "$deb")"
 done
 [ "$(grep '^Date:' "$WORK/r-latest/dists/trixie/Release")" = "$(grep '^Date:' "$RM/dists/trixie/Release")" ]
@@ -1278,16 +1322,14 @@ repo verify --repo "$WORK/r-latest" --keyring "$WORK/expected.pgp" >/dev/null
 
 # Also test prune-latest against a multi-release pool containing old solis-system
 # (all), old solis-boot-tools, old linux-image-solis, old kernels, and current deb1.
-mkold_pkg() {
-	local pkg=$1 ver=$2 arch=$3 deps=${4:-}
-	local s="$WORK/oldpkg-$pkg-$ver"
-	mkdir -p "$s/DEBIAN"
+mkold_pkg() { # mkold_pkg <package> <version> <architecture> [<depends>]
+	mkdir -p "$WORK/oldpkg-$1-$2/DEBIAN"
 	{
-		printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Solis test <test@example.invalid>\n' "$pkg" "$ver" "$arch"
-		[ -z "$deps" ] || printf 'Depends: %s\n' "$deps"
+		printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Solis test <test@example.invalid>\n' "$1" "$2" "$3"
+		[ -z "${4:-}" ] || printf 'Depends: %s\n' "$4"
 		printf 'Description: synthetic older package\n'
-	} > "$s/DEBIAN/control"
-	python3 "$HERE/mkdeb.py" "$s" "$WORK/old2/${pkg}_${ver}_${arch}.deb" >/dev/null
+	} > "$WORK/oldpkg-$1-$2/DEBIAN/control"
+	python3 "$HERE/mkdeb.py" "$WORK/oldpkg-$1-$2" "$WORK/old2/${1}_${2}_${3}.deb" >/dev/null
 }
 mkdir -p "$WORK/old2"
 mkold_pkg solis-system 1.0-solis24 all
@@ -1300,7 +1342,7 @@ GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-multi" --keyring "$WORK/expect
 	--repo "$WORK/r-pruned" --url "https://example.invalid/solis/" \
 	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null
 [ "$(find "$WORK/r-pruned/pool/main" -name '*.deb' | wc -l)" = 4 ]
-for deb in "$WORK"/deb1/*.deb; do
+for deb in "$DEB1"/*.deb; do
 	cmp -s "$deb" "$WORK/r-pruned/pool/main/$(basename "$deb")"
 done
 [ "$(grep '^Date:' "$WORK/r-pruned/dists/trixie/Release")" = "$(grep '^Date:' "$WORK/r-multi/dists/trixie/Release")" ]
@@ -1308,7 +1350,7 @@ repo verify --repo "$WORK/r-pruned" --keyring "$WORK/expected.pgp" >/dev/null
 # Offline positive + negative check-upgrade & prune-latest guard tests against
 # a synthetic populated older signed repository (no network required).
 signed --repo "$WORK/r-old-full" "$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb "$WORK"/old2/*.deb >/dev/null
-repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null
+repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null
 if repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WORK"/old2/solis-system_1.0-solis24_all.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted a republished older package"
 fi
@@ -1316,13 +1358,13 @@ fi
 # Independent solis-archive-keyring versioning: byte-identical keyring passes
 # alongside upgraded release packages, while modified same-version keyring,
 # downgraded keyring, all-unchanged set, and unchanged non-keyring fail closed.
-KR_DEB_PATH=$(echo "$WORK/deb1"/solis-archive-keyring_*_all.deb)
+KR_DEB_PATH=$(echo "$DEB1"/solis-archive-keyring_*_all.deb)
 signed --repo "$WORK/r-same-kr" \
 	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
 	"$WORK"/old2/solis-system_1.0-solis24_all.deb \
 	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
 	"$KR_DEB_PATH" >/dev/null
-repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null
+repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null
 if repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$KR_DEB_PATH" >/dev/null 2>&1; then
 	fail "check-upgrade accepted an unchanged solis-archive-keyring with no upgraded packages"
 fi
@@ -1332,7 +1374,7 @@ printf 'Package: solis-archive-keyring\nVersion: %s\nArchitecture: all\nMaintain
 python3 "$HERE/mkdeb.py" "$WORK/kr-mod-stage" "$WORK/kr-mod/solis-archive-keyring_${KR_PIN_VER}_all.deb" >/dev/null
 if repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" \
 	"$WORK/kr-mod/solis-archive-keyring_${KR_PIN_VER}_all.deb" \
-	"$WORK"/deb1/solis-system_*_armhf.deb "$WORK"/deb1/linux-image-*_armhf.deb >/dev/null 2>&1; then
+	"$DEB1"/solis-system_*_armhf.deb "$DEB1"/linux-image-*_armhf.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted a modified solis-archive-keyring under the same version"
 fi
 mkold_pkg solis-archive-keyring 9999.1 all
@@ -1341,15 +1383,15 @@ signed --repo "$WORK/r-newer-kr" \
 	"$WORK"/old2/solis-system_1.0-solis24_all.deb \
 	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
 	"$WORK"/old2/solis-archive-keyring_9999.1_all.deb >/dev/null
-if repo check-upgrade --repo "$WORK/r-newer-kr" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if repo check-upgrade --repo "$WORK/r-newer-kr" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted a downgraded solis-archive-keyring"
 fi
 signed --repo "$WORK/r-same-sys" \
 	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
 	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
-	"$WORK"/deb1/solis-system_*_armhf.deb \
+	"$DEB1"/solis-system_*_armhf.deb \
 	"$KR_DEB_PATH" >/dev/null
-if repo check-upgrade --repo "$WORK/r-same-sys" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+if repo check-upgrade --repo "$WORK/r-same-sys" --keyring "$WORK/expected.pgp" "$DEB1"/*.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted an unchanged solis-system package"
 fi
 # prune-latest succeeds when solis-archive-keyring has an independent version (!= Solis rev)
@@ -1409,7 +1451,7 @@ fi
 ok "fetch-published.sh verifies the live signed repository, supports --copy and SOLIS_PUBLISHED_FIXTURE, and refuses tampered copies"
 
 RU="$WORK/upgrade"
-signed --repo "$RU" --date-from "$PUB" "$WORK"/deb1/*.deb >/dev/null
+signed --repo "$RU" --date-from "$PUB" "$DEB1"/*.deb >/dev/null
 repo verify --repo "$RU" --keyring "$WORK/expected.pgp" >/dev/null
 [ "$(find "$RU/pool/main" -name '*.deb' | wc -l)" = 4 ]
 ok "single-release replacement (--date-from live published repo) keeps only the 4 built packages and verifies cleanly"
@@ -1418,19 +1460,19 @@ KR=$HERE/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
 if repo check-upgrade --repo "$PUB" --keyring "$KR" "$PUB_FIRST" > /dev/null 2>&1; then
 	fail "check-upgrade accepted a package that is not newer than the published one"
 fi
-if repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb1/solis-system_*.deb "$WORK/conflict/$SYS_DEB" > /dev/null 2>&1; then
+if repo check-upgrade --repo "$PUB" --keyring "$KR" "$DEB1"/solis-system_*.deb "$WORK/conflict/$SYS_DEB" > /dev/null 2>&1; then
 	fail "check-upgrade accepted two candidates of the same package"
 fi
-if repo check-upgrade --repo "$PUB" --keyring "$WORK/other.pgp" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
+if repo check-upgrade --repo "$PUB" --keyring "$WORK/other.pgp" "$DEB1"/*.deb > /dev/null 2>&1; then
 	fail "check-upgrade accepted a repository signed by another key"
 fi
 mkdir -p "$WORK/nopool"
-if repo check-upgrade --repo "$WORK/nopool" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
+if repo check-upgrade --repo "$WORK/nopool" --keyring "$KR" "$DEB1"/*.deb > /dev/null 2>&1; then
 	fail "check-upgrade accepted a missing repository"
 fi
 cp -r "$PUB" "$WORK/pub-tampered"
 rm -f "$WORK/pub-tampered/pool/main/$(basename "$PUB_FIRST")"
-if repo check-upgrade --repo "$WORK/pub-tampered" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
+if repo check-upgrade --repo "$WORK/pub-tampered" --keyring "$KR" "$DEB1"/*.deb > /dev/null 2>&1; then
 	fail "check-upgrade accepted a repository whose pool disagrees with its signed Packages"
 fi
 ok "check-upgrade (the publish job's gate): refused a republished package, two candidates of one package, another key, a missing repository, and a pool that disagrees with its signed Packages"
