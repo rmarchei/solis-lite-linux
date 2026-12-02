@@ -18,11 +18,82 @@ Everyday commands:
   battery [args...]      battery, charger, thermal, CPU, and Wi-Fi details
   charge [args...]       charging control (status|on|off|profile usb|longevity|wall)
   ssh-keys [args...]     manage SSH keys (add | github <user> | list)
-  boot [args...]         kernel and boot image management (solis-bootimg)
+  boot [args...]         kernel updates (status|auto|select|apply|cancel)
   rtc [args...]          hardware RTC read/sync
   uplink [args...]       route through USB host NAT (172.16.42.0/24)
   grow-root              expand root filesystem to fill userdata
 EOF
+}
+
+fmt_krel() {
+	fk_k=$1 fk_r=${2:-}
+	if [ -n "$fk_r" ]; then
+		case "$fk_k" in
+		*-"$fk_r") printf '%s\n' "$fk_k" ;;
+		*)         printf '%s (%s)\n' "$fk_k" "$fk_r" ;;
+		esac
+	else
+		printf '%s\n' "$fk_k"
+	fi
+}
+
+boot_pending_summary() {
+	if [ -r /var/lib/solis/boot-apply.failed ]; then
+		fk=$(sed -n 's/^KREL=//p' /var/lib/solis/boot-apply.failed 2>/dev/null | head -n 1 || true)
+		fr=$(sed -n 's/^SOLIS_REV=//p' /var/lib/solis/boot-apply.failed 2>/dev/null | head -n 1 || true)
+		printf 'rollback|%s\n' "$(fmt_krel "${fk:-unknown}" "$fr")"
+		return 0
+	fi
+	run_notes=$(sed -n 's/^KERNEL_NOTES=//p' /run/solis-boot.id 2>/dev/null | head -n 1 || true)
+	if [ -z "$run_notes" ] && [ -r /sys/kernel/notes ]; then
+		run_notes=$(sha256sum /sys/kernel/notes 2>/dev/null | cut -c1-64 || true)
+	fi
+	run_tree=$(sed -n 's/^TREE_ID=//p' /run/solis-boot.id 2>/dev/null | head -n 1 || true)
+	ba_cap=$(sed -n 's/^BOOT_APPLY=//p' /run/solis-boot.id 2>/dev/null | head -n 1 || true)
+	deb_mode=$(sed -n 's/^DEB_MODE=//p' /run/solis-boot.id 2>/dev/null | head -n 1 || true)
+	can_auto=0
+	if [ "$ba_cap" = "1" ] && { [ -z "$deb_mode" ] || [ "$deb_mode" = "direct" ]; }; then
+		can_auto=1
+	fi
+	st_res=$(sed -n 's/^RESULT=//p' /run/solis-boot-apply.status 2>/dev/null | head -n 1 || true)
+	st_reason=$(sed -n 's/^REASON=//p' /run/solis-boot-apply.status 2>/dev/null | head -n 1 || true)
+
+	if [ -r /var/lib/solis/boot-apply.meta ]; then
+		ak=$(sed -n 's/^KREL=//p' /var/lib/solis/boot-apply.meta 2>/dev/null | head -n 1 || true)
+		ar=$(sed -n 's/^SOLIS_REV=//p' /var/lib/solis/boot-apply.meta 2>/dev/null | head -n 1 || true)
+		an=$(sed -n 's/^NOTES_SHA256=//p' /var/lib/solis/boot-apply.meta 2>/dev/null | head -n 1 || true)
+		at=$(sed -n 's/^TREE_ID=//p' /var/lib/solis/boot-apply.meta 2>/dev/null | head -n 1 || true)
+		if [ -n "$an" ] && [ -n "$run_notes" ]; then
+			if [ "$an" != "$run_notes" ] || { [ -n "$run_tree" ] && [ -n "$at" ] && [ "$at" != "$run_tree" ]; }; then
+				if [ "$can_auto" != 1 ]; then
+					printf 'legacy|%s\n' "$(fmt_krel "${ak:-unknown}" "$ar")"
+				elif [ "$st_res" = "error" ] || [ "$st_res" = "invalid-meta" ] || [ "$st_res" = "deferred" ] || [ "$st_res" = "skipped" ]; then
+					printf 'error|%s (%s%s)\n' "$(fmt_krel "${ak:-unknown}" "$ar")" "$st_res" "${st_reason:+: $st_reason}"
+				else
+					printf 'armed|%s\n' "$(fmt_krel "${ak:-unknown}" "$ar")"
+				fi
+				return 0
+			fi
+		fi
+	fi
+
+	if [ -r /var/lib/solis/pending-boot/candidate.meta ]; then
+		ck=$(sed -n 's/^KREL=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+		cr=$(sed -n 's/^SOLIS_REV=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+		cn=$(sed -n 's/^NOTES_SHA256=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+		ct=$(sed -n 's/^TREE_ID=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+		if [ -n "$cn" ] && [ -n "$run_notes" ]; then
+			if [ "$cn" != "$run_notes" ] || { [ -n "$run_tree" ] && [ -n "$ct" ] && [ "$ct" != "$run_tree" ]; }; then
+				if [ "$can_auto" != 1 ]; then
+					printf 'legacy|%s\n' "$(fmt_krel "${ck:-unknown}" "$cr")"
+				else
+					printf 'staged|%s\n' "$(fmt_krel "${ck:-unknown}" "$cr")"
+				fi
+				return 0
+			fi
+		fi
+	fi
+	return 1
 }
 
 cmd_status() {
@@ -30,18 +101,24 @@ cmd_status() {
 		/usr/bin/solis-battery || true
 	fi
 	printf '\n'
-	printf 'Kernel:    %s\n' "$(uname -r 2>/dev/null || echo unknown)"
+	run_k=$(uname -r 2>/dev/null || echo unknown)
+	run_r=$(uname -v 2>/dev/null | sed -n 's/.*Solis \(r[0-9][0-9]*\).*/\1/p' | head -n 1 || true)
+	printf 'Kernel:    %s\n' "$(fmt_krel "$run_k" "$run_r")"
 	root_df=$(df -h / 2>/dev/null | awk 'NR==2 { printf "%s used of %s (%s free)", $3, $2, $4 }')
 	[ -n "$root_df" ] && printf 'Root disk: %s\n' "$root_df"
 	wlan_ip=$(ip -4 -o addr show dev wlan0 scope global 2>/dev/null | awk '{print $4; exit}' || true)
-	usb_ip=$(ip -4 -o addr show dev usb0 2>/dev/null | awk '{print $4; exit}' || true)
+	usb_ip=$(ip -4 -o addr show dev usb0 scope global 2>/dev/null | awk '{print $4; exit}' || true)
 	printf 'Network:   usb0=%s  wlan0=%s\n' "${usb_ip:-down}" "${wlan_ip:-down}"
-	if [ -r /var/lib/solis/pending-boot/candidate.meta ]; then
-		cand_krel=$(sed -n 's/^KREL=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
-		run_krel=$(uname -r 2>/dev/null || true)
-		if [ -n "$cand_krel" ] && [ "$cand_krel" != "$run_krel" ]; then
-			printf 'Boot:      pending kernel %s staged (run: solis boot status)\n' "$cand_krel"
-		fi
+	if bp=$(boot_pending_summary); then
+		bstate=${bp%%|*}
+		bdesc=${bp#*|}
+		case "$bstate" in
+		armed)    printf 'Boot:      update %s armed -- reboot to apply (solis boot cancel to skip)\n' "$bdesc" ;;
+		staged)   printf 'Boot:      update %s staged (run: solis boot apply)\n' "$bdesc" ;;
+		legacy)   printf 'Boot:      update %s staged (running boot image predates auto-apply; flash r28 once over USB)\n' "$bdesc" ;;
+		error)    printf 'Boot:      WARNING: update %s reported an initramfs error (run: solis boot status -v)\n' "$bdesc" ;;
+		rollback) printf 'Boot:      WARNING: update %s failed trial boot and rolled back (run: solis boot status)\n' "$bdesc" ;;
+		esac
 	fi
 }
 
@@ -75,13 +152,27 @@ cmd_upgrade() {
 	fi
 	apt-get update
 	apt-get full-upgrade "$@"
-	if [ -r /var/lib/solis/pending-boot/candidate.meta ]; then
-		cand_krel=$(sed -n 's/^KREL=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
-		run_krel=$(uname -r 2>/dev/null || true)
-		if [ -n "$cand_krel" ] && [ "$cand_krel" != "$run_krel" ]; then
-			printf '\nNote: a new kernel (%s) is staged (currently running %s).\n' "$cand_krel" "${run_krel:-unknown}"
-			printf 'Run "solis boot status" to inspect it.\n'
-		fi
+	if bp=$(boot_pending_summary); then
+		bstate=${bp%%|*}
+		bdesc=${bp#*|}
+		case "$bstate" in
+		armed)
+			printf '\nNew kernel ready (%s). Reboot to apply automatically:\n' "$bdesc"
+			printf '  sudo reboot\n'
+			printf '(Or run "solis boot cancel" to keep the current kernel.)\n' ;;
+		staged)
+			printf '\nNew kernel staged (%s), auto-apply is off.\n' "$bdesc"
+			printf 'Run "solis boot apply --reboot" when ready to switch.\n' ;;
+		legacy)
+			printf '\nNew kernel staged (%s), but the currently running boot image predates automatic updates.\n' "$bdesc"
+			printf 'Flash r28 once over USB (./install.sh --tag r28 --mode boot-only); future updates will apply automatically on reboot.\n' ;;
+		rollback)
+			printf '\nWARNING: kernel update %s previously failed trial boot and rolled back.\n' "$bdesc"
+			printf 'Run "solis boot status" for details.\n' ;;
+		error)
+			printf '\nWARNING: kernel update %s reported an initramfs status issue.\n' "$bdesc"
+			printf 'Run "solis boot status --verbose" for details.\n' ;;
+		esac
 	fi
 }
 
@@ -150,9 +241,14 @@ rtc)
 	esac ;;
 boot|bootimg)
 	case "${1:-}" in
-	""|status|verify|-h|--help) exec /usr/sbin/solis-bootimg "$@" ;;
+	""|status|verify|-h|--help|help) exec /usr/sbin/solis-bootimg "$@" ;;
+	auto)
+		if [ $# -le 1 ] || has_help_flag "$@" || [ -n "${SOLIS_ROOT:-}" ]; then
+			exec /usr/sbin/solis-bootimg "$@"
+		fi
+		run_root /usr/sbin/solis-bootimg "$@" ;;
 	*)
-		if has_help_flag "$@"; then
+		if has_help_flag "$@" || [ -n "${SOLIS_ROOT:-}" ]; then
 			exec /usr/sbin/solis-bootimg "$@"
 		fi
 		run_root /usr/sbin/solis-bootimg "$@" ;;

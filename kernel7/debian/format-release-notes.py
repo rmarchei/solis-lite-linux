@@ -116,7 +116,7 @@ After `mtk.py reset`, unplug USB for ~2 s, hold Power ~2-3 s until the white LED
 - **Guided setup (inside Solis Lite):** `solis setup` (change password, connect Wi-Fi, paste an SSH key or import from GitHub, enable key-only Wi-Fi SSH, choose charging profile & LEDs)
 - **Power button:** short press = battery gauge on the 8 white LEDs; hold 3 s = clean shutdown (release when red LED blinks); hold ~10 s = hardware reset.
 
-Existing installations already subscribed to the signed Solis APT repository do not need to re-flash `userdata`; run `solis upgrade` (then check `solis boot status` if a new kernel image was staged).
+Existing installations already subscribed to the signed Solis APT repository do not need to re-flash `userdata`: run `solis upgrade` and `sudo reboot` (kernel updates trial-boot on `recovery` and promote to `boot` automatically with watchdog rollback; use `solis boot status` / `solis boot auto off` to inspect or change this). Note: devices still running `r26` or `r27` need one final `./install.sh --tag {args.tag} --mode boot-only` to receive the auto-applying initramfs; all future kernel updates apply automatically on reboot.
 
 <details>
 <summary>Manual offline verification and flashing fallback</summary>

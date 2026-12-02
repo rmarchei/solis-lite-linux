@@ -46,7 +46,7 @@ The stage-3 initramfs embedded in every Solis boot image includes an Alpine-base
 
 - To enter the rescue shell intentionally on the next boot, run `sudo touch /.disable-debian && sync && sudo reboot` (remove `/.disable-debian` once done).
 - Inside the rescue shell, `solis-debian status|check|attach|repair|fsck|detach` inspects or repairs `userdata` safely under the kernel `write_window`.
-- To promote a kernel staged by `apt full-upgrade` (`/var/lib/solis/pending-boot/candidate.img`) without a host computer, use `solis-flash` from the rescue shell (`write-recovery`, trial boot `recovery`, then `promote-step`), or flash `boot` + `recovery` from your host using `./install.sh --mode boot-only`.
+- Kernel updates installed by `solis upgrade` (`apt full-upgrade`) are armed automatically for the next reboot (`AUTO_APPLY=yes` in `/etc/solis/boot.conf`) and applied by the stage-3 initramfs (`solis-flash` trial-boot on `recovery`, then `boot` promotion with automatic watchdog rollback). To flash manually from the rescue shell instead (`AUTO_APPLY=no`), use `solis-flash` (`write-recovery`, trial boot `recovery`, then `promote-step`), or flash `boot` + `recovery` from your host using `./install.sh --mode boot-only`.
 
 ## 4. USB Modes
 

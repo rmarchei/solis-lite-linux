@@ -1374,6 +1374,9 @@ def main():
     if what in ("flash", "all"):
         from test_rev21 import test_flash
         test_flash(check)
+    if what in ("autoapply", "all"):
+        from test_autoapply import test_autoapply
+        test_autoapply(check)
     if what in ("slow", "all"):
         test_slow()
     if what in ("direct", "all"):

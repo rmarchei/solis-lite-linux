@@ -48,8 +48,10 @@ install -m 644 "$K_DTB_WIFI" "$KI_STAGE/usr/lib/solis-kernel/$KREL/mt6739-skyroa
 install -m 644 "$K_DTB_S2" "$KI_STAGE/usr/lib/solis-kernel/$KREL/mt6739-skyroam-solis-lite-stage2.dtb"
 printf '%s\n' "$notes" > "$KI_STAGE/usr/lib/solis-kernel/$KREL/kernel-notes.sha256"
 printf 'debian_wifi\n' > "$KI_STAGE/usr/lib/solis-kernel/$KREL/initramfs-variant"
+printf '%s\n' "$PKG_VER" > "$KI_STAGE/usr/lib/solis-kernel/$KREL/pkg-ver"
 chmod 644 "$KI_STAGE/usr/lib/solis-kernel/$KREL/kernel-notes.sha256" \
-	"$KI_STAGE/usr/lib/solis-kernel/$KREL/initramfs-variant"
+	"$KI_STAGE/usr/lib/solis-kernel/$KREL/initramfs-variant" \
+	"$KI_STAGE/usr/lib/solis-kernel/$KREL/pkg-ver"
 (cd "$K_MODS" && find kernel -type f -name '*.ko') > "$STAGE/ko.found" || die "cannot list the modules in $K_MODS/kernel"
 LC_ALL=C sort "$STAGE/ko.found" > "$STAGE/ko.list"
 [ -s "$STAGE/ko.list" ] || die "no modules in $K_MODS/kernel"
@@ -61,6 +63,17 @@ for f in modules.order modules.builtin modules.builtin.modinfo; do
 	[ ! -f "$K_MODS/$f" ] || install -m 644 "$K_MODS/$f" "$KI_STAGE/lib/modules/$KREL/$f"
 done
 
+SYS_DEP_LINE="Recommends: solis-boot-tools"
+case "$PKG_VER" in
+*+solis[0-9]*)
+	solis_r=${PKG_VER##*+solis}
+	case "$solis_r" in
+	''|*[!0-9]*) ;;
+	*) SYS_DEP_LINE="Depends: solis-system (>= 1.0-solis${solis_r})" ;;
+	esac
+	;;
+esac
+
 cat > "$KI_STAGE/DEBIAN/control" <<EOF
 Package: $KI_PKG
 Version: $PKG_VER
@@ -69,7 +82,7 @@ Maintainer: Ruggero Marchei <ruggero.marchei@daemonzone.net>
 Section: kernel
 Priority: optional
 Provides: linux-image
-Recommends: solis-boot-tools
+$SYS_DEP_LINE
 Description: Linux $KREL kernel for Skyroam Solis Lite (MT6739)
  $K_SRC_DESC.
  Includes zImage, Solis Lite Wi-Fi/BT and Stage-2 DTBs, CONSYS/Wi-Fi/BT
@@ -106,6 +119,13 @@ if [ "\${1:-}" = remove ] || [ "\${1:-}" = purge ]; then
 			--arg="\$krel" --arg="/boot/vmlinuz-\$krel" \\
 			/etc/kernel/postrm.d || true
 	fi
+	rm -f "/lib/modules/\$krel"/modules.alias "/lib/modules/\$krel"/modules.alias.bin \\
+		"/lib/modules/\$krel"/modules.builtin.alias.bin "/lib/modules/\$krel"/modules.builtin.bin \\
+		"/lib/modules/\$krel"/modules.dep "/lib/modules/\$krel"/modules.dep.bin \\
+		"/lib/modules/\$krel"/modules.devname "/lib/modules/\$krel"/modules.softdep \\
+		"/lib/modules/\$krel"/modules.symbols "/lib/modules/\$krel"/modules.symbols.bin \\
+		"/lib/modules/\$krel"/modules.weakdep 2>/dev/null || true
+	rmdir "/lib/modules/\$krel" 2>/dev/null || true
 fi
 exit 0
 EOF

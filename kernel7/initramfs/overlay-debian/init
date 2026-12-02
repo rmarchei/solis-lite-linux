@@ -70,6 +70,17 @@ if [ "$init_mode" = charger ]; then
 fi
 
 . /etc/solis/debian-lib
+if [ -r /etc/solis/boot-apply ]; then
+	. /etc/solis/boot-apply
+	if ! boot_apply_main; then
+		dlog "boot-apply entered rescue mode: ${DEB_REASON:-post-window flash error}"
+		mkdir -p /run/www
+		cp "$BA_LOG" /run/www/boot-apply.txt 2>/dev/null
+		cp "$BA_STATUS" /run/www/boot-apply-status.txt 2>/dev/null
+		echo "${DEB_REASON:-boot-apply error}" > /run/solis-debian.reason
+		exec /sbin/init
+	fi
+fi
 deb_boot
 # Only reached if Debian was not started.
 dlog "NOT booting Debian: ${DEB_REASON:-unknown reason}"

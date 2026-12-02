@@ -1,0 +1,775 @@
+#!/bin/sh
+# shellcheck shell=busybox
+# Skyroam Solis Lite - stage 3 initramfs: automatic A/B kernel update driver.
+#
+# Runs from /init BEFORE deb_boot (while eMMC is read-only and nothing is
+# mounted). Inspects /var/lib/solis/boot-apply.meta on a clean userdata ext4
+# mounted read-only (ro,noload,nodev,nosuid,noexec), and if an armed update is
+# pending, drives unmodified /etc/solis/solis-flash step-by-step within the
+# once-per-boot kernel write_window invariant:
+#
+#   Boot 1 (normal, boot!=C, rec!=C, BCB=clear):
+#     copy verified candidate.img to RAM -> unmount userdata ->
+#     solis-flash write-recovery -> arm one-shot RTC next_boot=recovery -> reboot
+#   Boot 2 (recovery, running==C, boot!=C, BCB=clear, trial-ok!=C):
+#     REAL DEBIAN TRIAL BOOT: record RESULT=trial-booting and boot full Debian
+#     + systemd on C while boot still holds the untouched previous kernel and
+#     BCB is still clear. Inside Debian, solis-boot-finalize.service verifies
+#     healthy userspace startup, writes boot-apply.trial-ok, arms one-shot RTC
+#     next_boot=recovery, and reboots cleanly.
+#   Boot 3 (recovery, running==C, boot!=C, BCB=clear, trial-ok==C):
+#     solis-flash promote-step --from-boot (S0: bcb-set) -> reboot
+#   Boot 4 (recovery, running==C, boot!=C, BCB=set):
+#     solis-flash promote-step (S1: write-boot) -> reboot
+#   Boot 5 (recovery, running==C, boot==C, BCB=set):
+#     solis-flash promote-step (S2: bcb-clear) -> reboot
+#   Boot 6 (normal, running==C, boot==C, BCB=clear):
+#     write RESULT=complete -> continue straight into deb_boot -> Debian!
+#
+# Automatic rollback (zero infinite loop):
+#   If Boot 2 (trial boot of C in recovery) crashes or hangs anywhere — kernel,
+#   initramfs, rootfs mount, modules, or systemd — before solis-boot-finalize
+#   writes boot-apply.trial-ok, the hardware watchdog resets the board. Because
+#   RTC next_boot=recovery is one-shot (consumed by LK) and para BCB is still
+#   clear, LK boots the untouched previous kernel in boot (normal mode). Seeing
+#   mode=normal, boot!=C, BCB=clear, AND rec==C proves C was already written to
+#   recovery and did not promote: boot-apply refuses to retry (zero writes),
+#   records RESULT=rollback, and boots Debian on the safe previous kernel.
+#
+# Torn BCB recovery:
+#   If power is cut mid-S0 (torn-set) or mid-S2 (torn-clear) and LK selects
+#   normal boot, boot-apply heals the torn BCB via solis-flash bcb-clear so
+#   neither boot nor future updates are ever stranded.
+#
+# Post-window error handling:
+#   Any pre-window error fails closed back to normal deb_boot with userdata
+#   unmounted and eMMC read-only. Any post-window flash failure returns 1 so
+#   /init enters the stage-2 rescue shell (USB network + logs) instead of
+#   entering an unbounded reboot loop.
+
+BA_STATUS=/run/solis-boot-apply.status
+BA_LOG=/run/solis-boot-apply.log
+BA_MNT=/mnt/userdata
+BA_WDT_PID=
+
+ba_log() {
+	echo "solis-init: boot-apply: $*" > /dev/kmsg 2>/dev/null
+	echo "[$(cut -d' ' -f1 /proc/uptime 2>/dev/null)] $*" >> "$BA_LOG" 2>/dev/null
+}
+
+ba_status() { # ba_status <RESULT> [key=val ...]
+	local res=$1 kv
+	shift
+	{
+		printf 'RESULT=%s\n' "$res"
+		for kv in "$@"; do
+			printf '%s\n' "$kv"
+		done
+	} > "$BA_STATUS.new" 2>/dev/null && mv -f "$BA_STATUS.new" "$BA_STATUS" 2>/dev/null
+	chmod 444 "$BA_STATUS" 2>/dev/null || true
+}
+
+ba_hex64_ok() {
+	[ "${#1}" = 64 ] || return 1
+	case "$1" in
+	*[!0-9a-f]*) return 1 ;;
+	esac
+	return 0
+}
+
+# Canonical non-zero decimal byte length (no leading 0 -> avoids BusyBox ash
+# octal parsing / PID 1 arithmetic crash), max 8 digits, multiple of 2048 B.
+ba_bytes_ok() {
+	case "$1" in
+	''|0*|*[!0-9]*|?????????*) return 1 ;;
+	esac
+	[ "$1" -ge 4096 ] && [ "$1" -le 25165824 ] && [ $(( $1 % 2048 )) -eq 0 ]
+}
+
+ba_krel_ok() {
+	[ -z "$1" ] && return 0
+	[ "${#1}" -le 64 ] || return 1
+	case "$1" in
+	*..*|*/*|*[!A-Za-z0-9._+~-]*) return 1 ;;
+	esac
+	return 0
+}
+
+ba_rev_ok() {
+	[ -z "$1" ] && return 0
+	case "$1" in
+	r[0-9]|r[0-9][0-9]|r[0-9][0-9][0-9]|r[0-9][0-9][0-9][0-9]|r[0-9][0-9][0-9][0-9][0-9]) return 0 ;;
+	esac
+	return 1
+}
+
+ba_file_small_regular() { # <path>
+	local sz
+	[ -f "$1" ] && [ ! -L "$1" ] || return 1
+	sz=$(stat -c '%s' "$1" 2>/dev/null) || return 1
+	case "$sz" in
+	''|0*|*[!0-9]*|???????*) return 1 ;;
+	esac
+	[ "$sz" -le 4096 ]
+}
+
+ba_umount_userdata() {
+	local n=0
+	while grep -q " $BA_MNT " /proc/self/mountinfo 2>/dev/null; do
+		umount "$BA_MNT" 2>/dev/null || sleep 0.2
+		n=$((n + 1))
+		[ "$n" -lt 15 ] || return 1
+	done
+	return 0
+}
+
+ba_find_part() { # ba_find_part <partname> <exp_start> <exp_size> -> echoes dev name
+	local name=$1 es=$2 ez=$3 d p pn st sz
+	for d in "/sys/block/$DEB_DISK"/"${DEB_DISK}"p*; do
+		[ -d "$d" ] || continue
+		p=${d##*/}
+		pn=$(sed -n 's/^PARTNAME=//p' "$d/uevent" 2>/dev/null)
+		[ "$pn" = "$name" ] || continue
+		st=$(cat "$d/start" 2>/dev/null)
+		sz=$(cat "$d/size" 2>/dev/null)
+		[ "$st" = "$es" ] && [ "$sz" = "$ez" ] || return 1
+		[ -b "/dev/$p" ] || return 1
+		echo "$p"
+		return 0
+	done
+	return 1
+}
+
+# Read canonical Android v0 boot image length and SHA-256 from a raw partition.
+# Sets BA_P_LEN and BA_P_SHA on success.
+ba_part_boot_info() { # ba_part_boot_info <part>
+	local part=$1 hdr=/tmp/.ba-hdr.$$ magic ks rs ss pg hv need sha
+	BA_P_LEN=
+	BA_P_SHA=
+	dd if="/dev/$part" of="$hdr" bs=2048 count=1 2>/dev/null || { rm -f "$hdr"; return 1; }
+	magic=$(deb_magic "$hdr" 0 8)
+	if [ "$magic" != 414e44524f494421 ]; then
+		rm -f "$hdr"
+		return 1
+	fi
+	ks=$(deb_le32 "$hdr" 8) || { rm -f "$hdr"; return 1; }
+	rs=$(deb_le32 "$hdr" 16) || { rm -f "$hdr"; return 1; }
+	ss=$(deb_le32 "$hdr" 24) || { rm -f "$hdr"; return 1; }
+	pg=$(deb_le32 "$hdr" 36) || { rm -f "$hdr"; return 1; }
+	hv=$(deb_le32 "$hdr" 40) || { rm -f "$hdr"; return 1; }
+	rm -f "$hdr"
+	[ "$pg" = 2048 ] && [ "$hv" = 0 ] && [ "$ss" = 0 ] && [ "$ks" -gt 0 ] && [ "$rs" -gt 0 ] || return 1
+	need=$((2048 + ((ks + 2047) / 2048) * 2048 + ((rs + 2047) / 2048) * 2048))
+	[ "$need" -gt 2048 ] && [ "$need" -le 25165824 ] || return 1
+	sha=$(dd if="/dev/$part" bs=2048 count=$((need / 2048)) 2>/dev/null | sha256sum | cut -c1-64)
+	ba_hex64_ok "$sha" || return 1
+	BA_P_LEN=$need
+	BA_P_SHA=$sha
+	return 0
+}
+
+# Classify 32-byte BCB command at sector 0 of para partition -> BA_BCB
+ba_read_bcb() { # ba_read_bcb <para_part>
+	local p=$1 hex pref rest zeros suf i
+	local hex_set=626f6f742d7265636f7665727900000000000000000000000000000000000000
+	local hex_clr=0000000000000000000000000000000000000000000000000000000000000000
+	BA_BCB=error
+	hex=$(dd if="/dev/$p" bs=512 count=1 2>/dev/null | dd bs=1 count=32 2>/dev/null | hexdump -v -e '1/1 "%02x"')
+	[ "${#hex}" = 64 ] || return 1
+	case "$hex" in
+	"$hex_clr") BA_BCB=clear; return 0 ;;
+	"$hex_set") BA_BCB="set"; return 0 ;;
+	esac
+	i=2
+	while [ "$i" -le 24 ]; do
+		pref=$(printf '%s' "$hex_set" | cut -c1-"$i")
+		rest=$(printf '%s' "$hex" | cut -c$((i + 1))-64)
+		case "$hex" in
+		"$pref"*)
+			case "$rest" in
+			*[!0]*) ;;
+			*) BA_BCB=torn-set; return 0 ;;
+			esac
+			;;
+		esac
+		zeros=$(printf '%s' "$hex_clr" | cut -c1-"$i")
+		suf=$(printf '%s' "$hex_set" | cut -c$((i + 1))-64)
+		if [ "$hex" = "${zeros}${suf}" ]; then
+			BA_BCB=torn-clear
+			return 0
+		fi
+		i=$((i + 2))
+	done
+	BA_BCB=foreign
+	return 0
+}
+
+# Start bounded early-boot watchdog supervisor compatible with solis-flash's
+# fl_wdt_ok() contract (/run/solis-monitor.pid + /run/solis-monitor.hb).
+# Aligned with HARD_DEADLINE_SECS (same deadline fl_wdt_ok enforces).
+ba_wdt_start() {
+	local ready=/run/.ba-wdt.ready n=0 hd=${HARD_DEADLINE_SECS:-600}
+	case "$hd" in ''|*[!0-9]*) hd=600 ;; esac
+	BA_WDT_PID=
+	[ -c /dev/watchdog ] && [ -r /sys/class/watchdog/watchdog0/state ] || return 1
+	rm -f "$ready" /run/solis-monitor.pid /run/solis-monitor.hb /run/solis-monitor.hb.tmp
+	sh -c '
+		ready=$1
+		hd=$2
+		exec 3> /dev/watchdog || exit 1
+		up=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+		case "$up" in ""|*[!0-9]*) up=0 ;; esac
+		if [ "$hd" -gt 0 ]; then
+			end=$hd
+		else
+			end=$((up + 600))
+		fi
+		echo $$ > /run/solis-monitor.pid || exit 1
+		n=0
+		while :; do
+			echo -n k >&3 || exit 1
+			n=$((n + 1))
+			now=$(cut -d. -f1 /proc/uptime 2>/dev/null)
+			case "$now" in ""|*[!0-9]*) now=$up ;; esac
+			printf "%s %s %s 0 %s\n" "$n" "$now" "$$" "$now" > /run/solis-monitor.hb.tmp || exit 1
+			mv -f /run/solis-monitor.hb.tmp /run/solis-monitor.hb || exit 1
+			[ "$n" = 1 ] && : > "$ready"
+			[ "$now" -lt "$end" ] || break
+			sleep 2 3>&-
+		done
+		exit 0
+	' ba-wdt "$ready" "$hd" &
+	BA_WDT_PID=$!
+	while [ ! -e "$ready" ] && kill -0 "$BA_WDT_PID" 2>/dev/null && [ "$n" -lt 20 ]; do
+		sleep 0.1
+		n=$((n + 1))
+	done
+	if [ ! -e "$ready" ] || ! kill -0 "$BA_WDT_PID" 2>/dev/null ||
+	   [ "$(cat /sys/class/watchdog/watchdog0/state 2>/dev/null)" != active ]; then
+		ba_wdt_stop
+		return 1
+	fi
+	return 0
+}
+
+ba_wdt_stop() {
+	if [ -n "$BA_WDT_PID" ]; then
+		kill "$BA_WDT_PID" 2>/dev/null || true
+		wait "$BA_WDT_PID" 2>/dev/null || true
+		BA_WDT_PID=
+	fi
+	rm -f /run/.ba-wdt.ready /run/solis-monitor.pid /run/solis-monitor.hb /run/solis-monitor.hb.tmp
+}
+
+ba_arm_next_boot_recovery() {
+	local nb="" p got
+	if deb_is_virt && [ -n "${SOLIS_BOOT_APPLY_NEXT_BOOT:-}" ]; then
+		case "$SOLIS_BOOT_APPLY_NEXT_BOOT" in
+		/run/*|/etc/*)
+			nb=$SOLIS_BOOT_APPLY_NEXT_BOOT
+			[ -e "$nb" ] || : > "$nb" 2>/dev/null || return 1
+			;;
+		esac
+	else
+		for p in /sys/bus/platform/drivers/mt6357-pwrc/*; do
+			if [ -e "$p/next_boot" ]; then
+				nb=$p/next_boot
+				break
+			fi
+		done
+	fi
+	[ -n "$nb" ] && [ -w "$nb" ] || return 1
+	echo recovery > "$nb" 2>/dev/null || return 1
+	got=$(cat "$nb" 2>/dev/null)
+	[ "$got" = recovery ]
+}
+
+ba_reboot() {
+	ba_wdt_stop
+	rm -f /tmp/solis-cand.img
+	sync
+	if deb_is_virt && [ "${SOLIS_BOOT_APPLY_NO_REBOOT:-0}" = 1 ]; then
+		ba_log "test mode (SOLIS_BOOT_APPLY_NO_REBOOT=1): halting instead of reboot"
+		/sbin/poweroff -f
+		sleep 5
+	fi
+	/sbin/reboot -f
+	sleep 30
+	echo b > /proc/sysrq-trigger 2>/dev/null
+	exit 1
+}
+
+ba_return_rescue() { # ba_return_rescue <reason>
+	ba_wdt_stop
+	rm -f /tmp/solis-cand.img
+	ba_umount_userdata || true
+	DEB_REASON=$1
+	return 1
+}
+
+ba_return_deb() {
+	ba_wdt_stop
+	rm -f /tmp/solis-cand.img
+	if deb_is_virt && { [ -n "${SOLIS_BOOT_APPLY_NEXT_BOOT:-}" ] || [ "${SOLIS_BOOT_APPLY_TEST_RUN_MATCH:-}" = "1" ] || [ "${SOLIS_BOOT_APPLY_NO_REBOOT:-0}" = "1" ]; }; then
+		{
+			[ -z "${SOLIS_BOOT_APPLY_NEXT_BOOT:-}" ] || printf 'SOLIS_BOOT_APPLY_NEXT_BOOT=%s\n' "$SOLIS_BOOT_APPLY_NEXT_BOOT"
+			[ "${SOLIS_BOOT_APPLY_TEST_RUN_MATCH:-}" = "1" ] && printf 'SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\n'
+			[ "${SOLIS_BOOT_APPLY_NO_REBOOT:-0}" = "1" ] && printf 'SOLIS_BOOT_APPLY_NO_REBOOT=1\n'
+		} > /run/solis-boot-apply.virt 2>/dev/null || true
+	fi
+	if ! ba_umount_userdata; then
+		ba_log "FATAL: could not unmount $BA_MNT cleanly before handing off to deb_boot"
+		ba_status error REASON=umount-failed
+		DEB_REASON="boot-apply could not unmount $BA_MNT"
+		return 1
+	fi
+	DEB_REASON=
+	return 0
+}
+
+# Parse boot-apply.trial-ok safely; returns 0 iff SHA256/NOTES_SHA256/TREE_ID all match.
+ba_check_trial_ok() { # <trial_file> <exp_sha> <exp_notes> <exp_tree>
+	local tf=$1 esha=$2 enotes=$3 etree=$4
+	local t_sha="" t_notes="" t_tree="" line k v
+	ba_file_small_regular "$tf" || return 1
+	while IFS= read -r line || [ -n "$line" ]; do
+		[ "${#line}" -le 256 ] || return 1
+		case "$line" in
+		""|\#*) continue ;;
+		*=*)
+			k=${line%%=*}
+			v=${line#*=}
+			case "$k" in
+			SHA256)       [ -z "$t_sha" ]   || return 1; t_sha=$v ;;
+			NOTES_SHA256) [ -z "$t_notes" ] || return 1; t_notes=$v ;;
+			TREE_ID)      [ -z "$t_tree" ]  || return 1; t_tree=$v ;;
+			esac
+			;;
+		esac
+	done < "$tf"
+	[ "$t_sha" = "$esha" ] && [ "$t_notes" = "$enotes" ] && [ "$t_tree" = "$etree" ]
+}
+
+boot_apply_main() {
+	local mode rec_p para_p boot_p fro ww incompat up_s hd
+	local meta_f trial_f pb_path pb_tgt gen_dir cand_f
+	local ba_sha="" ba_bytes="" ba_notes="" ba_tree="" ba_krel="" ba_rev=""
+	local ba_from_notes="" ba_from_tree="" ba_dup=0
+	local boot_match=no rec_match=no cur_boot_sha="" cur_boot_len=""
+	local run_notes="" run_match=no trial_ok=no
+	local rc ww_after fro_after k v line
+
+	# Never run in charger mode or if eMMC is already unlocked / windowed.
+	mode=
+	[ -r /proc/device-tree/firmware/android/mode ] &&
+		mode=$(tr -d '\0' < /proc/device-tree/firmware/android/mode 2>/dev/null)
+	[ "$mode" != charger ] || return 0
+
+	# Verify exact S018L GPT and direct ext4 userdata (read-only checks only).
+	deb_part_check || { DEB_REASON=; return 0; }
+	[ "$DEB_MODE" = direct ] || { DEB_REASON=; return 0; }
+
+	fro=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
+	ww=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null)
+	[ "$fro" = 1 ] && [ "$ww" = none ] || { DEB_REASON=; return 0; }
+
+	rec_p=$(ba_find_part recovery 2112 49152) || { DEB_REASON=; return 0; }
+	para_p=$(ba_find_part para 51264 1024) || { DEB_REASON=; return 0; }
+	boot_p=$(ba_find_part boot 553216 49152) || { DEB_REASON=; return 0; }
+
+	# Defer auto-apply if ext4 needs journal recovery (EXT4_FEATURE_INCOMPAT_RECOVER = 0x4):
+	# ro,noload would hide a recently created disable flag or cancelled boot-apply.meta.
+	incompat=$(deb_le32 "/dev/$DEB_PART" 1120 2>/dev/null) || { DEB_REASON=; return 0; }
+	if [ $((incompat & 4)) != 0 ]; then
+		ba_log "userdata ext4 needs journal recovery; deferring auto-apply until clean boot"
+		ba_status deferred REASON=dirty-fs
+		DEB_REASON=
+		return 0
+	fi
+
+	# Mount userdata strictly read-only with hardened mount flags.
+	mkdir -p "$BA_MNT"
+	mount -t ext4 -o ro,noload,nodev,nosuid,noexec "/dev/$DEB_PART" "$BA_MNT" 2>/dev/null || { DEB_REASON=; return 0; }
+
+	# Respect explicit rescue-shell override (matching deb_root_check: including dangling symlink).
+	if [ -e "$BA_MNT/$DEB_DISABLE_FLAG" ] || [ -L "$BA_MNT/$DEB_DISABLE_FLAG" ]; then
+		ba_return_deb
+		return $?
+	fi
+
+	# Confined directory walk: every intermediate directory must be a real directory (no symlinks).
+	if [ ! -d "$BA_MNT/var" ] || [ -L "$BA_MNT/var" ] ||
+	   [ ! -d "$BA_MNT/var/lib" ] || [ -L "$BA_MNT/var/lib" ] ||
+	   [ ! -d "$BA_MNT/var/lib/solis" ] || [ -L "$BA_MNT/var/lib/solis" ]; then
+		ba_return_deb
+		return $?
+	fi
+
+	meta_f="$BA_MNT/var/lib/solis/boot-apply.meta"
+	if [ ! -e "$meta_f" ] && [ ! -L "$meta_f" ]; then
+		ba_return_deb
+		return $?
+	fi
+	if ! ba_file_small_regular "$meta_f"; then
+		ba_log "ignoring invalid boot-apply.meta (not a small regular file)"
+		ba_status invalid-meta REASON=meta-not-regular
+		ba_return_deb
+		return $?
+	fi
+
+	# Parse key=value lines strictly (never source untrusted userdata files; reject duplicates).
+	while IFS= read -r line || [ -n "$line" ]; do
+		if [ "${#line}" -gt 256 ]; then
+			ba_dup=1
+			break
+		fi
+		case "$line" in
+		""|\#*) continue ;;
+		*=*)
+			k=${line%%=*}
+			v=${line#*=}
+			case "$k" in
+			SHA256)           [ -z "$ba_sha" ]        && ba_sha=$v        || ba_dup=1 ;;
+			BYTES)            [ -z "$ba_bytes" ]      && ba_bytes=$v      || ba_dup=1 ;;
+			NOTES_SHA256)     [ -z "$ba_notes" ]      && ba_notes=$v      || ba_dup=1 ;;
+			TREE_ID)          [ -z "$ba_tree" ]       && ba_tree=$v       || ba_dup=1 ;;
+			KREL)             [ -z "$ba_krel" ]       && ba_krel=$v       || ba_dup=1 ;;
+			SOLIS_REV)        [ -z "$ba_rev" ]        && ba_rev=$v        || ba_dup=1 ;;
+			ARMED_FROM_NOTES) [ -z "$ba_from_notes" ] && ba_from_notes=$v || ba_dup=1 ;;
+			ARMED_FROM_TREE)  [ -z "$ba_from_tree" ]  && ba_from_tree=$v  || ba_dup=1 ;;
+			esac
+			;;
+		esac
+	done < "$meta_f"
+
+	if [ "$ba_dup" != 0 ] || ! ba_hex64_ok "$ba_sha" || ! ba_hex64_ok "$ba_notes" || ! ba_hex64_ok "$ba_tree" ||
+	   ! ba_bytes_ok "$ba_bytes" || ! ba_krel_ok "$ba_krel" || ! ba_rev_ok "$ba_rev" ||
+	   { [ -n "$ba_from_notes" ] && ! ba_hex64_ok "$ba_from_notes"; } ||
+	   { [ -n "$ba_from_tree" ] && ! ba_hex64_ok "$ba_from_tree"; }; then
+		ba_log "ignoring malformed boot-apply.meta"
+		ba_status invalid-meta REASON=malformed-meta
+		ba_return_deb
+		return $?
+	fi
+
+	trial_f="$BA_MNT/var/lib/solis/boot-apply.trial-ok"
+	if ba_check_trial_ok "$trial_f" "$ba_sha" "$ba_notes" "$ba_tree"; then
+		trial_ok=yes
+	fi
+
+	# Ensure enough budget remains before HARD_DEADLINE_SECS (aligned with solis-flash fl_wdt_ok).
+	hd=${HARD_DEADLINE_SECS:-600}
+	case "$hd" in ''|*[!0-9]*) hd=600 ;; esac
+	up_s=$(uptime_s 2>/dev/null)
+	case "$up_s" in ''|*[!0-9]*) up_s=0 ;; esac
+	if [ "$hd" -gt 0 ] && [ $((hd - up_s)) -lt 120 ]; then
+		ba_log "deadline too close (uptime ${up_s}s, deadline ${hd}s); deferring auto-apply"
+		ba_status error "SHA256=$ba_sha" REASON=deadline-too-close
+		ba_return_deb
+		return $?
+	fi
+
+	# Start watchdog supervision BEFORE hashing boot/recovery so slow media cannot hit
+	# CONFIG_WATCHDOG_OPEN_TIMEOUT (60 s).
+	if ! ba_wdt_start; then
+		ba_log "could not supervise hardware watchdog; aborting auto-apply"
+		ba_status error "SHA256=$ba_sha" REASON=watchdog-failed
+		ba_return_deb
+		return $?
+	fi
+
+	ba_read_bcb "$para_p" || {
+		ba_log "cannot read BCB from $para_p; skipping auto-apply"
+		ba_status error "SHA256=$ba_sha" REASON=bcb-read-failed
+		ba_return_deb
+		return $?
+	}
+
+	if ba_part_boot_info "$boot_p"; then
+		cur_boot_sha=$BA_P_SHA
+		cur_boot_len=$BA_P_LEN
+		if [ "$cur_boot_sha" = "$ba_sha" ] && [ "$cur_boot_len" = "$ba_bytes" ]; then
+			boot_match=yes
+		fi
+	fi
+	if ba_part_boot_info "$rec_p"; then
+		if [ "$BA_P_SHA" = "$ba_sha" ] && [ "$BA_P_LEN" = "$ba_bytes" ]; then
+			rec_match=yes
+		fi
+	fi
+
+	if [ -r /sys/kernel/notes ]; then
+		run_notes=$(sha256sum /sys/kernel/notes 2>/dev/null | cut -c1-64)
+	fi
+	if deb_is_virt; then
+		if [ "${SOLIS_BOOT_APPLY_TEST_RUN_MATCH:-}" = "1" ] ||
+		   { [ "$run_notes" = "$ba_notes" ] && [ "${SOLIS_TREE_ID:-}" = "$ba_tree" ]; }; then
+			run_match=yes
+		fi
+	else
+		if [ "$run_notes" = "$ba_notes" ] && [ "${SOLIS_TREE_ID:-}" = "$ba_tree" ]; then
+			run_match=yes
+		fi
+	fi
+
+	ba_log "meta=${ba_krel:-?} ${ba_rev:-} sha=${ba_sha%????????????????????????????????????????????????} mode=${mode:-unset} bcb=$BA_BCB boot_match=$boot_match rec_match=$rec_match run_match=$run_match trial_ok=$trial_ok"
+
+	# Case 1: Promotion complete (normal mode, boot == target, running == target, BCB == clear).
+	if [ "$mode" = normal ] && [ "$boot_match" = yes ] && [ "$run_match" = yes ] && [ "$BA_BCB" = clear ]; then
+		ba_log "promotion complete (normal boot matches target and BCB is clear)"
+		ba_status complete "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+		ba_return_deb
+		return $?
+	fi
+
+	# Case 1b: Normal boot, boot == target, torn BCB (power loss mid-S2 bcb-clear) -> heal BCB.
+	if [ "$mode" = normal ] && [ "$boot_match" = yes ] &&
+	   { [ "$BA_BCB" = torn-clear ] || [ "$BA_BCB" = torn-set ]; }; then
+		ba_log "healing torn BCB ($BA_BCB) after S2 with verified target in boot..."
+		if ! ba_umount_userdata; then
+			ba_status error "SHA256=$ba_sha" REASON=umount-failed
+			ba_return_rescue "umount-failed before bcb-clear"
+			return $?
+		fi
+		/etc/solis/solis-flash bcb-clear "$ba_sha" "$ba_bytes" >> "$BA_LOG" 2>&1
+		rc=$?
+		if [ "$rc" != 0 ]; then
+			ba_log "solis-flash bcb-clear failed (rc=$rc)"
+			ba_status error "SHA256=$ba_sha" "REASON=bcb-heal-rc-$rc"
+			ww_after=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null)
+			fro_after=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
+			if [ "$ww_after" = none ] && [ "$fro_after" = 1 ]; then
+				ba_return_deb
+				return $?
+			fi
+			ba_return_rescue "bcb-clear failed post-window (rc=$rc)"
+			return $?
+		fi
+		ba_log "torn BCB cleared; rebooting to normal boot"
+		ba_status bcb-healed "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+		ba_reboot
+	fi
+
+	# Case 2b: Normal boot, boot != target, torn BCB (power loss mid-S0 bcb-set) -> heal BCB cleanly.
+	if [ "$mode" = normal ] && [ "$boot_match" = no ] &&
+	   { [ "$BA_BCB" = torn-set ] || [ "$BA_BCB" = torn-clear ]; }; then
+		if [ -z "$cur_boot_sha" ] || [ -z "$cur_boot_len" ]; then
+			ba_log "torn BCB ($BA_BCB) with invalid boot slot; refusing auto-heal"
+			ba_status error "SHA256=$ba_sha" REASON=invalid-current-boot-torn-bcb
+			ba_return_deb
+			return $?
+		fi
+		ba_log "healing torn BCB ($BA_BCB) against untouched original boot slot..."
+		if ! ba_umount_userdata; then
+			ba_status error "SHA256=$ba_sha" REASON=umount-failed
+			ba_return_rescue "umount-failed before bcb-clear"
+			return $?
+		fi
+		/etc/solis/solis-flash bcb-clear "$cur_boot_sha" "$cur_boot_len" >> "$BA_LOG" 2>&1
+		rc=$?
+		if [ "$rc" != 0 ]; then
+			ba_log "solis-flash bcb-clear failed (rc=$rc)"
+			ba_status error "SHA256=$ba_sha" "REASON=bcb-heal-rc-$rc"
+			ww_after=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null)
+			fro_after=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
+			if [ "$ww_after" = none ] && [ "$fro_after" = 1 ]; then
+				ba_return_deb
+				return $?
+			fi
+			ba_return_rescue "bcb-clear failed post-window (rc=$rc)"
+			return $?
+		fi
+		if [ "$rec_match" = yes ] && [ "$trial_ok" = yes ]; then
+			ba_arm_next_boot_recovery || ba_log "could not re-arm next_boot=recovery after torn-set heal; booting normal"
+		fi
+		ba_log "torn BCB cleared; rebooting"
+		ba_status bcb-healed "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+		ba_reboot
+	fi
+
+	# Case 2: Normal boot, boot != target, BCB == clear -> write-recovery + trial boot.
+	if [ "$mode" = normal ] && [ "$boot_match" = no ] && [ "$BA_BCB" = clear ]; then
+		if [ "$rec_match" = yes ]; then
+			ba_log "ROLLBACK: candidate $ba_sha is already in recovery without promotion (trial boot failed or was interrupted); booting previous kernel"
+			ba_status rollback "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev" "REASON=trial-boot-did-not-promote"
+			ba_return_deb
+			return $?
+		fi
+		# Refuse to overwrite an externally USB-flashed boot image that differs from
+		# the kernel active when the update was armed.
+		if [ -n "$ba_from_notes" ] &&
+		   { [ "$run_notes" != "$ba_from_notes" ] ||
+		     { [ -n "$ba_from_tree" ] && [ "${SOLIS_TREE_ID:-}" != "$ba_from_tree" ]; }; }; then
+			ba_log "running boot image changed externally since update was armed; ignoring stale boot-apply.meta"
+			ba_status stale "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev" "REASON=boot-changed-externally"
+			ba_return_deb
+			return $?
+		fi
+		if [ -z "$cur_boot_sha" ] || [ -z "$cur_boot_len" ]; then
+			ba_log "current boot slot does not hold a valid ANDROID! image; refusing auto-apply"
+			ba_status error "SHA256=$ba_sha" "REASON=invalid-current-boot"
+			ba_return_deb
+			return $?
+		fi
+
+		# Resolve pending-boot/candidate.img strictly inside userdata (no escaping symlinks).
+		pb_path="$BA_MNT/var/lib/solis/pending-boot"
+		if [ -L "$pb_path" ]; then
+			pb_tgt=$(readlink "$pb_path" 2>/dev/null)
+			case "$pb_tgt" in
+			""|.|..|/*|*..*|*/*)
+				ba_log "refusing unsafe pending-boot symlink target '$pb_tgt'"
+				ba_status error "SHA256=$ba_sha" "REASON=unsafe-pending-boot-symlink"
+				ba_return_deb
+				return $?
+				;;
+			esac
+			gen_dir="$BA_MNT/var/lib/solis/$pb_tgt"
+			if [ ! -d "$gen_dir" ] || [ -L "$gen_dir" ]; then
+				ba_log "pending-boot target '$pb_tgt' is not a real directory; refusing auto-apply"
+				ba_status error "SHA256=$ba_sha" "REASON=unsafe-pending-boot-dir"
+				ba_return_deb
+				return $?
+			fi
+			cand_f="$gen_dir/candidate.img"
+		elif [ -d "$pb_path" ]; then
+			cand_f="$pb_path/candidate.img"
+		else
+			ba_log "pending-boot missing on userdata; skipping auto-apply"
+			ba_status error "SHA256=$ba_sha" "REASON=missing-candidate"
+			ba_return_deb
+			return $?
+		fi
+
+		if [ ! -f "$cand_f" ] || [ -L "$cand_f" ]; then
+			ba_log "candidate.img missing or not a regular file; skipping auto-apply"
+			ba_status error "SHA256=$ba_sha" "REASON=missing-candidate"
+			ba_return_deb
+			return $?
+		fi
+		if [ "$(stat -c '%s' "$cand_f" 2>/dev/null)" != "$ba_bytes" ]; then
+			ba_log "candidate.img size mismatch vs boot-apply.meta; skipping auto-apply"
+			ba_status error "SHA256=$ba_sha" "REASON=candidate-size-mismatch"
+			ba_return_deb
+			return $?
+		fi
+
+		rm -f /tmp/solis-cand.img
+		if ! dd if="$cand_f" of=/tmp/solis-cand.img bs=2048 count=$((ba_bytes / 2048)) 2>/dev/null ||
+		   [ "$(sha256sum /tmp/solis-cand.img 2>/dev/null | cut -c1-64)" != "$ba_sha" ]; then
+			ba_log "candidate.img SHA-256 mismatch; skipping auto-apply"
+			ba_status error "SHA256=$ba_sha" "REASON=candidate-sha-mismatch"
+			ba_return_deb
+			return $?
+		fi
+
+		if ! ba_umount_userdata; then
+			ba_log "could not unmount $BA_MNT before flashing; aborting auto-apply"
+			ba_status error "SHA256=$ba_sha" "REASON=umount-failed"
+			ba_return_rescue "umount-failed before write-recovery"
+			return $?
+		fi
+
+		ba_log "writing verified candidate (${ba_krel:-?} ${ba_rev:-}, $ba_bytes B) to recovery..."
+		/etc/solis/solis-flash write-recovery /tmp/solis-cand.img "$ba_sha" "$ba_bytes" "$cur_boot_sha" "$cur_boot_len" >> "$BA_LOG" 2>&1
+		rc=$?
+		rm -f /tmp/solis-cand.img
+		if [ "$rc" != 0 ]; then
+			ba_log "solis-flash write-recovery failed (rc=$rc)"
+			ba_status error "SHA256=$ba_sha" "REASON=write-recovery-rc-$rc"
+			ww_after=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null)
+			fro_after=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
+			if [ "$ww_after" = none ] && [ "$fro_after" = 1 ]; then
+				ba_return_deb
+				return $?
+			fi
+			ba_log "write_window already declared ($ww_after); entering rescue shell (no reboot loop)"
+			ba_return_rescue "write-recovery failed post-window (rc=$rc)"
+			return $?
+		fi
+
+		if ! ba_arm_next_boot_recovery; then
+			ba_log "failed to arm one-shot RTC next_boot=recovery after write-recovery; rebooting safely to normal"
+			ba_status error "SHA256=$ba_sha" "REASON=next-boot-arm-failed"
+			ba_reboot
+		fi
+
+		ba_log "recovery verified & next_boot=recovery armed; rebooting into Debian trial boot"
+		ba_status trial-armed "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+		ba_reboot
+	fi
+
+	# Case 3: Trial kernel booted cleanly from recovery (rec == target && run == target).
+	if [ "$mode" = recovery ] && [ "$rec_match" = yes ] && [ "$run_match" = yes ]; then
+		if [ "$BA_BCB" = foreign ]; then
+			ba_log "BCB holds a foreign command; refusing automatic promotion"
+			ba_status error "SHA256=$ba_sha" "REASON=foreign-bcb"
+			ba_return_deb
+			return $?
+		fi
+
+		# Boot 2: trial kernel has NOT yet been confirmed by Debian userspace.
+		# Require candidate-bound boot-apply.trial-ok before EVERY promotion step
+		# that can lead to overwriting boot (S0 AND S1, including retries).
+		if [ "$boot_match" = no ] && [ "$trial_ok" != yes ]; then
+			if [ "$BA_BCB" = clear ]; then
+				ba_log "trial kernel active in recovery; booting Debian to verify userspace before promotion"
+				ba_status trial-booting "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+			else
+				ba_log "refusing promotion with BCB=$BA_BCB without Debian trial confirmation; booting Debian"
+				ba_status error "SHA256=$ba_sha" "REASON=missing-trial-ok"
+			fi
+			ba_return_deb
+			return $?
+		fi
+
+		if ! ba_umount_userdata; then
+			ba_log "could not unmount $BA_MNT before promote-step; entering rescue shell"
+			ba_status error "SHA256=$ba_sha" "REASON=umount-failed"
+			ba_return_rescue "umount-failed before promote-step"
+			return $?
+		fi
+
+		set -- /etc/solis/solis-flash promote-step
+		if deb_is_virt; then
+			set -- "$@" --running-notes "$ba_notes"
+		fi
+		if [ "$boot_match" = no ] && [ "$BA_BCB" != set ]; then
+			if [ -z "$cur_boot_sha" ] || [ -z "$cur_boot_len" ]; then
+				ba_log "S0 promotion requires valid original boot slot; refusing"
+				ba_status error "SHA256=$ba_sha" "REASON=invalid-current-boot-s0"
+				ba_return_deb
+				return $?
+			fi
+			set -- "$@" --from-boot "$cur_boot_sha" "$cur_boot_len"
+		fi
+		set -- "$@" "$ba_sha" "$ba_bytes"
+
+		ba_log "running automatic promote-step (bcb=$BA_BCB boot_match=$boot_match trial_ok=$trial_ok)..."
+		"$@" >> "$BA_LOG" 2>&1
+		rc=$?
+		if [ "$rc" != 0 ]; then
+			ba_log "solis-flash promote-step failed (rc=$rc)"
+			ba_status error "SHA256=$ba_sha" "REASON=promote-step-rc-$rc"
+			ww_after=$(cat "/sys/block/$DEB_DISK/write_window" 2>/dev/null)
+			fro_after=$(cat "/sys/block/$DEB_DISK/force_ro" 2>/dev/null)
+			if [ "$ww_after" = none ] && [ "$fro_after" = 1 ]; then
+				ba_return_deb
+				return $?
+			fi
+			ba_log "promote-step failed after write_window declared ($ww_after); entering rescue shell (no reboot loop)"
+			ba_return_rescue "promote-step failed post-window (rc=$rc)"
+			return $?
+		fi
+
+		ba_log "promote-step verified; rebooting for next step"
+		ba_status promote-step-ok "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+		ba_reboot
+	fi
+
+	# Case 4: Anything else -> leave untouched and boot Debian.
+	ba_log "no auto-apply action needed for state mode=$mode bcb=$BA_BCB boot_match=$boot_match rec_match=$rec_match run_match=$run_match"
+	ba_status skipped "SHA256=$ba_sha" "MODE=$mode" "BCB=$BA_BCB"
+	ba_return_deb
+	return $?
+}

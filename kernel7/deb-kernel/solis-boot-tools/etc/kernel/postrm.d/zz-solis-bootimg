@@ -2,7 +2,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # Debian /etc/kernel/postrm.d/zz-solis-bootimg
-# Removes generated /boot/solis-boot-<krel>.img when a Solis kernel is purged.
+# Removes generated /boot/solis-boot-<krel>.img and any staged/armed state for
+# a removed Solis kernel.
 set -eu
 
 krel=${1:-}
@@ -10,8 +11,13 @@ krel=${1:-}
 
 R=${SOLIS_ROOT:-}
 tool="${SOLIS_BOOTIMG:-$R/usr/sbin/solis-bootimg}"
-img="$R/boot/solis-boot-$krel.img"
 
-[ -e "$img" ] || exit 0
 [ -x "$tool" ] || exit 0
-exec "$tool" clean "$krel"
+if [ -e "$R/boot/solis-boot-$krel.img" ] ||
+   [ -e "$R/var/lib/solis/boot-apply.meta" ] ||
+   [ -e "$R/var/lib/solis/boot-apply.trial-ok" ] ||
+   [ -e "$R/var/lib/solis/boot-apply.failed" ] ||
+   [ -e "$R/var/lib/solis/pending-boot/candidate.meta" ]; then
+	exec "$tool" clean "$krel"
+fi
+exit 0

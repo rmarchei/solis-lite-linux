@@ -15,6 +15,7 @@ systemctl enable \
 	solis-powerbtn.service \
 	solis-charge.service \
 	solis-grow-root.service \
+	solis-boot-finalize.service \
 	solis-sshd-keygen.service \
 	solis-wifi.timer \
 	solis-bt.timer
@@ -125,6 +126,7 @@ systemd-analyze verify --man=no \
 	/etc/systemd/system/solis-powerbtn.service \
 	/etc/systemd/system/solis-charge.service \
 	/etc/systemd/system/solis-grow-root.service \
+	/etc/systemd/system/solis-boot-finalize.service \
 	/etc/systemd/system/solis-sshd-keygen.service \
 	/etc/systemd/system/solis-wifi.service \
 	/etc/systemd/system/solis-wifi.timer \

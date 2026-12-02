@@ -760,9 +760,69 @@ SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postinst.d/zz-solis-bootimg" "6.12.0-armmp" "
 [ ! -e "$SIM/boot/solis-boot-6.12.0-armmp.img" ]
 ok "postinst.d hook cleanly skipped non-Solis kernel 6.12.0-armmp"
 
-# Status CLI works cleanly
+# Status CLI works cleanly and offline build did NOT create boot-apply.meta
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "offline SOLIS_ROOT build must not create boot-apply.meta"
 SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status | grep -q "INTEGRITY=OK"
-ok "solis-bootimg status reports INTEGRITY=OK"
+SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" status --verbose | grep -q "SOLIS_REV=r"
+ok "solis-bootimg status reports INTEGRITY=OK + SOLIS_REV and leaves boot-apply.meta absent offline"
+
+# Live auto-apply arming, legacy r26/r27 refusal, auto on/off, cancel, select --no-apply,
+# apply, clean (postrm disarm), and finalize (rollback + stale + strict completion)
+BOOT_ID_MOCK="$WORK/mock-boot.id"
+APPLY_ST_MOCK="$WORK/mock-apply.status"
+# --help exits 0
+SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" --help >/dev/null 2>&1
+# Legacy r26/r27 boot image (missing BOOT_APPLY=1) must NOT arm boot-apply.meta
+printf 'KERNEL_NOTES=%s\nTREE_ID=%s\nBOOT_MODE=normal\nDEB_MODE=direct\n' "$(printf '0%.0s' $(seq 1 64))" "$(printf '1%.0s' $(seq 1 64))" > "$BOOT_ID_MOCK"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" build "$KREL" >/dev/null
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "legacy r26/r27 boot image must not arm boot-apply.meta"
+if SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" apply >/dev/null 2>&1; then
+	fail "apply must refuse when running boot image predates BOOT_APPLY=1"
+fi
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" status | grep -q "predates automatic updates"
+
+# Capable r28+ boot image (BOOT_APPLY=1, DEB_MODE=direct)
+printf 'KERNEL_NOTES=%s\nTREE_ID=%s\nBOOT_MODE=normal\nDEB_MODE=direct\nBOOT_APPLY=1\n' "$(printf '0%.0s' $(seq 1 64))" "$(printf '1%.0s' $(seq 1 64))" > "$BOOT_ID_MOCK"
+[ "$(SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" auto)" = "on" ]
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" build "$KREL" >/dev/null
+[ -f "$SIM/var/lib/solis/boot-apply.meta" ] || fail "live build with AUTO_APPLY=yes did not arm boot-apply.meta"
+grep -q "^ARMED_FROM_NOTES=" "$SIM/var/lib/solis/boot-apply.meta" || fail "boot-apply.meta missing ARMED_FROM_NOTES"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" status | grep -q "armed (will apply automatically on next reboot"
+# select --no-apply must NOT arm even when AUTO_APPLY=yes
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" select "$KREL" --no-apply >/dev/null
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "select --no-apply must not arm boot-apply.meta"
+# Re-arm via build, then auto off must disarm pending armed update
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" build "$KREL" >/dev/null
+[ -f "$SIM/var/lib/solis/boot-apply.meta" ] || fail "build did not re-arm"
+SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" auto off >/dev/null
+[ "$(SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" auto)" = "off" ]
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "auto off must cancel armed boot-apply.meta"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" build "$KREL" >/dev/null
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "AUTO_APPLY=no should not auto-arm boot-apply.meta"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" select "$KREL" >/dev/null
+[ -f "$SIM/var/lib/solis/boot-apply.meta" ] || fail "explicit select must arm boot-apply.meta even when auto=off"
+# Rollback finalize moves boot-apply.meta -> boot-apply.failed
+AM_SHA=$(sed -n 's/^SHA256=//p' "$SIM/var/lib/solis/boot-apply.meta")
+printf 'RESULT=rollback\nSHA256=%s\n' "$AM_SHA" > "$APPLY_ST_MOCK"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" SOLIS_BOOT_APPLY_STATUS="$APPLY_ST_MOCK" "$SIM/usr/sbin/solis-bootimg" finalize 2>/dev/null
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] && [ -f "$SIM/var/lib/solis/boot-apply.failed" ] || fail "rollback finalize did not record boot-apply.failed"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" status | grep -q "ROLLED BACK"
+# Failed apply --retry must NOT erase boot-apply.failed
+if SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" apply --retry >/dev/null 2>&1; then
+	fail "apply --retry must fail offline"
+fi
+[ -f "$SIM/var/lib/solis/boot-apply.failed" ] && [ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "failed apply --retry mutated durable state"
+# Apply clears boot-apply.failed and re-arms; strict completion finalize requires matching SHA + RESULT=complete
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" apply >/dev/null
+[ -f "$SIM/var/lib/solis/boot-apply.meta" ] && [ ! -e "$SIM/var/lib/solis/boot-apply.failed" ] || fail "apply did not re-arm and clear boot-apply.failed"
+printf 'KERNEL_NOTES=%s\nTREE_ID=%s\nBOOT_MODE=normal\nDEB_MODE=direct\nBOOT_APPLY=1\n' \
+	"$(sed -n 's/^NOTES_SHA256=//p' "$SIM/var/lib/solis/boot-apply.meta")" \
+	"$(sed -n 's/^TREE_ID=//p' "$SIM/var/lib/solis/boot-apply.meta")" > "$BOOT_ID_MOCK"
+printf 'RESULT=complete\nSHA256=%s\n' "$AM_SHA" > "$APPLY_ST_MOCK"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" SOLIS_BOOT_APPLY_STATUS="$APPLY_ST_MOCK" "$SIM/usr/sbin/solis-bootimg" finalize >/dev/null
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "finalize did not remove completed boot-apply.meta"
+SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" auto on >/dev/null
+ok "solis-bootimg auto-apply lifecycle (legacy refusal, --no-apply, auto off disarm, --retry fail-closed, rollback/completion finalize)"
 
 # Two builds at once, of two kernels, with the same --output path, starting
 # from a staging directory as an older solis-bootimg left it: each time one
@@ -860,10 +920,15 @@ assert b"FAKE_DKMS_KO_PAYLOAD" in raw
 PY2
 ok "an updates/dkms module goes into the bundle (another boot bundle identity, still the verified debian_wifi layout)"
 
-# postrm.d hook cleans up /boot/solis-boot-<krel>.img
+# postrm.d hook cleans up /boot/solis-boot-<krel>.img AND disarms/unstages removed kernel
+printf 'KERNEL_NOTES=%s\nTREE_ID=%s\nBOOT_MODE=normal\nDEB_MODE=direct\nBOOT_APPLY=1\n' "$(printf '0%.0s' $(seq 1 64))" "$(printf '1%.0s' $(seq 1 64))" > "$BOOT_ID_MOCK"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" apply >/dev/null
+[ -f "$SIM/var/lib/solis/boot-apply.meta" ] || fail "apply did not arm before postrm test"
 SOLIS_ROOT="$SIM" "$SIM/etc/kernel/postrm.d/zz-solis-bootimg" "$KREL" "/boot/vmlinuz-$KREL" >/dev/null
-[ ! -e "$SIM/boot/solis-boot-$KREL.img" ]
-ok "postrm.d hook cleaned up /boot/solis-boot-$KREL.img"
+[ ! -e "$SIM/boot/solis-boot-$KREL.img" ] || fail "postrm did not remove /boot image"
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "postrm did not disarm removed kernel"
+[ ! -e "$SIM/var/lib/solis/pending-boot" ] && [ ! -L "$SIM/var/lib/solis/pending-boot" ] || fail "postrm did not clear staged candidate for removed kernel"
+ok "postrm.d hook cleaned up /boot/solis-boot-$KREL.img, disarmed boot-apply.meta, and cleared staged candidate"
 
 echo "== 6. Signed apt repository (make-apt-repo.py, ephemeral GPG key)"
 REPO_PY="$HERE/make-apt-repo.py"

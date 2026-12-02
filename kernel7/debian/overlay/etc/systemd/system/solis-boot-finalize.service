@@ -1,0 +1,13 @@
+[Unit]
+Description=Confirm or finalize Solis Lite automatic kernel update
+ConditionPathExists=/var/lib/solis/boot-apply.meta
+ConditionFileIsExecutable=/usr/sbin/solis-bootimg
+After=local-fs.target basic.target systemd-udevd.service systemd-networkd.service ssh.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=240
+ExecStart=/bin/sh -c 'exec /usr/sbin/solis-bootimg finalize'
+
+[Install]
+WantedBy=multi-user.target

@@ -655,7 +655,7 @@ echo "== configuration"
 en() { inroot systemctl is-enabled "$1" 2>/dev/null; }
 for u in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service \
 	solis-usb-gadget.service solis-status.service solis-powerbtn.service solis-charge.service solis-grow-root.service \
-	solis-sshd-keygen.service solis-wifi.timer solis-bt.timer; do
+	solis-boot-finalize.service solis-sshd-keygen.service solis-wifi.timer solis-bt.timer; do
 	[ "$(en $u)" = enabled ] && ok "$u enabled" || bad "$u is $(en $u)"
 done
 for u in fstrim.timer apt-daily.timer apt-daily-upgrade.timer dpkg-db-backup.timer e2scrub_all.timer \
@@ -685,8 +685,8 @@ c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
 c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
 	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
-c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, and /usr CLI paths" \
-	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-rtc ]"
+c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, auto-apply boot default, and /usr CLI paths" \
+	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && grep -qx 'AUTO_APPLY=yes' etc/solis/boot.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
 c "Bluetooth off by default (BT_MODE=off), bt.conf 0600 root, state directory empty, mode 700" \

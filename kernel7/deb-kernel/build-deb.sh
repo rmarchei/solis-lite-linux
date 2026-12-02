@@ -31,7 +31,7 @@ if [ -r "$HERE/pins.env" ]; then
 fi
 
 SOURCE_MODE="local"
-REV="27"
+REV="28"
 OUT_DIR="$K7/out/deb"
 BP_SUITE="${BACKPORTS_SUITE:-trixie-backports}"
 BP_PKG=""
@@ -49,7 +49,7 @@ usage() {
 	cat >&2 <<'EOF'
 Usage: build-deb.sh [options]
   --source local|debian-backports   Kernel source mode (default: local)
-  --rev N                           Solis revision suffix (default: 27)
+  --rev N                           Solis revision suffix (default: 28)
   --out DIR                         Output directory (default: kernel7/out/deb)
   --backports-suite SUITE           Debian suite (default: from pins.env)
   --backports-pkg PKG               Debian linux-source package (default: derived from version)
@@ -89,6 +89,14 @@ done
 case "$SOURCE_MODE" in
 local|debian-backports) ;;
 *) echo "invalid --source: $SOURCE_MODE" >&2; exit 2 ;;
+esac
+
+# Validate REV strictly as a bounded positive decimal integer before Kbuild/packaging.
+case "$REV" in
+''|0*|*[!0-9]*|???????*)
+	echo "invalid --rev '$REV': expected positive decimal integer (1..999999)" >&2
+	exit 2
+	;;
 esac
 
 if [ "$MAKE_REPO" = 1 ]; then
@@ -259,13 +267,17 @@ EOF
 	echo "== Building Debian backports Solis Wi-Fi kernel ($DEB_VER)..."
 	# shellcheck disable=SC2086
 	make -C "$BP_SRC" O="$BP_OUT" $KARGS solis_defconfig solis_wifi.config
-	# Tag Debian backports build using Debian's <ver>+deb13-<flavour> convention
+	# Tag Debian backports build with Solis revision so each release kernel
+	# is co-installable (/boot/solis-boot-7.3.4+deb13-solis-r28.img) and
+	# unambiguous in uname -r / solis boot status.
 	"$BP_SRC/scripts/config" --file "$BP_OUT/.config" \
-		--set-str CONFIG_LOCALVERSION "+deb13-solis"
+		--set-str CONFIG_LOCALVERSION "+deb13-solis-r${REV}"
 	# shellcheck disable=SC2086
 	make -C "$BP_SRC" O="$BP_OUT" $KARGS olddefconfig
+	# Stamp deterministic Solis revision into uname -v (KBUILD_BUILD_VERSION;
+	# Kbuild prepends '#' automatically -> '#1 Solis r28').
 	# shellcheck disable=SC2086
-	make -C "$BP_SRC" O="$BP_OUT" $KARGS -j"$(nproc)" zImage dtbs modules
+	make -C "$BP_SRC" O="$BP_OUT" $KARGS KBUILD_BUILD_VERSION="1 Solis r${REV}" -j"$(nproc)" zImage dtbs modules
 	KREL=$(cat "$BP_OUT/include/config/kernel.release")
 	grep -q ' write_window_store$' "$BP_OUT/System.map" || { echo "missing write_window_store" >&2; exit 1; }
 	grep -q ' mtk_lk_ccci_reclaim_init$' "$BP_OUT/System.map" || { echo "missing mtk_lk_ccci_reclaim_init" >&2; exit 1; }
@@ -438,12 +450,14 @@ if [ "${1:-}" = configure ]; then
 			rm -f "$old"
 		fi
 	done
-	# Ensure first-boot rootfs auto-expansion unit is enabled unless masked
-	grow_want="$R/etc/systemd/system/multi-user.target.wants/solis-grow-root.service"
-	if [ -f "$R/etc/systemd/system/solis-grow-root.service" ] && [ ! -e "$grow_want" ] && [ ! -L "$grow_want" ]; then
-		install -d -m 755 "$R/etc/systemd/system/multi-user.target.wants"
-		ln -s /etc/systemd/system/solis-grow-root.service "$grow_want"
-	fi
+	# Ensure first-boot rootfs auto-expansion and boot-finalize units are enabled unless masked
+	for u in solis-grow-root.service solis-boot-finalize.service; do
+		uw="$R/etc/systemd/system/multi-user.target.wants/$u"
+		if [ -f "$R/etc/systemd/system/$u" ] && [ ! -e "$uw" ] && [ ! -L "$uw" ]; then
+			install -d -m 755 "$R/etc/systemd/system/multi-user.target.wants"
+			ln -s "/etc/systemd/system/$u" "$uw"
+		fi
+	done
 	if [ -f "$R/etc/motd" ]; then
 		cur_sha=$(sha256sum "$R/etc/motd" | cut -c1-64)
 		if [ "$cur_sha" = "$LEGACY_MOTD_SHA" ]; then
@@ -465,6 +479,33 @@ if [ "${1:-}" = configure ]; then
 		fi
 		if command -v udevadm >/dev/null 2>&1; then
 			udevadm control --reload || true
+		fi
+		# If solis-system was upgraded alone (no unbuilt newer Solis kernel waiting
+		# in the same dpkg transaction) and the stage-3 base initramfs changed,
+		# rebuild the staged or running kernel boot image so initramfs updates ship too.
+		if [ -r /run/solis-boot.id ] && [ -x /usr/sbin/solis-bootimg ] &&
+		   [ -r /usr/lib/solis-boot/initramfs_debian.cpio.gz ]; then
+			newest_unbuilt=0
+			for kd in /usr/lib/solis-kernel/*; do
+				[ -d "$kd" ] || continue
+				kk=$(basename "$kd")
+				[ -f "/boot/solis-boot-$kk.img" ] || newest_unbuilt=1
+			done
+			if [ "$newest_unbuilt" = 0 ]; then
+				cur_bi_sha=$(sha256sum /usr/lib/solis-boot/initramfs_debian.cpio.gz 2>/dev/null | cut -c1-64 || true)
+				stg_bi_sha=$(sed -n 's/^BASE_INITRD_SHA256=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+				stg_krel=$(sed -n 's/^KREL=//p' /var/lib/solis/pending-boot/candidate.meta 2>/dev/null | head -n 1 || true)
+				run_krel=$(uname -r 2>/dev/null || true)
+				target_krel=""
+				if [ -n "$stg_krel" ] && [ -d "/usr/lib/solis-kernel/$stg_krel" ]; then
+					target_krel=$stg_krel
+				elif [ -n "$run_krel" ] && [ -d "/usr/lib/solis-kernel/$run_krel" ]; then
+					target_krel=$run_krel
+				fi
+				if [ -n "$target_krel" ] && [ -n "$cur_bi_sha" ] && [ "$cur_bi_sha" != "$stg_bi_sha" ]; then
+					/usr/sbin/solis-bootimg build "$target_krel" || true
+				fi
+			fi
 		fi
 	fi
 fi

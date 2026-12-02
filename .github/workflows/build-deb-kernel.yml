@@ -37,7 +37,7 @@ on:
       rev:
         description: "Solis revision suffix"
         type: string
-        default: "27"
+        default: "28"
       publish_pages:
         description: "Sign the apt repository and deploy it to GitHub Pages (main branch only)"
         type: boolean
@@ -92,10 +92,14 @@ jobs:
       - name: Build Debian kernel and boot-tools .deb packages
         env:
           SOURCE: ${{ inputs.source || 'debian-backports' }}
-          REV: ${{ inputs.rev || '27' }}
+          REV: ${{ inputs.rev || '28' }}
           BP_PKG: ${{ inputs.backports_pkg }}
           BP_VER: ${{ inputs.backports_version }}
         run: |
+          if ! [[ "$REV" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::invalid rev '$REV': expected positive decimal integer (1..999999)"
+            exit 1
+          fi
           set -- --source "$SOURCE" --rev "$REV"
           if [ "$SOURCE" = "debian-backports" ]; then
             if [ -n "$BP_PKG" ]; then
@@ -114,7 +118,7 @@ jobs:
       - name: Upload .deb packages
         uses: actions/upload-artifact@v7
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '27' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '28' }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
@@ -336,12 +340,12 @@ jobs:
       - name: Download the built packages
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '27' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '28' }}
           path: ${{ runner.temp }}/debs
 
       - name: Build and verify ready-to-flash release images
         env:
-          REV: ${{ inputs.rev || '27' }}
+          REV: ${{ inputs.rev || '28' }}
         run: |
           ./kernel7/debian/build-release.sh \
             --deb-dir "$RUNNER_TEMP/debs" \
@@ -356,7 +360,7 @@ jobs:
       - name: Upload ready-to-flash release assets
         uses: actions/upload-artifact@v7
         with:
-          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '27' }}
+          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '28' }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
 

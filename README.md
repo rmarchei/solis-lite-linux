@@ -129,7 +129,7 @@ The `solis` helper wraps day-to-day device tasks like Wi-Fi, Bluetooth, battery,
 | `solis battery` | Detailed battery, charger, thermal, and CPU frequency stats |
 | `solis charge status` | Charging control (`on`, `off`, `profile usb`, `profile longevity`, `wall`) |
 | `solis bt status` | Bluetooth status (`enable`, `disable`) |
-| `solis boot status` | Installed kernels and any staged boot image |
+| `solis boot status` | Kernel updates (`status`, `select <krel>`, `apply`, `cancel`, `auto on\|off`) |
 | `solis rtc` | Read or sync the hardware clock |
 | `solis uplink` | Share internet from a Linux host over USB |
 
@@ -141,7 +141,20 @@ Fresh installs come configured with Debian and the [Solis Lite APT repository](h
 solis upgrade
 ```
 
-Userspace packages update immediately. New kernels (`linux-image-solis`) build and stage a verified boot image instead of flashing eMMC automatically; check `solis boot status` after upgrading, then switch to the new kernel either with `./install.sh` -> **Boot / kernel update only** from your computer (keeps your Debian data) or from the rescue shell in [docs/building.md](docs/building.md).
+Regular packages update right away. When a new kernel is installed, it is verified and armed automatically for your next `sudo reboot`:
+
+1. On reboot, the stage-3 initramfs writes the verified candidate to the `recovery` slot and trial-boots full Debian on it while `boot` still holds the untouched previous kernel.
+2. Once Debian starts cleanly on the trial kernel (including any enabled Wi-Fi/BT bring-up), it confirms the trial and runs a few quick automatic reboots (~1-3 minutes total) to promote `recovery` into `boot` under the one-slot-per-boot flash guard.
+3. If the trial boot ever crashes or hangs before Debian confirms startup, the hardware watchdog automatically resets back into the untouched previous kernel with zero manual recovery needed.
+
+You can check or change kernel update behavior anytime:
+
+- `solis boot status`: show the running kernel, installed kernels, and any pending update
+- `solis boot select <kernel>`: switch to another installed kernel on the next reboot
+- `solis boot cancel`: cancel a pending kernel update before rebooting
+- `solis boot auto off` (or `on`): disable or re-enable automatic kernel updates on reboot (`solis boot apply` activates a staged kernel manually)
+
+> **Upgrading from `r26` or `r27`?** Older boot images predate the automatic initramfs updater. Flash `r28` once over USB with `./install.sh --tag r28 --mode boot-only` (your Debian `userdata` is left untouched); every kernel update after that applies automatically on reboot.
 
 ## Return to stock Android
 
@@ -157,12 +170,12 @@ This overwrites Debian with your backed-up Android partitions (`recovery`, `boot
 
 | Feature | Details |
 | --- | --- |
-| Debian & kernel | Debian (32-bit ARM) with a kernel from Debian backports; ~5.3 GiB usable on the 8 GB eMMC |
+| Debian & kernel | Debian 13 Trixie (32-bit ARM) with a kernel from Debian backports; ~5.3 GiB usable on the 8 GB eMMC |
 | Wi-Fi & Bluetooth | 2.4 and 5 GHz Wi-Fi (client and AP) plus Bluetooth 4.2/BLE, using firmware read directly from the device's read-only partitions |
 | Battery & charging | 4,700 mAh battery with full and ~80% longevity profiles, temperature limits, and dynamic CPU frequency scaling |
 | Clock & controls | Persistent hardware clock, 15 PWM LEDs, battery gauge, 3 s clean shutdown, and hardware watchdog |
 | USB-C | USB Ethernet (`172.16.42.1/24`) and serial console across battery boots and replugs |
-| Flash lock & RAM | All internal partitions except `userdata` stay read-only; ~192 MiB of unused modem RAM reclaimed (~914 MiB usable out of 1 GB) |
+| Flash lock & RAM | While Debian is running, all internal partitions except `userdata` stay read-only (only the initramfs updater opens a single-slot write window for `recovery`/`para`/`boot` during an armed update); ~192 MiB of unused modem RAM reclaimed (~914 MiB usable out of 1 GB) |
 
 ## Source and further reading
 

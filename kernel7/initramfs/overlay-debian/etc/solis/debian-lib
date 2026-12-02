@@ -1088,6 +1088,7 @@ KERNEL_NOTES=$(sha256sum /sys/kernel/notes 2>/dev/null | cut -c1-64)
 DEB_MODE=$DEB_MODE
 BOOT_MODE=$mode
 ROOT_DEVICE=$root
+BOOT_APPLY=1
 ID
 	chmod 444 "$DEB_BOOT_ID.new" && mv -f "$DEB_BOOT_ID.new" "$DEB_BOOT_ID"
 }
