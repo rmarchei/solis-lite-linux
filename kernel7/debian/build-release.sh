@@ -446,11 +446,11 @@ cmp -s "$R/usr/share/keyrings/solis-archive-keyring.pgp" "$REPO_KEYRING" ||
 	[ "$(stat -c "%a %u %g" etc/sudoers.d/solis)" = "440 0 0" ] || { echo "sudoers.d/solis bad mode/owner" >&2; exit 1; }
 	[ -z "$(ls -A var/lib/solis/wifi)" ] && [ -z "$(ls -A var/lib/solis/bt)" ] ||
 		{ echo "wifi/bt state dirs not empty" >&2; exit 1; }
-	auto_eff=$(sed -n 's/^[[:space:]]*AUTO_APPLY=\([^[:space:]#]*\).*/\1/p' etc/solis/boot.conf | tail -n 1)
-	[ "$auto_eff" = "yes" ] || { echo "etc/solis/boot.conf effective AUTO_APPLY='$auto_eff', expected yes" >&2; exit 1; }
+	auto_eff=$(sed -n "s/^[[:space:]]*AUTO_APPLY=\([^[:space:]#]*\).*/\1/p" etc/solis/boot.conf | tail -n 1)
+	[ "$auto_eff" = "yes" ] || { echo "etc/solis/boot.conf effective AUTO_APPLY=$auto_eff, expected yes" >&2; exit 1; }
 	for mf in var/lib/solis/boot-apply.meta var/lib/solis/boot-apply.trial-ok var/lib/solis/boot-apply.failed; do
 		if [ -e "$mf" ] || [ -L "$mf" ]; then
-			echo "boot-apply state entry '$mf' leaked into fresh release image" >&2
+			echo "boot-apply state entry $mf leaked into fresh release image" >&2
 			exit 1
 		fi
 	done
