@@ -111,12 +111,12 @@ cd solis-lite-linux
 
 After `mtk.py reset`, unplug USB for ~2 s, hold Power ~2-3 s until the white LED ring lights up, wait ~15 s, and plug USB back in. The root filesystem automatically expands to all 5.3 GiB on first boot.
 
-- **Linux:** `ssh -o PubkeyAuthentication=no solis@172.16.42.1` (password `solis`, passwordless `sudo`) or USB serial `screen /dev/ttyACM0 115200`
+- **Linux:** `ssh -o PubkeyAuthentication=no solis@172.16.42.1` (password `solis`) or USB serial `screen /dev/ttyACM0 115200`
 - **macOS:** USB serial `screen /dev/cu.usbmodem* 115200` (press Enter once)
 - **Guided setup (inside Solis Lite):** `solis setup` (change password, connect Wi-Fi, paste an SSH key or import from GitHub, enable key-only Wi-Fi SSH, choose charging profile & LEDs)
 - **Power button:** short press = battery gauge on the 8 white LEDs; hold 3 s = clean shutdown (release when red LED blinks); hold ~10 s = hardware reset.
 
-Existing installations already subscribed to the signed Solis APT repository do not need to re-flash `userdata`: run `solis upgrade` and `sudo reboot` (kernel updates trial-boot on `recovery` and promote to `boot` automatically with watchdog rollback; use `solis boot status` / `solis boot auto off` to inspect or change this). Note: devices still running `r26` or `r27` need one final `./install.sh --tag {args.tag} --mode boot-only` to receive the auto-applying initramfs; all future kernel updates apply automatically on reboot.
+Existing direct-mode installations subscribed to the signed Solis APT repository do not need to re-flash `userdata`: run `sudo apt update && sudo apt full-upgrade` (or `solis upgrade`) and `sudo reboot`. On `r30+` direct-mode systems, the stage-3 initramfs verifies the new kernel image in RAM, writes it directly to `boot` with read-back verification, and reboots into the new kernel (~15 s; use `solis boot status` or `solis boot auto off` to inspect or change this). Devices upgrading from `r28` or `r29` automatically complete one transitional boot through `recovery` on their first update to `r30+`; devices still on `r26`/`r27` or legacy loop-root installs should flash `./install.sh --tag {args.tag} --mode boot-only` once (or migrate to direct mode). To roll back a kernel over USB without losing `userdata`, run `./install.sh --tag <previous-tag> --mode boot-only`.
 
 <details>
 <summary>Manual offline verification and flashing fallback</summary>

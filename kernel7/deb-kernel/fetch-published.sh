@@ -9,9 +9,8 @@
 # verified copy).  With --copy, DIR (new) gets a copy of it made under the
 # same lock and verified again, for a caller that reads several files of one
 # copy.  SOLIS_PUBLISHED_FIXTURE=SRC uses that copy instead, verified the
-# same way, and fetches nothing.  Prints the directory.  Used by the tests
-# that upgrade the published 1.0-solis24 release (its packages pinned in
-# published-1.0-solis24.sha256).
+# same way, and fetches nothing.  Prints the directory.  Used by tests that
+# check upgrades against the live published repository.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 K7=$(cd "$HERE/.." && pwd)

@@ -1,0 +1,109 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Wed, 2 Dec 2026 18:17:00 +0100
+Subject: [PATCH] wlan_gen2: fix ExtCap IE length and silence normal scan/assoc
+ warnings
+
+Five noisy dmesg lines appear during normal STA operation with
+WIFI_LOG_LEVEL=0xff:0x03 (ERROR+WARN):
+
+1. include/nic/mac.h: in the non-Hotspot build, rlmFillExtCapIE() always
+   zeros sizeof(prExtCap->aucCapabilities) (5 bytes) and, with
+   CFG_SUPPORT_802_11V_BSS_TRANSITION_MGT enabled, sets ucLength = 3
+   (IE_SIZE = 5), while ELEM_MAX_LEN_EXT_CAP remained 3 - ELEM_HDR_LEN
+   (1 byte). That under-budgeted the ExtCap IE in assoc/beacon tables
+   and tripped ASSERT(IE_SIZE(prExtCap) <= ELEM_HDR_LEN + ELEM_MAX_LEN_EXT_CAP)
+   on every association. Define non-Hotspot ELEM_MAX_LEN_EXT_CAP as 5 to
+   match sizeof(prExtCap->aucCapabilities) in IE_EXT_CAP_T.
+2. mgmt/ais_fsm.c: remove the stray ASSERT(0) in the normal
+   SCAN_CHANNEL_FULL fallback branch of aisFsmSteps(), which fired on
+   every periodic full-channel background scan.
+3. common/debug.c: demote the one-time initial gPrevIdxPagedtrace setup
+   in wlanReadFwInfoFromEmi() from WARN to INFO.
+4. common/wlan_lib.c: demote the normal disconnected-state early return
+   in wlanCheckConnectedAP() from WARN to INFO.
+5. nic/que_mgt.c: demote normal QoS Map Set IE absence/presence logs in
+   mqmProcessAssocRsp() from WARN to INFO.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+---
+ drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c   | 2 +-
+ .../misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c    | 2 +-
+ .../misc/mediatek/connectivity/wlan/gen2/include/nic/mac.h    | 2 +-
+ drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c   | 1 -
+ drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c    | 4 ++--
+ 5 files changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+index 69feb9472b22ca9c51441f35c6e602f7a23261ac..5e19f48a8d65e340aad0590eba39841dd2da6de7 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/debug.c
+@@ -1238,7 +1238,7 @@ VOID wlanReadFwInfoFromEmi(IN PUINT32 pAddr)
+ 	if (gPrevIdxPagedtrace == 0xFFFF) {
+ 		/* FW will provide start index for the first time. */
+ 		gPrevIdxPagedtrace = *pAddr;
+-		DBGLOG(RX, WARN, "Invalid PreIdx, reset PreIdx to %d\n", gPrevIdxPagedtrace);
++		DBGLOG(RX, INFO, "Invalid PreIdx, reset PreIdx to %d\n", gPrevIdxPagedtrace);
+ 		return;
+ 	}
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+index 324b96a0964368c856b3197d6361beb2cc44845e..5632a8d825366490bc682574455e6abf5fd35eb0 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/common/wlan_lib.c
+@@ -4751,7 +4751,7 @@ WLAN_STATUS wlanCheckConnectedAP(IN P_ADAPTER_T prAdapter)
+ 
+ 	prBssDesc = prAdapter->rWifiVar.rAisFsmInfo.prTargetBssDesc;
+ 	if (kalGetMediaStateIndicated(prAdapter->prGlueInfo) == PARAM_MEDIA_STATE_DISCONNECTED) {
+-		DBGLOG(SCN, WARN, "disconnect state, no need to report!\n");
++		DBGLOG(SCN, INFO, "disconnect state, no need to report!\n");
+ 		return WLAN_STATUS_ADAPTER_NOT_READY;
+ 	} else if (prBssDesc &&
+ 			(prBssDesc->u2RawLength == 0) &&
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/mac.h b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/mac.h
+index e6a987b05fb5ce15419df15645cb4e6710220c19..5729312fedad08f74e8edbc912c2d607c0198a16 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/mac.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/include/nic/mac.h
+@@ -860,7 +860,7 @@
+ #if CFG_SUPPORT_HOTSPOT_2_0
+ #define ELEM_MAX_LEN_EXT_CAP                        (6)
+ #else
+-#define ELEM_MAX_LEN_EXT_CAP                        (3 - ELEM_HDR_LEN)
++#define ELEM_MAX_LEN_EXT_CAP                        (5)
+ #endif
+ 
+ /* 7.3.2.30 TSPEC element */
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+index 8e13fb9c28df1fa95de9a1948d60574cc2807095..374a75587a9ef0ec19394fa7b612f101428be217 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/mgmt/ais_fsm.c
+@@ -1748,7 +1748,6 @@ VOID aisFsmSteps(IN P_ADAPTER_T prAdapter, ENUM_AIS_STATE_T eNextState)
+ #endif
+ 			} else {
+ 				prScanReqMsg->eScanChannel = SCAN_CHANNEL_FULL;
+-				ASSERT(0);
+ 			}
+ 
+ 			if (prAdapter->aePreferBand[NETWORK_TYPE_AIS_INDEX] == BAND_2G4)
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+index 4230234f3f9c18f79b1ee4ed2003d8ca77a1a669..4f22caebea26896eb7d48dda1837299eedeab523 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/nic/que_mgt.c
+@@ -3824,7 +3824,7 @@ VOID mqmProcessAssocRsp(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, IN PUIN
+ 				prStaRec->fgIsQoS = TRUE;
+ 			break;
+ 		case ELEM_ID_QOS_MAP_SET:
+-			DBGLOG(QM, WARN, "QM: received assoc resp qosmapset ie\n");
++			DBGLOG(QM, INFO, "QM: received assoc resp qosmapset ie\n");
+ 			/*
+ 			 * port: IE_FOR_EACH guarantees the element fits the IE
+ 			 * buffer; replacement frees the previous map (stock
+@@ -3839,7 +3839,7 @@ VOID mqmProcessAssocRsp(IN P_ADAPTER_T prAdapter, IN P_SW_RFB_T prSwRfb, IN PUIN
+ 	}
+ 
+ 	if (hasnoQosMapSetIE) {
+-		DBGLOG(QM, WARN, "QM: remove assoc resp qosmapset ie\n");
++		DBGLOG(QM, INFO, "QM: remove assoc resp qosmapset ie\n");
+ 		QosMapSetRelease(prStaRec);
+ 	}
+ 

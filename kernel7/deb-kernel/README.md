@@ -16,7 +16,7 @@ This pipeline solves that cleanly in the standard Debian way:
 
 1. **Host / CI builder (`build-deb.sh` + `mkdeb.py` + `make-apt-repo.py`):**
    - `--source local`: Packages the canonical `7.3.6-solis-wifi7` build alongside `solis-boot-tools` and `solis-system` into deterministic `.deb` archives (works on any Linux host without `dpkg-deb` or root privileges).
-   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`152` patches), cross-compiles `armhf` (`<ver>+deb13-solis-r<rev>`), and packages all four `.deb` archives (`linux-image-<krel>` by `pack-linux-image.sh`, `linux-image-solis`, `solis-system`, `solis-archive-keyring`).
+   - `--source debian-backports`: Queries `deb.debian.org` `trixie-backports`, verifies the latest `linux-source-7.3` `.deb` SHA-256 against Debian's `Packages.xz` index, applies any auto-gated point-release compatibility patches in `backports-compat/` (skipped automatically once Debian bumps to `7.3.6+`), applies all `kernel7/patches/series` (`0001`-`0073`) + `kernel7/patches/wifi.series` (`153` patches), cross-compiles `armhf` (`<ver>+deb13-solis-r<rev>`), and packages all four `.deb` archives (`linux-image-<krel>` by `pack-linux-image.sh`, `linux-image-solis`, `solis-system`, `solis-archive-keyring`).
    - Both modes then check the boot candidate the packages make, as the device makes it: the kernel package and `solis-boot-tools` unpacked into an empty root and `solis-bootimg build` run there; it must pass the LK checks (with the stock ODM overlay, if present) and `mkbootimg_solis identity` as the dual-mode stage 3 with variant `debian_wifi` and this kernel, and in local mode be `boot_mainline7_debian_wifi.img` byte for byte. The stage-3 base initramfs is built fresh in a directory of the run's own and is kernel-independent; in local mode the kernel is built (`kernel7/build.sh`) before anything is compared.
    - `--make-repo --gpg-key KEY` (or `--make-repo --unsigned` for a local dry run): Also writes a standard Debian archive of the five packages to `<out>/repo/` with `make-apt-repo.py`; `--repo-merge DIR` keeps the packages of an existing repository.
 
@@ -70,7 +70,7 @@ sudo solis boot verify /var/lib/solis/pending-boot/candidate.img
 ./kernel7/deb-kernel/test-deb-kernel.sh
 ```
 
-The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port); `TMPDIR` chooses where it works. Its upgrade check merges the published previous release, `1.0-solis24`, whose five packages are pinned by name and SHA-256 in `published-1.0-solis24.sha256`: `fetch-published.sh` keeps the published repository with its signed metadata in `out/published/`, verifies a kept copy again before every use (and fetches it anew if that fails, so the first run needs network; one run at a time, the new copy taking the old one's place in one exchange once verified), gives a caller that reads several of its files a private verified copy (`--copy DIR`), and with `SOLIS_PUBLISHED_FIXTURE=DIR` uses an offline copy, verified the same way. It also runs the ramdisk verifier under Debian 13's armhf `perl-base` when `out/debian/rootfs` (`debian/build.sh`) and the `qemu-arm` binfmt handler are there.
+The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temporary `GNUPGHOME` and serves the repository on a loopback HTTP port); `TMPDIR` chooses where it works. Set `SOLIS_OFFLINE_ONLY=1` to skip the live GitHub Pages check at the end. When run online, `fetch-published.sh` fetches the live signed repository into `out/published/`, verifies every signature and hash before every use, gives a caller that reads several of its files a private verified copy (`--copy DIR`), and supports `SOLIS_PUBLISHED_FIXTURE=DIR` for offline copies. It also runs the ramdisk verifier under Debian 13's armhf `perl-base` when `out/debian/rootfs` (`debian/build.sh`) and the `qemu-arm` binfmt handler are there.
 
 ## Signed apt repository on GitHub Pages
 
@@ -79,7 +79,7 @@ The suite needs `gpg` and `gpgv` (it signs with an ephemeral key in its own temp
 ```
 index.html                                     package list and setup steps
 solis-archive-keyring.pgp                      binary OpenPGP public key (apt Signed-By)
-pool/main/*.deb                                every package ever published
+pool/main/*.deb                                latest release packages (older .debs archived in GitHub Releases)
 dists/trixie/Release                           MD5Sum + SHA256 of every index
 dists/trixie/InRelease                         clearsigned Release
 dists/trixie/Release.gpg                       detached signature of Release
@@ -88,14 +88,15 @@ dists/trixie/main/binary-all/Packages{,.gz}    all packages
 ```
 
 - **Deterministic:** stanzas are sorted by package, architecture, and Debian version (`dpkg` ordering); `Packages.gz` and the `Release` `Date` come from `SOURCE_DATE_EPOCH`. Only the signatures carry the signing time.
-- **Incremental:** `build --merge DIR` keeps every `pool/main/*.deb` of `DIR`, so older kernels stay installable. Pool file names are derived from the package control data; an identical file is stored once, and a file with the same name but different bytes is refused (a changed package needs a new version, for example a new `--rev`). `Date` never moves backwards, because `apt` ignores a `Release` older than the one it already has.
+- **Latest-only Pages pool + archived GitHub Releases:** GitHub Pages publishes only the latest release's 4 `.deb` packages (`build --date-from DIR`), keeping the Pages site small (~12 MB) while preserving monotonic `Release` `Date` so `apt` never rejects an update. Every release's `.deb` packages are archived permanently in its signed GitHub Release as `solis-debs-r<rev>.tar`. `build --merge DIR` remains available when a multi-version pool is explicitly wanted, and `prune-latest` trims an existing verified multi-version repository down to its single newest release verbatim.
 - **Fail-closed signing:** `build` needs either `--gpg-key KEY` or an explicit `--unsigned`. With a key, any `gpg` failure (unknown, ambiguous, expired or non-signing key, missing passphrase) aborts, and so does a self-check with `gpgv` of `InRelease` and `Release.gpg`. `--require-sign` also fails when the key argument is empty. The new tree is written next to the old one and swapped in only after everything passed, so a failure leaves an existing repository untouched.
 - **apt policy:** signatures use SHA-512; `verify` and `fetch` accept only SHA-256/384/512 signatures, as `apt` 3.0 (`sqv`) on trixie does.
-- `Architectures: all armhf` plus `No-Support-for-Architecture-all: Packages`, as in the Debian archive: `solis-system` (`Architecture: all`) is listed in both indices.
+- `Architectures: all armhf` plus `No-Support-for-Architecture-all: Packages`, as in the Debian archive: `solis-archive-keyring` (`Architecture: all`) is listed in both indices.
 
 ```bash
 # standalone use
-./kernel7/deb-kernel/make-apt-repo.py build --repo DIR [--merge OLD] --gpg-key FPR --require-sign FILE.deb...
+./kernel7/deb-kernel/make-apt-repo.py build --repo DIR [--date-from OLD | --merge OLD] --gpg-key FPR --require-sign FILE.deb...
+./kernel7/deb-kernel/make-apt-repo.py prune-latest --from OLD --keyring solis-archive-keyring.pgp --repo DIR --gpg-key FPR --require-sign
 ./kernel7/deb-kernel/make-apt-repo.py build --repo DIR --unsigned FILE.deb...
 ./kernel7/deb-kernel/make-apt-repo.py verify --repo DIR --keyring solis-archive-keyring.pgp
 ./kernel7/deb-kernel/make-apt-repo.py fetch --url https://rmarchei.github.io/solis-lite-linux/ \
@@ -107,7 +108,7 @@ dists/trixie/main/binary-all/Packages{,.gz}    all packages
 
 ### Why a Pages artifact (not a `gh-pages` branch)
 
-The workflow deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, and `actions/deploy-pages`. Every deployment replaces the whole site, so the publish job first fetches the live site back with `make-apt-repo.py fetch`, verified against the signing key, checks with `check-upgrade` that the new packages upgrade it, and merges them into it (the workflow input `initial_publication` passes `--allow-empty` to both, for the very first deployment only). A `gh-pages` branch would keep every kernel `.deb` in git history forever (and needs `contents: write`); here the site itself is the only copy of the pool, and nothing reaches it without passing the signed index. If the live site cannot be read, the job fails instead of deploying a pool without the older packages. Pages sites are limited to 1 GB, about 100 packages of the size of a kernel (10 MB).
+The workflow deploys with the official `actions/configure-pages`, `actions/upload-pages-artifact`, and `actions/deploy-pages`. Every deployment replaces the whole site, so the publish job first fetches the live site back with `make-apt-repo.py fetch`, verified against the signing key, checks with `check-upgrade` that the new packages strictly upgrade it, and builds a fresh signed site containing only the new release's packages while keeping `Release` `Date` monotonic via `--date-from` (the workflow input `initial_publication` passes `--allow-empty` to both, for the very first deployment only; `prune_pages=true` trims an already-published multi-version site down to its single newest release without rebuilding). Older releases' `.deb` packages stay permanently archived in GitHub Releases (`solis-debs-r<rev>.tar`).
 
 ### One-time setup (repository owner)
 
@@ -147,7 +148,13 @@ gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main
 gh run watch --repo rmarchei/solis-lite-linux
 ```
 
-`publish_pages` defaults to `false`, and the publish job runs only on `main`. It holds the only `pages: write` / `id-token: write` permissions (the workflow default stays `contents: read`) and runs one at a time. It checks the built packages against `SHA256SUMS`, imports the key into an ephemeral `0700` `GNUPGHOME`, fetches and verifies the published pool, merges the new packages (`SOURCE_DATE_EPOCH` = commit time), signs `InRelease` and `Release.gpg`, exports `solis-archive-keyring.pgp`, verifies both signatures with `gpgv` and every `Release` and `Packages` hash, deletes the key, and deploys.
+`publish_pages` defaults to `false`, and the publish job runs only on `main`. It holds the only `pages: write` / `id-token: write` permissions (the workflow default stays `contents: read`) and runs one at a time. It checks the built packages against `SHA256SUMS`, imports the key into an ephemeral `0700` `GNUPGHOME`, fetches and verifies the published pool, verifies strict version upgrades via `check-upgrade`, builds the single-release repository (`--date-from`, `SOURCE_DATE_EPOCH` = commit time), signs `InRelease` and `Release.gpg`, exports `solis-archive-keyring.pgp`, verifies both signatures with `gpgv` and every `Release` and `Packages` hash, deletes the key, and deploys.
+
+To prune an already-published multi-version GitHub Pages repository down to its single newest release without rebuilding:
+
+```bash
+gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main -f prune_pages=true
+```
 
 ### Ready-to-flash GitHub Releases (`build-release.sh`)
 
@@ -174,15 +181,15 @@ To build or test release images locally without root or `dpkg-deb`:
 
 ### Automated Debian kernel tracking (`renovate.json` + `pins.env`)
 
-`kernel7/deb-kernel/pins.env` pins the current Debian `trixie-backports` kernel version (`BACKPORTS_VERSION`; `linux-source-<major>.<minor>` is derived automatically), and `renovate.json` tracks all `trixie-backports` `linux` uploads against Debian's official `sources.debian.org` API via a custom JSON datasource (`versioning=deb`, plus `github-actions` versions). When Debian publishes a newer point release (`7.3.x`) or moves `trixie-backports` to a newer kernel series (`7.4+`), Renovate opens a PR updating `BACKPORTS_VERSION`; the workflow's read-only `pull_request` trigger (`contents: read`, no signing secrets) automatically runs `build-deb` and `build-images` to verify that all 73 base + 152 Wi-Fi/BT patches, LK checks, and rootfs checks pass cleanly before you review, merge, and run a manual `workflow_dispatch` publish with the next `rev`.
+`kernel7/deb-kernel/pins.env` pins the current Debian `trixie-backports` kernel version (`BACKPORTS_VERSION`; `linux-source-<major>.<minor>` is derived automatically), and `renovate.json` tracks all `trixie-backports` `linux` uploads against Debian's official `sources.debian.org` API via a custom JSON datasource (`versioning=deb`, plus `github-actions` versions). When Debian publishes a newer point release (`7.3.x`) or moves `trixie-backports` to a newer kernel series (`7.4+`), Renovate opens a PR updating `BACKPORTS_VERSION`; the workflow's read-only `pull_request` trigger (`contents: read`, no signing secrets) automatically runs `build-deb` and `build-images` to verify that all 73 base + 153 Wi-Fi/BT patches, LK checks, and rootfs checks pass cleanly before you review, merge, and run a manual `workflow_dispatch` publish with the next `rev`.
 
 ### Use it on the Solis Lite
 
-Option A (recommended, installs the keyring package so future key renewals arrive via `apt`):
+Option A (recommended, installs the keyring package so future key renewals arrive via `apt`; copy the current `solis-archive-keyring` package URL from `https://rmarchei.github.io/solis-lite-linux/`):
 
 ```bash
-curl -fsSLo /tmp/solis-archive-keyring.deb \
-    https://rmarchei.github.io/solis-lite-linux/pool/main/solis-archive-keyring_1.0-solis25_all.deb
+KEYRING_DEB=$(curl -fsSL https://rmarchei.github.io/solis-lite-linux/ | grep -oE 'pool/main/solis-archive-keyring_[^"]+\.deb' | tail -n 1)
+curl -fsSLo /tmp/solis-archive-keyring.deb "https://rmarchei.github.io/solis-lite-linux/$KEYRING_DEB"
 sudo dpkg -i /tmp/solis-archive-keyring.deb
 rm -f /tmp/solis-archive-keyring.deb
 sha256sum /usr/share/keyrings/solis-archive-keyring.pgp    # expected: 20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6

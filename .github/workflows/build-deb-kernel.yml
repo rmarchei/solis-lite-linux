@@ -37,9 +37,13 @@ on:
       rev:
         description: "Solis revision suffix"
         type: string
-        default: "30"
+        default: "31"
       publish_pages:
-        description: "Sign the apt repository and deploy it to GitHub Pages (main branch only)"
+        description: "Sign the apt repository (latest release only) and deploy it to GitHub Pages (main branch only)"
+        type: boolean
+        default: false
+      prune_pages:
+        description: "Prune GitHub Pages apt repo to keep only the single newest already-published release (main branch only; skips build)"
         type: boolean
         default: false
       initial_publication:
@@ -72,6 +76,7 @@ concurrency:
 
 jobs:
   build-deb:
+    if: ${{ inputs.prune_pages != true }}
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -92,7 +97,7 @@ jobs:
       - name: Build Debian kernel and boot-tools .deb packages
         env:
           SOURCE: ${{ inputs.source || 'debian-backports' }}
-          REV: ${{ inputs.rev || '30' }}
+          REV: ${{ inputs.rev || '31' }}
           BP_PKG: ${{ inputs.backports_pkg }}
           BP_VER: ${{ inputs.backports_version }}
         run: |
@@ -118,18 +123,23 @@ jobs:
       - name: Upload .deb packages
         uses: actions/upload-artifact@v7
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '30' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '31' }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
           if-no-files-found: error
 
-  # The site is the only copy of the pool: fetch it back through its signed
-  # InRelease, add the new packages, sign, verify and redeploy the whole tree.
+  # Fetch the currently published signed repository to verify upgrades and
+  # enforce monotonic Release Date, then publish ONLY the latest release's .deb
+  # packages to GitHub Pages (older .debs remain archived in GitHub Releases as
+  # solis-debs-r<rev>.tar). When publish_release=true, waits for publish-release
+  # to succeed before replacing the Pages pool. When prune_pages=true (alone),
+  # skips the build and prunes the already-published Pages repository down to
+  # its single newest release.
   publish-apt:
     name: Publish the signed apt repository to GitHub Pages
-    needs: build-deb
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_pages == true && github.ref == 'refs/heads/main' }}
+    needs: [build-deb, publish-release]
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.prune_pages == true || (inputs.publish_pages == true && needs.build-deb.result == 'success' && (needs.publish-release.result == 'success' || needs.publish-release.result == 'skipped'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -147,18 +157,33 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: Validate prune_pages flags
+        if: ${{ inputs.prune_pages == true }}
+        env:
+          PUB_PAGES: ${{ inputs.publish_pages }}
+          BUILD_IMG: ${{ inputs.build_images }}
+          PUB_REL: ${{ inputs.publish_release }}
+          INITIAL: ${{ inputs.initial_publication }}
+        run: |
+          if [ "$PUB_PAGES" = true ] || [ "$BUILD_IMG" = true ] || [ "$PUB_REL" = true ] || [ "$INITIAL" = true ]; then
+            echo "::error::prune_pages=true cannot be combined with publish_pages, build_images, publish_release, or initial_publication"
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
       - name: Download the built packages
+        if: ${{ inputs.prune_pages != true }}
         uses: actions/download-artifact@v8
         with:
           name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
           path: ${{ runner.temp }}/debs
 
       - name: Check the built packages
+        if: ${{ inputs.prune_pages != true }}
         run: cd "$RUNNER_TEMP/debs" && sha256sum --strict -c SHA256SUMS
 
       - name: Configure GitHub Pages
@@ -196,13 +221,15 @@ jobs:
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
           INITIAL: ${{ inputs.initial_publication }}
+          PRUNE_ONLY: ${{ inputs.prune_pages }}
         run: |
           empty=()
-          if [ "$INITIAL" = true ]; then empty=(--allow-empty); fi
+          if [ "$INITIAL" = true ] && [ "$PRUNE_ONLY" != true ]; then empty=(--allow-empty); fi
           python3 kernel7/deb-kernel/make-apt-repo.py fetch --url "$PAGES_URL" "${empty[@]}" \
             --keyring "$RUNNER_TEMP/archive-keyring.pgp" --out "$RUNNER_TEMP/published"
 
       - name: Check the new packages upgrade the published ones
+        if: ${{ inputs.prune_pages != true }}
         env:
           INITIAL: ${{ inputs.initial_publication }}
         run: |
@@ -211,20 +238,29 @@ jobs:
           python3 kernel7/deb-kernel/make-apt-repo.py check-upgrade "${empty[@]}" \
             --keyring "$RUNNER_TEMP/archive-keyring.pgp" --repo "$RUNNER_TEMP/published" "$RUNNER_TEMP"/debs/*.deb
 
-      - name: Merge, sign and verify the repository
+      - name: Build, sign and verify the repository (latest release only)
         env:
           PAGES_URL: ${{ steps.pages.outputs.base_url }}
+          PRUNE_ONLY: ${{ inputs.prune_pages }}
           SOLIS_APT_GPG_PASSPHRASE: ${{ secrets.SOLIS_APT_GPG_PASSPHRASE }}
         run: |
           SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
           export SOURCE_DATE_EPOCH
           site="$RUNNER_TEMP/site"
           keyring="$RUNNER_TEMP/archive-keyring.pgp"
-          python3 kernel7/deb-kernel/make-apt-repo.py build --repo "$site" \
-            --merge "$RUNNER_TEMP/published" --url "$PAGES_URL" \
-            --gpg-key "$SOLIS_APT_KEY" --require-sign \
-            --passphrase-env SOLIS_APT_GPG_PASSPHRASE \
-            "$RUNNER_TEMP"/debs/*.deb
+          if [ "$PRUNE_ONLY" = true ]; then
+            python3 kernel7/deb-kernel/make-apt-repo.py prune-latest \
+              --from "$RUNNER_TEMP/published" --keyring "$keyring" \
+              --repo "$site" --url "$PAGES_URL" \
+              --gpg-key "$SOLIS_APT_KEY" --require-sign \
+              --passphrase-env SOLIS_APT_GPG_PASSPHRASE
+          else
+            python3 kernel7/deb-kernel/make-apt-repo.py build --repo "$site" \
+              --date-from "$RUNNER_TEMP/published" --url "$PAGES_URL" \
+              --gpg-key "$SOLIS_APT_KEY" --require-sign \
+              --passphrase-env SOLIS_APT_GPG_PASSPHRASE \
+              "$RUNNER_TEMP"/debs/*.deb
+          fi
           gpgv --keyring "$keyring" "$site/dists/trixie/InRelease"
           gpgv --keyring "$keyring" "$site/dists/trixie/Release.gpg" "$site/dists/trixie/Release"
           cmp "$keyring" "$site/solis-archive-keyring.pgp"
@@ -253,7 +289,7 @@ jobs:
   build-images:
     name: Build ready-to-flash boot and Debian ext4 images
     needs: build-deb
-    if: ${{ github.event_name == 'pull_request' || inputs.build_images == true || (inputs.publish_release == true && github.ref == 'refs/heads/main') }}
+    if: ${{ inputs.prune_pages != true && (github.event_name == 'pull_request' || inputs.build_images == true || (inputs.publish_release == true && github.ref == 'refs/heads/main')) }}
     runs-on: ubuntu-latest
     timeout-minutes: 45
     permissions:
@@ -340,12 +376,12 @@ jobs:
       - name: Download the built packages
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '30' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '31' }}
           path: ${{ runner.temp }}/debs
 
       - name: Build and verify ready-to-flash release images
         env:
-          REV: ${{ inputs.rev || '30' }}
+          REV: ${{ inputs.rev || '31' }}
         run: |
           ./kernel7/debian/build-release.sh \
             --deb-dir "$RUNNER_TEMP/debs" \
@@ -360,7 +396,7 @@ jobs:
       - name: Upload ready-to-flash release assets
         uses: actions/upload-artifact@v7
         with:
-          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '30' }}
+          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '31' }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
 
@@ -369,7 +405,7 @@ jobs:
   publish-release:
     name: Sign and publish GitHub Release
     needs: [build-deb, build-images]
-    if: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main' }}
+    if: ${{ inputs.prune_pages != true && github.event_name == 'workflow_dispatch' && inputs.publish_release == true && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:

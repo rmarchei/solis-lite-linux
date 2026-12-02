@@ -825,13 +825,21 @@ cmd_clean() {
 		rm -f "$BOOT_DIR/solis-boot-$krel.img"
 		echo "solis-bootimg: removed $BOOT_DIR/solis-boot-$krel.img"
 	fi
+	cleared_meta=0
 	for mf in "$APPLY_META" "$APPLY_TRIAL_OK" "$APPLY_FAILED"; do
 		if [ -r "$mf" ] && [ "$(meta_get "$mf" KREL)" = "$krel" ]; then
 			rm -f "$mf"
 			sync -- "$(dirname "$mf")" 2>/dev/null || sync
+			[ "$mf" != "$APPLY_META" ] || cleared_meta=1
 			echo "solis-bootimg: cleared $(basename "$mf") for removed kernel $krel"
 		fi
 	done
+	if [ "$cleared_meta" = 1 ]; then
+		cl_nb=$(find_next_boot_sysfs 2>/dev/null) || cl_nb=""
+		if [ -n "$cl_nb" ] && [ -w "$cl_nb" ] && [ "$(cat "$cl_nb" 2>/dev/null)" = "recovery" ]; then
+			echo normal > "$cl_nb" 2>/dev/null || true
+		fi
+	fi
 	if [ -r "$STAGE_DIR/candidate.meta" ] && [ "$(meta_get "$STAGE_DIR/candidate.meta" KREL)" = "$krel" ]; then
 		sp=$(dirname "$STAGE_DIR")
 		if [ -L "$STAGE_DIR" ]; then

@@ -199,11 +199,46 @@ VIRT=$K7/out/build-virt
 # kernel's candidate), the reference image for the recovery slot, and what
 # makes candidates
 gate_inputs() {
-	pub=$T/published
-	[ -d "$pub" ] || "$K7/deb-kernel/fetch-published.sh" --copy "$pub" > /dev/null
-	(cd "$pub/pool/main" && sha256sum --strict --quiet -c "$K7/deb-kernel/published-1.0-solis24.sha256") ||
-		{ echo "the published 1.0-solis24 packages are not the pinned ones" >&2; exit 1; }
-	for gi in "$pub/pool/main/solis-system_1.0-solis24_all.deb" "$pub/pool/main/solis-boot-tools_1.0-solis24_armhf.deb" \
+	syn_dir=$T/rev24-debs
+	mkdir -p "$syn_dir"
+	sys24="$syn_dir/solis-system_1.0-solis24_all.deb"
+	bt24="$syn_dir/solis-boot-tools_1.0-solis24_armhf.deb"
+	if [ ! -s "$sys24" ] || [ ! -s "$bt24" ]; then
+		r24_src=""
+		for cand_pub in "${SOLIS_PUBLISHED_FIXTURE:-}" "$K7/out/published"; do
+			[ -n "$cand_pub" ] && [ -d "$cand_pub/pool/main" ] || continue
+			if (cd "$cand_pub/pool/main" && sha256sum --strict --quiet -c "$K7/deb-kernel/published-1.0-solis24.sha256" 2>/dev/null); then
+				r24_src="$cand_pub/pool/main"
+				break
+			fi
+		done
+		if [ -n "$r24_src" ]; then
+			cp "$r24_src/solis-system_1.0-solis24_all.deb" "$sys24"
+			cp "$r24_src/solis-boot-tools_1.0-solis24_armhf.deb" "$bt24"
+		else
+			# Synthesize minimal 1.0-solis24 two-package split (all + armhf) so D12
+			# stays self-contained after old releases are pruned from GitHub Pages.
+			rm -rf "$T/syn24"
+			mkdir -p "$T/syn24/sys/DEBIAN" "$T/syn24/bt/DEBIAN"
+			cat > "$T/syn24/sys/DEBIAN/control" <<'EOF'
+Package: solis-system
+Version: 1.0-solis24
+Architecture: all
+Maintainer: Solis test <test@example.invalid>
+Description: Legacy 1.0-solis24 solis-system fixture
+EOF
+			cat > "$T/syn24/bt/DEBIAN/control" <<'EOF'
+Package: solis-boot-tools
+Version: 1.0-solis24
+Architecture: armhf
+Maintainer: Solis test <test@example.invalid>
+Description: Legacy 1.0-solis24 solis-boot-tools fixture
+EOF
+			python3 "$K7/deb-kernel/mkdeb.py" "$T/syn24/sys" "$sys24" >/dev/null
+			python3 "$K7/deb-kernel/mkdeb.py" "$T/syn24/bt" "$bt24" >/dev/null
+		fi
+	fi
+	for gi in "$sys24" "$bt24" \
 		"$(sysdeb)" "$VIRT/arch/arm/boot/zImage" "$VIRT/vmlinux" \
 		"$VIRT/System.map" "$VIRT/.config" "$VIRT/include/config/kernel.release" "$K7/out/build-arm/arch/arm/boot/zImage" \
 		"$out/../merged_wifi.dtb" "$out/../merged_stage2.dtb" "$K7/boot_mainline7_stage2.img" \

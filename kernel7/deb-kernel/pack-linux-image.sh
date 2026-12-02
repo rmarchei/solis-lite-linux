@@ -95,10 +95,12 @@ cat > "$KI_STAGE/DEBIAN/postinst" <<EOF
 #!/bin/sh
 set -eu
 krel="$KREL"
-if [ "\${1:-}" = configure ]; then
+if [ "\${1:-}" = configure ] || [ "\${1:-}" = abort-remove ]; then
 	if command -v depmod >/dev/null 2>&1; then
 		depmod -a "\$krel" || true
 	fi
+fi
+if [ "\${1:-}" = configure ]; then
 	if [ -d /etc/kernel/postinst.d ]; then
 		DEB_MAINT_PARAMS="\$*" run-parts --report --exit-on-error \\
 			--arg="\$krel" --arg="/boot/vmlinuz-\$krel" \\
@@ -108,6 +110,22 @@ fi
 exit 0
 EOF
 chmod 755 "$KI_STAGE/DEBIAN/postinst"
+
+cat > "$KI_STAGE/DEBIAN/prerm" <<EOF
+#!/bin/sh
+set -eu
+krel="$KREL"
+if [ "\${1:-}" = remove ] && [ "\$(uname -r 2>/dev/null || true)" != "\$krel" ]; then
+	rm -f "/lib/modules/\$krel"/modules.alias "/lib/modules/\$krel"/modules.alias.bin \\
+		"/lib/modules/\$krel"/modules.builtin.alias.bin "/lib/modules/\$krel"/modules.builtin.bin \\
+		"/lib/modules/\$krel"/modules.dep "/lib/modules/\$krel"/modules.dep.bin \\
+		"/lib/modules/\$krel"/modules.devname "/lib/modules/\$krel"/modules.softdep \\
+		"/lib/modules/\$krel"/modules.symbols "/lib/modules/\$krel"/modules.symbols.bin \\
+		"/lib/modules/\$krel"/modules.weakdep 2>/dev/null || true
+fi
+exit 0
+EOF
+chmod 755 "$KI_STAGE/DEBIAN/prerm"
 
 cat > "$KI_STAGE/DEBIAN/postrm" <<EOF
 #!/bin/sh

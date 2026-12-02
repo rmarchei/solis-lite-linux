@@ -31,7 +31,7 @@ if [ -r "$HERE/pins.env" ]; then
 fi
 
 SOURCE_MODE="local"
-REV="30"
+REV="31"
 OUT_DIR="$K7/out/deb"
 BP_SUITE="${BACKPORTS_SUITE:-trixie-backports}"
 BP_PKG=""

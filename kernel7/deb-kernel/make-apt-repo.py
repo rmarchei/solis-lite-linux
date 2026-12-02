@@ -3,12 +3,14 @@
 """
 Signed static Debian apt repository for the Skyroam Solis Lite packages.
 
-  build   write pool/main/, dists/<suite>/ (Packages, Release, InRelease,
-          Release.gpg), solis-archive-keyring.pgp and index.html from .deb
-          files, keeping every package of an existing repository (--merge)
-  verify  check the signatures, every Release hash and every pool file
-  fetch   download a published repository through its signed InRelease,
-          for build --merge
+  build         write pool/main/, dists/<suite>/ (Packages, Release, InRelease,
+                Release.gpg), solis-archive-keyring.pgp and index.html from .deb
+                files (either merging an existing repo via --merge, or keeping
+                only the new release with monotonic Date via --date-from)
+  prune-latest  republish only the single newest release from a verified
+                existing repository (keeping its signed .deb files verbatim)
+  verify        check the signatures, every Release hash and every pool file
+  fetch         download a published repository through its signed InRelease
 
 Python 3 stdlib plus gpg and gpgv; no dpkg or apt tools needed.
 """
@@ -431,6 +433,8 @@ def cmd_build(args) -> None:
         die("--require-sign: no signing key given (--gpg-key is missing or empty)")
     if not args.unsigned and not key:
         die("choose --gpg-key KEY to sign the repository, or --unsigned for a local dry run")
+    if args.merge and args.date_from:
+        die("--merge and --date-from are mutually exclusive")
     if not ARCH_RE.match(args.arch) or args.arch == "all":
         die(f"bad --arch {args.arch!r}")
     passphrase = os.environ.get(args.passphrase_env, "") if args.passphrase_env else ""
@@ -441,14 +445,17 @@ def cmd_build(args) -> None:
     epoch = source_date_epoch()
 
     debs: list[Deb] = []
-    if args.merge:
-        if not args.merge.is_dir():
-            die(f"--merge {args.merge}: not a directory")
-        debs += [Deb(p) for p in sorted((args.merge / POOL).glob("*.deb"))]
-        prev = args.merge / "dists" / args.suite / "Release"
+    date_src = args.merge or args.date_from
+    if date_src:
+        flag = "--merge" if args.merge else "--date-from"
+        if not date_src.is_dir():
+            die(f"{flag} {date_src}: not a directory")
+        prev = date_src / "dists" / args.suite / "Release"
         if prev.is_file():
             # apt ignores a Release older than the one it has
             epoch = max(epoch, parse_release(prev.read_text(encoding="utf-8"), args.suite, str(prev))["date"])
+    if args.merge:
+        debs += [Deb(p) for p in sorted((args.merge / POOL).glob("*.deb"))]
     debs += [Deb(p) for p in args.debs]
 
     pool: dict[str, Deb] = {}
@@ -723,6 +730,85 @@ def cmd_check_upgrade(args) -> None:
     print(f"check-upgrade: {len(args.debs)} packages, each newer than every published version of it")
 
 
+def _solis_rev(ver: str) -> str | None:
+    m = re.search(r"[+-]solis([0-9]+)$", ver)
+    return m.group(1) if m else None
+
+
+def cmd_prune_latest(args) -> None:
+    """Republish only the single newest unified Solis release
+    (solis-archive-keyring, solis-system, linux-image-solis, and the exact
+    linux-image-<krel> it depends on) verbatim from a verified existing
+    repository. Refuses mixed-revision pools or legacy split layouts whose
+    dependencies are not satisfied by the 4 retained packages."""
+    if bool(args.keyring) == bool(args.from_unsigned):
+        die("give --keyring KEYRING to verify --from, or --from-unsigned for an unsigned source")
+    verify_repo(args.from_repo, args.suite, args.keyring)
+    pool_debs = [Deb(p) for p in sorted((args.from_repo / POOL).glob("*.deb"))]
+    if not pool_debs:
+        die(f"{args.from_repo}: empty pool")
+
+    def newest_pkg(name: str) -> Deb:
+        cands = [d for d in pool_debs if d.package == name and d.arch in (args.arch, "all")]
+        if not cands:
+            die(f"{args.from_repo}: missing package {name}")
+        cands.sort(key=functools.cmp_to_key(lambda a, b: version_cmp(a.version, b.version)))
+        if len(cands) >= 2 and version_cmp(cands[-1].version, cands[-2].version) == 0:
+            die(f"{args.from_repo}: ambiguous newest version for {name}: {cands[-2].filename} and {cands[-1].filename}")
+        return cands[-1]
+
+    meta = newest_pkg("linux-image-solis")
+    sys_pkg = newest_pkg("solis-system")
+    kr_pkg = newest_pkg("solis-archive-keyring")
+
+    dep_field = meta.fields.get("Depends", "")
+    m = re.search(r"\b(linux-image-[a-z0-9.+~-]+)\s*\(\s*=\s*([^)\s]+)\s*\)", dep_field)
+    if not m:
+        die(f"{meta.path}: cannot parse pinned linux-image dependency from Depends: {dep_field!r}")
+    ki_name, ki_ver = m.group(1), m.group(2)
+    ki_matches = [d for d in pool_debs if d.package == ki_name and d.version == ki_ver and d.arch == meta.arch]
+    if len(ki_matches) != 1:
+        die(f"{args.from_repo}: expected 1 package matching {ki_name} (= {ki_ver}), found {len(ki_matches)}")
+    ki_pkg = ki_matches[0]
+
+    # Refuse partial/mixed-revision pools: all 4 retained packages must share the same Solis rev.
+    revs = {p.package: _solis_rev(p.version) for p in (meta, sys_pkg, kr_pkg, ki_pkg)}
+    rev_vals = set(revs.values())
+    if None in rev_vals or len(rev_vals) != 1:
+        die(f"{args.from_repo}: refusing to prune mixed or non-Solis release revisions: {revs}")
+
+    # Verify every internal Solis dependency of linux-image-solis and linux-image-<krel>
+    # is satisfied by the 4 retained packages (refuses legacy split r24/r25 layouts where
+    # solis-boot-tools is required but not provided by solis-system).
+    retained = {p.package: p.version for p in (meta, sys_pkg, kr_pkg, ki_pkg)}
+    for prov_raw in sys_pkg.fields.get("Provides", "").split(","):
+        pm = re.match(r"^\s*([a-z0-9][a-z0-9+.-]+)(?:\s*\(\s*=\s*([^)\s]+)\s*\))?\s*$", prov_raw)
+        if pm:
+            retained.setdefault(pm.group(1), pm.group(2) or sys_pkg.version)
+
+    for owner in (meta, ki_pkg):
+        for raw_dep in owner.fields.get("Depends", "").split(","):
+            raw_dep = raw_dep.strip()
+            if not raw_dep:
+                continue
+            dm = re.match(r"^([a-z0-9][a-z0-9+.-]+)(?:\s*\(\s*(<=|>=|<<|>>|=)\s*([^)\s]+)\s*\))?$", raw_dep)
+            if not dm:
+                die(f"{owner.path}: unsupported dependency clause {raw_dep!r}")
+            dname, dop, dver = dm.groups()
+            if dname not in retained:
+                die(f"{args.from_repo}: {owner.package} depends on {raw_dep!r}, which is not satisfied by the 4 retained packages")
+            if dop:
+                c = version_cmp(retained[dname], dver)
+                ok = {"=": c == 0, ">=": c >= 0, "<=": c <= 0, ">>": c > 0, "<<": c < 0}[dop]
+                if not ok:
+                    die(f"{args.from_repo}: {owner.package} depends on {raw_dep!r}, but retained {dname} is {retained[dname]}")
+
+    args.merge = None
+    args.date_from = args.from_repo
+    args.debs = [kr_pkg.path, sys_pkg.path, ki_pkg.path, meta.path]
+    cmd_build(args)
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Signed static Debian apt repository for Solis Lite packages")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -730,6 +816,7 @@ def main() -> None:
     b = sub.add_parser("build", help="write the repository from .deb files")
     b.add_argument("--repo", type=Path, required=True, help="output repository directory (replaced atomically)")
     b.add_argument("--merge", type=Path, help="existing repository whose pool/main/*.deb are kept")
+    b.add_argument("--date-from", type=Path, help="existing repository used only for monotonic Release Date (old .debs are dropped)")
     b.add_argument("--suite", default="trixie", help="suite and codename (default: trixie)")
     b.add_argument("--arch", default="armhf", help="binary architecture (default: armhf)")
     b.add_argument("--url", default=DEFAULT_URL, help=f"public URL shown in index.html (default: {DEFAULT_URL})")
@@ -738,6 +825,19 @@ def main() -> None:
     b.add_argument("--unsigned", action="store_true", help="write an unsigned repository (local dry run)")
     b.add_argument("--passphrase-env", metavar="VAR", help="read the key passphrase from this variable")
     b.add_argument("debs", nargs="*", type=Path, help=".deb files to add")
+
+    p = sub.add_parser("prune-latest", help="keep only the latest release from a verified repository")
+    p.add_argument("--from", dest="from_repo", type=Path, required=True, help="verified source repository")
+    p.add_argument("--repo", type=Path, required=True, help="output repository directory (replaced atomically)")
+    p.add_argument("--keyring", type=Path, help="keyring to verify --from")
+    p.add_argument("--from-unsigned", action="store_true", help="accept an unsigned --from repository (local dry run)")
+    p.add_argument("--suite", default="trixie", help="suite and codename (default: trixie)")
+    p.add_argument("--arch", default="armhf", help="binary architecture (default: armhf)")
+    p.add_argument("--url", default=DEFAULT_URL, help=f"public URL shown in index.html (default: {DEFAULT_URL})")
+    p.add_argument("--gpg-key", help="sign with this secret key (fingerprint); any failure is fatal")
+    p.add_argument("--require-sign", action="store_true", help="fail unless --gpg-key names a key")
+    p.add_argument("--unsigned", action="store_true", help="write an unsigned repository (local dry run)")
+    p.add_argument("--passphrase-env", metavar="VAR", help="read the key passphrase from this variable")
 
     v = sub.add_parser("verify", help="check signatures, Release hashes and pool files")
     v.add_argument("--repo", type=Path, required=True)
@@ -763,8 +863,8 @@ def main() -> None:
 
     args = ap.parse_args()
     try:
-        {"build": cmd_build, "verify": cmd_verify, "fetch": cmd_fetch,
-         "check-upgrade": cmd_check_upgrade}[args.cmd](args)
+        {"build": cmd_build, "prune-latest": cmd_prune_latest, "verify": cmd_verify,
+         "fetch": cmd_fetch, "check-upgrade": cmd_check_upgrade}[args.cmd](args)
     except RepoError as e:
         sys.exit(f"make-apt-repo: error: {e}")
 

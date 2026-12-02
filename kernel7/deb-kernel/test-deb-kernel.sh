@@ -1162,66 +1162,108 @@ fi
 repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-again" >/dev/null
 ok "fetch fails closed on a tampered published .deb and on a repository signed by another key"
 
-# The published previous release, 1.0-solis24 (fetched with its signed
-# metadata and verified against the archive key by fetch-published.sh, the
-# five packages pinned by name and SHA-256), upgrades to this one: both stay in
-# the pool, and every package both have is strictly newer in this one
+# Single-release publishing (--date-from) and prune-latest keep ONLY the newest
+# release's 4 .deb files while preserving monotonic Release Date and passing verify.
+if signed --repo "$WORK/r-both" --merge "$RM" --date-from "$RM" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "build accepted --merge and --date-from together"
+fi
+signed --repo "$WORK/r-latest" --date-from "$RM" "$WORK"/deb1/*.deb >/dev/null
+[ "$(find "$WORK/r-latest/pool/main" -name '*.deb' | wc -l)" = 4 ]
+for deb in "$WORK"/deb1/*.deb; do
+	cmp -s "$deb" "$WORK/r-latest/pool/main/$(basename "$deb")"
+done
+[ "$(grep '^Date:' "$WORK/r-latest/dists/trixie/Release")" = "$(grep '^Date:' "$RM/dists/trixie/Release")" ]
+repo verify --repo "$WORK/r-latest" --keyring "$WORK/expected.pgp" >/dev/null
+
+# Also test prune-latest against a multi-release pool containing old solis-system
+# (all), old solis-boot-tools, old linux-image-solis, old kernels, and current deb1.
+mkold_pkg() {
+	local pkg=$1 ver=$2 arch=$3 deps=${4:-}
+	local s="$WORK/oldpkg-$pkg-$ver"
+	mkdir -p "$s/DEBIAN"
+	{
+		printf 'Package: %s\nVersion: %s\nArchitecture: %s\nMaintainer: Solis test <test@example.invalid>\n' "$pkg" "$ver" "$arch"
+		[ -z "$deps" ] || printf 'Depends: %s\n' "$deps"
+		printf 'Description: synthetic older package\n'
+	} > "$s/DEBIAN/control"
+	python3 "$HERE/mkdeb.py" "$s" "$WORK/old2/${pkg}_${ver}_${arch}.deb" >/dev/null
+}
+mkdir -p "$WORK/old2"
+mkold_pkg solis-system 1.0-solis24 all
+mkold_pkg solis-boot-tools 1.0-solis24 armhf
+mkold_pkg solis-archive-keyring 1.0-solis24 all
+mkold_pkg linux-image-solis 7.3.5-solis10 armhf "linux-image-7.3.5-solis-wifi7 (= 7.3.5-solis10), solis-system (>= 1.0-solis24)"
+signed --repo "$WORK/r-multi" --merge "$RM" "$WORK"/old2/*.deb >/dev/null
+[ "$(find "$WORK/r-multi/pool/main" -name '*.deb' | wc -l)" = 10 ]
+GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-multi" --keyring "$WORK/expected.pgp" \
+	--repo "$WORK/r-pruned" --url "https://example.invalid/solis/" \
+	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null
+[ "$(find "$WORK/r-pruned/pool/main" -name '*.deb' | wc -l)" = 4 ]
+for deb in "$WORK"/deb1/*.deb; do
+	cmp -s "$deb" "$WORK/r-pruned/pool/main/$(basename "$deb")"
+done
+[ "$(grep '^Date:' "$WORK/r-pruned/dists/trixie/Release")" = "$(grep '^Date:' "$WORK/r-multi/dists/trixie/Release")" ]
+repo verify --repo "$WORK/r-pruned" --keyring "$WORK/expected.pgp" >/dev/null
+# Offline positive + negative check-upgrade & prune-latest guard tests against
+# a synthetic populated older signed repository (no network required).
+signed --repo "$WORK/r-old-full" "$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb "$WORK"/old2/*.deb >/dev/null
+repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null
+if repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WORK"/old2/solis-system_1.0-solis24_all.deb >/dev/null 2>&1; then
+	fail "check-upgrade accepted a republished older package"
+fi
+if GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-old-full" --keyring "$WORK/expected.pgp" \
+	--repo "$WORK/r-bad-mixed" --url "https://example.invalid/solis/" \
+	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null 2>&1; then
+	fail "prune-latest accepted a mixed-revision repository (solis10 kernel + solis24 system)"
+fi
+mkdir -p "$WORK/old-split"
+mkold_pkg solis-system 1.0-solis24 all
+mkold_pkg solis-boot-tools 1.0-solis24 armhf
+mkold_pkg solis-archive-keyring 1.0-solis24 all
+mkold_pkg linux-image-7.3.4-solis 7.3.4-solis24 armhf
+mkold_pkg linux-image-solis 7.3.4-solis24 armhf "linux-image-7.3.4-solis (= 7.3.4-solis24), solis-boot-tools"
+mv "$WORK"/old2/linux-image-7.3.4-solis_7.3.4-solis24_armhf.deb "$WORK"/old2/linux-image-solis_7.3.4-solis24_armhf.deb \
+	"$WORK"/old2/solis-system_1.0-solis24_all.deb "$WORK"/old2/solis-boot-tools_1.0-solis24_armhf.deb \
+	"$WORK"/old2/solis-archive-keyring_1.0-solis24_all.deb "$WORK/old-split/"
+signed --repo "$WORK/r-old-split" "$WORK"/old-split/*.deb >/dev/null
+if GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-old-split" --keyring "$WORK/expected.pgp" \
+	--repo "$WORK/r-bad-split" --url "https://example.invalid/solis/" \
+	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null 2>&1; then
+	fail "prune-latest accepted a legacy split repository whose linux-image-solis depends on solis-boot-tools"
+fi
+ok "--date-from, prune-latest (refusing mixed-rev & legacy split layouts), and offline positive/negative check-upgrade all passed"
+
+# Live published APT repository check (skipped only if SOLIS_OFFLINE_ONLY=1):
+# verifies signatures & hashes via fetch-published.sh, fixture tamper refusal,
+# --date-from replacement, and check-upgrade refusals.
+if [ "${SOLIS_OFFLINE_ONLY:-0}" = "1" ]; then
+	echo "  SKIP live GitHub Pages APT repository check (SOLIS_OFFLINE_ONLY=1)"
+	echo "ALL $PASS DEB-KERNEL TESTS PASSED"
+	exit 0
+fi
 PUB=$("$HERE/fetch-published.sh" --copy "$WORK/pub")
 [ "$PUB" = "$WORK/pub" ] || fail "fetch-published --copy gave $PUB"
-mkdir -p "$WORK/deb24"
-(cd "$PUB/pool/main" && sha256sum --strict --quiet -c "$HERE/published-1.0-solis24.sha256")
-while read -r _ f; do
-	cp "$PUB/pool/main/$f" "$WORK/deb24/"
-done < "$HERE/published-1.0-solis24.sha256"
+PUB_FIRST=$(find "$PUB/pool/main" -maxdepth 1 -name '*.deb' | LC_ALL=C sort | head -n 1)
+[ -n "$PUB_FIRST" ] || fail "fetched published repository has no .deb files"
 cp -r "$PUB" "$WORK/pub-fixture"
 [ "$(SOLIS_PUBLISHED_FIXTURE="$WORK/pub-fixture" "$HERE/fetch-published.sh")" = "$WORK/pub-fixture" ]
 if "$HERE/fetch-published.sh" --copy "$WORK/pub" > /dev/null 2>&1; then
 	fail "fetch-published --copy wrote over an existing directory"
 fi
-printf 'x' >> "$WORK/pub-fixture/pool/main/$(sed -n '1s/^[0-9a-f]*  //p' "$HERE/published-1.0-solis24.sha256")"
+printf 'x' >> "$WORK/pub-fixture/pool/main/$(basename "$PUB_FIRST")"
 if SOLIS_PUBLISHED_FIXTURE="$WORK/pub-fixture" "$HERE/fetch-published.sh" >/dev/null 2>&1; then
 	fail "fetch-published accepted a tampered offline copy"
 fi
-ok "the published 1.0-solis24 set: its signed metadata kept and verified, read from a private verified copy (--copy, never over an existing one), the five packages pinned by SHA-256; an offline copy is used after the same verification, a tampered one refused"
+ok "fetch-published.sh verifies the live signed repository, supports --copy and SOLIS_PUBLISHED_FIXTURE, and refuses tampered copies"
+
 RU="$WORK/upgrade"
-signed --repo "$RU" "$WORK"/deb24/*.deb >/dev/null
-signed --repo "$RU" --merge "$RU" "$WORK"/deb1/*.deb >/dev/null
+signed --repo "$RU" --date-from "$PUB" "$WORK"/deb1/*.deb >/dev/null
 repo verify --repo "$RU" --keyring "$WORK/expected.pgp" >/dev/null
-[ "$(find "$RU/pool/main" -name '*.deb' | wc -l)" = 9 ]
-python3 - "$REPO_PY" "$RU/dists/trixie/main/binary-armhf/Packages" "$WORK/deb24" "$WORK/deb1" <<'PY2'
-import importlib.machinery, importlib.util, pathlib, sys
-loader = importlib.machinery.SourceFileLoader("make_apt_repo", sys.argv[1])
-spec = importlib.util.spec_from_loader("make_apt_repo", loader)
-m = importlib.util.module_from_spec(spec)
-loader.exec_module(m)
-newest = {}
-versions = {}
-for st in m.parse_stanzas(pathlib.Path(sys.argv[2]).read_text(), "Packages"):
-    p, v = st["Package"], st["Version"]
-    versions.setdefault(p, []).append(v)
-    if p not in newest or m.version_cmp(v, newest[p]) > 0:
-        newest[p] = v
-def ver(d, pkg):
-    for f in pathlib.Path(d).glob("*.deb"):
-        name, v, _ = f.name[:-4].split("_")
-        if name == pkg:
-            return v
-    raise SystemExit(f"no {pkg} in {d}")
-def names(d):
-    return {f.name.split("_")[0] for f in pathlib.Path(d).glob("*.deb")}
-both = names(sys.argv[3]) & names(sys.argv[4])
-assert {"solis-system", "solis-archive-keyring", "linux-image-solis"} <= both, both
-for pkg in both:
-    old, new = ver(sys.argv[3], pkg), ver(sys.argv[4], pkg)
-    assert "solis24" in old, (pkg, old)
-    assert m.version_cmp(new, old) > 0, (pkg, new, old)
-    assert {old, new} <= set(versions[pkg]), (pkg, versions[pkg])
-    assert newest[pkg].split(":")[-1] == new, (pkg, newest[pkg], new)
-PY2
-ok "upgrade from the published, signed 1.0-solis24 release: merged pool keeps both, every package both carry is $SYS_VER's build (strictly newer)"
+[ "$(find "$RU/pool/main" -name '*.deb' | wc -l)" = 4 ]
+ok "single-release replacement (--date-from live published repo) keeps only the 4 built packages and verifies cleanly"
+
 KR=$HERE/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
-repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null
-if repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb24/solis-system_*.deb > /dev/null 2>&1; then
+if repo check-upgrade --repo "$PUB" --keyring "$KR" "$PUB_FIRST" > /dev/null 2>&1; then
 	fail "check-upgrade accepted a package that is not newer than the published one"
 fi
 if repo check-upgrade --repo "$PUB" --keyring "$KR" "$WORK"/deb1/solis-system_*.deb "$WORK/conflict/$SYS_DEB" > /dev/null 2>&1; then
@@ -1235,10 +1277,10 @@ if repo check-upgrade --repo "$WORK/nopool" --keyring "$KR" "$WORK"/deb1/*.deb >
 	fail "check-upgrade accepted a missing repository"
 fi
 cp -r "$PUB" "$WORK/pub-tampered"
-rm -f "$WORK/pub-tampered/pool/main/"solis-system_*.deb
+rm -f "$WORK/pub-tampered/pool/main/$(basename "$PUB_FIRST")"
 if repo check-upgrade --repo "$WORK/pub-tampered" --keyring "$KR" "$WORK"/deb1/*.deb > /dev/null 2>&1; then
 	fail "check-upgrade accepted a repository whose pool disagrees with its signed Packages"
 fi
-ok "check-upgrade (the publish job's gate): this build upgrades every published package; refused: a republished 1.0-solis24, two candidates of one package, another key, a missing repository, a pool that is not the signed one"
+ok "check-upgrade (the publish job's gate): refused a republished package, two candidates of one package, another key, a missing repository, and a pool that disagrees with its signed Packages"
 
 echo "ALL $PASS DEB-KERNEL TESTS PASSED"

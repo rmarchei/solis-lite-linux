@@ -354,6 +354,7 @@ done
 "$NS" chroot "$R" dpkg -i \
 	"/root/.solis-debs/$KI_DEB" \
 	"/root/.solis-debs/$META_DEB"
+"$NS" chroot "$R" apt-mark auto "linux-image-$KREL" >/dev/null
 "$NS" run rm -rf "$R/root/.solis-debs"
 
 # Normalize the random mktemp suffix of pending-boot's staging generation for
@@ -414,6 +415,7 @@ say "verifying installed packages, configs, and hygiene inside chroot"
 	[ -z "$(dpkg --audit)" ] || { echo "dpkg --audit not empty" >&2; exit 1; }
 	v=$(dpkg --verify solis-archive-keyring solis-system "linux-image-$krel" linux-image-solis)
 	[ -z "$v" ] || { echo "dpkg --verify reported mismatches:" >&2; echo "$v" >&2; exit 1; }
+	apt-mark showauto "linux-image-$krel" | grep -qx "linux-image-$krel" || { echo "linux-image-$krel not marked auto-installed" >&2; exit 1; }
 	solis help >/dev/null
 	solis boot verify /var/lib/solis/pending-boot/candidate.img >/dev/null
 	visudo -cf /etc/sudoers.d/solis >/dev/null
