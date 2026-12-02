@@ -97,6 +97,7 @@ def _inject_userdata(card, cand_bytes, meta_text, disable_debian=False):
         motd_src = K7 / "debian/overlay/etc/update-motd.d/20-solis"
         bconf_src = K7 / "debian/overlay/etc/solis/boot.conf"
         bfin_src = K7 / "debian/overlay/etc/systemd/system/solis-boot-finalize.service"
+        sshtrial_src = K7 / "debian/overlay/etc/systemd/system/ssh.service.d/10-solis-trial.conf"
         cmds = [
             "mkdir /var/lib/solis",
             "mkdir /var/lib/solis/.pending-boot.qa",
@@ -125,6 +126,9 @@ def _inject_userdata(card, cand_bytes, meta_text, disable_debian=False):
             f"write {bconf_src} /etc/solis/boot.conf",
             "rm /etc/systemd/system/solis-boot-finalize.service",
             f"write {bfin_src} /etc/systemd/system/solis-boot-finalize.service",
+            "mkdir /etc/systemd/system/ssh.service.d",
+            "rm /etc/systemd/system/ssh.service.d/10-solis-trial.conf",
+            f"write {sshtrial_src} /etc/systemd/system/ssh.service.d/10-solis-trial.conf",
             "rm /etc/systemd/system/multi-user.target.wants/solis-boot-finalize.service",
             "symlink /etc/systemd/system/multi-user.target.wants/solis-boot-finalize.service /etc/systemd/system/solis-boot-finalize.service",
         ]
@@ -250,18 +254,20 @@ def test_autoapply(check):
     card2 = WORK / "work-aa-A2.img"
     shutil.copyfile(card1, card2)
 
-    # Boot 2: recovery mode -> REAL Debian trial boot (NO promotion yet! solis-boot-finalize writes trial-ok & arms next_boot=recovery)
+    # Boot 2: recovery mode -> REAL Debian trial boot (NO promotion yet! SSH held by 10-solis-trial.conf; solis-boot-finalize writes trial-ok & arms next_boot=recovery)
     ok2_trial, out2_trial, t2_trial = _boot_debian_and_run(
         card1, "A1-b2-trial", "recovery",
         "cat /run/solis-boot-apply.status; "
         "grep '^BOOT_APPLY=' /run/solis-boot.id; "
+        "printf 'SSH_ACTIVE=%s\\n' \"$(systemctl is-active ssh.service 2>/dev/null || true)\"; "
         "cat /var/lib/solis/boot-apply.trial-ok; "
         "printf 'NEXT_BOOT=%s\\n' \"$(cat /run/sim-next-boot 2>/dev/null)\"",
         extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NEXT_BOOT=/run/sim-next-boot\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
     )
-    check("A1 Boot 2 (recovery -> real Debian trial): boots full Debian before promoting, writes boot-apply.trial-ok & arms next_boot=recovery, boot & para untouched",
+    check("A1 Boot 2 (recovery -> real Debian trial): boots full Debian with SSH held, writes boot-apply.trial-ok & arms next_boot=recovery, boot & para untouched",
           ok2_trial and "RESULT=trial-booting" in out2_trial
           and "BOOT_APPLY=1" in out2_trial
+          and "SSH_ACTIVE=inactive" in out2_trial
           and f"SHA256={c_sha}" in out2_trial
           and "NEXT_BOOT=recovery" in out2_trial
           and sha_region(card1, BOOT_START, b_secs) == b_sha
@@ -310,15 +316,16 @@ def test_autoapply(check):
           and sha_region(card1, REC_START, c_secs) == c_sha,
           t5[-400:])
 
-    # Boot 6: normal mode -> RESULT=complete + solis-boot-finalize REMOVES boot-apply.meta & boot-apply.trial-ok!
+    # Boot 6: normal mode -> RESULT=complete + SSH active + solis-boot-finalize REMOVES boot-apply.meta & boot-apply.trial-ok!
     ok6, out6, t6 = _boot_debian_and_run(
         card1, "A1-b6-done", "normal",
         "cat /run/solis-boot-apply.status; "
+        "printf 'SSH_ACTIVE=%s\\n' \"$(systemctl is-active ssh.service 2>/dev/null || true)\"; "
         "if [ ! -e /var/lib/solis/boot-apply.meta ] && [ ! -e /var/lib/solis/boot-apply.trial-ok ]; then echo MARKERS_CLEARED; else ls -la /var/lib/solis/boot-apply.*; fi",
         extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1",
     )
-    check("A1 Boot 6 (normal S3 -> Debian finalized): RESULT=complete and boot-apply.meta + trial-ok removed",
-          ok6 and "RESULT=complete" in out6 and f"SHA256={c_sha}" in out6 and "MARKERS_CLEARED" in out6,
+    check("A1 Boot 6 (normal S3 -> Debian finalized): RESULT=complete, SSH active, and boot-apply.meta + trial-ok removed",
+          ok6 and "RESULT=complete" in out6 and f"SHA256={c_sha}" in out6 and "SSH_ACTIVE=active" in out6 and "MARKERS_CLEARED" in out6,
           out6[-500:] if out6 else t6[-400:])
     card1.unlink(missing_ok=True)
     p0.unlink(missing_ok=True)

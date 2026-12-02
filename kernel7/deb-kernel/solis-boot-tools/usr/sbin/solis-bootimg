@@ -630,10 +630,18 @@ cmd_cancel() {
 	fi
 }
 
+release_trial_ssh() {
+	if [ -z "$R" ] && [ -e /run/solis-trial-booting ]; then
+		rm -f /run/solis-trial-booting
+		if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+			systemctl start --no-block ssh.service >/dev/null 2>&1 || true
+		fi
+	fi
+}
+
 cmd_finalize() {
 	[ $# -eq 0 ] || usage 2
-	acquire_lock
-	[ -f "$APPLY_META" ] || return 0
+	[ -f "$APPLY_META" ] || { release_trial_ssh; return 0; }
 	st_res=$(meta_get "$APPLY_STATUS_FILE" RESULT)
 	st_sha=$(meta_get "$APPLY_STATUS_FILE" SHA256)
 	am_sha=$(meta_get "$APPLY_META" SHA256)
@@ -650,8 +658,8 @@ cmd_finalize() {
 	fi
 
 	# Boot 2: trial kernel booted all the way into Debian in recovery mode.
-	# On real hardware, wait until enabled Wi-Fi/BT bring-up timers complete (or a
-	# brief stability settle) before recording trial-ok and rebooting into S0..S2.
+	# Wait OUTSIDE the lock for enabled Wi-Fi/BT bring-up timers so `solis boot status`
+	# never blocks, then re-verify APPLY_META under the lock before writing trial-ok.
 	if [ "$bm" = "recovery" ] && [ "$st_res" = "trial-booting" ] && [ "$st_sha" = "$am_sha" ]; then
 		if [ "$virt_force" = 1 ] || candidate_matches_running "$APPLY_META"; then
 			if [ -z "$R" ] && ! is_virt; then
@@ -661,27 +669,39 @@ cmd_finalize() {
 					while :; do
 						wt_up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
 						[ "${wt_up:-0}" -lt "$wt_max" ] || break
-						if systemctl is-active --quiet "$wt_tm" 2>/dev/null ||
-						   [ "$(systemctl is-active "$wt_sv" 2>/dev/null || true)" = "activating" ]; then
-							sleep 5
+						wt_sa=$(systemctl is-active "$wt_sv" 2>/dev/null || true)
+						case "$wt_sa" in
+						active|failed) break ;;
+						activating) sleep 2; continue ;;
+						esac
+						wt_ts=$(systemctl show -P SubState "$wt_tm" 2>/dev/null || true)
+						if [ "$wt_ts" = "waiting" ] || [ "$wt_ts" = "running" ]; then
+							sleep 2
 						else
 							break
 						fi
 					done
 				}
-				wifi_mode=$(sed -n 's/^[[:space:]]*WIFI_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/wifi.conf 2>/dev/null | tail -n 1 || true)
-				bt_mode=$(sed -n 's/^[[:space:]]*BT_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/bt.conf 2>/dev/null | tail -n 1 || true)
+				wifi_mode=$(sed -n 's/^[[:space:]]*WIFI_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/wifi.conf 2>/dev/null | tail -n 1 | tr -d "\"'" || true)
+				bt_mode=$(sed -n 's/^[[:space:]]*BT_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/bt.conf 2>/dev/null | tail -n 1 | tr -d "\"'" || true)
 				if [ -n "$wifi_mode" ] && [ "$wifi_mode" != "off" ]; then
-					wait_for_timer_unit solis-wifi.timer solis-wifi.service 130
+					wait_for_timer_unit solis-wifi.timer solis-wifi.service 90
 				fi
 				if [ -n "$bt_mode" ] && [ "$bt_mode" != "off" ]; then
-					wait_for_timer_unit solis-bt.timer solis-bt.service 190
+					wait_for_timer_unit solis-bt.timer solis-bt.service 120
 				fi
-				# Brief settle so early-boot oops/freeze trips watchdog before confirming trial.
+				# Brief settle when neither radio is enabled.
 				up_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-				if [ "${up_now:-0}" -lt 30 ]; then
-					sleep $((30 - up_now))
+				if [ "${up_now:-0}" -lt 8 ]; then
+					sleep $((8 - up_now))
 				fi
+			fi
+
+			acquire_lock
+			if [ ! -f "$APPLY_META" ] || [ "$(meta_get "$APPLY_META" SHA256)" != "$am_sha" ]; then
+				release_trial_ssh
+				echo "solis-bootimg: boot-apply.meta changed or cancelled during trial boot; aborting promotion" >&2
+				return 0
 			fi
 			tok_dir=$(dirname "$APPLY_TRIAL_OK")
 			tok_tmp=$(mktemp "$tok_dir/.boot-apply.trial-ok.XXXXXX")
@@ -699,14 +719,17 @@ EOF
 
 			nb=$(find_next_boot_sysfs 2>/dev/null || true)
 			if [ -z "$nb" ] || [ ! -w "$nb" ]; then
+				release_trial_ssh
 				echo "solis-bootimg: trial boot healthy ($am_disp), but next_boot interface unavailable; staying in recovery Debian" >&2
 				return 1
 			fi
 			echo recovery > "$nb" || {
+				release_trial_ssh
 				echo "solis-bootimg: failed to arm next_boot=recovery after healthy trial boot" >&2
 				return 1
 			}
 			[ "$(cat "$nb" 2>/dev/null)" = "recovery" ] || {
+				release_trial_ssh
 				echo "solis-bootimg: next_boot readback mismatch after healthy trial boot" >&2
 				return 1
 			}
@@ -716,16 +739,22 @@ EOF
 			fi
 			if [ -z "$R" ]; then
 				if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-					systemctl --no-block reboot || true
+					systemctl --no-block reboot || { release_trial_ssh; return 1; }
 				else
-					reboot || true
+					reboot || { release_trial_ssh; return 1; }
 				fi
 			fi
 			return 0
 		fi
+		release_trial_ssh
 		echo "solis-bootimg: recovery trial boot identity mismatch; refusing to confirm trial" >&2
 		return 1
 	fi
+
+	release_trial_ssh
+	acquire_lock
+	[ -f "$APPLY_META" ] || return 0
+	[ "$(meta_get "$APPLY_META" SHA256)" = "$am_sha" ] || return 0
 
 	# Rollback: initramfs saw candidate in recovery without promotion.
 	if [ "$st_res" = "rollback" ] && [ "$st_sha" = "$am_sha" ]; then

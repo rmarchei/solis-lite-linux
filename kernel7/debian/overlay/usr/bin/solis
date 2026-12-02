@@ -196,6 +196,30 @@ upgrade|update)
 wifi)
 	case "${1:-}" in
 	""|status|-h|--help) exec "$SOLIS_LIB/wifi" "$@" ;;
+	enable)
+		if [ -n "${SOLIS_WIFI_CONF:-}" ]; then
+			exec "$SOLIS_LIB/wifi" "$@"
+		fi
+		if [ "$(id -u)" != 0 ]; then
+			if command -v sudo >/dev/null 2>&1; then
+				exec sudo -- "$0" wifi "$@"
+			fi
+			echo "solis: root privileges required (run as root or install sudo)" >&2
+			exit 1
+		fi
+		out=$("$SOLIS_LIB/wifi" "$@")
+		printf '%s\n' "$out"
+		if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+			case "$out" in
+			*"blocked this boot"*) ;;
+			*)
+				wm=$(sed -n 's/^[[:space:]]*WIFI_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/wifi.conf 2>/dev/null | tail -n 1 | tr -d "\"'" || true)
+				if [ -n "$wm" ] && [ "$wm" != "off" ] && [ ! -e /var/lib/solis/wifi/disabled ]; then
+					systemctl start --no-block solis-wifi.service >/dev/null 2>&1 || true
+					echo "Starting Wi-Fi in the background (check with: solis wifi status)."
+				fi ;;
+			esac
+		fi ;;
 	*)
 		if has_help_flag "$@" || [ -n "${SOLIS_WIFI_CONF:-}" ]; then
 			exec "$SOLIS_LIB/wifi" "$@"
@@ -205,8 +229,32 @@ wifi)
 bt)
 	case "${1:-}" in
 	""|status|-h|--help) exec "$SOLIS_LIB/bt" "$@" ;;
+	enable)
+		if [ -n "${SOLIS_BT_CONF:-}" ]; then
+			exec "$SOLIS_LIB/bt" "$@"
+		fi
+		if [ "$(id -u)" != 0 ]; then
+			if command -v sudo >/dev/null 2>&1; then
+				exec sudo -- "$0" bt "$@"
+			fi
+			echo "solis: root privileges required (run as root or install sudo)" >&2
+			exit 1
+		fi
+		out=$("$SOLIS_LIB/bt" "$@")
+		printf '%s\n' "$out"
+		if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
+			case "$out" in
+			*"blocked"*) ;;
+			*)
+				bm=$(sed -n 's/^[[:space:]]*BT_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/bt.conf 2>/dev/null | tail -n 1 | tr -d "\"'" || true)
+				if [ -n "$bm" ] && [ "$bm" != "off" ] && [ ! -e /var/lib/solis/bt/disabled ]; then
+					systemctl start --no-block solis-bt.service >/dev/null 2>&1 || true
+					echo "Starting Bluetooth in the background (check with: solis bt status)."
+				fi ;;
+			esac
+		fi ;;
 	*)
-		if has_help_flag "$@"; then
+		if has_help_flag "$@" || [ -n "${SOLIS_BT_CONF:-}" ]; then
 			exec "$SOLIS_LIB/bt" "$@"
 		fi
 		run_root "$SOLIS_LIB/bt" "$@" ;;

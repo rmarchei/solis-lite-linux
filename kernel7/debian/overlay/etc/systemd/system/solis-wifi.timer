@@ -1,8 +1,8 @@
 [Unit]
-Description=Solis: Wi-Fi bring-up well after boot (the boot freezes seen so far all began in the first 30 s)
+Description=Solis: Wi-Fi bring-up right after boot
 
 [Timer]
-OnBootSec=90s
+OnActiveSec=5s
 AccuracySec=1s
 
 [Install]

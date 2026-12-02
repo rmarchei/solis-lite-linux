@@ -47,7 +47,7 @@ QRES=0
 
 load_wifi_conf() {
 	WIFI_MODE=off WIFI_COUNTRY= WIFI_FIRMWARE=auto WIFI_NVRAM=unit
-	WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=30 WIFI_POWER_SAVE=auto
+	WIFI_PREFLIGHT=first WIFI_SETTLE_SECS=10 WIFI_POWER_SAVE=auto
 	WIFI_LOG_LEVEL=0xff:0x03 WIFI_UNLOAD=no
 	[ -r "$CONF" ] && . "$CONF"
 	# time budgets (s; one monotonic deadline per command) and the part of the up
@@ -674,7 +674,43 @@ up() {
 	bad_lines "$mark" || fail "kernel: $BAD_LINE"
 	[ "$(consys_budget "$WIFI_SETTLE_SECS" "$RESERVE")" -ge "$WIFI_SETTLE_SECS" ] ||
 		fail "no time left for the $WIFI_SETTLE_SECS s settle time"
-	sleep "$WIFI_SETTLE_SECS"
+	settle_term=0
+	trap 'settle_term=1' TERM
+	sleep "$WIFI_SETTLE_SECS" &
+	sleep_pid=$!
+	while kill -0 "$sleep_pid" 2>/dev/null; do
+		if [ "$settle_term" = 1 ]; then
+			kill "$sleep_pid" 2>/dev/null || true
+			wait "$sleep_pid" 2>/dev/null || true
+			break
+		fi
+		wait "$sleep_pid" 2>/dev/null || true
+	done
+	trap - TERM
+	if [ "$settle_term" = 1 ]; then
+		say "interrupted by SIGTERM during settle; powering off cleanly"
+		led wifi_white 0
+		led wifi_red 0
+		rm -f "$RUN"/mode-*
+		QRES=0
+		off_mark="solis-wifi-off-$(cat /proc/sys/kernel/random/uuid)"
+		if ! power_off_clean "$off_mark" yes; then
+			latch "unconfirmed power-off during settle interrupt"
+			exit 2
+		fi
+		if ! consys_user_del wifi; then
+			disable "cannot clear the Wi-Fi CONSYS record during settle interrupt"
+			exit 2
+		fi
+		if ! bad_lines "$mark"; then
+			say "FAILED: kernel during interrupted settle: $BAD_LINE"
+			unstamp || true
+			exit 2
+		fi
+		unstamp || true
+		say "cleanly stopped during settle"
+		exit 0
+	fi
 	bad_lines "$mark" || fail "kernel: $BAD_LINE"
 	consys_rails_match "$(consys_users)" || say "note: CONN/rails not as expected with Wi-Fi up ($CONSYS_RAILS)"
 	unstamp || fail "Wi-Fi up, but the attempt stamp cannot be removed"
@@ -1133,7 +1169,7 @@ EOF
 	chmod 644 "$conf_tmp" || { echo "solis-wifi connect: failed setting mode 0644 on $conf_tmp" >&2; exit 1; }
 
 	# If --no-start was requested, durably place the off-switch BEFORE touching
-	# live configs so the 90 s solis-wifi.timer can NEVER activate the radio.
+	# live configs so solis-wifi.timer can NEVER activate the radio.
 	if [ "$no_start" = 1 ]; then
 		sw_dir=$(dirname "$SWITCH")
 		[ -d "$sw_dir" ] || mkdir -p "$sw_dir" || { echo "solis-wifi connect: cannot create $sw_dir" >&2; exit 1; }
@@ -1208,22 +1244,9 @@ EOF
 	fi
 	sync -f "$conf_dir" 2>/dev/null || sync
 
-	# Respect the 90 s early-boot safety window before starting CONSYS
-	if [ -z "${SOLIS_WIFI_SKIP_BOOT_WAIT:-}" ]; then
-		up_now=$(uptime_s 2>/dev/null || echo 90)
-		case "$up_now" in
-		''|*[!0-9]*) up_now=90 ;;
-		esac
-		if [ "$up_now" -lt 90 ]; then
-			wait_boot=$((90 - up_now))
-			echo "solis-wifi: uptime is ${up_now}s (< 90 s); waiting ${wait_boot}s before radio bring-up..."
-			sleep "$wait_boot"
-		fi
-	fi
-
 	sctl=${SOLIS_WIFI_SYSTEMCTL:-systemctl}
 	ip_cmd=${SOLIS_WIFI_IP:-ip}
-	echo "solis-wifi: starting solis-wifi.service (first bring-up takes ~35-45 s)..."
+	echo "solis-wifi: starting solis-wifi.service (bring-up takes ~15-20 s)..."
 	if ! "$sctl" restart solis-wifi.service; then
 		echo "solis-wifi: settings saved, but solis-wifi.service failed to start; inspect with: sudo solis-wifi status" >&2
 		exit 1

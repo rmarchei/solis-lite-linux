@@ -62,7 +62,7 @@ uuid() { cat /proc/sys/kernel/random/uuid; }
 # --- the configuration: a regular file (not a link), owner and group root,
 # mode exactly 0600 (BT_ADDRESS is a per-unit identifier); anything else is
 # not read, and check/up refuse
-BT_MODE=off BT_ADDRESS='' BT_PREFLIGHT=first BT_SETTLE_SECS=30 BT_UNLOAD_STACK=no
+BT_MODE=off BT_ADDRESS='' BT_PREFLIGHT=first BT_SETTLE_SECS=10 BT_UNLOAD_STACK=no
 CONF_BAD=
 if [ -e "$CONF" ] || [ -L "$CONF" ]; then
 	if [ ! -f "$CONF" ] || [ -L "$CONF" ]; then
@@ -880,7 +880,47 @@ up() {
 	bad_lines "$mark" || fail "kernel: $BAD_LINE"
 	[ "$(consys_budget "$BT_SETTLE_SECS" "$RESERVE")" -ge "$BT_SETTLE_SECS" ] ||
 		fail "no time left for the $BT_SETTLE_SECS s settle time"
-	sleep "$BT_SETTLE_SECS"
+	settle_term=0
+	trap 'settle_term=1' TERM
+	sleep "$BT_SETTLE_SECS" &
+	sleep_pid=$!
+	while kill -0 "$sleep_pid" 2>/dev/null; do
+		if [ "$settle_term" = 1 ]; then
+			kill "$sleep_pid" 2>/dev/null || true
+			wait "$sleep_pid" 2>/dev/null || true
+			break
+		fi
+		wait "$sleep_pid" 2>/dev/null || true
+	done
+	trap - TERM
+	if [ "$settle_term" = 1 ]; then
+		say "interrupted by SIGTERM during settle; stopping Bluetooth cleanly"
+		QRES=0
+		if ! bt_off_clean "solis-bt-off-$(uuid)"; then
+			retire
+			latch "unconfirmed Bluetooth off during settle interrupt ($CONSYS_RAILS)"
+			retire_unresolved
+			exit 2
+		fi
+		retire
+		if ! consys_user_del bt; then
+			disable "cannot clear the Bluetooth CONSYS record during settle interrupt" keep
+			exit 2
+		fi
+		if [ "$RETIRE_FAILED" != 0 ]; then
+			retire_unresolved
+			exit 2
+		fi
+		base_unload || exit 2
+		if ! bad_lines "$mark"; then
+			say "FAILED: kernel during interrupted settle: $BAD_LINE"
+			unstamp || true
+			exit 2
+		fi
+		unstamp || true
+		say "cleanly stopped during settle"
+		exit 0
+	fi
 	bad_lines "$mark" || fail "kernel: $BAD_LINE"
 	bt_expected || fail "after the settle time: $WHY"
 	consys_rails_stable - 5 "$RESERVE" || fail "CONN/rails not as expected with Bluetooth up ($CONSYS_RAILS)"

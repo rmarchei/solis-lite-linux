@@ -1,8 +1,8 @@
 [Unit]
-Description=Solis: Bluetooth bring-up well after boot (after the Wi-Fi bring-up at 90 s)
+Description=Solis: Bluetooth bring-up right after Wi-Fi
 
 [Timer]
-OnBootSec=150s
+OnActiveSec=10s
 AccuracySec=1s
 
 [Install]

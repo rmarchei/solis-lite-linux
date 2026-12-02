@@ -46,7 +46,9 @@ differs_running() { # differs_running <notes> <tree>
 	return 1
 }
 
-if [ -r "$R/var/lib/solis/boot-apply.failed" ]; then
+if [ -e "$R/run/solis-trial-booting" ]; then
+	printf "  Kernel update trial boot in progress -- verifying system, will auto-reboot to finish promotion\n\n"
+elif [ -r "$R/var/lib/solis/boot-apply.failed" ]; then
 	fk=$(sed -n 's/^KREL=//p' "$R/var/lib/solis/boot-apply.failed" 2>/dev/null | head -n 1 || true)
 	fr=$(sed -n 's/^SOLIS_REV=//p' "$R/var/lib/solis/boot-apply.failed" 2>/dev/null | head -n 1 || true)
 	printf "  WARNING: kernel update %s failed trial boot and rolled back (run 'solis boot status')\n\n" "$(fmt_krel "${fk:-unknown}" "$fr")"

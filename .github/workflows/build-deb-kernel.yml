@@ -37,7 +37,7 @@ on:
       rev:
         description: "Solis revision suffix"
         type: string
-        default: "28"
+        default: "29"
       publish_pages:
         description: "Sign the apt repository and deploy it to GitHub Pages (main branch only)"
         type: boolean
@@ -92,7 +92,7 @@ jobs:
       - name: Build Debian kernel and boot-tools .deb packages
         env:
           SOURCE: ${{ inputs.source || 'debian-backports' }}
-          REV: ${{ inputs.rev || '28' }}
+          REV: ${{ inputs.rev || '29' }}
           BP_PKG: ${{ inputs.backports_pkg }}
           BP_VER: ${{ inputs.backports_version }}
         run: |
@@ -118,7 +118,7 @@ jobs:
       - name: Upload .deb packages
         uses: actions/upload-artifact@v7
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '28' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '29' }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
@@ -340,12 +340,12 @@ jobs:
       - name: Download the built packages
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '28' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '29' }}
           path: ${{ runner.temp }}/debs
 
       - name: Build and verify ready-to-flash release images
         env:
-          REV: ${{ inputs.rev || '28' }}
+          REV: ${{ inputs.rev || '29' }}
         run: |
           ./kernel7/debian/build-release.sh \
             --deb-dir "$RUNNER_TEMP/debs" \
@@ -360,7 +360,7 @@ jobs:
       - name: Upload ready-to-flash release assets
         uses: actions/upload-artifact@v7
         with:
-          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '28' }}
+          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '29' }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
 

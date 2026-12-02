@@ -683,14 +683,16 @@ c "retired bring-up units absent (no failsafe, boot-report, rtc-clock, cutover-c
 c "getty on ttyGS0 tied to the device (udev rule), autologin drop-in present" "grep -q SYSTEMD_WANTS etc/udev/rules.d/91-solis-ttygs0.rules && grep -q -- '--autologin root' 'etc/systemd/system/serial-getty@.service.d/autologin.conf'"
 c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
-c "Wi-Fi off by default (WIFI_MODE=off), state directory empty, mode 700" \
-	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+c "Wi-Fi off by default (WIFI_MODE=off), OnActiveSec=5s timer, state directory empty, mode 700" \
+	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && grep -qx 'OnActiveSec=5s' etc/systemd/system/solis-wifi.timer && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
+c "trial-boot SSH hold drop-in and finalize ExecStopPost fail-safe present" \
+	"grep -qx 'ConditionPathExists=!/run/solis-trial-booting' etc/systemd/system/ssh.service.d/10-solis-trial.conf && grep -q 'ExecStopPost=' etc/systemd/system/solis-boot-finalize.service"
 c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, auto-apply boot default, and /usr CLI paths" \
 	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && grep -qx 'AUTO_APPLY=yes' etc/solis/boot.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
-c "Bluetooth off by default (BT_MODE=off), bt.conf 0600 root, state directory empty, mode 700" \
-	"grep -qx 'BT_MODE=off *#.*' etc/solis/bt.conf && [ \"\$(stat -c '%a %u %g' etc/solis/bt.conf)\" = '600 0 0' ] && [ -z \"\$(ls -A var/lib/solis/bt)\" ] && [ \"\$(stat -c %a var/lib/solis/bt)\" = 700 ]"
+c "Bluetooth off by default (BT_MODE=off), OnActiveSec=10s timer, bt.conf 0600 root, state directory empty, mode 700" \
+	"grep -qx 'BT_MODE=off *#.*' etc/solis/bt.conf && grep -qx 'OnActiveSec=10s' etc/systemd/system/solis-bt.timer && [ \"\$(stat -c '%a %u %g' etc/solis/bt.conf)\" = '600 0 0' ] && [ -z \"\$(ls -A var/lib/solis/bt)\" ] && [ \"\$(stat -c %a var/lib/solis/bt)\" = 700 ]"
 c "bluetooth.service disabled, btmtkstp blacklisted, no Bluetooth address record outside RAM" \
 	"[ \"\$(readlink etc/systemd/system/dbus-org.bluez.service 2>/dev/null)\" = '' ] && ! ls etc/systemd/system/*.wants/bluetooth.service 2>/dev/null | grep -q . && grep -qx 'blacklist btmtkstp' etc/modprobe.d/solis-bt.conf && ! find . -xdev -path '*nvram/BT_Addr' | grep -q ."
 c "modprobe.d blacklists the five vendor modules" \

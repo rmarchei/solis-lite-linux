@@ -715,6 +715,7 @@ boot_apply_main() {
 			if [ "$BA_BCB" = clear ]; then
 				ba_log "trial kernel active in recovery; booting Debian to verify userspace before promotion"
 				ba_status trial-booting "SHA256=$ba_sha" "KREL=$ba_krel" "SOLIS_REV=$ba_rev"
+				: > /run/solis-trial-booting 2>/dev/null && chmod 444 /run/solis-trial-booting 2>/dev/null || true
 			else
 				ba_log "refusing promotion with BCB=$BA_BCB without Debian trial confirmation; booting Debian"
 				ba_status error "SHA256=$ba_sha" "REASON=missing-trial-ok"

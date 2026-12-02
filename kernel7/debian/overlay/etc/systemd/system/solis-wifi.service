@@ -8,7 +8,7 @@ ConditionPathExists=!/var/lib/solis/wifi/disabled
 # a firmware source exists: this unit's vendor partition, or an image built with blobs
 ConditionPathExists=|/dev/disk/by-partlabel/vendor
 ConditionPathExists=|/usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg
-After=local-fs.target systemd-udevd.service systemd-networkd.service
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service systemd-networkd.service
 
 [Service]
 Type=oneshot

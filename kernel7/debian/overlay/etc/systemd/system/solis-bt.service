@@ -11,7 +11,7 @@ ConditionPathExists=|/dev/disk/by-partlabel/vendor
 ConditionPathExists=|/usr/local/lib/firmware/mediatek/mt6739/WMT_SOC.cfg
 # CONSYS steps are serialised by /run/solis-consys.lock; the ordering only
 # makes a shutdown take Bluetooth down before Wi-Fi
-After=local-fs.target systemd-udevd.service dbus.service solis-wifi.service
+After=local-fs.target systemd-udevd.service systemd-udev-trigger.service dbus.service solis-wifi.service
 
 [Service]
 Type=oneshot

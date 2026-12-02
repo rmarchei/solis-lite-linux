@@ -144,7 +144,7 @@ solis upgrade
 Regular packages update right away. When a new kernel is installed, it is verified and armed automatically for your next `sudo reboot`:
 
 1. On reboot, the stage-3 initramfs writes the verified candidate to the `recovery` slot and trial-boots full Debian on it while `boot` still holds the untouched previous kernel.
-2. Once Debian starts cleanly on the trial kernel (including any enabled Wi-Fi/BT bring-up), it confirms the trial and runs a few quick automatic reboots (~1-3 minutes total) to promote `recovery` into `boot` under the one-slot-per-boot flash guard.
+2. Once Debian starts cleanly on the trial kernel (including any enabled Wi-Fi/BT bring-up), it confirms the trial and finishes promoting `recovery` into `boot` (~1 minute total, with SSH held until the promoted normal boot is ready).
 3. If the trial boot ever crashes or hangs before Debian confirms startup, the hardware watchdog automatically resets back into the untouched previous kernel with zero manual recovery needed.
 
 You can check or change kernel update behavior anytime:

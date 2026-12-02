@@ -14,7 +14,7 @@ What runs where (five boots, about ten minutes):
                                                   B4 pre-seeded stamp, B7 shutdown
   boot bt-off    "normal" + .disable-debian-bt    B3c Android-side switch, B7
   boot bt-crash1 "normal", fake btmtkstp.ko       B5 hang in the load, sysrq-c
-  boot bt-crash2 the same card                    B5 next boot disables by itself at 150 s, lock time-out, B7
+  boot bt-crash2 the same card                    B5 next boot disables by itself at 10 s, lock time-out, B7
   boot bt-src    "wifisrc" + nvdata/BinRegion     B6 address staging, leaks, lock, rail accounting, unload, B7
 
 The cards are work copies; this module adds what it needs to them itself (a flag file on userdata
@@ -461,7 +461,7 @@ _NBT = "nbt() { dmesg | grep -c 'solis-debian: bt: '; }; "
 def _install(m, extra=""):
     """Library, stand-ins and hardware hooks for both units; -> what the guest answered.  Two scripts,
     because a script travels as one console line.  From here on the units are started by the test alone:
-    a timer firing in the middle of a scenario (solis-wifi at 90 s, solis-bt at 150 s) would act on that
+    a timer firing in the middle of a scenario (solis-wifi at 5 s, solis-bt at 10 s) would act on that
     scenario's fixtures."""
     rc, o1a = m.script("mkdir -p /run/standin\n"
                        f"echo {_b64(_LIB)} | base64 -d > /run/standin/lib.sh\n"
@@ -498,11 +498,11 @@ def _boot_main(env):
             return
         sh = m.sh
         rc, o = sh("systemctl is-system-running --wait; cut -d. -f1 /proc/uptime; "
-                   "systemctl show -P NextElapseUSecMonotonic solis-bt.timer", 300)
+                   "systemctl show -P ActiveState solis-bt.timer", 300)
         ln = o.splitlines()
         up_s = int(ln[1]) if len(ln) >= 2 and ln[1].isdigit() else 999
-        check("B1: system reaches running well before 150 s and solis-bt.timer is due at 2min 30s",
-              len(ln) >= 3 and ln[0] == "running" and up_s < 120 and ln[2].strip() == "2min 30s", o)
+        check("B1: system reaches running cleanly and solis-bt.timer is active",
+              len(ln) >= 3 and ln[0] == "running" and up_s < 120 and ln[2].strip() == "active", o)
 
         if draft:
             env.skip("B1: bluez installed (bluetoothd, btmgmt)", "draft mode: this image has no bluez; btmgmt is a stand-in")
@@ -535,11 +535,11 @@ def _boot_main(env):
                    "echo AFTER=$(systemctl show -P After solis-bt.service | tr ' ' '\\n' | grep -c -x solis-wifi.service); "
                    "echo TYPE=$(systemctl show -P Type solis-bt.service) RAE=$(systemctl show -P RemainAfterExit solis-bt.service); "
                    "echo TSTART=$(sed -n 's/^TimeoutStartSec=//p' $U) TSTOP=$(sed -n 's/^TimeoutStopSec=//p' $U); "
-                   "echo ONBOOT=$(sed -n 's/^OnBootSec=//p' /etc/systemd/system/solis-bt.timer)")
+                   "echo ONACTIVE=$(sed -n 's/^OnActiveSec=//p' /etc/systemd/system/solis-bt.timer)")
         k = _kv(o)
-        check("B1: unit has the four off switches, stops before solis-wifi, oneshot that stays active, 150 s timer",
+        check("B1: unit has the four off switches, stops before solis-wifi, oneshot that stays active, 10 s timer",
               k.get("CONDS") == "4" and k.get("AFTER") == "1" and k.get("TYPE") == "oneshot" and k.get("RAE") == "yes"
-              and k.get("ONBOOT") in ("150s", "150", "2min 30s"), o)
+              and k.get("ONACTIVE") in ("10s", "10"), o)
         check("B1: unit time-outs cover the scripts' own budgets (TimeoutStartSec >= 1260, TimeoutStopSec >= 240)",
               k.get("TSTART", "").isdigit() and int(k["TSTART"]) >= 1260 and k.get("TSTOP", "").isdigit() and int(k["TSTOP"]) >= 240, o)
         rc, o = sh("echo FILE=$(grep -c -x 'blacklist btmtkstp' /etc/modprobe.d/solis-bt.conf); "
@@ -574,8 +574,12 @@ def _boot_main(env):
                   f"differ ({', '.join(d.rsplit('/', 1)[1] for d in diff[:6])}{', ...' if len(diff) > 6 else ''}); "
                   "rebuild the cards (mkdisk.sh normal wifisrc) before trusting this run", flush=True)
 
-        # B2: the timer fires at 150 s; with BT_MODE=off the unit is skipped and nothing was touched
-        rc, o = sh("while [ $(cut -d. -f1 /proc/uptime) -lt 157 ]; do sleep 1; done; "
+        # B2: the timer fires 10 s after timers.target; with BT_MODE=off the unit is skipped and nothing was touched
+        rc, o = sh("n=0; while [ $n -lt 60 ]; do "
+                   "ts=$(systemctl show -P SubState solis-bt.timer 2>/dev/null); "
+                   "sa=$(systemctl is-active solis-bt.service 2>/dev/null); "
+                   "[ \"$ts\" = elapsed ] && [ \"$sa\" != activating ] && break; "
+                   "sleep 1; n=$((n + 1)); done; "
                    "echo ACTIVE=$(systemctl show -P ActiveState solis-bt.service) RESULT=$(systemctl show -P Result solis-bt.service); "
                    "echo FAILED=$(systemctl --failed --no-legend --plain | wc -l) STATE=$(systemctl is-system-running); "
                    "echo MODS=$(grep -c -E '^(btmtkstp|bluetooth|rfcomm|bnep|wmt_drv|btif|mtk_wcn_mainline|wlan_drv_gen2|wmt_chrdev_wifi) ' /proc/modules); "
@@ -586,8 +590,8 @@ def _boot_main(env):
                    "dmesg | grep 'bt: skipped' | tail -n1", 240)
         k = _kv(o)
         t = re.search(r"\[\s*(\d+)\.\d+\] solis-debian: bt: skipped: BT_MODE=off", o)
-        check("B2: solis-bt.timer fires at 150 s and the unit is skipped for BT_MODE=off",
-              t is not None and 150 <= int(t.group(1)) <= 156 and k.get("ACTIVE") == "inactive" and k.get("RESULT") == "exec-condition", o)
+        check("B2: solis-bt.timer fires after boot and the unit is skipped for BT_MODE=off",
+              t is not None and int(t.group(1)) >= 10 and k.get("ACTIVE") == "inactive" and k.get("RESULT") == "exec-condition", o)
         check("B2: 0 failed units, system running, 0 Bluetooth/CONSYS modules, no bluetoothd",
               k.get("FAILED") == "0" and k.get("STATE") == "running" and k.get("MODS") == "0" and k.get("BTD") == "0", o)
         # (the check takes the CONSYS lock and runs bounded module checks in /run/solis-consys,
@@ -766,11 +770,33 @@ echo STARTED=yes
         if ok2:
             rc, o = m2.sh("systemctl is-system-running --wait", 300)
             check("B5: the next boot after the crash reaches running", o.splitlines()[-1:] == ["running"], o)
-            rc, o = m2.sh("cat /var/lib/solis/bt/modprobe.calls 2>/dev/null | wc -l; "
-                          "echo ATT=$([ -e /var/lib/solis/bt/attempt ] && echo yes || echo no) DIS=$([ -e /var/lib/solis/bt/disabled ] && echo yes || echo no)")
+            rc, o = m2.sh("cat /var/lib/solis/bt/modprobe.calls 2>/dev/null | wc -l")
             calls_before = o.splitlines()[0].strip() if o else "?"
-            check("B5: the stamp of the crashed attempt survived, nothing is disabled yet", "ATT=yes DIS=no" in o and calls_before == "1", o)
-            # While waiting for the timer: a take-down that cannot get the CONSYS lock gives up after 40 s and says so
+            check("B5: prior crashed attempt recorded exactly one modprobe call", calls_before == "1", o)
+            rc, o = m2.sh("n=0; while [ $n -lt 60 ]; do "
+                          "ts=$(systemctl show -P SubState solis-bt.timer 2>/dev/null); "
+                          "sa=$(systemctl is-active solis-bt.service 2>/dev/null); "
+                          "[ \"$ts\" = elapsed ] && [ \"$sa\" != activating ] && break; "
+                          "sleep 1; n=$((n + 1)); done; "
+                          "echo RES=$(systemctl show -P Result solis-bt.service) ACT=$(systemctl show -P ActiveState solis-bt.service); "
+                          "echo \"DIS=$(cat /var/lib/solis/bt/disabled 2>/dev/null)\"; "
+                          "echo ATT=$([ -e /var/lib/solis/bt/attempt ] && echo yes || echo no) "
+                          "CALLS=$(cat /var/lib/solis/bt/modprobe.calls 2>/dev/null | wc -l) "
+                          "STATE=$(systemctl is-system-running) FAILED=$(systemctl --failed --no-legend --plain | wc -l); "
+                          "dmesg | grep 'bt: DISABLED:' | tail -n1", 240)
+            k = _kv(o)
+            t = re.search(r"\[\s*(\d+)\.\d+\] solis-debian: bt: DISABLED: the up step of an earlier run never finished", o)
+            check("B5: the timer's own start disables Bluetooth (durable marker, stamp gone, unit skipped)",
+                  t is not None and int(t.group(1)) >= 10 and k.get("RES") == "exec-condition" and k.get("ATT") == "no"
+                  and "the up step of an earlier run never finished" in _line(o, "DIS"), o)
+            check("B5: modprobe is not called again, 0 failed units, system running",
+                  k.get("CALLS") == calls_before and k.get("STATE") == "running" and k.get("FAILED") == "0", o)
+            rc, o = m2.sh(_NBT + "n0=$(nbt); systemctl start solis-bt.service; "
+                          "echo COND=$(systemctl show -P ConditionResult solis-bt.service) RAN=$(( $(nbt) - n0 )) "
+                          "CALLS=$(cat /var/lib/solis/bt/modprobe.calls | wc -l)")
+            check("B5: a later start is stopped at the unit's conditions by the disabled marker (solis-bt does not run), still no modprobe",
+                  "COND=no" in o and "RAN=0" in o and f"CALLS={calls_before}" in o, o)
+            # A take-down that cannot get the CONSYS lock gives up after 40 s and leaves state untouched
             rc, o = m2.script("""
 flock /run/solis-consys.lock sleep 55 &
 sleep 1
@@ -783,26 +809,7 @@ echo ATT=$([ -e /var/lib/solis/bt/attempt ] && echo yes || echo no) DIS=$([ -e /
             k = _kv(o)
             check("B6: solis-bt down gives up after 40 s when another holder keeps /run/solis-consys.lock (exit 1, nothing changed)",
                   k.get("DOWN_RC") == "1" and k.get("WAITED", "").isdigit() and 38 <= int(k["WAITED"]) <= 52 and k.get("MSG") == "1"
-                  and k.get("ATT") == "yes" and k.get("DIS") == "no", o)
-            rc, o = m2.sh("while [ $(cut -d. -f1 /proc/uptime) -lt 158 ]; do sleep 1; done; "
-                          "echo RES=$(systemctl show -P Result solis-bt.service) ACT=$(systemctl show -P ActiveState solis-bt.service); "
-                          "echo \"DIS=$(cat /var/lib/solis/bt/disabled 2>/dev/null)\"; "
-                          "echo ATT=$([ -e /var/lib/solis/bt/attempt ] && echo yes || echo no) "
-                          "CALLS=$(cat /var/lib/solis/bt/modprobe.calls 2>/dev/null | wc -l) "
-                          "STATE=$(systemctl is-system-running) FAILED=$(systemctl --failed --no-legend --plain | wc -l); "
-                          "dmesg | grep 'bt: DISABLED:' | tail -n1", 240)
-            k = _kv(o)
-            t = re.search(r"\[\s*(\d+)\.\d+\] solis-debian: bt: DISABLED: the up step of an earlier run never finished", o)
-            check("B5: at 150 s the timer's own start disables Bluetooth (durable marker, stamp gone, unit skipped)",
-                  t is not None and 150 <= int(t.group(1)) <= 157 and k.get("RES") == "exec-condition" and k.get("ATT") == "no"
-                  and "the up step of an earlier run never finished" in _line(o, "DIS"), o)
-            check("B5: modprobe is not called again, 0 failed units, system running",
-                  k.get("CALLS") == calls_before and k.get("STATE") == "running" and k.get("FAILED") == "0", o)
-            rc, o = m2.sh(_NBT + "n0=$(nbt); systemctl start solis-bt.service; "
-                          "echo COND=$(systemctl show -P ConditionResult solis-bt.service) RAN=$(( $(nbt) - n0 )) "
-                          "CALLS=$(cat /var/lib/solis/bt/modprobe.calls | wc -l)")
-            check("B5: a later start is stopped at the unit's conditions by the disabled marker (solis-bt does not run), still no modprobe",
-                  "COND=no" in o and "RAN=0" in o and f"CALLS={calls_before}" in o, o)
+                  and k.get("ATT") == "no" and k.get("DIS") == "yes", o)
             env.shutdown(m2, "bt-crash", img, pristine)
     finally:
         m2.kill()
