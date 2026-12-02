@@ -610,7 +610,7 @@ cmd_test() {
 	if [ -e "$MANUAL_LOCK" ]; then c_had_manual=1; fi
 	enter_manual 1
 	cleanup_demo() {
-		trap - EXIT INT TERM
+		trap - EXIT INT TERM PIPE
 		for c_cl in $c_leds; do
 			if [ -w "$LED_DIR/$c_cl/trigger" ]; then printf 'none\n' > "$LED_DIR/$c_cl/trigger" 2>/dev/null || true; fi
 			if [ -w "$LED_DIR/$c_cl/brightness" ]; then printf '0\n' > "$LED_DIR/$c_cl/brightness" 2>/dev/null || true; fi
@@ -621,6 +621,7 @@ cmd_test() {
 	}
 	trap cleanup_demo EXIT
 	trap 'exit 130' INT TERM
+	trap 'exit 141' PIPE
 
 	for c_l in $c_leds; do
 		set_steady_one "$c_l" 0
@@ -653,7 +654,7 @@ cmd_chase() {
 	if [ -e "$MANUAL_LOCK" ]; then c_had_manual=1; fi
 	enter_manual 1
 	cleanup_chase() {
-		trap - EXIT INT TERM
+		trap - EXIT INT TERM PIPE
 		for c_cl in $BAR_LEDS; do
 			if [ -w "$LED_DIR/$c_cl/trigger" ]; then printf 'none\n' > "$LED_DIR/$c_cl/trigger" 2>/dev/null || true; fi
 			if [ -w "$LED_DIR/$c_cl/brightness" ]; then printf '0\n' > "$LED_DIR/$c_cl/brightness" 2>/dev/null || true; fi
@@ -664,6 +665,7 @@ cmd_chase() {
 	}
 	trap cleanup_chase EXIT
 	trap 'exit 130' INT TERM
+	trap 'exit 141' PIPE
 
 	for c_l in $BAR_LEDS; do
 		set_steady_one "$c_l" 0

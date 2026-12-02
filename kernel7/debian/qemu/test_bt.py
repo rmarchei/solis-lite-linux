@@ -496,12 +496,12 @@ def _boot_main(env):
         sh = m.sh
         rc, o = sh("echo STATE=$(systemctl is-system-running --wait); echo UP=$(cut -d. -f1 /proc/uptime); "
                    "echo DEFDEP=$(systemctl show -P DefaultDependencies solis-bt.service); "
-                   "echo AFTER=$(systemctl show -P After solis-bt.service)", 300)
+                   "echo AFTER_MU=$(systemctl show -P After solis-bt.service | tr ' ' '\\n' | grep -c -x multi-user.target)", 300)
         k = _kv(o)
         up_s = int(k["UP"]) if k.get("UP", "").isdigit() else 999
         check("B1: system reaches running cleanly and solis-bt.service runs post-boot after multi-user.target",
               k.get("STATE") == "running" and up_s < 120
-              and k.get("DEFDEP") == "no" and "multi-user.target" in k.get("AFTER", "").split(), o)
+              and k.get("DEFDEP") == "no" and k.get("AFTER_MU") == "1", o)
 
         if draft:
             env.skip("B1: bluez installed (bluetoothd, btmgmt)", "draft mode: this image has no bluez; btmgmt is a stand-in")

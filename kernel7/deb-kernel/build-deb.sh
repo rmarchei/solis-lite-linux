@@ -411,6 +411,17 @@ if [ "${1:-}" = upgrade ] && [ -f "$TRIAL_DROPIN" ] && [ ! -L "$TRIAL_DROPIN" ];
 		cp -p "$TRIAL_DROPIN" "$TRIAL_BAK"
 	fi
 fi
+# Capture masked legacy radio timers before dpkg unpack removes obsolete
+# non-conffile /etc/systemd/system/solis-{wifi,bt}.timer paths.
+if [ "${1:-}" = upgrade ]; then
+	for u in solis-wifi solis-bt; do
+		tm="$R/etc/systemd/system/${u}.timer"
+		if [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; then
+			install -d -m 755 "$R/var/lib/solis"
+			: > "$R/var/lib/solis/.${u}.timer-masked"
+		fi
+	done
+fi
 exit 0
 EOF
 chmod 755 "$SYS_STAGE/DEBIAN/preinst"
@@ -493,10 +504,11 @@ if [ "${1:-}" = configure ]; then
 		tw="$R/etc/systemd/system/timers.target.wants/${u}.timer"
 		sw="$R/etc/systemd/system/multi-user.target.wants/${u}.service"
 		tm="$R/etc/systemd/system/${u}.timer"
+		tm_mark="$R/var/lib/solis/.${u}.timer-masked"
 		had_timer=0
 		timer_masked=0
 		[ -L "$tw" ] && had_timer=1
-		if [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; then
+		if [ -f "$tm_mark" ] || { [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; }; then
 			timer_masked=1
 		fi
 		if [ -f "$R/etc/systemd/system/${u}.service" ] && [ ! -e "$sw" ] && [ ! -L "$sw" ]; then
@@ -508,6 +520,7 @@ if [ "${1:-}" = configure ]; then
 		if [ "$had_timer" = 1 ]; then
 			rm -f "$tw"
 		fi
+		rm -f "$tm_mark"
 	done
 	if [ -f "$R/etc/motd" ]; then
 		cur_sha=$(sha256sum "$R/etc/motd" | cut -c1-64)
@@ -579,6 +592,7 @@ abort-upgrade)
 		install -d -m 755 "$R/etc/systemd/system/ssh.service.d"
 		mv -f "$trial_bak" "$R/etc/systemd/system/ssh.service.d/10-solis-trial.conf"
 	fi
+	rm -f "$R/var/lib/solis/.solis-wifi.timer-masked" "$R/var/lib/solis/.solis-bt.timer-masked"
 	;;
 remove | purge)
 	if [ -L "$gen" ] && [ "$(readlink "$gen")" = /usr/share/solis-system/gpt-auto-generator.mask ]; then

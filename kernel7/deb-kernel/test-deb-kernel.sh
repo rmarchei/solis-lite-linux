@@ -546,7 +546,8 @@ rm -f "$SIM/etc/systemd/system/multi-user.target.wants/solis-wifi.service"
 	SOLIS_ROOT="$SIM" sh ./postinst configure 1.0-solis32
 )
 [ ! -L "$SIM/etc/systemd/system/multi-user.target.wants/solis-wifi.service" ]
-# Masked old timer (/dev/null) with wants-link must NOT enable the new service
+# Masked old timer (/dev/null) with wants-link must NOT enable the new service,
+# even when dpkg unpack removes the obsolete /etc/systemd/system/*.timer path before postinst.
 MKMASK="$WORK/sim-masked-timer"
 mkdir -p "$MKMASK/etc/systemd/system/timers.target.wants"
 cp "$SIM/etc/systemd/system/solis-bt.service" "$MKMASK/etc/systemd/system/solis-bt.service"
@@ -554,10 +555,13 @@ ln -sf /dev/null "$MKMASK/etc/systemd/system/solis-bt.timer"
 ln -sf /etc/systemd/system/solis-bt.timer "$MKMASK/etc/systemd/system/timers.target.wants/solis-bt.timer"
 (
 	cd "$WORK/unpack_sys"
+	SOLIS_ROOT="$MKMASK" sh ./preinst upgrade 1.0-solis31
+	rm -f "$MKMASK/etc/systemd/system/solis-bt.timer"
 	SOLIS_ROOT="$MKMASK" sh ./postinst configure 1.0-solis31
 )
 [ ! -L "$MKMASK/etc/systemd/system/timers.target.wants/solis-bt.timer" ]
 [ ! -L "$MKMASK/etc/systemd/system/multi-user.target.wants/solis-bt.service" ]
+[ ! -e "$MKMASK/var/lib/solis/.solis-bt.timer-masked" ]
 ok "solis-system postinst preserved user configs, retired old unit/timer links, migrated wifi/bt to direct services (respecting masked timers and later disable), kept admin /usr/local files"
 
 APT_T="$SIM/usr/share/solis-system/solis-apt.sources.example"
