@@ -12,7 +12,7 @@
 #
 # Outputs (in kernel7/out/deb/ by default, or --out DIR):
 #   - solis-system_<rev>_armhf.deb (userspace tools, units, MOTD, boot image hooks + initramfs)
-#   - solis-archive-keyring_<rev>_all.deb
+#   - solis-archive-keyring_<ver>_all.deb (version pinned in solis-archive-keyring/VERSION)
 #   - linux-image-<krel>_<pkgver>_armhf.deb
 #   - linux-image-solis_<pkgver>_armhf.deb
 #   - SHA256SUMS
@@ -390,8 +390,8 @@ Replaces: solis-boot-tools (<< $SYS_VER)
 Conflicts: solis-boot-tools (<< $SYS_VER)
 Description: Skyroam Solis Lite userspace tools, boot hooks, systemd units, and configs
  Single unified system package for the Skyroam Solis Lite (MT6739):
- provides the 'solis' CLI (setup, status, wifi, bt, battery, charge, rtc,
- ssh-keys, boot, uplink, grow-root), LK boot image tools and kernel hooks
+ provides the 'solis' CLI (setup, status, wifi, bt, battery, charge, led,
+ rtc, ssh-keys, boot, uplink, grow-root), LK boot image tools and kernel hooks
  (solis-bootimg, mkbootimg_solis, stage-3 initramfs), hardware systemd
  units, udev rules, networkd profiles, and modprobe rules. Preserves
  user-edited /etc/solis/*.conf files and custom /etc/motd banners across
@@ -500,6 +500,9 @@ if [ "${1:-}" = configure ]; then
 			if systemctl is-active --quiet solis-powerbtn.service 2>/dev/null; then
 				systemctl restart solis-powerbtn.service || true
 			fi
+			if systemctl is-active --quiet solis-status.service 2>/dev/null; then
+				systemctl restart solis-status.service || true
+			fi
 			if systemctl is-active --quiet ssh.service 2>/dev/null && command -v sshd >/dev/null 2>&1 && sshd -t >/dev/null 2>&1; then
 				systemctl reload ssh.service || true
 			fi
@@ -572,9 +575,20 @@ python3 "$HERE/mkdeb.py" "$SYS_STAGE" "$SYS_DEB"
 # ---------------------------------------------------------------------------
 # 2c. Package solis-archive-keyring_<ver>_all.deb (APT signing key + source)
 # ---------------------------------------------------------------------------
-KR_VER="1.0-solis${REV}"
 KR_STAGE="$WORK/solis-archive-keyring"
 KR_SRC="$HERE/solis-archive-keyring"
+KR_VER_FILE="$KR_SRC/VERSION"
+if [ ! -f "$KR_VER_FILE" ]; then
+	echo "missing keyring version file: $KR_VER_FILE" >&2
+	exit 1
+fi
+KR_VER=$(tr -d '\r\n' < "$KR_VER_FILE")
+if ! printf '%s\n' "$KR_VER" | grep -qE '^[0-9][A-Za-z0-9.+~-]{0,63}$' ||
+	printf '%s\n' "$KR_VER" | grep -q '\.\.' ||
+	printf '%s\n' "$KR_VER" | grep -q -- '-$'; then
+	echo "invalid version in $KR_VER_FILE: '$KR_VER'" >&2
+	exit 1
+fi
 mkdir -p "$KR_STAGE/DEBIAN" \
 	"$KR_STAGE/usr/share/keyrings" \
 	"$KR_STAGE/etc/apt/sources.list.d"

@@ -128,6 +128,7 @@ The `solis` helper wraps day-to-day device tasks like Wi-Fi, Bluetooth, battery,
 | `solis ssh-keys add` | Paste an SSH public key (or `github <user>` to import from GitHub, `list` to inspect) |
 | `solis battery` | Detailed battery, charger, thermal, and CPU frequency stats |
 | `solis charge status` | Charging control (`on`, `off`, `profile usb`, `profile longevity`, `wall`) |
+| `solis led` | Inspect and control all 15 LEDs (`set`, `on`, `off`, `ring`, `blink`, `breathe`, `netdev`, `test`, `auto`) |
 | `solis bt status` | Bluetooth status (`enable`, `disable`) |
 | `solis boot status` | Kernel updates (`status`, `select <krel>`, `apply`, `cancel`, `auto on\|off`) |
 | `solis rtc` | Read or sync the hardware clock |

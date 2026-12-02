@@ -448,13 +448,15 @@ KREL=$(cat "$KW/include/config/kernel.release")
 )
 ok "linux-image-solis metapackage depends on exact linux-image-${KREL} version and solis-system"
 
-# Verify solis-archive-keyring ships public-only keyring, DEB822 source, and conffiles
+# Verify solis-archive-keyring ships pinned VERSION, public-only keyring, DEB822 source, and conffiles
+KR_PIN_VER=$(tr -d '\r\n' < "$HERE/solis-archive-keyring/VERSION")
 (
 	cd "$WORK"
 	rm -rf unpack_kr && mkdir unpack_kr && cd unpack_kr
 	ar x "$WORK/deb1"/solis-archive-keyring_*_all.deb
 	tar -xzf control.tar.gz
 	grep -qx "Package: solis-archive-keyring" control
+	grep -qx "Version: ${KR_PIN_VER}" control
 	grep -qx "/etc/apt/sources.list.d/solis.sources" conffiles
 )
 [ "$(stat -c '%a' "$SIM/usr/share/keyrings/solis-archive-keyring.pgp")" = 644 ]
@@ -535,6 +537,7 @@ ok "solis-system ships the inactive DEB822 template solis-apt.sources.example an
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/lib/solis/setup$'
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/lib/solis/ssh-keys$'
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/sbin/solis-bootimg$'
+	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/sbin/solis-led$'
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/sbin/solis-grow-root$'
 	tar -tvJf data.tar.xz | grep -q '^-rwxr-xr-x .* \./usr/bin/solis-battery$'
 	tar -tvJf data.tar.xz | grep -q '^-rw-r--r-- .* \./etc/systemd/system/solis-grow-root\.service$'
@@ -548,6 +551,104 @@ ok "solis-system ships the inactive DEB822 template solis-apt.sources.example an
 	[ -x postinst ] && [ -x postrm ]
 )
 ok "solis-system $SYS_VER payload: unified armhf package replacing solis-boot-tools, standard /usr paths (no /usr/local), 'solis' CLI + setup + ssh-keys, no retired failsafe/cutover/boot-report/rtc-clock"
+
+# Verify solis-led CLI against a mock 15-LED ET6034A sysfs tree
+LEDT="$WORK/led-test"
+mkdir -p "$LEDT/leds" "$LEDT/net/wlan0" "$LEDT/etc"
+printf 'up\n' > "$LEDT/net/wlan0/operstate"
+printf 'LED_BATTERY_IDLE=auto\nPOWERBTN_HOLD_ACTION=poweroff\n' > "$LEDT/etc/power.conf"
+for _l in state_bar0 state_bar1 state_bar2 state_bar3 state_bar4 state_bar5 state_bar6 state_bar7 state_red; do
+	mkdir -p "$LEDT/leds/$_l"
+	printf '0\n' > "$LEDT/leds/$_l/brightness"
+	printf '20\n' > "$LEDT/leds/$_l/max_brightness"
+	printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/$_l/trigger"
+	for _a in delay_on delay_off pattern repeat device_name link tx rx; do : > "$LEDT/leds/$_l/$_a"; done
+done
+for _l in signal_white signal_red data_white data_red wifi_white wifi_red; do
+	mkdir -p "$LEDT/leds/$_l"
+	printf '0\n' > "$LEDT/leds/$_l/brightness"
+	printf '255\n' > "$LEDT/leds/$_l/max_brightness"
+	printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/$_l/trigger"
+	for _a in delay_on delay_off pattern repeat device_name link tx rx; do : > "$LEDT/leds/$_l/$_a"; done
+done
+solis_led_run() {
+	SOLIS_LED_DIR="$LEDT/leds" \
+	SOLIS_LED_MANUAL="$LEDT/manual" \
+	SOLIS_LED_POWER_CONF="$LEDT/etc/power.conf" \
+	SOLIS_LED_NET_DIR="$LEDT/net" \
+	SOLIS_LED_WIFI_DISABLED="$LEDT/wifi-disabled" \
+		sh "$WORK/unpack_payload/usr/sbin/solis-led" "$@"
+}
+solis_led_run status | grep -q '^Mode: auto '
+solis_led_run triggers | grep -q 'pattern'
+# Unmanaged LED does not pause solis-status manual lock
+solis_led_run set signal_white 100% >/dev/null
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 255 ]
+[ ! -e "$LEDT/manual" ]
+# Managed LEDs pause solis-status and scale percentages across max=20 and max=255
+solis_led_run set all 50% >/dev/null
+[ -e "$LEDT/manual" ]
+[ "$(cat "$LEDT/leds/state_bar0/brightness")" = 10 ]
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 128 ]
+solis_led_run set all 1% >/dev/null
+[ "$(cat "$LEDT/leds/state_bar0/brightness")" = 1 ]
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 3 ]
+# Ring count + aliases
+solis_led_run ring 3 100% >/dev/null
+[ "$(cat "$LEDT/leds/state_bar0/brightness")" = 20 ]
+[ "$(cat "$LEDT/leds/state_bar2/brightness")" = 20 ]
+[ "$(cat "$LEDT/leds/state_bar3/brightness")" = 0 ]
+solis_led_run set bar0,bar7 dim >/dev/null
+[ "$(cat "$LEDT/leds/state_bar0/brightness")" = 3 ]
+[ "$(cat "$LEDT/leds/state_bar7/brightness")" = 3 ]
+# Kernel triggers: blink, breathe, netdev (re-seed mock trigger list since regular files overwrite)
+printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/signal_white/trigger"
+solis_led_run blink signal_white 150 350 50% >/dev/null
+[ "$(cat "$LEDT/leds/signal_white/trigger")" = timer ]
+[ "$(cat "$LEDT/leds/signal_white/delay_on")" = 150 ]
+[ "$(cat "$LEDT/leds/signal_white/delay_off")" = 350 ]
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 128 ]
+printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/state_bar0/trigger"
+solis_led_run breathe state_bar0 1600 100% >/dev/null
+[ "$(cat "$LEDT/leds/state_bar0/trigger")" = pattern ]
+[ "$(cat "$LEDT/leds/state_bar0/repeat")" = -1 ]
+[ "$(cat "$LEDT/leds/state_bar0/pattern")" = "0 800 20 800" ]
+printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/signal_red/trigger"
+solis_led_run netdev signal_red wlan0 traffic 25% >/dev/null
+[ "$(cat "$LEDT/leds/signal_red/trigger")" = netdev ]
+[ "$(cat "$LEDT/leds/signal_red/device_name")" = wlan0 ]
+[ "$(cat "$LEDT/leds/signal_red/link")" = 1 ]
+[ "$(cat "$LEDT/leds/signal_red/tx")" = 1 ]
+[ "$(cat "$LEDT/leds/signal_red/rx")" = 1 ]
+[ "$(cat "$LEDT/leds/signal_red/brightness")" = 64 ]
+# Idle policy read/write preserves other keys in power.conf
+solis_led_run idle dim >/dev/null
+[ "$(solis_led_run idle)" = "LED_BATTERY_IDLE=dim" ]
+grep -qx 'POWERBTN_HOLD_ACTION=poweroff' "$LEDT/etc/power.conf"
+# Auto restores triggers, clears unmanaged LEDs, restores wifi_white=64, removes manual lock
+solis_led_run auto >/dev/null
+[ ! -e "$LEDT/manual" ]
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 0 ]
+[ "$(cat "$LEDT/leds/signal_red/brightness")" = 0 ]
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
+[ "$(cat "$LEDT/leds/wifi_red/brightness")" = 0 ]
+# Interactive test sweep walks all 15 LEDs and restores auto mode on exit
+solis_led_run test 0.02 | grep -q 'wifi_red'
+[ ! -e "$LEDT/manual" ]
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
+# Negative fail-closed checks (rejects bad values/targets without touching LEDs)
+printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/signal_white/trigger"
+if solis_led_run set state_bar0 25 >/dev/null 2>&1; then fail "solis-led accepted brightness > max_brightness"; fi
+if solis_led_run set wifi_white,bogus 50% >/dev/null 2>&1; then fail "solis-led accepted unknown LED in list"; fi
+if solis_led_run set ../etc 10 >/dev/null 2>&1; then fail "solis-led accepted path traversal target"; fi
+if solis_led_run set bar0, 10 >/dev/null 2>&1; then fail "solis-led accepted trailing comma target"; fi
+if solis_led_run blink signal_white 0 500 >/dev/null 2>&1; then fail "solis-led accepted 0ms blink delay"; fi
+if solis_led_run breathe signal_white 50 >/dev/null 2>&1; then fail "solis-led accepted <200ms breathe period"; fi
+if solis_led_run netdev signal_white nonexistent0 >/dev/null 2>&1; then fail "solis-led accepted missing netdev interface"; fi
+if solis_led_run trigger signal_white bogus_trig >/dev/null 2>&1; then fail "solis-led accepted unsupported trigger"; fi
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
+[ ! -e "$LEDT/manual" ]
+ok "solis-led controls all 15 LEDs (groups, aliases, %, ring, blink, breathe, netdev, idle, auto/manual isolation, fail-closed validation)"
 
 # The mask as postinst and postrm keep it, run against test roots: made in
 # /etc only where nothing is, as a symlink to the package's empty file (a mask
@@ -1211,6 +1312,57 @@ repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WO
 if repo check-upgrade --repo "$WORK/r-old-full" --keyring "$WORK/expected.pgp" "$WORK"/old2/solis-system_1.0-solis24_all.deb >/dev/null 2>&1; then
 	fail "check-upgrade accepted a republished older package"
 fi
+
+# Independent solis-archive-keyring versioning: byte-identical keyring passes
+# alongside upgraded release packages, while modified same-version keyring,
+# downgraded keyring, all-unchanged set, and unchanged non-keyring fail closed.
+KR_DEB_PATH=$(echo "$WORK/deb1"/solis-archive-keyring_*_all.deb)
+signed --repo "$WORK/r-same-kr" \
+	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
+	"$WORK"/old2/solis-system_1.0-solis24_all.deb \
+	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
+	"$KR_DEB_PATH" >/dev/null
+repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null
+if repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" "$KR_DEB_PATH" >/dev/null 2>&1; then
+	fail "check-upgrade accepted an unchanged solis-archive-keyring with no upgraded packages"
+fi
+mkdir -p "$WORK/kr-mod-stage/DEBIAN" "$WORK/kr-mod-stage/usr/share/doc/solis-archive-keyring" "$WORK/kr-mod"
+printf 'modified without version bump\n' > "$WORK/kr-mod-stage/usr/share/doc/solis-archive-keyring/README"
+printf 'Package: solis-archive-keyring\nVersion: %s\nArchitecture: all\nMaintainer: Solis test <test@example.invalid>\nDescription: modified keyring\n' "$KR_PIN_VER" > "$WORK/kr-mod-stage/DEBIAN/control"
+python3 "$HERE/mkdeb.py" "$WORK/kr-mod-stage" "$WORK/kr-mod/solis-archive-keyring_${KR_PIN_VER}_all.deb" >/dev/null
+if repo check-upgrade --repo "$WORK/r-same-kr" --keyring "$WORK/expected.pgp" \
+	"$WORK/kr-mod/solis-archive-keyring_${KR_PIN_VER}_all.deb" \
+	"$WORK"/deb1/solis-system_*_armhf.deb "$WORK"/deb1/linux-image-*_armhf.deb >/dev/null 2>&1; then
+	fail "check-upgrade accepted a modified solis-archive-keyring under the same version"
+fi
+mkold_pkg solis-archive-keyring 9999.1 all
+signed --repo "$WORK/r-newer-kr" \
+	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
+	"$WORK"/old2/solis-system_1.0-solis24_all.deb \
+	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
+	"$WORK"/old2/solis-archive-keyring_9999.1_all.deb >/dev/null
+if repo check-upgrade --repo "$WORK/r-newer-kr" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "check-upgrade accepted a downgraded solis-archive-keyring"
+fi
+signed --repo "$WORK/r-same-sys" \
+	"$WORK"/old/linux-image-7.3.5-solis-wifi7_7.3.5-solis10_armhf.deb \
+	"$WORK"/old2/linux-image-solis_7.3.5-solis10_armhf.deb \
+	"$WORK"/deb1/solis-system_*_armhf.deb \
+	"$KR_DEB_PATH" >/dev/null
+if repo check-upgrade --repo "$WORK/r-same-sys" --keyring "$WORK/expected.pgp" "$WORK"/deb1/*.deb >/dev/null 2>&1; then
+	fail "check-upgrade accepted an unchanged solis-system package"
+fi
+# prune-latest succeeds when solis-archive-keyring has an independent version (!= Solis rev)
+mkold_pkg solis-archive-keyring 2026.1 all
+signed --repo "$WORK/r-indep-kr" --merge "$WORK/r-multi" "$WORK"/old2/solis-archive-keyring_2026.1_all.deb >/dev/null
+GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-indep-kr" --keyring "$WORK/expected.pgp" \
+	--repo "$WORK/r-pruned-indep" --url "https://example.invalid/solis/" \
+	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null
+[ "$(find "$WORK/r-pruned-indep/pool/main" -name '*.deb' | wc -l)" = 4 ]
+cmp -s "$WORK"/old2/solis-archive-keyring_2026.1_all.deb "$WORK/r-pruned-indep/pool/main/solis-archive-keyring_2026.1_all.deb"
+repo verify --repo "$WORK/r-pruned-indep" --keyring "$WORK/expected.pgp" >/dev/null
+rm -f "$WORK"/old2/solis-archive-keyring_9999.1_all.deb "$WORK"/old2/solis-archive-keyring_2026.1_all.deb
+
 if GNUPGHOME="$GH" repo prune-latest --from "$WORK/r-old-full" --keyring "$WORK/expected.pgp" \
 	--repo "$WORK/r-bad-mixed" --url "https://example.invalid/solis/" \
 	--gpg-key "$FPR" --require-sign --passphrase-env SOLIS_TEST_PASSPHRASE >/dev/null 2>&1; then

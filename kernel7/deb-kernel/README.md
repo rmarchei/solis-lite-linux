@@ -4,7 +4,7 @@ Automates building installable Debian packages (`.deb`) for the Skyroam Solis Li
 - **`linux-image-<krel>_<ver>_armhf.deb`**: Patched kernel (`zImage`, DTBs, CONSYS/Wi-Fi/BT modules, `.notes` SHA-256 attestation) built from official Debian **`trixie-backports`** (`<ver>+deb13-solis-r<rev>`, pinned in `pins.env`, primary target, co-installable across revisions) or our pinned mainline Linux `7.3.6` reference tree.
 - **`linux-image-solis_<ver>_armhf.deb`**: Metapackage depending on the latest `linux-image-<krel>` and `solis-system` (like Debian's `linux-image-armmp`), so `sudo apt full-upgrade` automatically follows future kernel version bumps.
 - **`solis-system_<ver>_armhf.deb`**: Single unified system package carrying all Solis Lite userspace tools under standard Debian `/usr` paths (`/usr/bin/solis`, `/usr/lib/solis/*`, `/usr/bin/solis-battery`, `/usr/sbin/solis-*`), first-boot `solis-grow-root.service`, systemd units, udev rules, networkd profiles, non-clobbering `/etc/solis/*.conf` defaults, the `/etc/kernel/postinst.d/zz-solis-bootimg` hook, pure `perl-base` `mkbootimg_solis`, stage-3 base initramfs, and `solis-bootimg` CLI. Declares `Provides`/`Replaces`/`Conflicts: solis-boot-tools` for seamless upgrades from `1.0-solis24`/`1.0-solis25`, masks `systemd-gpt-auto-generator` cleanly in `/etc/systemd/system-generators/`, retires legacy `r24`/`r25` bring-up units (`solis-failsafe`, `solis-boot-report`, `solis-rtc-clock`), and ships `/usr/share/solis-system/solis-apt.sources.example`.
-- **`solis-archive-keyring_<ver>_all.deb`**: Public OpenPGP archive signing key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`, SHA-256 `20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6`) and DEB822 source `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals.
+- **`solis-archive-keyring_<ver>_all.deb`**: Public OpenPGP archive signing key (`/usr/share/keyrings/solis-archive-keyring.pgp`, fingerprint `95DC CB3A F5CB 12B9 D0DE 368E DC02 1A8D 5129 999B`, SHA-256 `20c159b92cfdf23f8db29985c78cb49f791df73e7ce16db9533d27fe6e73a3a6`) and DEB822 source `/etc/apt/sources.list.d/solis.sources` (`conffile`) for one-package `apt` setup and automatic future key renewals. Its version is pinned independently in `solis-archive-keyring/VERSION` and only bumped when the signing key or `solis.sources` changes.
 
 The packages are published as a GPG-signed `apt` repository on GitHub Pages (see [Signed apt repository on GitHub Pages](#signed-apt-repository-on-github-pages)).
 
@@ -42,8 +42,8 @@ This pipeline solves that cleanly in the standard Debian way:
 ```
 
 Outputs in `kernel7/out/deb/`:
-- `solis-system_1.0-solis26_armhf.deb`
-- `solis-archive-keyring_1.0-solis26_all.deb`
+- `solis-system_1.0-solis<rev>_armhf.deb`
+- `solis-archive-keyring_<pinned-ver>_all.deb` (version pinned in `solis-archive-keyring/VERSION`)
 - `linux-image-<krel>_<ver>_armhf.deb`
 - `linux-image-solis_<ver>_armhf.deb`
 - `SHA256SUMS`
@@ -104,7 +104,7 @@ dists/trixie/main/binary-all/Packages{,.gz}    all packages
 ./kernel7/deb-kernel/make-apt-repo.py check-upgrade --repo OLD --keyring solis-archive-keyring.pgp FILE.deb...
 ```
 
-`verify` checks `InRelease` and `Release.gpg` with `gpgv`, that `InRelease` signs exactly `Release`, every `Release` size/MD5/SHA-256, `Packages.gz` against `Packages`, and every pool file against `Packages` (with no unlisted pool files). `fetch` downloads a published repository through its `InRelease` and `Release.gpg` (both verified against the given keyring, the same text), every index `Release` lists and every pool file, each against the signed hashes, keeps the signed metadata, and runs `verify` on what it wrote, so the copy can be verified again offline. A site without a repository (HTTP 404) is an error unless `--allow-empty` (only for the very first publication: an empty pool); any other error fails. `check-upgrade` verifies the published copy the same way and refuses a missing or empty one (unless `--allow-empty`), two new packages of one name and architecture, and any new package that is not strictly newer than every published version of it.
+`verify` checks `InRelease` and `Release.gpg` with `gpgv`, that `InRelease` signs exactly `Release`, every `Release` size/MD5/SHA-256, `Packages.gz` against `Packages`, and every pool file against `Packages` (with no unlisted pool files). `fetch` downloads a published repository through its `InRelease` and `Release.gpg` (both verified against the given keyring, the same text), every index `Release` lists and every pool file, each against the signed hashes, keeps the signed metadata, and runs `verify` on what it wrote, so the copy can be verified again offline. A site without a repository (HTTP 404) is an error unless `--allow-empty` (only for the very first publication: an empty pool); any other error fails. `check-upgrade` verifies the published copy the same way and refuses a missing or empty one (unless `--allow-empty`), two new packages of one name and architecture, any new package that is not strictly newer than every published version of it (except a byte-identical `solis-archive-keyring` at its highest published version when at least one other package is newer), or an all-unchanged set.
 
 ### Why a Pages artifact (not a `gh-pages` branch)
 

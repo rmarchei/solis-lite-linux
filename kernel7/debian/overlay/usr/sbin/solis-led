@@ -1,0 +1,730 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Easy CLI to inspect and control all 15 ET6034A LEDs on the Skyroam Solis Lite.
+set -eu
+
+LED_DIR=${SOLIS_LED_DIR:-/sys/class/leds}
+MANUAL_LOCK=${SOLIS_LED_MANUAL:-/run/solis-led-manual}
+POWER_CONF=${SOLIS_LED_POWER_CONF:-/etc/solis/power.conf}
+NET_DIR=${SOLIS_LED_NET_DIR:-/sys/class/net}
+WIFI_DISABLED=${SOLIS_LED_WIFI_DISABLED:-/var/lib/solis/wifi/disabled}
+
+ALL_LEDS="state_bar0 state_bar1 state_bar2 state_bar3 state_bar4 state_bar5 state_bar6 state_bar7 state_red signal_white signal_red data_white data_red wifi_white wifi_red"
+BAR_LEDS="state_bar0 state_bar1 state_bar2 state_bar3 state_bar4 state_bar5 state_bar6 state_bar7"
+ICON_LEDS="signal_white signal_red data_white data_red wifi_white wifi_red"
+WHITE_LEDS="state_bar0 state_bar1 state_bar2 state_bar3 state_bar4 state_bar5 state_bar6 state_bar7 signal_white data_white wifi_white"
+RED_LEDS="state_red signal_red data_red wifi_red"
+UNMANAGED_LEDS="signal_white signal_red data_red"
+STATUS_MANAGED="state_bar0 state_bar1 state_bar2 state_bar3 state_bar4 state_bar5 state_bar6 state_bar7 state_red data_white"
+
+die() {
+	echo "solis-led: $*" >&2
+	exit 1
+}
+
+usage() {
+	cat <<'EOF'
+Usage: solis led [command] [args...]
+
+Status & configuration:
+  status | list                        show all LEDs, brightness, and triggers (default)
+  triggers [led]                       list available kernel triggers
+  auto                                 restore automatic system LED control
+  manual                               pause solis-status LED updates (fault red stays active)
+  idle [auto|dim|always]               get or set idle discharging ring policy (power.conf)
+
+Direct control:
+  set <target> <level>                 set steady brightness (0..max, 0%-100%, off|dim|on|max)
+  on [target] [level]                  turn LED(s) on (default: all 50%)
+  off [target]                         turn LED(s) off (default: all)
+  ring <0..8> [level]                  light N bars on the 8-LED white ring (default: 50%)
+
+Kernel triggers (zero-CPU after setup):
+  blink <target> [on_ms] [off_ms] [level]      blink with timer trigger (default: 500 500 50%)
+  breathe <target> [period_ms] [level]         smooth fade with pattern trigger (default: 2000 100%)
+  heartbeat <target> [level]                   Linux heartbeat double-pulse (default: 50%)
+  netdev <target> <iface> [mode] [level]       blink on link/tx/rx (mode: traffic|link|tx|rx|txrx)
+  trigger <target> <name>                      set any raw kernel trigger directly
+
+Interactive demos (Ctrl-C restores previous mode):
+  test [delay_s]                       light each of the 15 LEDs one by one (default: 0.35s)
+  chase [delay_s] [level]              spin around the 8-LED ring until Ctrl-C (default: 0.1s 80%)
+
+Targets (comma-separated allowed, e.g. bar0,bar7,wifi_white):
+  Groups:  all, ring (bar/bars), icons, white, red, state, wifi, data, signal
+  LEDs:    state_bar0..state_bar7 (aliases: bar0..bar7, 0..7), state_red (max 20)
+           signal_white, signal_red, data_white, data_red, wifi_white, wifi_red (max 255)
+EOF
+}
+
+need_root() {
+	if [ "$(id -u)" = 0 ] || [ -n "${SOLIS_LED_DIR:-}" ] || [ -n "${SOLIS_LED_POWER_CONF:-}" ]; then
+		return 0
+	fi
+	die "root privileges required (use: sudo solis led $*)"
+}
+
+strip_zeros() {
+	_sz=$1
+	while :; do
+		case "$_sz" in
+		0?*) _sz=${_sz#0} ;;
+		*) break ;;
+		esac
+	done
+	printf '%s' "$_sz"
+}
+
+is_uint() {
+	case "$1" in
+	''|*[!0-9]*) return 1 ;;
+	*) return 0 ;;
+	esac
+}
+
+in_word_list() { # in_word_list <word> <space-separated list>
+	_iwl_needle=$1
+	for _iwl_w in $2; do
+		[ "$_iwl_w" = "$_iwl_needle" ] && return 0
+	done
+	return 1
+}
+
+read_line() {
+	_rl=""
+	if [ -r "$1" ]; then
+		IFS= read -r _rl < "$1" 2>/dev/null || _rl=""
+	fi
+	printf '%s' "$_rl"
+}
+
+active_trigger() {
+	_at=$(read_line "$1/trigger")
+	case "$_at" in
+	*'['*']'*)
+		_at=${_at#*'['}
+		printf '%s' "${_at%%']'*}"
+		;;
+	*)
+		printf '%s' "${_at:-none}"
+		;;
+	esac
+}
+
+trigger_supported() { # trigger_supported <led_path> <trigger_name>
+	_ts_avail=$(read_line "$1/trigger")
+	[ -n "$_ts_avail" ] || return 1
+	for _ts_tok in $_ts_avail; do
+		_ts_clean=${_ts_tok#'['}
+		_ts_clean=${_ts_clean%']'}
+		[ "$_ts_clean" = "$2" ] && return 0
+	done
+	return 1
+}
+
+led_max() {
+	_lm=$(read_line "$LED_DIR/$1/max_brightness")
+	if is_uint "$_lm" && [ "$(strip_zeros "$_lm")" -gt 0 ]; then
+		strip_zeros "$_lm"
+	else
+		printf '255'
+	fi
+}
+
+parse_brightness() { # parse_brightness <spec> <max_b> <led_name>
+	_pb_spec=$1
+	_pb_max=$2
+	_pb_name=$3
+	case "$_pb_spec" in
+	off)
+		printf '0'
+		return 0
+		;;
+	dim|low)
+		_pb_pct=15
+		;;
+	med|medium|on)
+		_pb_pct=50
+		;;
+	high|max|full)
+		printf '%s' "$_pb_max"
+		return 0
+		;;
+	*%)
+		_pb_raw=${_pb_spec%'%'}
+		is_uint "$_pb_raw" || die "invalid brightness '$_pb_spec' (expected 0..$_pb_max, 0%-100%, or off|dim|on|max)"
+		_pb_pct=$(strip_zeros "$_pb_raw")
+		[ "$_pb_pct" -le 100 ] || die "percentage '$_pb_spec' out of range (0%-100%)"
+		if [ "$_pb_pct" -eq 0 ]; then
+			printf '0'
+			return 0
+		fi
+		;;
+	*)
+		is_uint "$_pb_spec" || die "invalid brightness '$_pb_spec' (expected 0..$_pb_max, 0%-100%, or off|dim|on|max)"
+		_pb_val=$(strip_zeros "$_pb_spec")
+		if [ "$_pb_val" -gt "$_pb_max" ]; then
+			die "brightness $_pb_val exceeds max ($_pb_max) for $_pb_name (use a percentage like 50% for mixed groups)"
+		fi
+		printf '%s' "$_pb_val"
+		return 0
+		;;
+	esac
+	_pb_v=$(( (_pb_pct * _pb_max + 50) / 100 ))
+	if [ "$_pb_v" -lt 1 ]; then _pb_v=1; fi
+	if [ "$_pb_v" -gt "$_pb_max" ]; then _pb_v=$_pb_max; fi
+	printf '%s' "$_pb_v"
+}
+
+discover_all_leds() {
+	_da_out=""
+	for _da_l in $ALL_LEDS; do
+		if [ -d "$LED_DIR/$_da_l" ]; then
+			_da_out="${_da_out:+$_da_out }$_da_l"
+		fi
+	done
+	if [ -d "$LED_DIR" ]; then
+		for _da_p in "$LED_DIR"/*; do
+			[ -d "$_da_p" ] || continue
+			_da_b=$(basename "$_da_p")
+			if ! in_word_list "$_da_b" "$_da_out"; then
+				_da_out="${_da_out:+$_da_out }$_da_b"
+			fi
+		done
+	fi
+	printf '%s' "$_da_out"
+}
+
+resolve_targets() { # sets TARGETS and NEEDS_MANUAL
+	_rt_spec=$1
+	[ -n "$_rt_spec" ] || die "missing LED target (try: all, ring, icons, wifi_white, bar0..bar7)"
+	case "$_rt_spec" in
+	,*|*,|*,,*) die "invalid empty item in target list '$_rt_spec'" ;;
+	esac
+
+	TARGETS=""
+	NEEDS_MANUAL=0
+
+	set -f
+	_rt_ifs=$IFS
+	IFS=','
+	# shellcheck disable=SC2086
+	set -- $_rt_spec
+	IFS=$_rt_ifs
+	set +f
+
+	for _rt_tok in "$@"; do
+		_rt_exp=""
+		case "$_rt_tok" in
+		all)            _rt_exp=$(discover_all_leds) ;;
+		ring|bar|bars)  _rt_exp=$BAR_LEDS ;;
+		icons|icon)     _rt_exp=$ICON_LEDS ;;
+		white)          _rt_exp=$WHITE_LEDS ;;
+		red)            _rt_exp=$RED_LEDS ;;
+		state)          _rt_exp="$BAR_LEDS state_red" ;;
+		wifi)           _rt_exp="wifi_white wifi_red" ;;
+		data)           _rt_exp="data_white data_red" ;;
+		signal)         _rt_exp="signal_white signal_red" ;;
+		bar[0-7])       _rt_exp="state_${_rt_tok}" ;;
+		[0-7])          _rt_exp="state_bar${_rt_tok}" ;;
+		*)
+			case "$_rt_tok" in
+			*/*|*..*|*[!A-Za-z0-9._:-]*)
+				die "invalid LED target '$_rt_tok'" ;;
+			esac
+			_rt_exp=$_rt_tok
+			;;
+		esac
+		[ -n "$_rt_exp" ] || die "no LEDs found under $LED_DIR for target '$_rt_tok'"
+		for _rt_l in $_rt_exp; do
+			[ -d "$LED_DIR/$_rt_l" ] || die "unknown LED '$_rt_l' (not found in $LED_DIR; run 'solis led list')"
+			if ! in_word_list "$_rt_l" "$TARGETS"; then
+				TARGETS="${TARGETS:+$TARGETS }$_rt_l"
+			fi
+			if in_word_list "$_rt_l" "$STATUS_MANAGED"; then
+				NEEDS_MANUAL=1
+			fi
+		done
+	done
+	[ -n "$TARGETS" ] || die "no LEDs matched '$_rt_spec'"
+}
+
+enter_manual() { # enter_manual [quiet]
+	_em_quiet=${1:-0}
+	if [ -e "$MANUAL_LOCK" ]; then
+		return 0
+	fi
+	_em_dir=$(dirname "$MANUAL_LOCK")
+	if [ ! -d "$_em_dir" ]; then
+		mkdir -p "$_em_dir"
+	fi
+	printf 'manual\n' > "$MANUAL_LOCK" || die "failed to write $MANUAL_LOCK"
+	if [ "$_em_quiet" != 1 ]; then
+		echo "Note: paused automatic status LEDs (run 'solis led auto' to restore; fault red stays active)."
+	fi
+}
+
+enter_manual_if_needed() {
+	if [ "$NEEDS_MANUAL" = 1 ]; then
+		enter_manual 0
+	fi
+}
+
+write_sysfs() { # write_sysfs <path> <value>
+	printf '%s\n' "$2" > "$1" 2>/dev/null || die "failed to write '$2' to $1"
+}
+
+set_steady_one() { # set_steady_one <led> <val>
+	_ss_p="$LED_DIR/$1"
+	if [ -e "$_ss_p/trigger" ]; then
+		write_sysfs "$_ss_p/trigger" none
+	fi
+	write_sysfs "$_ss_p/brightness" "$2"
+}
+
+read_idle_policy() {
+	_rip_pol=auto
+	if [ -f "$POWER_CONF" ] && [ -r "$POWER_CONF" ]; then
+		while IFS= read -r _rip_line || [ -n "$_rip_line" ]; do
+			_rip_line=${_rip_line%%#*}
+			while :; do
+				case "$_rip_line" in
+				' '*|'	'*) _rip_line=${_rip_line#?} ;;
+				*' '|*'	') _rip_line=${_rip_line%?} ;;
+				*) break ;;
+				esac
+			done
+			case "$_rip_line" in
+			LED_BATTERY_IDLE=auto)   _rip_pol=auto ;;
+			LED_BATTERY_IDLE=dim)    _rip_pol=dim ;;
+			LED_BATTERY_IDLE=always) _rip_pol=always ;;
+			esac
+		done < "$POWER_CONF" 2>/dev/null || true
+	fi
+	printf '%s' "$_rip_pol"
+}
+
+restore_auto() {
+	rm -f "$MANUAL_LOCK"
+	_ra_all=$(discover_all_leds)
+	for _ra_l in $_ra_all; do
+		_ra_p="$LED_DIR/$_ra_l"
+		if [ -w "$_ra_p/trigger" ]; then
+			printf 'none\n' > "$_ra_p/trigger" 2>/dev/null || true
+		fi
+	done
+	for _ra_l in $UNMANAGED_LEDS; do
+		if [ -w "$LED_DIR/$_ra_l/brightness" ]; then
+			printf '0\n' > "$LED_DIR/$_ra_l/brightness" 2>/dev/null || true
+		fi
+	done
+	if [ -d "$LED_DIR/wifi_white" ] && [ -d "$LED_DIR/wifi_red" ]; then
+		if [ -e "$WIFI_DISABLED" ]; then
+			if [ -w "$LED_DIR/wifi_white/brightness" ]; then printf '0\n' > "$LED_DIR/wifi_white/brightness" 2>/dev/null || true; fi
+			if [ -w "$LED_DIR/wifi_red/brightness" ]; then printf '64\n' > "$LED_DIR/wifi_red/brightness" 2>/dev/null || true; fi
+		elif [ "$(read_line "$NET_DIR/wlan0/operstate")" = "up" ]; then
+			if [ -w "$LED_DIR/wifi_red/brightness" ]; then printf '0\n' > "$LED_DIR/wifi_red/brightness" 2>/dev/null || true; fi
+			if [ -w "$LED_DIR/wifi_white/brightness" ]; then printf '64\n' > "$LED_DIR/wifi_white/brightness" 2>/dev/null || true; fi
+		else
+			if [ -w "$LED_DIR/wifi_white/brightness" ]; then printf '0\n' > "$LED_DIR/wifi_white/brightness" 2>/dev/null || true; fi
+			if [ -w "$LED_DIR/wifi_red/brightness" ]; then printf '0\n' > "$LED_DIR/wifi_red/brightness" 2>/dev/null || true; fi
+		fi
+	fi
+}
+
+cmd_status() {
+	c_idle=$(read_idle_policy)
+	if [ -e "$MANUAL_LOCK" ]; then
+		echo "Mode: manual (solis-status LEDs paused; run 'solis led auto' to restore)"
+	else
+		echo "Mode: auto (managed by solis-status; idle battery ring: $c_idle)"
+	fi
+	echo ""
+	c_leds=$(discover_all_leds)
+	if [ -z "$c_leds" ]; then
+		echo "No LEDs found under $LED_DIR"
+		return 0
+	fi
+	printf '%-14s %10s %5s  %s\n' "LED" "BRIGHTNESS" "MAX" "TRIGGER"
+	for c_l in $c_leds; do
+		c_p="$LED_DIR/$c_l"
+		c_b=$(read_line "$c_p/brightness")
+		c_m=$(led_max "$c_l")
+		c_t=$(active_trigger "$c_p")
+		c_extra=""
+		case "$c_t" in
+		timer)
+			c_on=$(read_line "$c_p/delay_on")
+			c_off=$(read_line "$c_p/delay_off")
+			if [ -n "$c_on" ] && [ -n "$c_off" ]; then
+				c_extra=" (on=${c_on}ms off=${c_off}ms)"
+			fi
+			;;
+		netdev)
+			c_dev=$(read_line "$c_p/device_name")
+			c_flags=""
+			if [ "$(read_line "$c_p/link")" = "1" ]; then c_flags="${c_flags:+$c_flags/}link"; fi
+			if [ "$(read_line "$c_p/tx")" = "1" ]; then c_flags="${c_flags:+$c_flags/}tx"; fi
+			if [ "$(read_line "$c_p/rx")" = "1" ]; then c_flags="${c_flags:+$c_flags/}rx"; fi
+			if [ -n "$c_dev" ]; then
+				c_extra=" (${c_dev}${c_flags:+ $c_flags})"
+			fi
+			;;
+		pattern)
+			c_pat=$(read_line "$c_p/pattern")
+			if [ -n "$c_pat" ]; then
+				c_extra=" ($c_pat)"
+			fi
+			;;
+		esac
+		printf '%-14s %10s %5s  %s%s\n' "$c_l" "${c_b:-?}" "$c_m" "$c_t" "$c_extra"
+	done
+}
+
+cmd_triggers() {
+	c_target=${1:-}
+	if [ -n "$c_target" ]; then
+		resolve_targets "$c_target"
+		set -- $TARGETS
+		c_l=$1
+	else
+		c_leds=$(discover_all_leds)
+		[ -n "$c_leds" ] || die "no LEDs found under $LED_DIR"
+		set -- $c_leds
+		c_l=$1
+	fi
+	c_avail=$(read_line "$LED_DIR/$c_l/trigger")
+	[ -n "$c_avail" ] || die "cannot read triggers for $c_l"
+	printf 'Triggers (%s): %s\n' "$c_l" "$c_avail"
+}
+
+cmd_set() {
+	[ $# -eq 2 ] || die "usage: solis led set <target> <level>"
+	need_root set "$@"
+	resolve_targets "$1"
+	c_spec=$2
+	for c_l in $TARGETS; do
+		parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l" >/dev/null
+	done
+	enter_manual_if_needed
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		set_steady_one "$c_l" "$c_v"
+	done
+}
+
+cmd_on() {
+	[ $# -le 2 ] || die "usage: solis led on [target] [level]"
+	cmd_set "${1:-all}" "${2:-50%}"
+}
+
+cmd_off() {
+	[ $# -le 1 ] || die "usage: solis led off [target]"
+	cmd_set "${1:-all}" 0
+}
+
+cmd_ring() {
+	[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: solis led ring <0..8> [level]"
+	need_root ring "$@"
+	is_uint "$1" || die "ring count must be 0..8 (got '$1')"
+	c_n=$(strip_zeros "$1")
+	[ "$c_n" -le 8 ] || die "ring count must be 0..8 (got '$1')"
+	c_spec=${2:-50%}
+	resolve_targets ring
+	for c_l in $TARGETS; do
+		parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l" >/dev/null
+	done
+	enter_manual_if_needed
+	c_i=0
+	while [ "$c_i" -lt 8 ]; do
+		c_l="state_bar$c_i"
+		if [ "$c_i" -lt "$c_n" ]; then
+			c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+			set_steady_one "$c_l" "$c_v"
+		else
+			set_steady_one "$c_l" 0
+		fi
+		c_i=$((c_i + 1))
+	done
+}
+
+cmd_blink() {
+	[ $# -ge 1 ] && [ $# -le 4 ] || die "usage: solis led blink <target> [on_ms] [off_ms] [level]"
+	need_root blink "$@"
+	resolve_targets "$1"
+	c_on_raw=${2:-500}
+	c_off_raw=${3:-500}
+	c_spec=${4:-50%}
+	is_uint "$c_on_raw" || die "invalid on_ms '$c_on_raw'"
+	is_uint "$c_off_raw" || die "invalid off_ms '$c_off_raw'"
+	c_on=$(strip_zeros "$c_on_raw")
+	c_off=$(strip_zeros "$c_off_raw")
+	[ "$c_on" -ge 10 ] && [ "$c_on" -le 60000 ] || die "on_ms must be 10..60000 (got $c_on)"
+	[ "$c_off" -ge 10 ] && [ "$c_off" -le 60000 ] || die "off_ms must be 10..60000 (got $c_off)"
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		[ "$c_v" -gt 0 ] || die "blink brightness must be > 0 (got '$c_spec')"
+		trigger_supported "$LED_DIR/$c_l" timer || die "timer trigger not supported on $c_l"
+	done
+	enter_manual_if_needed
+	for c_l in $TARGETS; do
+		c_p="$LED_DIR/$c_l"
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		set_steady_one "$c_l" "$c_v"
+		write_sysfs "$c_p/trigger" timer
+		if [ -e "$c_p/delay_on" ]; then
+			write_sysfs "$c_p/delay_on" "$c_on"
+		fi
+		if [ -e "$c_p/delay_off" ]; then
+			write_sysfs "$c_p/delay_off" "$c_off"
+		fi
+	done
+}
+
+cmd_breathe() {
+	[ $# -ge 1 ] && [ $# -le 3 ] || die "usage: solis led breathe <target> [period_ms] [level]"
+	need_root breathe "$@"
+	resolve_targets "$1"
+	c_per_raw=${2:-2000}
+	c_spec=${3:-100%}
+	is_uint "$c_per_raw" || die "invalid period_ms '$c_per_raw'"
+	c_per=$(strip_zeros "$c_per_raw")
+	[ "$c_per" -ge 200 ] && [ "$c_per" -le 60000 ] || die "period_ms must be 200..60000 (got $c_per)"
+	c_half=$((c_per / 2))
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		[ "$c_v" -gt 0 ] || die "breathe brightness must be > 0 (got '$c_spec')"
+		trigger_supported "$LED_DIR/$c_l" pattern || die "pattern trigger not supported on $c_l"
+	done
+	enter_manual_if_needed
+	for c_l in $TARGETS; do
+		c_p="$LED_DIR/$c_l"
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		write_sysfs "$c_p/trigger" pattern
+		[ -e "$c_p/pattern" ] || die "pattern sysfs attribute missing on $c_l"
+		if [ -w "$c_p/repeat" ]; then
+			write_sysfs "$c_p/repeat" "-1"
+		fi
+		write_sysfs "$c_p/pattern" "0 $c_half $c_v $c_half"
+	done
+}
+
+cmd_heartbeat() {
+	[ $# -ge 1 ] && [ $# -le 2 ] || die "usage: solis led heartbeat <target> [level]"
+	need_root heartbeat "$@"
+	resolve_targets "$1"
+	c_spec=${2:-50%}
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		[ "$c_v" -gt 0 ] || die "heartbeat brightness must be > 0 (got '$c_spec')"
+		trigger_supported "$LED_DIR/$c_l" heartbeat || die "heartbeat trigger not supported on $c_l"
+	done
+	enter_manual_if_needed
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		set_steady_one "$c_l" "$c_v"
+		write_sysfs "$LED_DIR/$c_l/trigger" heartbeat
+	done
+}
+
+cmd_netdev() {
+	[ $# -ge 2 ] && [ $# -le 4 ] || die "usage: solis led netdev <target> <iface> [traffic|link|tx|rx|txrx] [level]"
+	need_root netdev "$@"
+	resolve_targets "$1"
+	c_iface=$2
+	c_mode=${3:-traffic}
+	c_spec=${4:-50%}
+	case "$c_iface" in
+	''|*/*|*..*|*[!A-Za-z0-9._:@-]*) die "invalid interface name '$c_iface'" ;;
+	esac
+	[ -d "$NET_DIR/$c_iface" ] || die "network interface '$c_iface' not found under $NET_DIR"
+	case "$c_mode" in
+	traffic) c_lk=1; c_tx=1; c_rx=1 ;;
+	link)    c_lk=1; c_tx=0; c_rx=0 ;;
+	tx)      c_lk=0; c_tx=1; c_rx=0 ;;
+	rx)      c_lk=0; c_tx=0; c_rx=1 ;;
+	txrx)    c_lk=0; c_tx=1; c_rx=1 ;;
+	*) die "invalid netdev mode '$c_mode' (expected: traffic, link, tx, rx, or txrx)" ;;
+	esac
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		[ "$c_v" -gt 0 ] || die "netdev brightness must be > 0 (got '$c_spec')"
+		trigger_supported "$LED_DIR/$c_l" netdev || die "netdev trigger not supported on $c_l"
+	done
+	enter_manual_if_needed
+	for c_l in $TARGETS; do
+		c_p="$LED_DIR/$c_l"
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		set_steady_one "$c_l" "$c_v"
+		write_sysfs "$c_p/trigger" netdev
+		[ -e "$c_p/device_name" ] || die "netdev sysfs attributes missing on $c_l"
+		write_sysfs "$c_p/device_name" "$c_iface"
+		if [ -e "$c_p/link" ]; then write_sysfs "$c_p/link" "$c_lk"; fi
+		if [ -e "$c_p/tx" ]; then write_sysfs "$c_p/tx" "$c_tx"; fi
+		if [ -e "$c_p/rx" ]; then write_sysfs "$c_p/rx" "$c_rx"; fi
+	done
+}
+
+cmd_trigger() {
+	[ $# -eq 2 ] || die "usage: solis led trigger <target> <trigger-name>"
+	need_root trigger "$@"
+	resolve_targets "$1"
+	c_trig=$2
+	case "$c_trig" in
+	''|*[!A-Za-z0-9._-]*) die "invalid trigger name '$c_trig'" ;;
+	esac
+	for c_l in $TARGETS; do
+		trigger_supported "$LED_DIR/$c_l" "$c_trig" || die "trigger '$c_trig' not supported on $c_l (run 'solis led triggers $c_l')"
+	done
+	enter_manual_if_needed
+	for c_l in $TARGETS; do
+		write_sysfs "$LED_DIR/$c_l/trigger" "$c_trig"
+	done
+}
+
+validate_delay() {
+	awk -v d="$1" 'BEGIN { exit !(d ~ /^[0-9]+(\.[0-9]+)?$/ && d + 0 >= 0.02 && d + 0 <= 10.0) }' ||
+		die "delay must be between 0.02 and 10 seconds (got '$1')"
+}
+
+cmd_test() {
+	[ $# -le 1 ] || die "usage: solis led test [delay_s]"
+	need_root test "$@"
+	c_delay=${1:-0.35}
+	validate_delay "$c_delay"
+	c_leds=$(discover_all_leds)
+	[ -n "$c_leds" ] || die "no LEDs found under $LED_DIR"
+
+	c_had_manual=0
+	if [ -e "$MANUAL_LOCK" ]; then c_had_manual=1; fi
+	enter_manual 1
+	cleanup_demo() {
+		trap - EXIT INT TERM
+		for c_cl in $c_leds; do
+			if [ -w "$LED_DIR/$c_cl/trigger" ]; then printf 'none\n' > "$LED_DIR/$c_cl/trigger" 2>/dev/null || true; fi
+			if [ -w "$LED_DIR/$c_cl/brightness" ]; then printf '0\n' > "$LED_DIR/$c_cl/brightness" 2>/dev/null || true; fi
+		done
+		if [ "$c_had_manual" = 0 ]; then
+			restore_auto
+		fi
+	}
+	trap cleanup_demo EXIT
+	trap 'exit 130' INT TERM
+
+	for c_l in $c_leds; do
+		set_steady_one "$c_l" 0
+	done
+	echo "Testing LEDs (Ctrl-C to stop)..."
+	for c_l in $c_leds; do
+		c_m=$(led_max "$c_l")
+		c_v=$(parse_brightness 50% "$c_m" "$c_l")
+		printf '  %-14s (%s/%s)\n' "$c_l" "$c_v" "$c_m"
+		set_steady_one "$c_l" "$c_v"
+		sleep "$c_delay"
+		set_steady_one "$c_l" 0
+	done
+	echo "Done."
+}
+
+cmd_chase() {
+	[ $# -le 2 ] || die "usage: solis led chase [delay_s] [level]"
+	need_root chase "$@"
+	c_delay=${1:-0.1}
+	c_spec=${2:-80%}
+	validate_delay "$c_delay"
+	resolve_targets ring
+	for c_l in $TARGETS; do
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_l")" "$c_l")
+		[ "$c_v" -gt 0 ] || die "chase brightness must be > 0 (got '$c_spec')"
+	done
+
+	c_had_manual=0
+	if [ -e "$MANUAL_LOCK" ]; then c_had_manual=1; fi
+	enter_manual 1
+	cleanup_chase() {
+		trap - EXIT INT TERM
+		for c_cl in $BAR_LEDS; do
+			if [ -w "$LED_DIR/$c_cl/trigger" ]; then printf 'none\n' > "$LED_DIR/$c_cl/trigger" 2>/dev/null || true; fi
+			if [ -w "$LED_DIR/$c_cl/brightness" ]; then printf '0\n' > "$LED_DIR/$c_cl/brightness" 2>/dev/null || true; fi
+		done
+		if [ "$c_had_manual" = 0 ]; then
+			restore_auto
+		fi
+	}
+	trap cleanup_chase EXIT
+	trap 'exit 130' INT TERM
+
+	for c_l in $BAR_LEDS; do
+		set_steady_one "$c_l" 0
+	done
+	echo "Chasing 8-LED ring (Ctrl-C to stop)..."
+	c_i=0
+	while :; do
+		c_prev=$(( (c_i + 7) % 8 ))
+		c_cur="state_bar$c_i"
+		c_v=$(parse_brightness "$c_spec" "$(led_max "$c_cur")" "$c_cur")
+		set_steady_one "state_bar$c_prev" 0
+		set_steady_one "$c_cur" "$c_v"
+		sleep "$c_delay"
+		c_i=$(( (c_i + 1) % 8 ))
+	done
+}
+
+cmd_idle() {
+	[ $# -le 1 ] || die "usage: solis led idle [auto|dim|always]"
+	if [ $# -eq 0 ]; then
+		printf 'LED_BATTERY_IDLE=%s\n' "$(read_idle_policy)"
+		return 0
+	fi
+	need_root idle "$@"
+	case "$1" in
+	auto|dim|always) c_val=$1 ;;
+	*) die "invalid idle policy '$1' (expected: auto, dim, or always)" ;;
+	esac
+	c_dir=$(dirname "$POWER_CONF")
+	if [ ! -d "$c_dir" ]; then
+		mkdir -p "$c_dir"
+	fi
+	c_tmp=$(mktemp "$c_dir/.solis-led.XXXXXX")
+	if [ -f "$POWER_CONF" ]; then
+		awk -v v="$c_val" '
+			BEGIN { found=0 }
+			/^[[:space:]]*LED_BATTERY_IDLE=/ { print "LED_BATTERY_IDLE=" v; found=1; next }
+			{ print }
+			END { if (!found) print "LED_BATTERY_IDLE=" v }
+		' "$POWER_CONF" > "$c_tmp"
+	else
+		printf 'LED_BATTERY_IDLE=%s\n' "$c_val" > "$c_tmp"
+	fi
+	chmod 644 "$c_tmp"
+	sync -- "$c_tmp" 2>/dev/null || sync
+	mv -f "$c_tmp" "$POWER_CONF"
+	sync -f "$c_dir" 2>/dev/null || sync
+	printf 'Set LED_BATTERY_IDLE=%s in %s\n' "$c_val" "$POWER_CONF"
+}
+
+cmd=${1:-status}
+if [ $# -gt 0 ]; then
+	shift
+fi
+
+case "$cmd" in
+-h|--help|help) usage ;;
+status|list)    [ $# -eq 0 ] || die "usage: solis led status"; cmd_status ;;
+triggers)       [ $# -le 1 ] || die "usage: solis led triggers [led]"; cmd_triggers "$@" ;;
+set)            cmd_set "$@" ;;
+on)             cmd_on "$@" ;;
+off)            cmd_off "$@" ;;
+ring)           cmd_ring "$@" ;;
+blink)          cmd_blink "$@" ;;
+breathe)        cmd_breathe "$@" ;;
+heartbeat)      cmd_heartbeat "$@" ;;
+netdev)         cmd_netdev "$@" ;;
+trigger)        cmd_trigger "$@" ;;
+test)           cmd_test "$@" ;;
+chase)          cmd_chase "$@" ;;
+auto)           [ $# -eq 0 ] || die "usage: solis led auto"; need_root auto; restore_auto; echo "Restored automatic LED control." ;;
+manual)         [ $# -eq 0 ] || die "usage: solis led manual"; need_root manual; enter_manual 1; echo "Manual LED mode enabled (solis-status LED updates paused; fault red stays active)." ;;
+idle)           cmd_idle "$@" ;;
+*)              die "unknown subcommand '$cmd' (run 'solis led help')" ;;
+esac

@@ -54,7 +54,7 @@ t "systemd-analyze verify: the solis units" inroot sh -c \
 t "networkd configuration parses (usb0)" inroot sh -c \
 	'o=$(/usr/lib/systemd/systemd-networkd --version >/dev/null 2>&1; networkctl --no-pager cat 10-usb0.network 2>&1 | grep -c DHCPServer); [ "$o" -ge 1 ]'
 t "syntax of the solis scripts" inroot sh -c \
-	'for f in /usr/bin/solis /usr/lib/solis/setup /usr/lib/solis/ssh-keys /usr/lib/solis/usb-gadget /usr/lib/solis/status /usr/lib/solis/wifi /usr/lib/solis/bt /usr/lib/solis/consys /usr/sbin/solis-uplink /usr/bin/solis-battery /usr/sbin/solis-charge /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/lib/solis/powerbtn && perl -c /usr/sbin/solis-rtc && perl -c /usr/sbin/solis-grow-root'
+	'for f in /usr/bin/solis /usr/lib/solis/setup /usr/lib/solis/ssh-keys /usr/lib/solis/usb-gadget /usr/lib/solis/status /usr/lib/solis/wifi /usr/lib/solis/bt /usr/lib/solis/consys /usr/sbin/solis-uplink /usr/bin/solis-battery /usr/sbin/solis-charge /usr/sbin/solis-led /etc/profile.d/solis-path.sh; do sh -n $f || exit 1; done && perl -c /usr/lib/solis/powerbtn && perl -c /usr/sbin/solis-rtc && perl -c /usr/sbin/solis-grow-root'
 t "solis unified CLI and GitHub SSH key import (valid key, option/cert rejection, dedup, bad username)" inroot sh -eu -c \
 	'd=$(mktemp -d /tmp/sk-test.XXXXXX)
 	 trap "rm -rf \"$d\"" EXIT
@@ -205,6 +205,7 @@ t "solis-status single-authority fault-red (mid-FIFO arrival, active WDT health,
 	 # Build a test copy of status with redirected sysfs/tmpfs paths (real loop preserved!)
 	 sed -e "s|^BAT=.*|BAT=$d/bat|" -e "s|^CHG=.*|CHG=$d/chg|" -e "s|^POWER_CONF=.*|POWER_CONF=$d/power.conf|" \
 	     -e "s|^TELEM_CHG=.*|TELEM_CHG=$d/telem-chg|" -e "s|^TELEM_BAT=.*|TELEM_BAT=$d/telem-bat|" \
+	     -e "s|^MANUAL_LOCK=.*|MANUAL_LOCK=$d/manual-lock|" \
 	     -e "s|/sys/class/leds/|$d/leds/|g" -e "s|/run/solis-led-flash|$d/flash-lock|g" \
 	     -e "s|sleep 1|sleep 0.1|g" -e "s|sleep 5|sleep 0.1|g" -e "s|sleep 2|sleep 0.1|g" \
 	     /usr/lib/solis/status > "$d/status-run"
@@ -307,6 +308,30 @@ MVEOF2
 	 [ -e "$d/mv-failed-once2" ]
 	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
 	 rm -rf "$d/bin" "$d/mv-failed-once2"; rm -f "$d/bat/capacity"; printf "80\n" > "$d/bat/capacity"
+	 #    4e. Manual LED mode (solis led): pauses state_bar/data_white/non-fault state_red,
+	 #        STILL enforces state_red=20 on real safety faults, and restores all managed LEDs on auto!
+	 printf "ok\n" > "$d/chg/charge_guard"; printf "Good\n" > "$d/chg/health"; printf "Good\n" > "$d/bat/health"
+	 printf "1\n" > "$d/chg/online"; printf "Discharging\n" > "$d/bat/status"; printf "50\n" > "$d/bat/capacity"
+	 "$d/status-run" &
+	 spid=$!
+	 wait_eq "$d/leds/state_bar0/brightness" "6"
+	 wait_eq "$d/leds/state_red/brightness" "0"
+	 : > "$d/manual-lock"
+	 sleep 0.25
+	 printf "15\n" > "$d/leds/state_bar0/brightness"; printf "9\n" > "$d/leds/state_red/brightness"
+	 printf "80\n" > "$d/bat/capacity"
+	 sleep 0.35
+	 grep -qx "15" "$d/leds/state_bar0/brightness"
+	 grep -qx "9" "$d/leds/state_red/brightness"
+	 printf "hot\n" > "$d/chg/charge_guard"
+	 wait_eq "$d/leds/state_red/brightness" "20"
+	 printf "ok\n" > "$d/chg/charge_guard"
+	 wait_eq "$d/leds/state_red/brightness" "0"
+	 rm -f "$d/manual-lock"
+	 wait_eq "$d/leds/state_bar0/brightness" "6"
+	 wait_eq "$d/leds/state_bar6/brightness" "6"
+	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 printf "0\n" > "$d/chg/online"
 	 # 5. powerbtn strict single-authority isolation: short-press animations (both known AND unknown capacity) MUST NEVER write state_red!
 	 printf "20\n" > "$d/leds/state_red/brightness"
 	 chmod 0444 "$d/leds/state_red/brightness" "$d/leds/state_red/trigger"
@@ -687,7 +712,7 @@ c "Wi-Fi off by default (WIFI_MODE=off), OnActiveSec=5s timer, state directory e
 	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && grep -qx 'OnActiveSec=5s' etc/systemd/system/solis-wifi.timer && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
 c "no trial-boot SSH hold drop-in shipped" "[ ! -e etc/systemd/system/ssh.service.d/10-solis-trial.conf ]"
 c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, auto-apply boot default, and /usr CLI paths" \
-	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && grep -qx 'AUTO_APPLY=yes' etc/solis/boot.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-rtc ]"
+	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && grep -qx 'AUTO_APPLY=yes' etc/solis/boot.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-led ] && [ -x usr/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \
 	"grep -qx 'net.ipv4.ping_group_range = 0 2147483647' etc/sysctl.d/90-solis.conf && grep -q '/usr/sbin' etc/profile.d/solis-path.sh && grep -qx 'HandlePowerKey=ignore' etc/systemd/logind.conf.d/solis.conf"
 c "Bluetooth off by default (BT_MODE=off), OnActiveSec=10s timer, bt.conf 0600 root, state directory empty, mode 700" \

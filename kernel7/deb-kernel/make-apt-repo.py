@@ -295,6 +295,12 @@ def gpgv(keyring: Path, args: list[str], what: str) -> bytes:
     return p.stdout
 
 
+def _inrelease_matches_release(inrel: bytes, rel: bytes) -> bool:
+    """GnuPG <=2.4.4 and >=2.4.8 differ by the single final LF before the
+    clearsign armor line (RFC 4880 s7.1); accept exact match or that single LF."""
+    return inrel == rel or (rel.endswith(b"\n") and inrel == rel[:-1])
+
+
 class Signer:
     def __init__(self, key: str, passphrase: str | None):
         self.passphrase = passphrase or None
@@ -333,7 +339,7 @@ class Signer:
         release = dist / "Release"
         self._gpg(["--clearsign", "--output", str(dist / "InRelease"), str(release)])
         self._gpg(["--armor", "--detach-sign", "--output", str(dist / "Release.gpg"), str(release)])
-        if gpgv(keyring, ["--output", "-", str(dist / "InRelease")], "InRelease") != release.read_bytes():
+        if not _inrelease_matches_release(gpgv(keyring, ["--output", "-", str(dist / "InRelease")], "InRelease"), release.read_bytes()):
             die("InRelease does not sign the text of Release")
         gpgv(keyring, [str(dist / "Release.gpg"), str(release)], "Release.gpg")
 
@@ -552,7 +558,7 @@ def verify_repo(repo: Path, suite: str, keyring: Path | None) -> tuple[int, int]
         for f in ("InRelease", "Release.gpg"):
             if not (dist / f).is_file():
                 die(f"{dist / f}: missing")
-        if gpgv(keyring, ["--output", "-", str(dist / "InRelease")], "InRelease") != text:
+        if not _inrelease_matches_release(gpgv(keyring, ["--output", "-", str(dist / "InRelease")], "InRelease"), text):
             die("InRelease does not sign the text of Release")
         gpgv(keyring, [str(dist / "Release.gpg"), str(release)], "Release.gpg")
     rel = parse_release(text.decode("utf-8"), suite, str(release))
@@ -649,7 +655,7 @@ def cmd_fetch(args) -> None:
         (t / "Release").write_bytes(plain)
         (t / "Release.gpg").write_bytes(detached)
         text = gpgv(args.keyring, ["--output", "-", str(t / "InRelease")], f"{dist_url}InRelease")
-        if text != plain:
+        if not _inrelease_matches_release(text, plain):
             die(f"{dist_url}: InRelease and Release differ (a deploy in progress? fetch again)")
         gpgv(args.keyring, [str(t / "Release.gpg"), str(t / "Release")], f"{dist_url}Release.gpg")
     rel = parse_release(text.decode("utf-8"), args.suite, f"{dist_url}InRelease")
@@ -686,14 +692,22 @@ def cmd_fetch(args) -> None:
     print(f"fetched {n} packages from {base}, verified against {args.keyring}")
 
 
+# Packages whose version is pinned independently of the Solis release revision
+# and may stay byte-identical across releases when their payload has not changed.
+UNCHANGED_OK_PACKAGES = frozenset({"solis-archive-keyring"})
+
+
 def cmd_check_upgrade(args) -> None:
     """Every new package must be strictly newer than each version of it that is
     already published (same name and architecture): apt then upgrades to it,
-    and nothing published is shadowed or replaced.  The published repository
-    is verified first (a fetch --out, signatures and all); an empty one only
-    with --allow-empty.  Two new packages of the same name and architecture
-    are refused."""
-    published: dict[tuple[str, str], list[str]] = {}
+    and nothing published is shadowed or replaced.  Packages in
+    UNCHANGED_OK_PACKAGES (currently solis-archive-keyring) may keep their
+    highest published version when the .deb is byte-for-byte identical,
+    provided at least one other package in the batch is newer.  The published
+    repository is verified first (a fetch --out, signatures and all); an empty
+    one only with --allow-empty.  Two new packages of the same name and
+    architecture are refused."""
+    published: dict[tuple[str, str], list[tuple[str, str, str]]] = {}
     if args.allow_empty and args.repo.is_dir() and not (args.repo / "dists").exists() \
             and not any((args.repo / POOL).glob("*")):
         print(f"check-upgrade: {args.repo} is empty (--allow-empty): the first publication")
@@ -705,9 +719,11 @@ def cmd_check_upgrade(args) -> None:
             die(f"{args.repo}: no published package (an empty pool needs --allow-empty)")
         for f in debs:
             d = Deb(f)
-            published.setdefault((d.package, d.arch), []).append(d.version)
+            published.setdefault((d.package, d.arch), []).append((d.version, d.filename, d.sha256))
     bad = []
     seen: dict[tuple[str, str], Path] = {}
+    upgraded = 0
+    unchanged: list[str] = []
     for path in args.debs:
         d = Deb(path)
         if (d.package, d.arch) in seen:
@@ -715,19 +731,46 @@ def cmd_check_upgrade(args) -> None:
         seen[(d.package, d.arch)] = path
         # Also compare against arch='all' (or any arch when d.arch == 'all') so
         # an Architecture: all -> armhf package transition still enforces monotonic versions.
-        old_vers = list(published.get((d.package, d.arch), []))
-        if d.arch != "all":
-            old_vers += published.get((d.package, "all"), [])
-        else:
-            for (pkg_name, pkg_arch), vers in published.items():
-                if pkg_name == d.package and pkg_arch != "all":
-                    old_vers += vers
-        for old in old_vers:
-            if version_cmp(d.version, old) <= 0:
-                bad.append(f"{d.package} {d.version} ({d.arch}) is not newer than the published {old}")
+        old_entries: list[tuple[str, str, str, str]] = []
+        for (pkg_name, pkg_arch), entries in published.items():
+            if pkg_name != d.package:
+                continue
+            if pkg_arch == d.arch or d.arch == "all" or pkg_arch == "all":
+                for ver, fn, sha in entries:
+                    old_entries.append((pkg_arch, ver, fn, sha))
+        matched_same = False
+        pkg_bad = False
+        for old_arch, old_ver, old_fn, old_sha in old_entries:
+            cmp = version_cmp(d.version, old_ver)
+            if cmp < 0:
+                bad.append(f"{d.package} {d.version} ({d.arch}) is older than the published {old_ver} ({old_arch})")
+                pkg_bad = True
+            elif cmp == 0:
+                if (d.package in UNCHANGED_OK_PACKAGES and d.arch == old_arch
+                        and d.version == old_ver and d.filename == old_fn and d.sha256 == old_sha):
+                    matched_same = True
+                elif d.package in UNCHANGED_OK_PACKAGES:
+                    bad.append(
+                        f"{d.package} {d.version} ({d.arch}) matches published {old_ver} ({old_arch}) "
+                        f"with different content (bump {d.package}/VERSION)"
+                    )
+                    pkg_bad = True
+                else:
+                    bad.append(f"{d.package} {d.version} ({d.arch}) is not newer than the published {old_ver}")
+                    pkg_bad = True
+        if not pkg_bad:
+            if matched_same:
+                unchanged.append(f"{d.package}={d.version}")
+            else:
+                upgraded += 1
+    if published and not bad and upgraded == 0:
+        bad.append("no package is newer than the published repository")
     if bad:
         die("not an upgrade of the published repository: " + "; ".join(bad))
-    print(f"check-upgrade: {len(args.debs)} packages, each newer than every published version of it")
+    if unchanged:
+        print(f"check-upgrade: {upgraded} newer, {len(unchanged)} unchanged ({', '.join(unchanged)})")
+    else:
+        print(f"check-upgrade: {len(args.debs)} packages, each newer than every published version of it")
 
 
 def _solis_rev(ver: str) -> str | None:
@@ -771,8 +814,10 @@ def cmd_prune_latest(args) -> None:
         die(f"{args.from_repo}: expected 1 package matching {ki_name} (= {ki_ver}), found {len(ki_matches)}")
     ki_pkg = ki_matches[0]
 
-    # Refuse partial/mixed-revision pools: all 4 retained packages must share the same Solis rev.
-    revs = {p.package: _solis_rev(p.version) for p in (meta, sys_pkg, kr_pkg, ki_pkg)}
+    # Refuse partial/mixed-revision pools: meta, solis-system, and linux-image-<krel>
+    # must share the same Solis rev. solis-archive-keyring is versioned independently
+    # (only bumped when the signing key or solis.sources changes).
+    revs = {p.package: _solis_rev(p.version) for p in (meta, sys_pkg, ki_pkg)}
     rev_vals = set(revs.values())
     if None in rev_vals or len(rev_vals) != 1:
         die(f"{args.from_repo}: refusing to prune mixed or non-Solis release revisions: {revs}")

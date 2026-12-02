@@ -21,6 +21,7 @@ CHG=/sys/class/power_supply/bq256xx-charger
 POWER_CONF=/etc/solis/power.conf
 TELEM_CHG=/run/solis-status-chg
 TELEM_BAT=/run/solis-status-bat
+MANUAL_LOCK=/run/solis-led-manual
 
 rd1() {
 	_v=
@@ -229,6 +230,9 @@ linked=-1
 prev_bars=""
 prev_red=""
 was_flashing=0
+restore_red=0
+restore_chg=0
+restore_bat=0
 
 r=0
 chg_on=0
@@ -280,17 +284,43 @@ while :; do
 		fi
 	fi
 
+	manual=0
+	if [ -e "$MANUAL_LOCK" ]; then
+		manual=1
+		restore_red=1
+		restore_chg=1
+		restore_bat=1
+	fi
+
 	# 4. Strict single authority for state_red: apply immediately regardless of
-	#    /run/solis-led-flash or battery telemetry readiness.
-	if [ "$red" != "$prev_red" ]; then
-		apply_red_led "$red"
-		prev_red=$red
+	#    /run/solis-led-flash or battery telemetry readiness. In manual LED mode
+	#    (solis led ...), real safety faults STILL override state_red=20 while
+	#    non-fault manual edits are left untouched until 'solis led auto'.
+	if [ "$manual" = 0 ]; then
+		if [ "$red" != "$prev_red" ] || [ "$restore_red" = 1 ]; then
+			apply_red_led "$red"
+			prev_red=$red
+			restore_red=0
+		fi
+	else
+		if [ "$red" = fault ]; then
+			rd1 /sys/class/leds/state_red/brightness
+			if [ "$prev_red" != fault ] || [ "$_v" != 20 ]; then
+				apply_red_led fault
+				prev_red=fault
+			fi
+		elif [ "$prev_red" = fault ]; then
+			apply_red_led off
+			prev_red=""
+		else
+			prev_red=""
+		fi
 	fi
 
 	if [ "$chg_ready" = 1 ]; then
-		if [ "$r" != "$ready" ]; then
-			[ "$has_bat" = 0 ] && led state_bar2 $((r * 8))
-			[ "$r" = 1 ] && log "status: USB services ready (usb0 + sshd)"
+		if [ "$r" != "$ready" ] || { [ "$manual" = 0 ] && [ "$restore_chg" = 1 ]; }; then
+			[ "$manual" = 0 ] && [ "$has_bat" = 0 ] && led_set_steady state_bar2 $((r * 8))
+			[ "$r" != "$ready" ] && [ "$r" = 1 ] && log "status: USB services ready (usb0 + sshd)"
 			ready=$r
 		fi
 
@@ -302,18 +332,23 @@ while :; do
 				l=1
 			fi
 		fi
-		if [ "$l" != "$linked" ]; then
+		if [ "$l" != "$linked" ] || { [ "$manual" = 0 ] && [ "$restore_chg" = 1 ]; }; then
 			if [ "$l" = 1 ]; then
-				[ "$has_bat" = 0 ] && led state_bar3 8
-				led data_white 8
-				log "status: USB host connected"
+				if [ "$manual" = 0 ]; then
+					[ "$has_bat" = 0 ] && led_set_steady state_bar3 8
+					led_set_steady data_white 8
+				fi
+				[ "$l" != "$linked" ] && log "status: USB host connected"
 			else
-				[ "$has_bat" = 0 ] && led state_bar3 0
-				led data_white 0
-				[ "$linked" = 1 ] && log "status: USB host gone (udc state: $udc)"
+				if [ "$manual" = 0 ]; then
+					[ "$has_bat" = 0 ] && led_set_steady state_bar3 0
+					led_set_steady data_white 0
+				fi
+				[ "$l" != "$linked" ] && [ "$linked" = 1 ] && log "status: USB host gone (udc state: $udc)"
 			fi
 			linked=$l
 		fi
+		[ "$manual" = 0 ] && restore_chg=0
 	fi
 
 	flashing=0
@@ -322,7 +357,7 @@ while :; do
 		was_flashing=1
 	fi
 
-	if [ "$bat_ready" = 1 ] && [ "$has_bat" = 1 ] && [ "$flashing" = 0 ]; then
+	if [ "$bat_ready" = 1 ] && [ "$has_bat" = 1 ] && [ "$flashing" = 0 ] && [ "$manual" = 0 ]; then
 		if [ -n "$cap" ]; then
 			if [ "$cap" -le 0 ]; then
 				bars=0
@@ -347,11 +382,12 @@ while :; do
 			fi
 
 			bkey="$mode:$bars"
-			if [ "$bkey" != "$prev_bars" ] || [ "$was_flashing" = 1 ]; then
+			if [ "$bkey" != "$prev_bars" ] || [ "$was_flashing" = 1 ] || [ "$restore_bat" = 1 ]; then
 				apply_white_bars "$mode" "$bars"
 				prev_bars=$bkey
 			fi
 			was_flashing=0
+			restore_bat=0
 		else
 			was_flashing=0
 		fi

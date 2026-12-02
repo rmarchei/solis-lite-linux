@@ -23,6 +23,8 @@ REPO=$(cd "$K7/.." && pwd)
 NS="$HERE/ns.sh"
 SANDBOX="$HERE/sandbox.sh"
 REPO_KEYRING="$K7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
+REPO_KEYRING_VER="$K7/deb-kernel/solis-archive-keyring/VERSION"
+REPO_SOURCES="$K7/deb-kernel/solis-archive-keyring/etc/apt/sources.list.d/solis.sources"
 IMG_UUID="5011501a-17e0-4d3b-9a13-000000000013"
 IMG_LABEL="solis-debian"
 IMG_EPOCH=1795478400
@@ -143,10 +145,10 @@ say "verifying input .deb packages in $DEB_DIR"
 (cd "$DEB_DIR" && sha256sum --strict -c SHA256SUMS) >/dev/null ||
 	die "SHA256SUMS verification failed in $DEB_DIR"
 
-META=$(python3 - "$DEB_DIR" "$WANT_REV" "$REPO_KEYRING" <<'PY'
+META=$(python3 - "$DEB_DIR" "$WANT_REV" "$REPO_KEYRING" "$REPO_KEYRING_VER" "$REPO_SOURCES" <<'PY'
 import io, os, re, subprocess, sys, tarfile
 
-deb_dir, want_rev, repo_keyring = sys.argv[1], sys.argv[2], sys.argv[3]
+deb_dir, want_rev, repo_keyring, repo_keyring_ver, repo_sources = sys.argv[1:6]
 
 def die(msg):
     sys.stderr.write(f"build-release: ERROR: {msg}\n")
@@ -212,9 +214,14 @@ rev = m.group(1)
 if want_rev and want_rev != rev:
     die(f"--rev {want_rev} does not match solis-system version {sys_ver}")
 
+with open(repo_keyring_ver, encoding="utf-8") as fh:
+    want_kr_ver = fh.read().strip()
+if not re.fullmatch(r"[0-9][A-Za-z0-9.+~-]{0,63}", want_kr_ver) or ".." in want_kr_ver or want_kr_ver.endswith("-"):
+    die(f"invalid version in {repo_keyring_ver}: {want_kr_ver!r}")
+
 kr_ver = pkgs["solis-archive-keyring"][1].get("Version", "")
-if kr_ver != sys_ver:
-    die(f"solis-archive-keyring Version {kr_ver!r} does not match solis-system {sys_ver!r}")
+if kr_ver != want_kr_ver:
+    die(f"solis-archive-keyring Version {kr_ver!r} does not match pinned {want_kr_ver!r} ({repo_keyring_ver})")
 
 ki_ver = pkgs[ki_pkg][1].get("Version", "")
 meta_ver = pkgs["linux-image-solis"][1].get("Version", "")
@@ -228,19 +235,24 @@ want_dep = f"{ki_pkg} (= {ki_ver})"
 if want_dep not in meta_dep:
     die(f"linux-image-solis Depends {meta_dep!r} does not require {want_dep!r}")
 
-# Verify embedded archive keyring in solis-archive-keyring matches repo keyring
+# Verify embedded archive keyring and APT source in solis-archive-keyring match repo files
 kr_path = os.path.join(deb_dir, pkgs["solis-archive-keyring"][0])
 _, data_raw = read_deb_member(kr_path, "data.tar")
 want_key = open(repo_keyring, "rb").read()
+want_sources = open(repo_sources, "rb").read()
 got_key = None
+got_sources = None
 with tarfile.open(fileobj=io.BytesIO(data_raw), mode="r:*") as tf:
     for m in tf.getmembers():
         norm = m.name.lstrip("./")
         if norm == "usr/share/keyrings/solis-archive-keyring.pgp":
             got_key = tf.extractfile(m).read()
-            break
+        elif norm == "etc/apt/sources.list.d/solis.sources":
+            got_sources = tf.extractfile(m).read()
 if got_key != want_key:
     die("solis-archive-keyring .deb keyring bytes do not match repository keyring")
+if got_sources != want_sources:
+    die("solis-archive-keyring .deb solis.sources bytes do not match repository solis.sources")
 
 print(f"REV={rev}")
 print(f"KREL={krel}")
