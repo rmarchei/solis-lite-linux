@@ -1089,6 +1089,7 @@ DEB_MODE=$DEB_MODE
 BOOT_MODE=$mode
 ROOT_DEVICE=$root
 BOOT_APPLY=1
+BOOT_APPLY_MODE=direct
 ID
 	chmod 444 "$DEB_BOOT_ID.new" && mv -f "$DEB_BOOT_ID.new" "$DEB_BOOT_ID"
 }

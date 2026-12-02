@@ -1,7 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-2.0-only
 #
-# On-device Debian boot-image builder, validator, and A/B update controller for
+# On-device Debian boot-image builder, validator, and update controller for
 # the Skyroam Solis Lite (MT6739 / Little Kernel ANDROID! boot format).
 #
 # Never writes to raw eMMC partitions directly: packs & validates the LK boot
@@ -9,15 +9,15 @@
 # /var/lib/solis/pending-boot/. When AUTO_APPLY=yes in /etc/solis/boot.conf
 # (the default) and the running boot image supports boot-apply, installing or
 # selecting a different kernel writes /var/lib/solis/boot-apply.meta so the
-# stage-3 initramfs automatically trial-boots the new kernel all the way into
-# Debian on recovery before promoting it to boot (with automatic watchdog
-# rollback to the untouched previous kernel if the trial fails).
+# stage-3 initramfs flashes the verified candidate directly to the boot slot
+# on the next reboot (under the kernel write_window guard) and boots straight
+# into the new kernel.
 #
 # Usage:
 #   solis-bootimg status [--verbose]
 #   solis-bootimg auto [on|off]
 #   solis-bootimg select <krel> [--no-apply]
-#   solis-bootimg apply [--reboot] [--retry]
+#   solis-bootimg apply [--reboot]
 #   solis-bootimg cancel
 #   solis-bootimg build <krel> [--output PATH] [--no-stage] [--no-arm|--force-arm]
 #   solis-bootimg verify <imgpath>
@@ -51,7 +51,7 @@ Usage: solis boot <command> [args...]
   status [--verbose]            Show running kernel, installed kernels, and update state
   auto [on|off]                 Show or toggle automatic kernel updates on reboot
   select <krel> [--no-apply]    Switch to an installed Solis kernel on next reboot
-  apply [--reboot] [--retry]    Arm staged kernel for next reboot (optionally reboot now)
+  apply [--reboot]              Arm staged kernel for next reboot (optionally reboot now)
   cancel                        Cancel a pending kernel update before rebooting
   build <krel> [--output PATH] [--no-stage] [--no-arm|--force-arm]
   verify <imgpath>
@@ -144,14 +144,8 @@ unsupported_reason() {
 	if [ "$(running_deb_mode)" = "loop" ]; then
 		echo "automatic on-device updates require direct ext4 rootfs mode (currently loop mode; migrate with kernel7/debian/migrate-to-ext4.sh or flash a release image)"
 	else
-		echo "running boot image predates automatic updates (flash r28 once over USB with './install.sh --tag r28 --mode boot-only'; future updates will apply automatically on reboot)"
+		echo "running boot image predates automatic updates (flash once over USB with './install.sh --mode boot-only'; future updates will apply automatically on reboot)"
 	fi
-}
-
-para_bcb_is_recovery() {
-	[ -z "$R" ] && [ -r /dev/mmcblk0p3 ] || return 1
-	pb_hex=$(dd if=/dev/mmcblk0p3 bs=512 count=1 2>/dev/null | dd bs=1 count=32 2>/dev/null | od -An -tx1 -v | tr -d ' \n')
-	[ "$pb_hex" = "626f6f742d7265636f7665727900000000000000000000000000000000000000" ]
 }
 
 read_auto_apply() {
@@ -183,39 +177,6 @@ candidate_matches_running() { # candidate_matches_running <meta_file>
 	return 0
 }
 
-find_next_boot_sysfs() {
-	if is_virt; then
-		nb_test=${SOLIS_BOOT_APPLY_NEXT_BOOT:-}
-		[ -n "$nb_test" ] || nb_test=$(virt_param SOLIS_BOOT_APPLY_NEXT_BOOT)
-		case "$nb_test" in
-		/run/*|/etc/*)
-			[ -e "$nb_test" ] || : > "$nb_test" 2>/dev/null || true
-			if [ -w "$nb_test" ]; then
-				printf '%s\n' "$nb_test"
-				return 0
-			fi
-			;;
-		esac
-	fi
-	for p in /sys/bus/platform/drivers/mt6357-pwrc/*; do
-		if [ -e "$p/next_boot" ]; then
-			printf '%s\n' "$p/next_boot"
-			return 0
-		fi
-	done
-	return 1
-}
-
-clear_rtc_next_boot_if_recovery() {
-	[ -z "$R" ] || return 0
-	nb=$(find_next_boot_sysfs 2>/dev/null || true)
-	if [ -n "$nb" ] && [ -r "$nb" ] && [ -w "$nb" ]; then
-		if [ "$(cat "$nb" 2>/dev/null || true)" = "recovery" ]; then
-			echo normal > "$nb" 2>/dev/null || true
-		fi
-	fi
-}
-
 LOCK_HELD=0
 acquire_lock() {
 	[ "$LOCK_HELD" = 1 ] && return 0
@@ -225,6 +186,108 @@ acquire_lock() {
 	exec 9> "$al_sp/.$al_sn.lock"
 	flock -w 120 9 || die "another solis-bootimg operation holds $al_sp/.$al_sn.lock"
 	LOCK_HELD=1
+}
+
+find_part_dev() { # find_part_dev <partname>
+	[ -z "$R" ] || return 1
+	for fpd_u in /sys/class/block/mmcblk0p*/uevent; do
+		[ -r "$fpd_u" ] || continue
+		if grep -qx "PARTNAME=$1" "$fpd_u" 2>/dev/null; then
+			fpd_d=${fpd_u%/uevent}
+			printf '/dev/%s\n' "${fpd_d##*/}"
+			return 0
+		fi
+	done
+	return 1
+}
+
+find_next_boot_sysfs() {
+	[ -z "$R" ] || return 1
+	if [ -n "${SOLIS_TEST_NEXT_BOOT:-}" ] && [ -e "$SOLIS_TEST_NEXT_BOOT" ]; then
+		printf '%s\n' "$SOLIS_TEST_NEXT_BOOT"
+		return 0
+	fi
+	for fnb_p in /sys/bus/platform/drivers/mt6357-pwrc/*; do
+		if [ -e "$fnb_p/next_boot" ]; then
+			printf '%s/next_boot\n' "$fnb_p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+# Read SHA-256 of the 2048-byte USB flash stamp page right after the canonical
+# boot image in /dev/mmcblk0p* (PARTNAME=boot). On offline roots (SOLIS_ROOT!=)
+# or non-eMMC hosts without a boot partition, returns 0 with empty stdout. On a
+# live Solis with a boot partition, FAILS CLOSED (returns 1) if the header/tail
+# cannot be read cleanly or if the boot image leaves no 2048-byte tail page.
+current_boot_tail_sha() {
+	[ -z "$R" ] || return 0
+	cbt_dev=$(find_part_dev boot 2>/dev/null) || return 0
+	[ -r "$cbt_dev" ] || return 1
+	cbt_hdr=$(mktemp) || return 1
+	if ! dd if="$cbt_dev" of="$cbt_hdr" bs=2048 count=1 2>/dev/null || [ "$(wc -c < "$cbt_hdr")" -ne 2048 ]; then
+		rm -f "$cbt_hdr"
+		return 1
+	fi
+	cbt_magic=$(od -An -tx1 -N8 "$cbt_hdr" 2>/dev/null | tr -d ' \n')
+	if [ "$cbt_magic" != "414e44524f494421" ]; then
+		rm -f "$cbt_hdr"
+		return 1
+	fi
+	cbt_ks=$(od -An -tu4 -j8 -N4 "$cbt_hdr" 2>/dev/null | tr -d ' \n')
+	cbt_rs=$(od -An -tu4 -j16 -N4 "$cbt_hdr" 2>/dev/null | tr -d ' \n')
+	cbt_ss=$(od -An -tu4 -j24 -N4 "$cbt_hdr" 2>/dev/null | tr -d ' \n')
+	cbt_pg=$(od -An -tu4 -j36 -N4 "$cbt_hdr" 2>/dev/null | tr -d ' \n')
+	cbt_hv=$(od -An -tu4 -j40 -N4 "$cbt_hdr" 2>/dev/null | tr -d ' \n')
+	rm -f "$cbt_hdr"
+	case "$cbt_ks:$cbt_rs:$cbt_ss:$cbt_pg:$cbt_hv" in
+	*[!0-9:]*) return 1 ;;
+	esac
+	[ "$cbt_pg" = 2048 ] && [ "$cbt_hv" = 0 ] && [ "$cbt_ss" = 0 ] && [ "$cbt_ks" -gt 0 ] && [ "$cbt_rs" -gt 0 ] || return 1
+	cbt_pages=$((1 + (cbt_ks + 2047) / 2048 + (cbt_rs + 2047) / 2048))
+	[ $(((cbt_pages + 1) * 2048)) -le 25165824 ] || return 1
+	cbt_tail=$(mktemp) || return 1
+	if ! dd if="$cbt_dev" of="$cbt_tail" bs=2048 skip="$cbt_pages" count=1 2>/dev/null || [ "$(wc -c < "$cbt_tail")" -ne 2048 ]; then
+		rm -f "$cbt_tail"
+		return 1
+	fi
+	cbt_sha=$(sha256sum "$cbt_tail" 2>/dev/null | cut -c1-64 || true)
+	rm -f "$cbt_tail"
+	case "$cbt_sha" in
+	[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+		printf '%s\n' "$cbt_sha"
+		return 0 ;;
+	esac
+	return 1
+}
+
+# On legacy r28/r29 kernels (BOOT_APPLY=1 without BOOT_APPLY_MODE=direct), if a
+# previous trial boot left candidate C in recovery, r29's normal boot refuses to
+# re-enter recovery unless PMIC next_boot=recovery is armed. Arm it cleanly so
+# 'solis boot apply' can retry an interrupted r28/r29 -> r30 upgrade on-device.
+arm_legacy_recovery_if_needed() { # arm_legacy_recovery_if_needed <sha> <bytes>
+	[ -z "$R" ] || return 0
+	[ -n "$BOOT_ID_FILE" ] && [ -r "$BOOT_ID_FILE" ] || return 0
+	[ "$(meta_get "$BOOT_ID_FILE" BOOT_APPLY)" = "1" ] || return 0
+	[ "$(meta_get "$BOOT_ID_FILE" BOOT_APPLY_MODE)" != "direct" ] || return 0
+	[ "$(running_boot_mode)" = "normal" ] || return 0
+	alr_rec=$(find_part_dev recovery 2>/dev/null) || return 0
+	[ -r "$alr_rec" ] || return 0
+	alr_tmp=$(mktemp) || return 0
+	alr_pages=$(($2 / 2048))
+	if dd if="$alr_rec" of="$alr_tmp" bs=2048 count="$alr_pages" 2>/dev/null &&
+	   [ "$(wc -c < "$alr_tmp")" -eq "$2" ] &&
+	   [ "$(sha256sum "$alr_tmp" 2>/dev/null | cut -c1-64)" = "$1" ]; then
+		rm -f "$alr_tmp"
+		alr_nb=$(find_next_boot_sysfs 2>/dev/null) || die "legacy recovery already holds candidate, but mt6357-pwrc next_boot sysfs is unavailable"
+		[ -w "$alr_nb" ] || die "cannot write $alr_nb to retry interrupted legacy update"
+		echo recovery > "$alr_nb" 2>/dev/null || die "failed to set $alr_nb=recovery"
+		[ "$(cat "$alr_nb" 2>/dev/null)" = "recovery" ] || die "$alr_nb readback mismatch"
+		return 0
+	fi
+	rm -f "$alr_tmp"
+	return 0
 }
 
 write_apply_meta_locked() { # write_apply_meta_locked <candidate_meta_file>
@@ -241,6 +304,13 @@ write_apply_meta_locked() { # write_apply_meta_locked <candidate_meta_file>
 	wm_from_tree=$(running_tree)
 	[ -n "$wm_sha" ] && [ -n "$wm_bytes" ] && [ -n "$wm_notes" ] && [ -n "$wm_tree" ] ||
 		die "incomplete candidate.meta in $wm_src"
+	case "$wm_bytes" in
+	''|0*|*[!0-9]*) die "invalid candidate byte length '$wm_bytes' in $wm_src" ;;
+	esac
+	[ "$wm_bytes" -le 25163776 ] ||
+		die "candidate boot image ($wm_bytes bytes) leaves no 2048-byte tail page for USB rollback protection"
+	wm_from_tail=$(current_boot_tail_sha) ||
+		die "failed to read current boot slot USB rollback stamp (refusing to arm update without same-tag rollback protection)"
 	wm_dir=$(dirname "$APPLY_META")
 	mkdir -p "$wm_dir"
 	wm_tmp=$(mktemp "$wm_dir/.boot-apply.meta.XXXXXX")
@@ -256,17 +326,19 @@ PKG_VER=$wm_pver
 EOF
 	[ -z "$wm_from_notes" ] || printf 'ARMED_FROM_NOTES=%s\n' "$wm_from_notes" >> "$wm_tmp"
 	[ -z "$wm_from_tree" ]  || printf 'ARMED_FROM_TREE=%s\n' "$wm_from_tree" >> "$wm_tmp"
+	[ -z "$wm_from_tail" ]  || printf 'ARMED_BOOT_TAIL=%s\n' "$wm_from_tail" >> "$wm_tmp"
 	chmod 0644 "$wm_tmp"
 	sync -- "$wm_tmp" 2>/dev/null || sync
 	mv -f "$wm_tmp" "$APPLY_META"
 	rm -f "$APPLY_TRIAL_OK" "$APPLY_FAILED"
 	sync -- "$wm_dir" 2>/dev/null || sync
+	arm_legacy_recovery_if_needed "$wm_sha" "$wm_bytes"
 }
 
 clear_apply_meta_locked() {
 	cm_dir=$(dirname "$APPLY_META")
 	cm_changed=0
-	for cm_f in "$APPLY_META" "$APPLY_TRIAL_OK"; do
+	for cm_f in "$APPLY_META" "$APPLY_TRIAL_OK" "$APPLY_FAILED"; do
 		if [ -e "$cm_f" ] || [ -L "$cm_f" ]; then
 			rm -f "$cm_f"
 			cm_changed=1
@@ -274,6 +346,10 @@ clear_apply_meta_locked() {
 	done
 	if [ "$cm_changed" = 1 ]; then
 		sync -- "$cm_dir" 2>/dev/null || sync
+	fi
+	cm_nb=$(find_next_boot_sysfs 2>/dev/null) || cm_nb=""
+	if [ -n "$cm_nb" ] && [ -w "$cm_nb" ] && [ "$(cat "$cm_nb" 2>/dev/null)" = "recovery" ]; then
+		echo normal > "$cm_nb" 2>/dev/null || true
 	fi
 }
 
@@ -425,7 +501,7 @@ EOF
 				armed_msg="staged only: $(unsupported_reason)."
 			elif [ "$arm_mode" = "force" ] || [ "$(read_auto_apply)" = "yes" ]; then
 				write_apply_meta_locked "$gen/candidate.meta"
-				armed_msg="armed for automatic A/B update on next reboot (run 'solis boot cancel' to skip)."
+				armed_msg="armed for automatic update on next reboot (run 'solis boot cancel' to skip)."
 			else
 				clear_apply_meta_locked
 				armed_msg="staged only (auto-apply is off; run 'solis boot apply' to activate)."
@@ -487,13 +563,9 @@ cmd_auto() {
 	if [ "$val" = "yes" ]; then
 		echo "solis boot: automatic kernel updates on reboot enabled (AUTO_APPLY=yes)."
 	else
-		if para_bcb_is_recovery; then
-			die "cannot disable/cancel while kernel promotion is mid-commit (BCB=boot-recovery); reboot to complete promotion first"
-		fi
 		was_armed=0
 		if [ -e "$APPLY_META" ] || [ -L "$APPLY_META" ]; then
 			clear_apply_meta_locked
-			clear_rtc_next_boot_if_recovery
 			was_armed=1
 		fi
 		if [ "$was_armed" = 1 ]; then
@@ -526,11 +598,9 @@ cmd_select() {
 
 cmd_apply() {
 	do_reboot=0
-	do_retry=0
 	while [ $# -gt 0 ]; do
 		case "$1" in
 		--reboot)  do_reboot=1; shift ;;
-		--retry)   do_retry=1; shift ;;
 		-h|--help) usage 0 ;;
 		*)         usage 2 ;;
 		esac
@@ -550,7 +620,6 @@ cmd_apply() {
 		fi
 		if [ "$(running_boot_mode)" = "normal" ] && candidate_matches_running "$STAGE_DIR/candidate.meta"; then
 			clear_apply_meta_locked
-			rm -f "$APPLY_FAILED"
 			echo "solis boot: staged candidate already matches the running kernel; nothing to apply."
 			return 0
 		fi
@@ -558,43 +627,10 @@ cmd_apply() {
 
 	cand_krel=$(meta_get "$STAGE_DIR/candidate.meta" KREL)
 	cand_rev=$(meta_get "$STAGE_DIR/candidate.meta" SOLIS_REV)
-	cand_sha=$(meta_get "$STAGE_DIR/candidate.meta" SHA256)
-	cand_bytes=$(meta_get "$STAGE_DIR/candidate.meta" BYTES)
 	cand_disp=$(fmt_krel "${cand_krel:-unknown}" "$cand_rev")
 
-	# Validate --retry preconditions BEFORE mutating durable state.
-	nb=""
-	if [ "$do_retry" = 1 ]; then
-		[ -z "$R" ] || die "--retry can only be used on the live device"
-		[ -r /dev/mmcblk0p2 ] || die "cannot read /dev/mmcblk0p2 (run as root)"
-		rec_sha=$(dd if=/dev/mmcblk0p2 bs=2048 count=$((cand_bytes / 2048)) 2>/dev/null | sha256sum | cut -c1-64)
-		[ "$rec_sha" = "$cand_sha" ] ||
-			die "recovery slot does not already hold this candidate; run 'solis boot apply' without --retry"
-		nb=$(find_next_boot_sysfs 2>/dev/null || true)
-		[ -n "$nb" ] && [ -w "$nb" ] || die "MT6357 next_boot sysfs interface not found"
-	elif [ -z "$R" ] && [ -r /dev/mmcblk0p2 ]; then
-		rec_sha=$(dd if=/dev/mmcblk0p2 bs=2048 count=$((cand_bytes / 2048)) 2>/dev/null | sha256sum | cut -c1-64)
-		if [ "$rec_sha" = "$cand_sha" ]; then
-			die "recovery slot already holds $cand_disp from an earlier trial; run 'solis boot apply --retry' to retry trial boot"
-		fi
-	fi
-
 	write_apply_meta_locked "$STAGE_DIR/candidate.meta"
-
-	if [ "$do_retry" = 1 ]; then
-		echo recovery > "$nb" || {
-			clear_apply_meta_locked
-			die "failed to arm next_boot=recovery"
-		}
-		[ "$(cat "$nb" 2>/dev/null)" = "recovery" ] || {
-			clear_apply_meta_locked
-			die "next_boot readback mismatch"
-		}
-		echo "solis boot: armed one-shot trial boot of $cand_disp from recovery."
-		do_reboot=1
-	else
-		echo "solis boot: armed $cand_disp for automatic A/B update on next reboot."
-	fi
+	echo "solis boot: armed $cand_disp for automatic update on next reboot."
 
 	if [ "$do_reboot" = 1 ]; then
 		echo "solis boot: rebooting now..."
@@ -610,19 +646,13 @@ cmd_apply() {
 cmd_cancel() {
 	[ $# -eq 0 ] || { [ "$1" = "-h" ] || [ "$1" = "--help" ] && usage 0 || usage 2; }
 	acquire_lock
-	if para_bcb_is_recovery; then
-		die "cannot cancel while kernel promotion is mid-commit (BCB=boot-recovery); reboot to complete promotion"
-	fi
 	had=0
 	if [ -e "$APPLY_META" ] || [ -L "$APPLY_META" ] ||
 	   [ -e "$APPLY_TRIAL_OK" ] || [ -L "$APPLY_TRIAL_OK" ] ||
 	   [ -e "$APPLY_FAILED" ] || [ -L "$APPLY_FAILED" ]; then
 		clear_apply_meta_locked
-		rm -f "$APPLY_FAILED"
-		sync -- "$(dirname "$APPLY_META")" 2>/dev/null || sync
 		had=1
 	fi
-	clear_rtc_next_boot_if_recovery
 	if [ "$had" = 1 ]; then
 		echo "solis boot: pending kernel update cancelled (next reboot will keep the current kernel)."
 	else
@@ -630,23 +660,13 @@ cmd_cancel() {
 	fi
 }
 
-release_trial_ssh() {
-	if [ -z "$R" ] && [ -e /run/solis-trial-booting ]; then
-		rm -f /run/solis-trial-booting
-		if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-			systemctl start --no-block ssh.service >/dev/null 2>&1 || true
-		fi
-	fi
-}
-
 cmd_finalize() {
 	[ $# -eq 0 ] || usage 2
-	[ -f "$APPLY_META" ] || { release_trial_ssh; return 0; }
+	acquire_lock
+	[ -f "$APPLY_META" ] || return 0
 	st_res=$(meta_get "$APPLY_STATUS_FILE" RESULT)
 	st_sha=$(meta_get "$APPLY_STATUS_FILE" SHA256)
 	am_sha=$(meta_get "$APPLY_META" SHA256)
-	am_notes=$(meta_get "$APPLY_META" NOTES_SHA256)
-	am_tree=$(meta_get "$APPLY_META" TREE_ID)
 	am_krel=$(meta_get "$APPLY_META" KREL)
 	am_rev=$(meta_get "$APPLY_META" SOLIS_REV)
 	am_disp=$(fmt_krel "${am_krel:-unknown}" "$am_rev")
@@ -657,114 +677,6 @@ cmd_finalize() {
 		virt_force=1
 	fi
 
-	# Boot 2: trial kernel booted all the way into Debian in recovery mode.
-	# Wait OUTSIDE the lock for enabled Wi-Fi/BT bring-up timers so `solis boot status`
-	# never blocks, then re-verify APPLY_META under the lock before writing trial-ok.
-	if [ "$bm" = "recovery" ] && [ "$st_res" = "trial-booting" ] && [ "$st_sha" = "$am_sha" ]; then
-		if [ "$virt_force" = 1 ] || candidate_matches_running "$APPLY_META"; then
-			if [ -z "$R" ] && ! is_virt; then
-				wait_for_timer_unit() { # <timer> <service> <max_uptime_s>
-					wt_tm=$1 wt_sv=$2 wt_max=$3
-					command -v systemctl >/dev/null 2>&1 || return 0
-					while :; do
-						wt_up=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-						[ "${wt_up:-0}" -lt "$wt_max" ] || break
-						wt_sa=$(systemctl is-active "$wt_sv" 2>/dev/null || true)
-						case "$wt_sa" in
-						active|failed) break ;;
-						activating) sleep 2; continue ;;
-						esac
-						wt_ts=$(systemctl show -P SubState "$wt_tm" 2>/dev/null || true)
-						if [ "$wt_ts" = "waiting" ] || [ "$wt_ts" = "running" ]; then
-							sleep 2
-						else
-							break
-						fi
-					done
-				}
-				wifi_mode=$(sed -n 's/^[[:space:]]*WIFI_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/wifi.conf 2>/dev/null | tail -n 1 | tr -d "\"'" || true)
-				bt_mode=$(sed -n 's/^[[:space:]]*BT_MODE=\([^[:space:]#]*\).*/\1/p' /etc/solis/bt.conf 2>/dev/null | tail -n 1 | tr -d "\"'" || true)
-				if [ -n "$wifi_mode" ] && [ "$wifi_mode" != "off" ]; then
-					wait_for_timer_unit solis-wifi.timer solis-wifi.service 90
-				fi
-				if [ -n "$bt_mode" ] && [ "$bt_mode" != "off" ]; then
-					wait_for_timer_unit solis-bt.timer solis-bt.service 120
-				fi
-				# Brief settle when neither radio is enabled.
-				up_now=$(cut -d. -f1 /proc/uptime 2>/dev/null || echo 0)
-				if [ "${up_now:-0}" -lt 8 ]; then
-					sleep $((8 - up_now))
-				fi
-			fi
-
-			acquire_lock
-			if [ ! -f "$APPLY_META" ] || [ "$(meta_get "$APPLY_META" SHA256)" != "$am_sha" ]; then
-				release_trial_ssh
-				echo "solis-bootimg: boot-apply.meta changed or cancelled during trial boot; aborting promotion" >&2
-				return 0
-			fi
-			tok_dir=$(dirname "$APPLY_TRIAL_OK")
-			tok_tmp=$(mktemp "$tok_dir/.boot-apply.trial-ok.XXXXXX")
-			cat > "$tok_tmp" <<EOF
-SHA256=$am_sha
-NOTES_SHA256=$am_notes
-TREE_ID=$am_tree
-KREL=$am_krel
-SOLIS_REV=$am_rev
-EOF
-			chmod 0644 "$tok_tmp"
-			sync -- "$tok_tmp" 2>/dev/null || sync
-			mv -f "$tok_tmp" "$APPLY_TRIAL_OK"
-			sync -- "$tok_dir" 2>/dev/null || sync
-
-			nb=$(find_next_boot_sysfs 2>/dev/null || true)
-			if [ -z "$nb" ] || [ ! -w "$nb" ]; then
-				release_trial_ssh
-				echo "solis-bootimg: trial boot healthy ($am_disp), but next_boot interface unavailable; staying in recovery Debian" >&2
-				return 1
-			fi
-			echo recovery > "$nb" || {
-				release_trial_ssh
-				echo "solis-bootimg: failed to arm next_boot=recovery after healthy trial boot" >&2
-				return 1
-			}
-			[ "$(cat "$nb" 2>/dev/null)" = "recovery" ] || {
-				release_trial_ssh
-				echo "solis-bootimg: next_boot readback mismatch after healthy trial boot" >&2
-				return 1
-			}
-			echo "solis-bootimg: trial boot healthy ($am_disp); armed promotion reboot"
-			if is_virt && [ "$(virt_param SOLIS_BOOT_APPLY_NO_REBOOT)" = "1" ]; then
-				return 0
-			fi
-			if [ -z "$R" ]; then
-				if [ -d /run/systemd/system ] && command -v systemctl >/dev/null 2>&1; then
-					systemctl --no-block reboot || { release_trial_ssh; return 1; }
-				else
-					reboot || { release_trial_ssh; return 1; }
-				fi
-			fi
-			return 0
-		fi
-		release_trial_ssh
-		echo "solis-bootimg: recovery trial boot identity mismatch; refusing to confirm trial" >&2
-		return 1
-	fi
-
-	release_trial_ssh
-	acquire_lock
-	[ -f "$APPLY_META" ] || return 0
-	[ "$(meta_get "$APPLY_META" SHA256)" = "$am_sha" ] || return 0
-
-	# Rollback: initramfs saw candidate in recovery without promotion.
-	if [ "$st_res" = "rollback" ] && [ "$st_sha" = "$am_sha" ]; then
-		rm -f "$APPLY_TRIAL_OK"
-		mv -f "$APPLY_META" "$APPLY_FAILED"
-		sync -- "$(dirname "$APPLY_FAILED")" 2>/dev/null || sync
-		echo "solis-bootimg: recorded rolled-back kernel update $am_disp in $APPLY_FAILED" >&2
-		return 0
-	fi
-
 	# Stale: boot slot changed externally via USB since update was armed.
 	if [ "$st_res" = "stale" ] && [ "$st_sha" = "$am_sha" ]; then
 		clear_apply_meta_locked
@@ -772,12 +684,18 @@ EOF
 		return 0
 	fi
 
-	# Boot 6: strict normal-mode completion (normal mode + RESULT=complete + matching SHA + running == target).
+	# Legacy r28/r29 rollback status (interrupted recovery handoff): disarm cleanly
+	# so the user is not stuck with a permanently pending warning.
+	if [ "$st_res" = "rollback" ] && [ "$st_sha" = "$am_sha" ]; then
+		clear_apply_meta_locked
+		echo "solis-bootimg: cleared interrupted legacy update $am_disp (flash over USB with './install.sh --mode boot-only' or upgrade again)" >&2
+		return 0
+	fi
+
+	# Completed update: normal mode + RESULT=complete + matching SHA + running == target.
 	if [ "$bm" = "normal" ] && [ "$st_res" = "complete" ] && [ "$st_sha" = "$am_sha" ]; then
 		if [ "$virt_force" = 1 ] || candidate_matches_running "$APPLY_META"; then
 			clear_apply_meta_locked
-			rm -f "$APPLY_FAILED"
-			sync -- "$(dirname "$APPLY_META")" 2>/dev/null || sync
 			echo "solis-bootimg: finalized kernel update ($am_disp active in normal boot)"
 		fi
 	fi
@@ -864,15 +782,9 @@ cmd_status() {
 			integ="MISMATCH"
 		fi
 		rn=$(running_notes)
-		if [ -f "$APPLY_FAILED" ] && [ "$(meta_get "$APPLY_FAILED" SHA256)" = "$csha" ]; then
-			state="ROLLED BACK (previous trial boot failed; run 'solis boot apply --retry' or 'solis boot cancel')"
-		elif [ -f "$APPLY_META" ] && [ "$(meta_get "$APPLY_META" SHA256)" = "$csha" ]; then
+		if [ -f "$APPLY_META" ] && [ "$(meta_get "$APPLY_META" SHA256)" = "$csha" ]; then
 			if candidate_matches_running "$APPLY_META"; then
-				if [ "$run_m" = "recovery" ]; then
-					state="trial boot active in recovery (promoting on reboot)"
-				else
-					state="applied (running new kernel)"
-				fi
+				state="applied (running new kernel)"
 			elif [ -n "$BOOT_ID_FILE" ] && [ -r "$BOOT_ID_FILE" ] && ! boot_apply_supported; then
 				state="staged ($(unsupported_reason))"
 			elif [ "$st_res" = "error" ] || [ "$st_res" = "invalid-meta" ] || [ "$st_res" = "deferred" ] || [ "$st_res" = "skipped" ]; then
@@ -916,9 +828,6 @@ cmd_clean() {
 	for mf in "$APPLY_META" "$APPLY_TRIAL_OK" "$APPLY_FAILED"; do
 		if [ -r "$mf" ] && [ "$(meta_get "$mf" KREL)" = "$krel" ]; then
 			rm -f "$mf"
-			if [ "$mf" = "$APPLY_META" ]; then
-				clear_rtc_next_boot_if_recovery
-			fi
 			sync -- "$(dirname "$mf")" 2>/dev/null || sync
 			echo "solis-bootimg: cleared $(basename "$mf") for removed kernel $krel"
 		fi

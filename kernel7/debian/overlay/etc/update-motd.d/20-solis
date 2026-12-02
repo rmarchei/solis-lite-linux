@@ -46,20 +46,14 @@ differs_running() { # differs_running <notes> <tree>
 	return 1
 }
 
-if [ -e "$R/run/solis-trial-booting" ]; then
-	printf "  Kernel update trial boot in progress -- verifying system, will auto-reboot to finish promotion\n\n"
-elif [ -r "$R/var/lib/solis/boot-apply.failed" ]; then
-	fk=$(sed -n 's/^KREL=//p' "$R/var/lib/solis/boot-apply.failed" 2>/dev/null | head -n 1 || true)
-	fr=$(sed -n 's/^SOLIS_REV=//p' "$R/var/lib/solis/boot-apply.failed" 2>/dev/null | head -n 1 || true)
-	printf "  WARNING: kernel update %s failed trial boot and rolled back (run 'solis boot status')\n\n" "$(fmt_krel "${fk:-unknown}" "$fr")"
-elif [ -r "$R/var/lib/solis/boot-apply.meta" ]; then
+if [ -r "$R/var/lib/solis/boot-apply.meta" ]; then
 	ak=$(sed -n 's/^KREL=//p' "$R/var/lib/solis/boot-apply.meta" 2>/dev/null | head -n 1 || true)
 	ar=$(sed -n 's/^SOLIS_REV=//p' "$R/var/lib/solis/boot-apply.meta" 2>/dev/null | head -n 1 || true)
 	an=$(sed -n 's/^NOTES_SHA256=//p' "$R/var/lib/solis/boot-apply.meta" 2>/dev/null | head -n 1 || true)
 	at=$(sed -n 's/^TREE_ID=//p' "$R/var/lib/solis/boot-apply.meta" 2>/dev/null | head -n 1 || true)
 	if differs_running "$an" "$at"; then
 		if [ "$can_auto" != 1 ]; then
-			printf "  Kernel update staged: %s (running boot image predates auto-apply; flash r28 once over USB)\n\n" "$(fmt_krel "${ak:-unknown}" "$ar")"
+			printf "  Kernel update staged: %s (running boot image predates auto-apply; flash once over USB)\n\n" "$(fmt_krel "${ak:-unknown}" "$ar")"
 		elif [ "$st_res" = "error" ] || [ "$st_res" = "invalid-meta" ] || [ "$st_res" = "deferred" ] || [ "$st_res" = "skipped" ]; then
 			printf "  WARNING: kernel update %s reported %s%s (run 'solis boot status -v')\n\n" "$(fmt_krel "${ak:-unknown}" "$ar")" "$st_res" "${st_reason:+ ($st_reason)}"
 		else
@@ -73,7 +67,7 @@ elif [ -r "$R/var/lib/solis/pending-boot/candidate.meta" ]; then
 	ct=$(sed -n 's/^TREE_ID=//p' "$R/var/lib/solis/pending-boot/candidate.meta" 2>/dev/null | head -n 1 || true)
 	if [ -n "$ck" ] && [ -n "$rn" ] && differs_running "$cn" "$ct"; then
 		if [ "$can_auto" != 1 ]; then
-			printf "  Kernel update staged: %s (running boot image predates auto-apply; flash r28 once over USB)\n\n" "$(fmt_krel "$ck" "$cr")"
+			printf "  Kernel update staged: %s (running boot image predates auto-apply; flash once over USB)\n\n" "$(fmt_krel "$ck" "$cr")"
 		else
 			printf "  Kernel update staged: %s (run 'solis boot apply')\n\n" "$(fmt_krel "$ck" "$cr")"
 		fi

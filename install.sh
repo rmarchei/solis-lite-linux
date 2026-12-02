@@ -1010,16 +1010,38 @@ verify_prefix "$WORK/$BOOT_NAME" "$rb_rec" "$BOOT_BYTES" "$BOOT_BYTES" "recovery
 rm -f "$rb_rec"
 
 # Step 7b: boot (write -> readback -> verify BEFORE touching userdata!)
+# Append a fresh 2048-byte random USB-flash stamp immediately after the
+# canonical Android boot image (ignored by LK, read by boot-apply) so USB
+# rollbacks even to the exact same release tag automatically disarm any stale
+# boot-apply.meta on userdata.
 say "[2/$([ "$MODE" = full ] && echo 3 || echo 2)] writing boot slot ($BOOT_NAME)..."
-run_mtk w boot "$WORK/$BOOT_NAME" || die "mtk.py w boot failed (recovery is verified good; userdata was NOT touched)"
+[ $((BOOT_BYTES + 2048)) -le "$BOOT_SLOT_BYTES" ] ||
+	die "boot image ($BOOT_BYTES bytes) leaves no 2048-byte tail page for USB rollback stamp (slot is $BOOT_SLOT_BYTES bytes)"
+boot_flash_img="$WORK/boot-stamped.img"
+boot_flash_bytes=$((BOOT_BYTES + 2048))
+python3 - "$WORK/$BOOT_NAME" "$boot_flash_img" <<'PY' || die "failed to prepare stamped boot image"
+import os, sys
+src, dst = sys.argv[1], sys.argv[2]
+with open(src, "rb") as fi, open(dst, "wb") as fo:
+    while True:
+        buf = fi.read(1 << 20)
+        if not buf:
+            break
+        fo.write(buf)
+    stamp = ("SOLIS-USB-STAMP=" + os.urandom(32).hex() + "\n").encode("ascii")
+    fo.write(stamp + b"\x00" * (2048 - len(stamp)))
+PY
+run_mtk w boot "$boot_flash_img" || { rm -f "$WORK/boot-stamped.img"; die "mtk.py w boot failed (recovery is verified good; userdata was NOT touched)"; }
 rb_boot="$WORK/rb_boot.img"
 : > "$rb_boot" && chmod 600 "$rb_boot"
 say "verifying boot slot readback..."
-run_mtk r boot "$rb_boot" || die "mtk.py r boot failed (recovery is verified good; userdata was NOT touched)"
+run_mtk r boot "$rb_boot" || { rm -f "$WORK/boot-stamped.img" "$rb_boot"; die "mtk.py r boot failed (recovery is verified good; userdata was NOT touched)"; }
 take_ownership "$rb_boot" 600
-verify_prefix "$WORK/$BOOT_NAME" "$rb_boot" "$BOOT_BYTES" "$BOOT_BYTES" "boot" ||
+verify_prefix "$boot_flash_img" "$rb_boot" "$boot_flash_bytes" "$boot_flash_bytes" "boot" || {
+	rm -f "$WORK/boot-stamped.img" "$rb_boot"
 	die "boot readback verification FAILED (recovery is verified good; userdata was NOT touched; refusing to continue)"
-rm -f "$rb_boot"
+}
+rm -f "$rb_boot" "$WORK/boot-stamped.img"
 
 # Step 7c: userdata (full mode only: write -> mandatory exact readback -> verify BEFORE reset!)
 if [ "$MODE" = "full" ]; then

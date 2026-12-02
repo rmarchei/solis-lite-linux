@@ -31,7 +31,7 @@ if [ -r "$HERE/pins.env" ]; then
 fi
 
 SOURCE_MODE="local"
-REV="29"
+REV="30"
 OUT_DIR="$K7/out/deb"
 BP_SUITE="${BACKPORTS_SUITE:-trixie-backports}"
 BP_PKG=""
@@ -398,6 +398,23 @@ Description: Skyroam Solis Lite userspace tools, boot hooks, systemd units, and 
  upgrades.
 EOF
 
+cat > "$SYS_STAGE/DEBIAN/preinst" <<'EOF'
+#!/bin/sh
+set -eu
+R=${SOLIS_ROOT:-}
+TRIAL_DROPIN="$R/etc/systemd/system/ssh.service.d/10-solis-trial.conf"
+TRIAL_BAK="$R/var/lib/solis/.10-solis-trial.conf.solis-preserve"
+R29_TRIAL_SHA="9e382accdca157a2757b42710a24b0282e5ce3dc82905d413509f835b18b35f9"
+if [ "${1:-}" = upgrade ] && [ -f "$TRIAL_DROPIN" ] && [ ! -L "$TRIAL_DROPIN" ]; then
+	if [ "$(sha256sum "$TRIAL_DROPIN" 2>/dev/null | cut -c1-64)" != "$R29_TRIAL_SHA" ]; then
+		install -d -m 755 "$R/var/lib/solis"
+		cp -p "$TRIAL_DROPIN" "$TRIAL_BAK"
+	fi
+fi
+exit 0
+EOF
+chmod 755 "$SYS_STAGE/DEBIAN/preinst"
+
 cat > "$SYS_STAGE/DEBIAN/postinst" <<'EOF'
 #!/bin/sh
 set -eu
@@ -435,13 +452,23 @@ if [ "${1:-}" = configure ]; then
 		install -d -m 755 "$R/etc/systemd/system-generators"
 		ln -s /usr/share/solis-system/gpt-auto-generator.mask "$gen"
 	fi
-	# Retire legacy bring-up units removed in solis26+ when upgrading older roots
+	# Retire legacy bring-up units removed in solis26+ and r29 trial SSH hold drop-in
 	for want in \
 		"$R/etc/systemd/system/sysinit.target.wants/solis-failsafe.service" \
 		"$R/etc/systemd/system/sysinit.target.wants/solis-rtc-clock.service" \
 		"$R/etc/systemd/system/timers.target.wants/solis-boot-report.timer"; do
 		[ -L "$want" ] && rm -f "$want"
 	done
+	trial_dropin="$R/etc/systemd/system/ssh.service.d/10-solis-trial.conf"
+	trial_bak="$R/var/lib/solis/.10-solis-trial.conf.solis-preserve"
+	if [ -f "$trial_bak" ]; then
+		install -d -m 755 "$R/etc/systemd/system/ssh.service.d"
+		mv -f "$trial_bak" "$trial_dropin"
+	elif [ -f "$trial_dropin" ] &&
+	     [ "$(sha256sum "$trial_dropin" 2>/dev/null | cut -c1-64)" = "9e382accdca157a2757b42710a24b0282e5ce3dc82905d413509f835b18b35f9" ]; then
+		rm -f "$trial_dropin"
+		rmdir "$R/etc/systemd/system/ssh.service.d" 2>/dev/null || true
+	fi
 	# Remove obsolete package-created /usr/local/sbin symlinks only if they
 	# still point to the retired /usr/local/lib/solis targets.
 	for cmd in wifi bt; do
@@ -519,6 +546,13 @@ set -eu
 R=${SOLIS_ROOT:-}
 gen=$R/etc/systemd/system-generators/systemd-gpt-auto-generator
 case "${1:-}" in
+abort-upgrade)
+	trial_bak="$R/var/lib/solis/.10-solis-trial.conf.solis-preserve"
+	if [ -f "$trial_bak" ]; then
+		install -d -m 755 "$R/etc/systemd/system/ssh.service.d"
+		mv -f "$trial_bak" "$R/etc/systemd/system/ssh.service.d/10-solis-trial.conf"
+	fi
+	;;
 remove | purge)
 	if [ -L "$gen" ] && [ "$(readlink "$gen")" = /usr/share/solis-system/gpt-auto-generator.mask ]; then
 		rm -f "$gen"

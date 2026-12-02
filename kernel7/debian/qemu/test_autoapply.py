@@ -1,33 +1,29 @@
 """
-End-to-end ARM32 QEMU tests for automatic on-device A/B kernel updates
-(stage-3 initramfs /etc/solis/boot-apply + unmodified /etc/solis/solis-flash
-+ Debian solis-bootimg / solis-boot-finalize.service):
+End-to-end ARM32 QEMU tests for direct on-device kernel updates
+(stage-3 initramfs /etc/solis/boot-apply + Debian solis-bootimg / solis-boot-finalize.service):
 
-  A1  Full 6-boot automatic A/B upgrade:
-        Boot 1 (normal)   -> write-recovery + next_boot=recovery
-        Boot 2 (recovery) -> REAL Debian trial boot + solis-boot-finalize writes
-                             boot-apply.trial-ok & arms next_boot=recovery
-        Boot 3 (recovery) -> S0 bcb-set (boot still orig)
-        Boot 4 (recovery) -> S1 write-boot (boot==C, BCB=set)
-        Boot 5 (recovery) -> S2 bcb-clear (BCB=0, boot==rec==C)
-        Boot 6 (normal)   -> Debian boot with RESULT=complete & boot-apply.meta removed
-  A2  Bad-kernel automatic rollback (trial boot failed before trial-ok ->
-      normal sees rec==C && boot!=C && BCB==clear -> refuses retry with zero
-      flash writes, boots Debian on old kernel, records boot-apply.failed & warns)
-  A3  Mid-write-boot power-loss recovery during S1 (corrupted boot + BCB==set ->
-      recovery auto-recovers S1 write-boot + S2 bcb-clear)
-  A4  Safety refusals: /.disable-debian skips auto-apply bit-for-bit unchanged;
-      1-byte tampered candidate.img rejected before touching flash
+  A1  Direct single-flash kernel upgrade:
+        Boot 1 (normal) -> verify candidate in RAM, unlock ONLY boot via kernel
+                           write_window, O_DIRECT write + read-back SHA-256 verify,
+                           relock force_ro=1, reboot (recovery & para untouched)
+        Boot 2 (normal) -> Debian boots on new kernel, RESULT=complete, SSH active,
+                           solis-boot-finalize removes boot-apply.meta
+  A1b Transition compatibility from legacy r28/r29 A/B initramfs:
+        Booted in mode=recovery with run_match=yes and boot!=target -> flashes
+        boot directly and reboots straight into normal mode
+  A2  /.disable-debian bypass: skips update, enters rescue shell, card bit-for-bit unchanged
+  A3  1-byte tampered candidate.img: rejected before unlocking eMMC, zero flash writes
+  A4  Corrupt ANDROID! magic (with valid meta SHA-256): rejected before unlocking eMMC
   A5  Malformed BYTES=020480000 (octal crash guard): does NOT crash PID 1,
       records RESULT=invalid-meta, boots Debian cleanly with zero flash writes
-  A6  Torn BCB self-healing in normal mode (torn-clear after S2, torn-set after S0)
-  A7  Stale ARMED_FROM_NOTES guard: refuses to overwrite externally flashed boot slot
-      and finalizer removes stale boot-apply.meta
+  A6  Stale ARMED_FROM_NOTES guard: refuses to overwrite externally USB-flashed
+      boot slot and finalizer removes stale boot-apply.meta
 """
 import hashlib
 import os
 import re
 import shutil
+import struct
 import subprocess
 import tempfile
 from pathlib import Path
@@ -97,7 +93,6 @@ def _inject_userdata(card, cand_bytes, meta_text, disable_debian=False):
         motd_src = K7 / "debian/overlay/etc/update-motd.d/20-solis"
         bconf_src = K7 / "debian/overlay/etc/solis/boot.conf"
         bfin_src = K7 / "debian/overlay/etc/systemd/system/solis-boot-finalize.service"
-        sshtrial_src = K7 / "debian/overlay/etc/systemd/system/ssh.service.d/10-solis-trial.conf"
         cmds = [
             "mkdir /var/lib/solis",
             "mkdir /var/lib/solis/.pending-boot.qa",
@@ -126,9 +121,7 @@ def _inject_userdata(card, cand_bytes, meta_text, disable_debian=False):
             f"write {bconf_src} /etc/solis/boot.conf",
             "rm /etc/systemd/system/solis-boot-finalize.service",
             f"write {bfin_src} /etc/systemd/system/solis-boot-finalize.service",
-            "mkdir /etc/systemd/system/ssh.service.d",
             "rm /etc/systemd/system/ssh.service.d/10-solis-trial.conf",
-            f"write {sshtrial_src} /etc/systemd/system/ssh.service.d/10-solis-trial.conf",
             "rm /etc/systemd/system/multi-user.target.wants/solis-boot-finalize.service",
             "symlink /etc/systemd/system/multi-user.target.wants/solis-boot-finalize.service /etc/systemd/system/solis-boot-finalize.service",
         ]
@@ -204,7 +197,7 @@ def _boot_debian_and_run(card, name, dtb_mode, cmd, extra_conf="", timeout=220):
 
 
 def test_autoapply(check):
-    print("\n== automatic on-device A/B kernel update (boot-apply + solis-flash)", flush=True)
+    print("\n== direct on-device kernel update (boot-apply)", flush=True)
     orig_boot = (K7 / "boot_mainline7_debian.img").read_bytes()
     cand_boot = (K7 / "boot_mainline7_debian_wifi.img").read_bytes()
     b_len, b_sha, b_secs = len(orig_boot), _sha(orig_boot), len(orig_boot) // 512
@@ -220,8 +213,8 @@ def test_autoapply(check):
 
     meta_text = (
         f"KREL=7.3.6-solis-wifi7\n"
-        f"SOLIS_REV=r28\n"
-        f"PKG_VER=7.3.6-solis28\n"
+        f"SOLIS_REV=r30\n"
+        f"PKG_VER=7.3.6-solis30\n"
         f"IMAGE=/boot/solis-boot-7.3.6-solis-wifi7.img\n"
         f"SHA256={c_sha}\n"
         f"BYTES={c_len}\n"
@@ -230,229 +223,208 @@ def test_autoapply(check):
         f"BOOT_BUNDLE_ID={cand_bid}\n"
     )
 
-    # --- A1: Full 6-boot happy-path automatic A/B kernel upgrade with REAL Debian trial gate ---
+    # --- A1: Direct single-flash kernel update (Boot 1 flashes boot, Boot 2 boots new kernel) ---
     card1 = _seed_direct_card("aa-A1", orig_boot, cand_boot, meta_text)
     p0 = WORK / "work-aa-A1-p0.img"
     shutil.copyfile(card1, p0)
-    para_tail_0 = read_sectors(card1, PARA_START, 1)[32:]
-    env_pic_0 = (read_sectors(card1, PARA_START + 256, 64), read_sectors(card1, PARA_START + 512, 1))
 
-    # Boot 1: normal mode -> writes recovery + arms /run/sim-next-boot -> halts
     t1, d1 = _run_step_boot(
         card1, "A1-b1", "normal",
-        extra_conf="SOLIS_BOOT_APPLY_NEXT_BOOT=/run/sim-next-boot\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
+        extra_conf="SOLIS_BOOT_APPLY_NO_REBOOT=1",
     )
-    check("A1 Boot 1 (normal -> write-recovery): wrote verified candidate to recovery, armed next_boot=recovery, boot & para untouched",
-          d1 and "recovery verified & next_boot=recovery armed" in t1
-          and sha_region(card1, REC_START, c_secs) == c_sha
-          and sha_region(card1, BOOT_START, b_secs) == b_sha
-          and read_sectors(card1, PARA_START, 1)[:32] == b"\x00" * 32
-          and _sha_card_except(card1, [(REC_START, c_secs)]) == _sha_card_except(p0, [(REC_START, c_secs)]),
+    check("A1 Boot 1 (normal -> direct write-boot): flashed & read-back verified boot slot; recovery, para & rest of card untouched",
+          d1 and "boot slot flashed & read-back verified" in t1
+          and sha_region(card1, BOOT_START, c_secs) == c_sha
+          and sha_region(card1, REC_START, b_secs) == b_sha
+          and _sha_card_except(card1, [(BOOT_START, c_secs)]) == _sha_card_except(p0, [(BOOT_START, c_secs)]),
           t1[-400:])
 
-    # Save snapshot right after Boot 1 (before trial-ok) for A2 (bad-kernel rollback test!)
-    card2 = WORK / "work-aa-A2.img"
-    shutil.copyfile(card1, card2)
-
-    # Boot 2: recovery mode -> REAL Debian trial boot (NO promotion yet! SSH held by 10-solis-trial.conf; solis-boot-finalize writes trial-ok & arms next_boot=recovery)
-    ok2_trial, out2_trial, t2_trial = _boot_debian_and_run(
-        card1, "A1-b2-trial", "recovery",
+    ok2, out2, t2 = _boot_debian_and_run(
+        card1, "A1-b2-done", "normal",
+        "systemctl is-system-running --wait >/dev/null 2>&1 || true; "
         "cat /run/solis-boot-apply.status; "
         "grep '^BOOT_APPLY=' /run/solis-boot.id; "
         "printf 'SSH_ACTIVE=%s\\n' \"$(systemctl is-active ssh.service 2>/dev/null || true)\"; "
-        "cat /var/lib/solis/boot-apply.trial-ok; "
-        "printf 'NEXT_BOOT=%s\\n' \"$(cat /run/sim-next-boot 2>/dev/null)\"",
-        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NEXT_BOOT=/run/sim-next-boot\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
-    )
-    check("A1 Boot 2 (recovery -> real Debian trial): boots full Debian with SSH held, writes boot-apply.trial-ok & arms next_boot=recovery, boot & para untouched",
-          ok2_trial and "RESULT=trial-booting" in out2_trial
-          and "BOOT_APPLY=1" in out2_trial
-          and "SSH_ACTIVE=inactive" in out2_trial
-          and f"SHA256={c_sha}" in out2_trial
-          and "NEXT_BOOT=recovery" in out2_trial
-          and sha_region(card1, BOOT_START, b_secs) == b_sha
-          and read_sectors(card1, PARA_START, 1)[:32] == b"\x00" * 32,
-          out2_trial[-500:] if out2_trial else t2_trial[-400:])
-
-    # Boot 3: recovery mode (trial-ok present!) -> S0 bcb-set
-    t3, d3 = _run_step_boot(
-        card1, "A1-b3-s0", "recovery",
-        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
-    )
-    check("A1 Boot 3 (recovery S0 -> bcb-set): set BCB=boot-recovery after Debian trial confirmation, boot still orig, ENV/PICACHU untouched",
-          d3 and "promote-step verified" in t3
-          and read_sectors(card1, PARA_START, 1)[:32] == b"boot-recovery" + b"\x00" * 19
-          and read_sectors(card1, PARA_START, 1)[32:] == para_tail_0
-          and (read_sectors(card1, PARA_START + 256, 64), read_sectors(card1, PARA_START + 512, 1)) == env_pic_0
-          and sha_region(card1, BOOT_START, b_secs) == b_sha,
-          t3[-400:])
-
-    # Save snapshot right after Boot 3 for A3 (mid-write-boot power-loss recovery test!)
-    card3 = WORK / "work-aa-A3.img"
-    shutil.copyfile(card1, card3)
-
-    # Boot 4: recovery mode -> S1 write-boot
-    t4, d4 = _run_step_boot(
-        card1, "A1-b4-s1", "recovery",
-        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
-    )
-    check("A1 Boot 4 (recovery S1 -> write-boot): promoted verified candidate to boot, BCB still set",
-          d4 and "promote-step verified" in t4
-          and sha_region(card1, BOOT_START, c_secs) == c_sha
-          and sha_region(card1, REC_START, c_secs) == c_sha
-          and read_sectors(card1, PARA_START, 1)[:32] == b"boot-recovery" + b"\x00" * 19,
-          t4[-400:])
-
-    # Boot 5: recovery mode -> S2 bcb-clear
-    t5, d5 = _run_step_boot(
-        card1, "A1-b5-s2", "recovery",
-        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
-    )
-    check("A1 Boot 5 (recovery S2 -> bcb-clear): cleared BCB to 32 zero bytes, boot==rec==candidate",
-          d5 and "promote-step verified" in t5
-          and read_sectors(card1, PARA_START, 1)[:32] == b"\x00" * 32
-          and read_sectors(card1, PARA_START, 1)[32:] == para_tail_0
-          and sha_region(card1, BOOT_START, c_secs) == c_sha
-          and sha_region(card1, REC_START, c_secs) == c_sha,
-          t5[-400:])
-
-    # Boot 6: normal mode -> RESULT=complete + SSH active + solis-boot-finalize REMOVES boot-apply.meta & boot-apply.trial-ok!
-    ok6, out6, t6 = _boot_debian_and_run(
-        card1, "A1-b6-done", "normal",
-        "cat /run/solis-boot-apply.status; "
-        "printf 'SSH_ACTIVE=%s\\n' \"$(systemctl is-active ssh.service 2>/dev/null || true)\"; "
-        "if [ ! -e /var/lib/solis/boot-apply.meta ] && [ ! -e /var/lib/solis/boot-apply.trial-ok ]; then echo MARKERS_CLEARED; else ls -la /var/lib/solis/boot-apply.*; fi",
+        "if [ ! -e /var/lib/solis/boot-apply.meta ]; then echo META''_CLEARED; else ls -la /var/lib/solis/boot-apply.*; fi",
         extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1",
     )
-    check("A1 Boot 6 (normal S3 -> Debian finalized): RESULT=complete, SSH active, and boot-apply.meta + trial-ok removed",
-          ok6 and "RESULT=complete" in out6 and f"SHA256={c_sha}" in out6 and "SSH_ACTIVE=active" in out6 and "MARKERS_CLEARED" in out6,
-          out6[-500:] if out6 else t6[-400:])
+    check("A1 Boot 2 (normal -> Debian finalized): RESULT=complete, SSH active, and boot-apply.meta removed",
+          ok2 and "RESULT=complete" in out2 and f"SHA256={c_sha}" in out2
+          and "BOOT_APPLY=1" in out2 and "SSH_ACTIVE=active" in out2
+          and re.search(r"^META_CLEARED$", out2, re.M) is not None,
+          out2[-500:] if out2 else t2[-400:])
     card1.unlink(missing_ok=True)
     p0.unlink(missing_ok=True)
 
-    # --- A2: Bad-kernel automatic rollback (NO infinite loop!) ---
-    out_before_a2 = outside_userdata(card2)
-    ok2, out2, t2_rb = _boot_debian_and_run(
-        card2, "A2-rollback", "normal",
-        "cat /run/solis-boot-apply.status; "
-        "ls -la /var/lib/solis/boot-apply.* 2>&1; "
-        "solis boot status; "
-        "/etc/update-motd.d/20-solis",
+    # --- A1b: Transition compatibility when upgrading from legacy r28/r29 (booted in recovery mode) ---
+    card1b = _seed_direct_card("aa-A1b", orig_boot, cand_boot, meta_text, rec_bytes=cand_boot)
+    p1b = WORK / "work-aa-A1b-p0.img"
+    shutil.copyfile(card1b, p1b)
+    t1b, d1b = _run_step_boot(
+        card1b, "A1b-rec-upgrade", "recovery",
+        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
     )
-    check("A2 (bad-kernel rollback): refuses retry with zero flash writes, boots Debian on old kernel, records boot-apply.failed & warns",
-          ok2 and outside_userdata(card2) == out_before_a2
-          and "RESULT=rollback" in out2
-          and "boot-apply.failed" in out2
-          and "ROLLED BACK" in out2
-          and "failed trial boot and rolled back" in out2,
-          out2[-600:] if out2 else t2_rb[-400:])
+    check("A1b (r28/r29 -> r30 recovery transition): flashes boot directly when booted in recovery with run_match=yes",
+          d1b and "boot slot flashed & read-back verified" in t1b
+          and sha_region(card1b, BOOT_START, c_secs) == c_sha
+          and _sha_card_except(card1b, [(BOOT_START, c_secs)]) == _sha_card_except(p1b, [(BOOT_START, c_secs)]),
+          t1b[-400:])
+    card1b.unlink(missing_ok=True)
+    p1b.unlink(missing_ok=True)
+
+    # --- A1c: Legacy r28/r29 boot-recovery BCB left in para is healed when boot==target ---
+    card1c = _seed_direct_card("aa-A1c", cand_boot, cand_boot, meta_text, rec_bytes=cand_boot, bcb_cmd=b"boot-recovery")
+    para_tail_1c = read_sectors(card1c, PARA_START, 1)[32:]
+    t1c, d1c = _run_step_boot(
+        card1c, "A1c-legacy-bcb", "recovery",
+        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
+    )
+    check("A1c (legacy boot-recovery BCB heal): clears leftover para BCB in recovery when boot==target",
+          d1c and "legacy BCB cleared" in t1c
+          and read_sectors(card1c, PARA_START, 1)[:32] == b"\x00" * 32
+          and read_sectors(card1c, PARA_START, 1)[32:] == para_tail_1c
+          and sha_region(card1c, BOOT_START, c_secs) == c_sha,
+          t1c[-400:])
+    card1c.unlink(missing_ok=True)
+
+    # --- A2: /.disable-debian skips auto-apply cleanly with card bit-for-bit unchanged ---
+    card2 = _seed_direct_card("aa-A2", orig_boot, cand_boot, meta_text, disable_debian=True)
+    sha2_before = sha_region(card2, 0, CARD)
+    rd2 = initrd_with("aa-A2", {})
+    m2 = Machine(card2, "aa-A2", qemu_args=("-dtb", str(virt_dtb("normal"))),
+                 serial=True, initrd=rd2)
+    try:
+        hit_rescue = bool(m2.expect(r"continuing as the rescue system", 90))
+        m2.kill()
+    finally:
+        rd2.unlink(missing_ok=True)
+    check("A2 (/.disable-debian bypass): skips boot-apply, enters rescue shell, card bit-for-bit unchanged",
+          hit_rescue and sha_region(card2, 0, CARD) == sha2_before)
     card2.unlink(missing_ok=True)
 
-    # --- A3: Power-loss mid-write-boot recovery during S1 ---
-    _write_sectors(card3, BOOT_START, b"\xaa" * 65536)
-    t3a, d3a = _run_step_boot(
-        card3, "A3-s1", "recovery",
-        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
-    )
-    t3b, d3b = _run_step_boot(
-        card3, "A3-s2", "recovery",
-        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
-    )
-    check("A3 (mid-write-boot power loss): recovery auto-recovers corrupted boot slot (S1) and clears BCB (S2)",
-          d3a and d3b
-          and sha_region(card3, BOOT_START, c_secs) == c_sha
-          and sha_region(card3, REC_START, c_secs) == c_sha
-          and read_sectors(card3, PARA_START, 1)[:32] == b"\x00" * 32
-          and (read_sectors(card3, PARA_START + 256, 64), read_sectors(card3, PARA_START + 512, 1)) == env_pic_0,
-          t3a[-300:] + "\n" + t3b[-300:])
-    card3.unlink(missing_ok=True)
-
-    # --- A4a: /.disable-debian skips auto-apply cleanly with card bit-for-bit unchanged ---
-    card4a = _seed_direct_card("aa-A4a", orig_boot, cand_boot, meta_text, disable_debian=True)
-    sha4a_before = sha_region(card4a, 0, CARD)
-    rd4a = initrd_with("aa-A4a", {})
-    m4a = Machine(card4a, "aa-A4a", qemu_args=("-dtb", str(virt_dtb("normal"))),
-                  serial=True, initrd=rd4a)
-    try:
-        hit_rescue = bool(m4a.expect(r"continuing as the rescue system", 90))
-        m4a.kill()
-    finally:
-        rd4a.unlink(missing_ok=True)
-    check("A4a (/.disable-debian bypass): skips boot-apply, enters rescue shell, card bit-for-bit unchanged",
-          hit_rescue and sha_region(card4a, 0, CARD) == sha4a_before)
-    card4a.unlink(missing_ok=True)
-
-    # --- A4b: Tampered candidate.img rejected before touching flash ---
+    # --- A3: 1-byte tampered candidate.img rejected before unlocking eMMC ---
     bad_cand = bytearray(cand_boot)
     bad_cand[4096] ^= 0xff
-    card4b = _seed_direct_card("aa-A4b", orig_boot, bytes(bad_cand), meta_text)
-    out_before_4b = outside_userdata(card4b)
-    ok4b, out4b, t4b = _boot_debian_and_run(
-        card4b, "A4b-tamper", "normal",
+    card3 = _seed_direct_card("aa-A3", orig_boot, bytes(bad_cand), meta_text)
+    out_before_3 = outside_userdata(card3)
+    ok3, out3, t3 = _boot_debian_and_run(
+        card3, "A3-tamper", "normal",
         "cat /run/solis-boot-apply.status",
     )
-    check("A4b (tampered candidate.img): rejected SHA-256 mismatch, zero writes outside userdata, boots Debian on safe old kernel",
+    check("A3 (tampered candidate.img): rejected SHA-256 mismatch, zero writes outside userdata, boots Debian on safe old kernel",
+          ok3 and outside_userdata(card3) == out_before_3
+          and "RESULT=error" in out3 and "REASON=candidate-invalid" in out3,
+          out3[-400:] if out3 else t3[-400:])
+    card3.unlink(missing_ok=True)
+
+    # --- A4: Corrupt ANDROID! header magic (even with matching meta SHA-256) rejected before unlocking eMMC ---
+    bad_hdr = bytearray(cand_boot)
+    bad_hdr[0:8] = b"NOTANDR!"
+    bad_hdr_bytes = bytes(bad_hdr)
+    bad_hdr_meta = re.sub(r"^SHA256=.*$", f"SHA256={_sha(bad_hdr_bytes)}", meta_text, flags=re.M)
+    card4 = _seed_direct_card("aa-A4", orig_boot, bad_hdr_bytes, bad_hdr_meta)
+    out_before_4 = outside_userdata(card4)
+    ok4, out4, t4 = _boot_debian_and_run(
+        card4, "A4-badhdr", "normal",
+        "cat /run/solis-boot-apply.status",
+    )
+    check("A4 (corrupt ANDROID! header with matching SHA-256): rejected before unlocking eMMC, zero flash writes",
+          ok4 and outside_userdata(card4) == out_before_4
+          and "RESULT=error" in out4 and "REASON=candidate-invalid" in out4,
+          out4[-400:] if out4 else t4[-400:])
+    card4.unlink(missing_ok=True)
+
+    # --- A4b: Invalid FDT off_dt_struct (with valid magic/totalsize/gzip/SHA-1/SHA-256) rejected ---
+    bad_fdt = bytearray(cand_boot)
+    ks = struct.unpack_from("<I", bad_fdt, 8)[0]
+    rs = struct.unpack_from("<I", bad_fdt, 16)[0]
+    pk = ((ks + 2047) // 2048) * 2048
+    ko, ro = 2048, 2048 + pk
+    zs, ze = struct.unpack_from("<II", bad_fdt, ko + 40)
+    dtb_off = ko + (ze - zs)
+    dtb_sz = struct.unpack_from(">I", bad_fdt, dtb_off + 4)[0]
+    struct.pack_into(">I", bad_fdt, dtb_off + 8, dtb_sz + 64)  # out-of-bounds off_dt_struct
+    hdr_sha1 = hashlib.sha1(
+        bytes(bad_fdt[ko:ko + ks]) + struct.pack("<I", ks)
+        + bytes(bad_fdt[ro:ro + rs]) + struct.pack("<II", rs, 0)
+    ).digest()
+    bad_fdt[576:596] = hdr_sha1
+    bad_fdt_bytes = bytes(bad_fdt)
+    bad_fdt_meta = re.sub(r"^SHA256=.*$", f"SHA256={_sha(bad_fdt_bytes)}", meta_text, flags=re.M)
+    card4b = _seed_direct_card("aa-A4b", orig_boot, bad_fdt_bytes, bad_fdt_meta)
+    out_before_4b = outside_userdata(card4b)
+    ok4b, out4b, t4b = _boot_debian_and_run(
+        card4b, "A4b-badfdt", "normal",
+        "cat /run/solis-boot-apply.status",
+    )
+    check("A4b (invalid FDT off_dt_struct with valid SHA-1 & SHA-256): rejected before unlocking eMMC, zero flash writes",
           ok4b and outside_userdata(card4b) == out_before_4b
-          and "RESULT=error" in out4b and "REASON=candidate-sha-mismatch" in out4b,
+          and "RESULT=error" in out4b and "REASON=candidate-invalid" in out4b,
           out4b[-400:] if out4b else t4b[-400:])
     card4b.unlink(missing_ok=True)
 
-    # --- A5: Malformed BYTES=020480000 (octal crash regression guard, Claude M3) ---
+    # --- A5: Malformed BYTES=020480000 (octal crash regression guard) ---
     bad_octal_meta = re.sub(r"^BYTES=.*$", "BYTES=020480000", meta_text, flags=re.M)
     card5 = _seed_direct_card("aa-A5", orig_boot, cand_boot, bad_octal_meta)
     out_before_5 = outside_userdata(card5)
-    ok5, out5, t5_oct = _boot_debian_and_run(
+    ok5, out5, t5 = _boot_debian_and_run(
         card5, "A5-octal", "normal",
         "cat /run/solis-boot-apply.status",
     )
     check("A5 (malformed octal BYTES=020480000): does NOT crash PID 1, records RESULT=invalid-meta, zero flash writes",
           ok5 and outside_userdata(card5) == out_before_5
           and "RESULT=invalid-meta" in out5,
-          out5[-400:] if out5 else t5_oct[-400:])
+          out5[-400:] if out5 else t5[-400:])
     card5.unlink(missing_ok=True)
 
-    # --- A6a: Torn BCB (torn-clear after S2 with boot==C) self-heals in normal mode ---
-    torn_clear = b"\x00\x00\x00\x00-recovery"
-    card6a = _seed_direct_card("aa-A6a", cand_boot, cand_boot, meta_text, rec_bytes=cand_boot, bcb_cmd=torn_clear)
-    t6a, d6a = _run_step_boot(
-        card6a, "A6a-torn-clear", "normal",
-        extra_conf="SOLIS_BOOT_APPLY_NO_REBOOT=1",
+    # --- A6a: Stale ARMED_FROM_NOTES mismatch (externally flashed different boot slot) ---
+    stale_meta = meta_text + f"ARMED_FROM_NOTES={'0' * 64}\nARMED_FROM_TREE={'1' * 64}\n"
+    card6 = _seed_direct_card("aa-A6", orig_boot, cand_boot, stale_meta)
+    out_before_6 = outside_userdata(card6)
+    ok6, out6, t6 = _boot_debian_and_run(
+        card6, "A6-stale", "normal",
+        "systemctl is-system-running --wait >/dev/null 2>&1 || true; "
+        "cat /run/solis-boot-apply.status; "
+        "if [ ! -e /var/lib/solis/boot-apply.meta ]; then echo STALE''_CLEARED; else ls -la /var/lib/solis/boot-apply.*; fi",
     )
-    check("A6a (torn-clear BCB self-heal): clears torn BCB in normal mode, boot & ENV/PICACHU intact",
-          d6a and "torn BCB cleared" in t6a
-          and read_sectors(card6a, PARA_START, 1)[:32] == b"\x00" * 32
-          and read_sectors(card6a, PARA_START, 1)[32:] == para_tail_0
-          and (read_sectors(card6a, PARA_START + 256, 64), read_sectors(card6a, PARA_START + 512, 1)) == env_pic_0
-          and sha_region(card6a, BOOT_START, c_secs) == c_sha,
-          t6a[-400:])
-    card6a.unlink(missing_ok=True)
+    check("A6a (stale ARMED_FROM_NOTES): refuses to overwrite externally flashed boot slot, clears stale meta",
+          ok6 and outside_userdata(card6) == out_before_6
+          and "RESULT=stale" in out6 and "REASON=boot-changed-externally" in out6
+          and re.search(r"^STALE_CLEARED$", out6, re.M) is not None,
+          out6[-400:] if out6 else t6[-400:])
+    card6.unlink(missing_ok=True)
 
-    # --- A6b: Torn BCB (torn-set after S0 with boot==orig) self-heals in normal mode ---
-    torn_set = b"boot-r"
-    card6b = _seed_direct_card("aa-A6b", orig_boot, cand_boot, meta_text, rec_bytes=cand_boot, bcb_cmd=torn_set)
-    t6b, d6b = _run_step_boot(
-        card6b, "A6b-torn-set", "normal",
-        extra_conf="SOLIS_BOOT_APPLY_NO_REBOOT=1",
+    # --- A6b: USB rollback to EXACT SAME tag (ARMED_BOOT_TAIL mismatch disarms stale meta!) ---
+    stamp1 = b"SOLIS-USB-STAMP=" + b"a" * 64 + b"\n"
+    stamp1 = stamp1 + b"\x00" * (2048 - len(stamp1))
+    stamp2 = b"SOLIS-USB-STAMP=" + b"b" * 64 + b"\n"
+    stamp2 = stamp2 + b"\x00" * (2048 - len(stamp2))
+    tail_meta = meta_text + f"ARMED_BOOT_TAIL={_sha(stamp1)}\n"
+    card6b = _seed_direct_card("aa-A6b", orig_boot + stamp2, cand_boot, tail_meta)
+    out_before_6b = outside_userdata(card6b)
+    ok6b, out6b, t6b = _boot_debian_and_run(
+        card6b, "A6b-usb-rollback-same-tag", "normal",
+        "systemctl is-system-running --wait >/dev/null 2>&1 || true; "
+        "cat /run/solis-boot-apply.status; "
+        "if [ ! -e /var/lib/solis/boot-apply.meta ]; then echo STALE''_CLEARED; else ls -la /var/lib/solis/boot-apply.*; fi",
     )
-    check("A6b (torn-set BCB self-heal): clears torn BCB against untouched orig boot slot",
-          d6b and "torn BCB cleared" in t6b
-          and read_sectors(card6b, PARA_START, 1)[:32] == b"\x00" * 32
-          and read_sectors(card6b, PARA_START, 1)[32:] == para_tail_0
-          and sha_region(card6b, BOOT_START, b_secs) == b_sha,
-          t6b[-400:])
+    check("A6b (USB rollback to exact same tag via ARMED_BOOT_TAIL): refuses to re-flash failed kernel, clears stale meta",
+          ok6b and outside_userdata(card6b) == out_before_6b
+          and "RESULT=stale" in out6b and "REASON=boot-changed-externally" in out6b
+          and re.search(r"^STALE_CLEARED$", out6b, re.M) is not None,
+          out6b[-400:] if out6b else t6b[-400:])
     card6b.unlink(missing_ok=True)
 
-    # --- A7: Stale ARMED_FROM_NOTES mismatch (externally flashed different boot slot) ---
-    stale_meta = meta_text + f"ARMED_FROM_NOTES={'0' * 64}\nARMED_FROM_TREE={'1' * 64}\n"
-    card7 = _seed_direct_card("aa-A7", orig_boot, cand_boot, stale_meta)
-    out_before_7 = outside_userdata(card7)
-    ok7, out7, t7 = _boot_debian_and_run(
-        card7, "A7-stale", "normal",
-        "cat /run/solis-boot-apply.status; "
-        "if [ ! -e /var/lib/solis/boot-apply.meta ]; then echo STALE_CLEARED; else ls -la /var/lib/solis/boot-apply.*; fi",
+    # --- A6c: USB rollback to legacy r29 (r29 one-shot boots r30 in recovery; ARMED_BOOT_TAIL stops boot flash!) ---
+    card6c = _seed_direct_card("aa-A6c", orig_boot + stamp2, cand_boot, tail_meta)
+    out_before_6c = outside_userdata(card6c)
+    t6c, done6c = _run_step_boot(
+        card6c, "A6c-r29-usb-rollback-recovery", "recovery",
+        extra_conf="SOLIS_BOOT_APPLY_TEST_RUN_MATCH=1\nSOLIS_BOOT_APPLY_NO_REBOOT=1",
     )
-    check("A7 (stale ARMED_FROM_NOTES): refuses to overwrite externally flashed boot slot, clears stale meta",
-          ok7 and outside_userdata(card7) == out_before_7
-          and "RESULT=stale" in out7 and "REASON=boot-changed-externally" in out7 and "STALE_CLEARED" in out7,
-          out7[-400:] if out7 else t7[-400:])
-    card7.unlink(missing_ok=True)
+    check("A6c (USB rollback to legacy r29 via recovery mode): ARMED_BOOT_TAIL refuses boot flash & returns to normal",
+          done6c and outside_userdata(card6c) == out_before_6c
+          and "boot slot USB stamp changed" in t6c
+          and "returning from recovery to externally flashed normal boot slot" in t6c,
+          t6c[-400:])
+    card6c.unlink(missing_ok=True)

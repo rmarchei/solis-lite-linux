@@ -685,8 +685,7 @@ c "regulatory.db alternative is the upstream-signed copy" \
 	"[ \"\$(readlink etc/alternatives/regulatory.db)\" = /lib/firmware/regulatory.db-upstream ] && [ \"\$(readlink etc/alternatives/regulatory.db.p7s)\" = /lib/firmware/regulatory.db.p7s-upstream ]"
 c "Wi-Fi off by default (WIFI_MODE=off), OnActiveSec=5s timer, state directory empty, mode 700" \
 	"grep -qx 'WIFI_MODE=off *#.*' etc/solis/wifi.conf && grep -qx 'WIFI_POWER_SAVE=auto *#.*' etc/solis/wifi.conf && grep -qx 'OnActiveSec=5s' etc/systemd/system/solis-wifi.timer && [ -z \"\$(ls -A var/lib/solis/wifi)\" ] && [ \"\$(stat -c %a var/lib/solis/wifi)\" = 700 ]"
-c "trial-boot SSH hold drop-in and finalize ExecStopPost fail-safe present" \
-	"grep -qx 'ConditionPathExists=!/run/solis-trial-booting' etc/systemd/system/ssh.service.d/10-solis-trial.conf && grep -q 'ExecStopPost=' etc/systemd/system/solis-boot-finalize.service"
+c "no trial-boot SSH hold drop-in shipped" "[ ! -e etc/systemd/system/ssh.service.d/10-solis-trial.conf ]"
 c "supervised charging default (CHARGE=on, 4352mV/480mA/500mA), idle LED + poweroff hold policy, auto-apply boot default, and /usr CLI paths" \
 	"grep -qx 'CHARGE=on' etc/solis/charge.conf && grep -qx 'CHARGE_VREG_MV=4352' etc/solis/charge.conf && grep -qx 'CHARGE_ICHG_MA=480' etc/solis/charge.conf && grep -qx 'CHARGE_IINDPM_MA=500' etc/solis/charge.conf && grep -qx 'LED_BATTERY_IDLE=auto' etc/solis/power.conf && grep -qx 'POWERBTN_HOLD_ACTION=poweroff' etc/solis/power.conf && grep -qx 'AUTO_APPLY=yes' etc/solis/boot.conf && [ -x usr/bin/solis-battery ] && [ -x usr/sbin/solis-charge ] && [ -x usr/sbin/solis-rtc ]"
 c "unprivileged ping sysctl, /usr/sbin PATH profile, and logind HandlePowerKey=ignore present" \

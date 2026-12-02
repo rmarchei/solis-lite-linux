@@ -71,7 +71,7 @@ The installer checks the SHA-256 of `solis-archive-keyring.pgp`, verifies the Op
 
 Unplug USB for ~2 seconds, hold **Power** for 2-3 seconds until the white ring lights up, wait ~15 seconds for Debian to boot, then plug USB back in. On first boot, the root filesystem automatically expands to use all 5.3 GiB.
 
-**On Linux**, SSH over USB Ethernet (password `solis`, passwordless `sudo`):
+**On Linux**, SSH over USB Ethernet (password `solis`):
 
 ```sh
 ssh -o PubkeyAuthentication=no solis@172.16.42.1
@@ -117,7 +117,7 @@ On USB the white ring stays lit; on battery it turns off above 15% to save power
 
 ### The `solis` helper
 
-The `solis` helper wraps day-to-day device tasks like Wi-Fi, Bluetooth, battery, charging, and SSH keys (it uses `sudo` automatically when needed):
+The `solis` helper wraps day-to-day device tasks like Wi-Fi, Bluetooth, battery, charging, and SSH keys:
 
 | Command | What it does |
 | --- | --- |
@@ -138,14 +138,12 @@ The `solis` helper wraps day-to-day device tasks like Wi-Fi, Bluetooth, battery,
 Fresh installs come configured with Debian and the [Solis Lite APT repository](https://rmarchei.github.io/solis-lite-linux/):
 
 ```sh
-solis upgrade
+sudo apt update && sudo apt upgrade
 ```
 
-Regular packages update right away. When a new kernel is installed, it is verified and armed automatically for your next `sudo reboot`:
+Alternatively, you can run `solis upgrade`.
 
-1. On reboot, the stage-3 initramfs writes the verified candidate to the `recovery` slot and trial-boots full Debian on it while `boot` still holds the untouched previous kernel.
-2. Once Debian starts cleanly on the trial kernel (including any enabled Wi-Fi/BT bring-up), it confirms the trial and finishes promoting `recovery` into `boot` (~1 minute total, with SSH held until the promoted normal boot is ready).
-3. If the trial boot ever crashes or hangs before Debian confirms startup, the hardware watchdog automatically resets back into the untouched previous kernel with zero manual recovery needed.
+Regular packages update right away. When a new kernel is installed, it is verified and armed automatically for your next `sudo reboot`: on reboot, the stage-3 initramfs verifies the staged image, opens the kernel's `write_window` strictly for the `boot` partition, flashes and read-back verifies it (~5 s), re-locks the eMMC, and boots straight into the new kernel.
 
 You can check or change kernel update behavior anytime:
 
@@ -154,7 +152,17 @@ You can check or change kernel update behavior anytime:
 - `solis boot cancel`: cancel a pending kernel update before rebooting
 - `solis boot auto off` (or `on`): disable or re-enable automatic kernel updates on reboot (`solis boot apply` activates a staged kernel manually)
 
-> **Upgrading from `r26` or `r27`?** Older boot images predate the automatic initramfs updater. Flash `r28` once over USB with `./install.sh --tag r28 --mode boot-only` (your Debian `userdata` is left untouched); every kernel update after that applies automatically on reboot.
+> **Upgrading from `r26` or `r27`?** Older boot images predate the automatic initramfs updater. Flash the latest release once over USB with `./install.sh --mode boot-only` (your Debian `userdata` is left untouched); every kernel update after that applies automatically on reboot.
+
+### Kernel rollback and USB recovery
+
+If a kernel update ever fails to boot, you can roll back to any known-good release over USB without touching your Debian root filesystem, packages, or settings (factory partitions and the MediaTek BootROM are never modified):
+
+```sh
+./install.sh --tag <previous-tag> --mode boot-only
+```
+
+For example, `./install.sh --tag r29 --mode boot-only` flashes the `r29` kernel back onto `boot` and `recovery` in ~30 seconds, leaving `userdata` intact. To roll back between kernels already installed on a booting device, run `solis boot select <kernel>` and reboot.
 
 ## Return to stock Android
 
@@ -175,7 +183,7 @@ This overwrites Debian with your backed-up Android partitions (`recovery`, `boot
 | Battery & charging | 4,700 mAh battery with full and ~80% longevity profiles, temperature limits, and dynamic CPU frequency scaling |
 | Clock & controls | Persistent hardware clock, 15 PWM LEDs, battery gauge, 3 s clean shutdown, and hardware watchdog |
 | USB-C | USB Ethernet (`172.16.42.1/24`) and serial console across battery boots and replugs |
-| Flash lock & RAM | While Debian is running, all internal partitions except `userdata` stay read-only (only the initramfs updater opens a single-slot write window for `recovery`/`para`/`boot` during an armed update); ~192 MiB of unused modem RAM reclaimed (~914 MiB usable out of 1 GB) |
+| Flash lock & RAM | While Debian is running, all internal partitions except `userdata` stay read-only (only the initramfs updater opens a single-slot write window for `boot` during an armed update); ~192 MiB of unused modem RAM reclaimed (~914 MiB usable out of 1 GB) |
 
 ## Source and further reading
 

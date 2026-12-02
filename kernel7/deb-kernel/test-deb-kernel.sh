@@ -801,20 +801,14 @@ SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" bu
 [ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "AUTO_APPLY=no should not auto-arm boot-apply.meta"
 SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" select "$KREL" >/dev/null
 [ -f "$SIM/var/lib/solis/boot-apply.meta" ] || fail "explicit select must arm boot-apply.meta even when auto=off"
-# Rollback finalize moves boot-apply.meta -> boot-apply.failed
+# Stale finalize clears boot-apply.meta
 AM_SHA=$(sed -n 's/^SHA256=//p' "$SIM/var/lib/solis/boot-apply.meta")
-printf 'RESULT=rollback\nSHA256=%s\n' "$AM_SHA" > "$APPLY_ST_MOCK"
-SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" SOLIS_BOOT_APPLY_STATUS="$APPLY_ST_MOCK" "$SIM/usr/sbin/solis-bootimg" finalize 2>/dev/null
-[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] && [ -f "$SIM/var/lib/solis/boot-apply.failed" ] || fail "rollback finalize did not record boot-apply.failed"
-SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" status | grep -q "ROLLED BACK"
-# Failed apply --retry must NOT erase boot-apply.failed
-if SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" apply --retry >/dev/null 2>&1; then
-	fail "apply --retry must fail offline"
-fi
-[ -f "$SIM/var/lib/solis/boot-apply.failed" ] && [ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "failed apply --retry mutated durable state"
-# Apply clears boot-apply.failed and re-arms; strict completion finalize requires matching SHA + RESULT=complete
+printf 'RESULT=stale\nSHA256=%s\n' "$AM_SHA" > "$APPLY_ST_MOCK"
+SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" SOLIS_BOOT_APPLY_STATUS="$APPLY_ST_MOCK" "$SIM/usr/sbin/solis-bootimg" finalize >/dev/null
+[ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "stale finalize did not remove boot-apply.meta"
+# Apply re-arms; strict completion finalize requires matching SHA + RESULT=complete + matching running kernel
 SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" "$SIM/usr/sbin/solis-bootimg" apply >/dev/null
-[ -f "$SIM/var/lib/solis/boot-apply.meta" ] && [ ! -e "$SIM/var/lib/solis/boot-apply.failed" ] || fail "apply did not re-arm and clear boot-apply.failed"
+[ -f "$SIM/var/lib/solis/boot-apply.meta" ] || fail "apply did not re-arm boot-apply.meta"
 printf 'KERNEL_NOTES=%s\nTREE_ID=%s\nBOOT_MODE=normal\nDEB_MODE=direct\nBOOT_APPLY=1\n' \
 	"$(sed -n 's/^NOTES_SHA256=//p' "$SIM/var/lib/solis/boot-apply.meta")" \
 	"$(sed -n 's/^TREE_ID=//p' "$SIM/var/lib/solis/boot-apply.meta")" > "$BOOT_ID_MOCK"
@@ -822,7 +816,7 @@ printf 'RESULT=complete\nSHA256=%s\n' "$AM_SHA" > "$APPLY_ST_MOCK"
 SOLIS_ROOT="$SIM" SOLIS_BOOT_ID="$BOOT_ID_MOCK" SOLIS_BOOT_APPLY_STATUS="$APPLY_ST_MOCK" "$SIM/usr/sbin/solis-bootimg" finalize >/dev/null
 [ ! -e "$SIM/var/lib/solis/boot-apply.meta" ] || fail "finalize did not remove completed boot-apply.meta"
 SOLIS_ROOT="$SIM" "$SIM/usr/sbin/solis-bootimg" auto on >/dev/null
-ok "solis-bootimg auto-apply lifecycle (legacy refusal, --no-apply, auto off disarm, --retry fail-closed, rollback/completion finalize)"
+ok "solis-bootimg auto-apply lifecycle (legacy refusal, --no-apply, auto off disarm, stale/completion finalize)"
 
 # Two builds at once, of two kernels, with the same --output path, starting
 # from a staging directory as an older solis-bootimg left it: each time one
