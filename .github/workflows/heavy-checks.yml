@@ -1,0 +1,171 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Heavy checks (QEMU suite, solis-guard, migration, release reproducibility)
+
+on:
+  workflow_dispatch:
+    inputs:
+      qemu:
+        description: "Run the QEMU suite (kernel7/debian/qemu/test.py)"
+        type: boolean
+        default: true
+      qemu_groups:
+        description: "test.py groups, space separated (blank = all)"
+        type: string
+        default: ""
+      release_repro:
+        description: "Run test-release.sh (two full release builds compared byte for byte)"
+        type: boolean
+        default: true
+  push:
+    branches: [main]
+    paths:
+      - "kernel7/initramfs/**"
+      - "kernel7/debian/build-release.sh"
+      - "kernel7/debian/qemu/**"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: solis-heavy-${{ github.sha }}
+  cancel-in-progress: false
+
+env:
+  SOLIS_CCACHE: "1"
+  CCACHE_DIR: ${{ github.workspace }}/.ccache
+  CCACHE_MAXSIZE: 2G
+
+jobs:
+  release-repro:
+    name: Release reproducibility (test-release.sh)
+    if: ${{ github.event_name == 'push' || inputs.release_repro }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio git ccache
+
+      - name: Prepare the host for Debian image builds
+        uses: ./.github/actions/image-host
+
+      - name: Cache pinned downloads
+        uses: actions/cache@v6
+        with:
+          path: kernel7/dl
+          key: solis-dl-${{ hashFiles('kernel7/SOURCES.sha256') }}
+
+      - name: Cache compiler output
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: solis-ccache-local-${{ github.run_id }}
+          restore-keys: solis-ccache-local-
+
+      - name: Cache Debian 13 stage-base rootfs
+        uses: actions/cache@v6
+        with:
+          path: |
+            kernel7/out/debian/stage-base.tar
+            kernel7/out/debian/stage-base.tar.sha256
+            kernel7/out/debian/stage-base.inputs
+          key: solis-debian-stage-base-${{ hashFiles('kernel7/debian/pins.sh', 'kernel7/debian/packages.txt') }}
+
+      - name: Bootstrap toolchain, initramfs, and patched kernel7 source
+        run: ./kernel7/tools/bootstrap.sh
+
+      - name: Build the local kernel and its packages
+        run: |
+          ./kernel7/build.sh
+          ./kernel7/deb-kernel/build-deb.sh --source local --out "$RUNNER_TEMP/deb"
+
+      - name: Two release builds, byte for byte (test-release.sh)
+        run: ./kernel7/debian/test-release.sh "$RUNNER_TEMP/deb"
+
+  qemu:
+    name: QEMU suite, solis-guard and migration tests
+    if: ${{ github.event_name == 'push' || inputs.qemu }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Make room for the emulated eMMC cards
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
+          if [ -d /mnt ] && [ "$(df --output=avail -B1G /mnt | tail -n 1)" -gt "$(df --output=avail -B1G . | tail -n 1)" ]; then
+            sudo install -d -o "$(id -u)" -g "$(id -g)" /mnt/solis/qemu /mnt/solis/work
+            mkdir -p kernel7/out/debian
+            ln -s /mnt/solis/qemu kernel7/out/debian/qemu
+            echo "SOLIS_CI_WORK=/mnt/solis/work" >> "$GITHUB_ENV"
+          else
+            echo "SOLIS_CI_WORK=$RUNNER_TEMP/ci" >> "$GITHUB_ENV"
+          fi
+          df -h . /mnt || true
+
+      - name: Install host build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison flex libssl-dev libelf-dev cpio git ccache
+
+      - name: Prepare the host for Debian image builds
+        uses: ./.github/actions/image-host
+
+      - name: Cache pinned downloads
+        uses: actions/cache@v6
+        with:
+          path: kernel7/dl
+          key: solis-dl-${{ hashFiles('kernel7/SOURCES.sha256') }}
+
+      - name: Cache compiler output
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: solis-ccache-qemu-${{ github.run_id }}
+          restore-keys: solis-ccache-qemu-
+
+      - name: Cache Debian 13 stage-base rootfs
+        uses: actions/cache@v6
+        with:
+          path: |
+            kernel7/out/debian/stage-base.tar
+            kernel7/out/debian/stage-base.tar.sha256
+            kernel7/out/debian/stage-base.inputs
+          key: solis-debian-stage-base-${{ hashFiles('kernel7/debian/pins.sh', 'kernel7/debian/packages.txt') }}
+
+      - name: Bootstrap toolchain, initramfs, and patched kernel7 source
+        run: ./kernel7/tools/bootstrap.sh
+
+      - name: QEMU suite (tools/ci/run.sh qemu)
+        env:
+          SOLIS_QEMU_PRUNE: "1"
+          QEMU_GROUPS: ${{ inputs.qemu_groups }}
+        run: tools/ci/run.sh --strict --work "$SOLIS_CI_WORK" qemu $QEMU_GROUPS
+
+      - name: solis-guard host tests (test-solis-guard.sh)
+        if: ${{ !cancelled() }}
+        run: ./kernel7/tools/test-solis-guard.sh
+
+      - name: Migration tests (test-migrate.sh)
+        if: ${{ !cancelled() }}
+        run: ./kernel7/debian/test-migrate.sh
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: heavy-qemu-logs
+          path: |
+            ${{ env.SOLIS_CI_WORK }}/logs
+            kernel7/out/debian/qemu/logs

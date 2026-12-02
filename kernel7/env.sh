@@ -16,6 +16,14 @@ export KSRC="$K7/src/linux-7.3.6"
 export KOUT="$K7/out/build-arm"
 export ARCH=arm
 export CROSS_COMPILE=arm-linux-gnueabi-
+# SOLIS_CCACHE=1: the cross compiler through ccache (same compiler name, so
+# the same .config and output); paths relative to kernel7, so that builds in
+# different temporary directories share the cache
+if [ "${SOLIS_CCACHE:-0}" = 1 ] && command -v ccache > /dev/null 2>&1; then
+	mkdir -p "$K7/out/ccache-bin"
+	ln -sf "$(command -v ccache)" "$K7/out/ccache-bin/${CROSS_COMPILE}gcc"
+	export PATH="$K7/out/ccache-bin:$PATH" CCACHE_BASEDIR="$K7" CCACHE_NOHASHDIR=1
+fi
 
 # Reproducible builds: fixed timestamp, builder identity, and empty LOCALVERSION
 # (prevents setlocalversion from appending "+" in a git checkout).

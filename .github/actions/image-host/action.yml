@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Prepare the host for Debian image builds
+description: >-
+  Host packages, unprivileged user namespaces with a subuid range, the ARM32
+  qemu-user binfmt_misc handler with the F flag, and e2fsprogs 1.47.4 (the
+  ext4 layout of the images depends on that exact version) in /usr/local/bin,
+  where sandbox.sh finds it.
+runs:
+  using: composite
+  steps:
+    - name: Install host dependencies for Debian rootfs builds
+      shell: bash
+      run: |
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends \
+          attr binutils coreutils curl e2fsprogs gcc gnupg gpgv libblkid-dev libc6-dev make \
+          perl pkg-config python3 qemu-user qemu-user-binfmt rsync tar uidmap \
+          util-linux uuid-dev xz-utils zstd
+
+    - name: Configure unprivileged user namespaces and ARM32 binfmt_misc
+      shell: bash
+      run: |
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+        user=$(id -un)
+        if ! grep -q "^${user}:" /etc/subuid 2>/dev/null; then
+          sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$user"
+        fi
+        if [ ! -f /proc/sys/fs/binfmt_misc/qemu-arm ]; then
+          sudo systemctl restart systemd-binfmt || sudo update-binfmts --enable qemu-arm || true
+        fi
+        cat /proc/sys/fs/binfmt_misc/qemu-arm
+        grep -q 'flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm
+
+    - name: Cache e2fsprogs 1.47.4 for reproducible ext4 layout
+      uses: actions/cache@v6
+      with:
+        path: ~/.cache/solis-e2fsprogs-1.47.4
+        key: solis-e2fsprogs-1.47.4-x86_64-v1
+
+    - name: Ensure e2fsprogs 1.47.4 is installed
+      shell: bash
+      run: |
+        if mke2fs -V 2>&1 | head -n1 | grep -q '^mke2fs 1\.47\.4 '; then
+          mke2fs -V
+          exit 0
+        fi
+        prefix="$HOME/.cache/solis-e2fsprogs-1.47.4"
+        if [ ! -x "$prefix/sbin/mke2fs" ]; then
+          tarball="$RUNNER_TEMP/e2fsprogs-1.47.4.tar.xz"
+          curl -fsSL --retry 3 \
+            https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz \
+            -o "$tarball"
+          echo "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b  $tarball" | sha256sum -c -
+          src="$RUNNER_TEMP/e2fsprogs-src"
+          mkdir -p "$src"
+          tar -xJf "$tarball" --strip-components=1 -C "$src"
+          (
+            cd "$src"
+            ./configure --prefix="$prefix" --disable-elf-shlibs --disable-nls \
+              --disable-uuidd --disable-fsck --disable-defrag --disable-e2initrd-helper
+            make -j"$(nproc)"
+          )
+          mkdir -p "$prefix/sbin"
+          for bin in misc/mke2fs e2fsck/e2fsck misc/dumpe2fs debugfs/debugfs resize/resize2fs; do
+            install -m 755 "$src/$bin" "$prefix/sbin/$(basename "$bin")"
+          done
+        fi
+        # regular files, not links into $HOME: sandbox.sh binds /usr but not /home
+        for tool in mke2fs e2fsck dumpe2fs debugfs resize2fs; do
+          sudo install -m 755 "$prefix/sbin/$tool" "/usr/local/bin/$tool"
+        done
+        mke2fs -V

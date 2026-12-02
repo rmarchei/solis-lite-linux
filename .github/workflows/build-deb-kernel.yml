@@ -17,6 +17,7 @@ on:
       - "backup.sh"
       - "Makefile"
       - ".github/workflows/build-deb-kernel.yml"
+      - ".github/actions/**"
   workflow_dispatch:
     inputs:
       source:
@@ -35,9 +36,9 @@ on:
         type: string
         default: ""
       rev:
-        description: "Solis revision suffix"
+        description: "Solis revision suffix (blank = SOLIS_REV in kernel7/deb-kernel/pins.env)"
         type: string
-        default: "31"
+        default: ""
       publish_pages:
         description: "Sign the apt repository (latest release only) and deploy it to GitHub Pages (main branch only)"
         type: boolean
@@ -78,18 +79,50 @@ jobs:
   build-deb:
     if: ${{ inputs.prune_pages != true }}
     runs-on: ubuntu-latest
+    outputs:
+      rev: ${{ steps.rev.outputs.rev }}
+    env:
+      SOLIS_CCACHE: "1"
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 2G
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
           persist-credentials: false
 
+      - name: Resolve the Solis revision
+        id: rev
+        env:
+          REV_INPUT: ${{ inputs.rev }}
+        run: |
+          rev=${REV_INPUT:-$(sed -n 's/^SOLIS_REV=//p' kernel7/deb-kernel/pins.env)}
+          if ! [[ "$rev" =~ ^[1-9][0-9]{0,5}$ ]]; then
+            echo "::error::invalid rev '$rev': expected positive decimal integer (1..999999)"
+            exit 1
+          fi
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+          echo "Solis revision: r$rev"
+
       - name: Install host build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison flex libssl-dev libelf-dev python3 curl xz-utils \
-            gzip cpio binutils git perl rsync gnupg gpgv
+            gzip cpio binutils git perl rsync gnupg gpgv ccache
+
+      - name: Cache pinned downloads
+        uses: actions/cache@v6
+        with:
+          path: kernel7/dl
+          key: solis-dl-${{ hashFiles('kernel7/SOURCES.sha256') }}
+
+      - name: Cache compiler output
+        uses: actions/cache@v6
+        with:
+          path: .ccache
+          key: solis-ccache-${{ inputs.source || 'debian-backports' }}-${{ github.run_id }}
+          restore-keys: solis-ccache-${{ inputs.source || 'debian-backports' }}-
 
       - name: Bootstrap toolchain, initramfs, and patched kernel7 source
         run: ./kernel7/tools/bootstrap.sh
@@ -97,14 +130,10 @@ jobs:
       - name: Build Debian kernel and boot-tools .deb packages
         env:
           SOURCE: ${{ inputs.source || 'debian-backports' }}
-          REV: ${{ inputs.rev || '31' }}
+          REV: ${{ steps.rev.outputs.rev }}
           BP_PKG: ${{ inputs.backports_pkg }}
           BP_VER: ${{ inputs.backports_version }}
         run: |
-          if ! [[ "$REV" =~ ^[1-9][0-9]{0,5}$ ]]; then
-            echo "::error::invalid rev '$REV': expected positive decimal integer (1..999999)"
-            exit 1
-          fi
           set -- --source "$SOURCE" --rev "$REV"
           if [ "$SOURCE" = "debian-backports" ]; then
             if [ -n "$BP_PKG" ]; then
@@ -116,6 +145,11 @@ jobs:
           fi
           ./kernel7/deb-kernel/build-deb.sh "$@"
 
+      - name: Run offline package checks on the built packages
+        env:
+          SOLIS_OFFLINE_ONLY: "1"
+        run: ./kernel7/deb-kernel/test-deb-kernel.sh --debs kernel7/out/deb
+
       - name: Run offline deb-kernel verification (local mode)
         if: ${{ inputs.source == 'local' }}
         run: ./kernel7/deb-kernel/test-deb-kernel.sh
@@ -123,7 +157,7 @@ jobs:
       - name: Upload .deb packages
         uses: actions/upload-artifact@v7
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '31' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ steps.rev.outputs.rev }}
           path: |
             kernel7/out/deb/*.deb
             kernel7/out/deb/SHA256SUMS
@@ -179,7 +213,7 @@ jobs:
         if: ${{ inputs.prune_pages != true }}
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          name: solis-deb-kernel-${{ inputs.source }}-r${{ needs.build-deb.outputs.rev }}
           path: ${{ runner.temp }}/debs
 
       - name: Check the built packages
@@ -191,31 +225,9 @@ jobs:
         uses: actions/configure-pages@v6
 
       - name: Import the archive signing key
-        env:
-          SOLIS_APT_GPG_PRIVATE_KEY: ${{ secrets.SOLIS_APT_GPG_PRIVATE_KEY }}
-        run: |
-          if [ -z "$SOLIS_APT_GPG_PRIVATE_KEY" ]; then
-            echo "::error::secret SOLIS_APT_GPG_PRIVATE_KEY is not set: refusing to publish"
-            exit 1
-          fi
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          install -d -m 700 "$GNUPGHOME"
-          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          printf '%s\n' "$SOLIS_APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
-          keys=$(gpg --batch --with-colons --list-secret-keys)
-          if [ "$(grep -c '^sec:' <<< "$keys")" != 1 ]; then
-            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY must hold exactly one secret key"
-            exit 1
-          fi
-          fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$keys")
-          gpg --batch --export --export-options export-minimal "$fpr" > "$RUNNER_TEMP/archive-keyring.pgp"
-          if ! cmp -s "$RUNNER_TEMP/archive-keyring.pgp" \
-            kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp; then
-            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY does not match kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
-            exit 1
-          fi
-          echo "SOLIS_APT_KEY=$fpr" >> "$GITHUB_ENV"
-          echo "archive signing key: $fpr"
+        uses: ./.github/actions/import-archive-key
+        with:
+          private-key: ${{ secrets.SOLIS_APT_GPG_PRIVATE_KEY }}
 
       - name: Fetch the published repository
         env:
@@ -303,66 +315,8 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Install host dependencies for Debian rootfs build
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            attr binutils coreutils curl e2fsprogs gcc gnupg gpgv libblkid-dev libc6-dev make \
-            perl pkg-config python3 qemu-user qemu-user-binfmt rsync tar uidmap \
-            util-linux uuid-dev xz-utils zstd
-
-      - name: Configure unprivileged user namespaces and ARM32 binfmt_misc
-        run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          user=$(id -un)
-          if ! grep -q "^${user}:" /etc/subuid 2>/dev/null; then
-            sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$user"
-          fi
-          if [ ! -f /proc/sys/fs/binfmt_misc/qemu-arm ]; then
-            sudo systemctl restart systemd-binfmt || sudo update-binfmts --enable qemu-arm || true
-          fi
-          cat /proc/sys/fs/binfmt_misc/qemu-arm
-          grep -q 'flags:.*F' /proc/sys/fs/binfmt_misc/qemu-arm
-
-      - name: Cache e2fsprogs 1.47.4 for reproducible ext4 layout
-        uses: actions/cache@v6
-        with:
-          path: ~/.cache/solis-e2fsprogs-1.47.4
-          key: solis-e2fsprogs-1.47.4-x86_64-v1
-
-      - name: Ensure e2fsprogs 1.47.4 is installed
-        run: |
-          if mke2fs -V 2>&1 | head -n1 | grep -q '^mke2fs 1\.47\.4 '; then
-            mke2fs -V
-            exit 0
-          fi
-          prefix="$HOME/.cache/solis-e2fsprogs-1.47.4"
-          if [ ! -x "$prefix/sbin/mke2fs" ]; then
-            tarball="$RUNNER_TEMP/e2fsprogs-1.47.4.tar.xz"
-            curl -fsSL --retry 3 \
-              https://www.kernel.org/pub/linux/kernel/people/tytso/e2fsprogs/v1.47.4/e2fsprogs-1.47.4.tar.xz \
-              -o "$tarball"
-            echo "fd5bf388cbdbe006a3d3b318d983b2948382440acc85a87f1e7d108653e8db0b  $tarball" | sha256sum -c -
-            src="$RUNNER_TEMP/e2fsprogs-src"
-            mkdir -p "$src"
-            tar -xJf "$tarball" --strip-components=1 -C "$src"
-            (
-              cd "$src"
-              ./configure --prefix="$prefix" --disable-elf-shlibs --disable-nls \
-                --disable-uuidd --disable-fsck --disable-defrag --disable-e2initrd-helper
-              make -j"$(nproc)"
-            )
-            mkdir -p "$prefix/sbin"
-            for bin in misc/mke2fs e2fsck/e2fsck misc/dumpe2fs debugfs/debugfs resize/resize2fs; do
-              install -m 755 "$src/$bin" "$prefix/sbin/$(basename "$bin")"
-            done
-          fi
-          # Install regular binaries (not symlinks into $HOME) into /usr/local/bin
-          # so sandbox.sh (which bind-mounts /usr without /home) finds e2fsprogs 1.47.4.
-          for tool in mke2fs e2fsck dumpe2fs debugfs resize2fs; do
-            sudo install -m 755 "$prefix/sbin/$tool" "/usr/local/bin/$tool"
-          done
-          mke2fs -V
+      - name: Prepare the host for Debian image builds
+        uses: ./.github/actions/image-host
 
       - name: Cache Debian 13 stage-base rootfs
         uses: actions/cache@v6
@@ -376,17 +330,20 @@ jobs:
       - name: Download the built packages
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '31' }}
+          name: solis-deb-kernel-${{ inputs.source || 'debian-backports' }}-r${{ needs.build-deb.outputs.rev }}
           path: ${{ runner.temp }}/debs
 
       - name: Build and verify ready-to-flash release images
         env:
-          REV: ${{ inputs.rev || '31' }}
+          REV: ${{ needs.build-deb.outputs.rev }}
         run: |
           ./kernel7/debian/build-release.sh \
             --deb-dir "$RUNNER_TEMP/debs" \
             --out "$RUNNER_TEMP/release" \
             --rev "$REV"
+
+      - name: Verify the release image as shipped (verify.sh --release)
+        run: ./kernel7/debian/verify.sh --release "$RUNNER_TEMP/release"
 
       - name: Run installer and backup offline verification suite
         run: |
@@ -396,7 +353,7 @@ jobs:
       - name: Upload ready-to-flash release assets
         uses: actions/upload-artifact@v7
         with:
-          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ inputs.rev || '31' }}
+          name: solis-release-images-${{ inputs.source || 'debian-backports' }}-r${{ needs.build-deb.outputs.rev }}
           path: ${{ runner.temp }}/release/*
           if-no-files-found: error
 
@@ -430,7 +387,7 @@ jobs:
       - name: Validate release tag and refuse overwriting an existing release
         env:
           GH_TOKEN: ${{ github.token }}
-          REV: ${{ inputs.rev }}
+          REV: ${{ needs.build-deb.outputs.rev }}
           RAW_TAG: ${{ inputs.release_tag }}
         run: |
           tag="${RAW_TAG:-r${REV}}"
@@ -452,13 +409,13 @@ jobs:
       - name: Download built packages and release images
         uses: actions/download-artifact@v8
         with:
-          name: solis-release-images-${{ inputs.source }}-r${{ inputs.rev }}
+          name: solis-release-images-${{ inputs.source }}-r${{ needs.build-deb.outputs.rev }}
           path: ${{ runner.temp }}/release
 
       - name: Download built .deb packages for cross-check
         uses: actions/download-artifact@v8
         with:
-          name: solis-deb-kernel-${{ inputs.source }}-r${{ inputs.rev }}
+          name: solis-deb-kernel-${{ inputs.source }}-r${{ needs.build-deb.outputs.rev }}
           path: ${{ runner.temp }}/debs
 
       - name: Verify release staging integrity and cross-check artifacts
@@ -484,31 +441,9 @@ jobs:
           zstd -q -t "$stage/$rootfs_zst"
 
       - name: Import the archive signing key
-        env:
-          SOLIS_APT_GPG_PRIVATE_KEY: ${{ secrets.SOLIS_APT_GPG_PRIVATE_KEY }}
-        run: |
-          if [ -z "$SOLIS_APT_GPG_PRIVATE_KEY" ]; then
-            echo "::error::secret SOLIS_APT_GPG_PRIVATE_KEY is not set: refusing to publish"
-            exit 1
-          fi
-          export GNUPGHOME="$RUNNER_TEMP/gnupg"
-          install -d -m 700 "$GNUPGHOME"
-          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
-          printf '%s\n' "$SOLIS_APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
-          keys=$(gpg --batch --with-colons --list-secret-keys)
-          if [ "$(grep -c '^sec:' <<< "$keys")" != 1 ]; then
-            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY must hold exactly one secret key"
-            exit 1
-          fi
-          fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$keys")
-          gpg --batch --export --export-options export-minimal "$fpr" > "$RUNNER_TEMP/archive-keyring.pgp"
-          if ! cmp -s "$RUNNER_TEMP/archive-keyring.pgp" \
-            kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp; then
-            echo "::error::SOLIS_APT_GPG_PRIVATE_KEY does not match kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
-            exit 1
-          fi
-          echo "SOLIS_APT_KEY=$fpr" >> "$GITHUB_ENV"
-          echo "archive signing key: $fpr"
+        uses: ./.github/actions/import-archive-key
+        with:
+          private-key: ${{ secrets.SOLIS_APT_GPG_PRIVATE_KEY }}
 
       - name: Sign and verify SHA256SUMS.asc
         env:

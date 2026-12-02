@@ -1,0 +1,40 @@
+# SPDX-License-Identifier: GPL-2.0-only
+name: Import the archive signing key
+description: >-
+  Import the archive signing key into a private GNUPGHOME, refuse it unless it
+  is exactly the key of solis-archive-keyring.pgp, and export GNUPGHOME and
+  SOLIS_APT_KEY (its fingerprint) to the following steps.
+inputs:
+  private-key:
+    description: The armored secret key (secrets.SOLIS_APT_GPG_PRIVATE_KEY)
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Import and check the key
+      shell: bash
+      env:
+        SOLIS_APT_GPG_PRIVATE_KEY: ${{ inputs.private-key }}
+      run: |
+        if [ -z "$SOLIS_APT_GPG_PRIVATE_KEY" ]; then
+          echo "::error::secret SOLIS_APT_GPG_PRIVATE_KEY is not set: refusing to publish"
+          exit 1
+        fi
+        export GNUPGHOME="$RUNNER_TEMP/gnupg"
+        install -d -m 700 "$GNUPGHOME"
+        echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+        printf '%s\n' "$SOLIS_APT_GPG_PRIVATE_KEY" | gpg --batch --quiet --import
+        keys=$(gpg --batch --with-colons --list-secret-keys)
+        if [ "$(grep -c '^sec:' <<< "$keys")" != 1 ]; then
+          echo "::error::SOLIS_APT_GPG_PRIVATE_KEY must hold exactly one secret key"
+          exit 1
+        fi
+        fpr=$(awk -F: '$1 == "fpr" { print $10; exit }' <<< "$keys")
+        gpg --batch --export --export-options export-minimal "$fpr" > "$RUNNER_TEMP/archive-keyring.pgp"
+        if ! cmp -s "$RUNNER_TEMP/archive-keyring.pgp" \
+          kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp; then
+          echo "::error::SOLIS_APT_GPG_PRIVATE_KEY does not match kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
+          exit 1
+        fi
+        echo "SOLIS_APT_KEY=$fpr" >> "$GITHUB_ENV"
+        echo "archive signing key: $fpr"
