@@ -46,7 +46,7 @@ expect_fail() {
 
 echo "== 1. Negative fail-closed tests"
 cp -a "$DEB_DIR" "$WORK/debs-corrupt"
-sed -i '1s/^./0/' "$WORK/debs-corrupt/SHA256SUMS"
+sed -i '1s/^0/1/; t; 1s/^./0/' "$WORK/debs-corrupt/SHA256SUMS"
 expect_fail "corrupt SHA256SUMS refused" \
 	"$HERE/build-release.sh" --deb-dir "$WORK/debs-corrupt" --out "$WORK/out-corrupt"
 
@@ -122,11 +122,11 @@ fi
 echo "== 3. Release notes rendering check"
 python3 "$HERE/format-release-notes.py" --meta "$WORK/rel1/RELEASE_META" --tag r26 > "$WORK/notes.md"
 if grep -q './install.sh --tag r26' "$WORK/notes.md" &&
-	grep -q 'make backup' "$WORK/notes.md" &&
+	grep -q '^\./backup\.sh ' "$WORK/notes.md" &&
 	grep -q 'gpgv --keyring ./solis-archive-keyring.pgp SHA256SUMS.asc SHA256SUMS' "$WORK/notes.md" &&
 	grep -q 'cmp -n ' "$WORK/notes.md" &&
 	grep -q ' --length 0x' "$WORK/notes.md" &&
-	grep -q 'sudo solis setup' "$WORK/notes.md" &&
+	grep -q '`solis setup`' "$WORK/notes.md" &&
 	! grep -q -- '--ignore-missing' "$WORK/notes.md" &&
 	python3 -c 'import sys; s=open(sys.argv[1]).read(); assert "\u2014" not in s and "\u2013" not in s' "$WORK/notes.md"; then
 	ok "format-release-notes.py rendered valid Markdown with installer, fail-fast manual fallback, and solis setup"
