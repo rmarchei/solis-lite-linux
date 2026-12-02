@@ -173,7 +173,7 @@ jobs:
   publish-apt:
     name: Publish the signed apt repository to GitHub Pages
     needs: [build-deb, publish-release]
-    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.prune_pages == true || (inputs.publish_pages == true && needs.build-deb.result == 'success' && (needs.publish-release.result == 'success' || needs.publish-release.result == 'skipped'))) }}
+    if: ${{ always() && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && (inputs.prune_pages == true || (inputs.publish_pages == true && needs.build-deb.result == 'success' && (inputs.publish_release != true || needs.publish-release.result == 'success'))) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -342,8 +342,8 @@ jobs:
             --out "$RUNNER_TEMP/release" \
             --rev "$REV"
 
-      - name: Verify the release image as shipped (verify.sh --release)
-        run: ./kernel7/debian/verify.sh --release "$RUNNER_TEMP/release"
+      - name: Verify the release image as shipped (verify.sh --release, not yet signed)
+        run: ./kernel7/debian/verify.sh --release "$RUNNER_TEMP/release" --allow-unsigned
 
       - name: Run installer and backup offline verification suite
         run: |

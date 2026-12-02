@@ -29,13 +29,13 @@ See [`kernel7/deb-kernel/README.md`](../kernel7/deb-kernel/README.md) for signin
 
 | Make target | Tier | What it runs |
 | :--- | :--- | :--- |
-| `make check` | `fast` | shellcheck (new findings beyond `tools/ci/shellcheck.baseline`), `sh -n`, `dash -n` and initramfs `busybox sh -n`, Python and Perl syntax, JSON and workflows, the privacy and hygiene scan (`tools/ci/privacy-scan.py`: unit identifiers from `hwparam.json`, MAC addresses, IMEIs, keys, home paths, e-mail addresses, Wi-Fi passphrases, em/en dashes in docs, tracked files `.gitignore` excludes), patch manifests (`tools/ci/check-patches.sh`), installer and backup suite. Nothing is built; about a minute. |
+| `make check` | `fast` | shellcheck (new findings beyond `tools/ci/shellcheck.baseline`), `sh -n`, `dash -n` and initramfs `busybox sh -n`, Python and Perl syntax, JSON and workflows, the privacy and hygiene scan (`tools/ci/privacy-scan.py`: unit identifiers from `hwparam.json`, MAC addresses, IMEIs, keys, home paths, e-mail addresses, Wi-Fi passphrases, em/en dashes in docs, tracked files `.gitignore` excludes; it prints where, never what), patch manifests (`tools/ci/check-patches.sh`), the self-tests of this tooling (`tools/ci/test-ci.sh`), installer and backup suite. Nothing is built; about a minute. |
 | `make replay` | `replay` | `linux-7.3.6.tar.xz` plus `kernel7/patches` replayed and checked against `TREE_SHA` |
 | `make packages` | `packages` | `test-deb-kernel.sh --debs DIR` on built packages (`DEBS=`, default `kernel7/out/deb`): everything that needs no local kernel build |
 | `make verify` | `offline` | local kernel, packages, Debian image and release image built; then `test-solis-guard.sh`, `test-deb-kernel.sh`, `verify.sh` on both images, `test-migrate.sh`, `test-release.sh`, and the installer suite on the real boot image |
 | `make qemu` | `qemu` | the emulator suite, one step per `test.py` group (`QEMU_GROUPS="fallback direct"`, default all) |
-| `make gate` | `gate` | pre-release gate: clean tree, `offline` builds, `fast`, `replay`, the offline suites with the live repository checks, the published repository accepting these packages, no GitHub Release for `SOLIS_REV` yet |
-| `make release` | | `tools/ci/release.sh`: prints the dispatch of the release workflow for `SOLIS_REV` (`REV=` to override); `YES=1` dispatches it from a clean `main` equal to `origin/main`, follows the run, then verifies the published release and apt repository (`tools/ci/release.sh --verify TAG` alone) |
+| `make gate` | `gate` | pre-release gate: clean tree, `offline` builds, `fast`, `replay`, the offline suites with the live repository checks; then the packages a release ships (`--source SOLIS_RELEASE_SOURCE` of `pins.env`, what `make release` dispatches): their checks, their release image and `verify.sh --release` on it, the published repository accepting them, no GitHub Release for `SOLIS_REV` yet |
+| `make release` | | `tools/ci/release.sh`: prints the dispatch of the release workflow for `SOLIS_REV` (`REV=` to override); only `YES=1` dispatches it, from a clean `main` equal to `origin/main`, follows the run, then verifies the published release and that the apt repository serves exactly its revision. `tools/ci/release.sh --verify TAG` checks a published release alone (an apt repository that has moved on to a newer revision is a warning; `--no-pages` leaves the repository out) |
 | `make smoke` | | `tools/ci/device-smoke.sh`: read-only checks of a booted device over SSH (kernel and revision, Debian userspace, root on `userdata`, eMMC locked, no failed unit, no update left armed). `SMOKE_ARGS="--wait 300 --booted-after $(date +%s)"` waits for the device to come back from a reboot and proves it rebooted; `--sudo` adds the boot's journal and kernel log |
 
 The suites also run on their own:
@@ -43,7 +43,8 @@ The suites also run on their own:
 ```bash
 ./kernel7/debian/test-install-release.sh                 # installer & backup (self-contained)
 ./kernel7/debian/build.sh image && ./kernel7/debian/verify.sh
-./kernel7/debian/verify.sh --release kernel7/out/release # a release, or its downloaded assets
+./kernel7/debian/verify.sh --release DIR                # a published release's downloaded assets (signed)
+./kernel7/debian/verify.sh --release kernel7/out/release --allow-unsigned  # a local build
 ./kernel7/deb-kernel/test-deb-kernel.sh                  # needs the local kernel build
 ./kernel7/deb-kernel/test-deb-kernel.sh --debs kernel7/out/deb
 ./kernel7/debian/test-release.sh kernel7/out/deb         # two release builds, byte for byte

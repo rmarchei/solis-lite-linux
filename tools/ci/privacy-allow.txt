@@ -13,3 +13,8 @@ wifi kernel7/debian/overlay/etc/hostapd/solis-ap0.conf.example change-me-please
 wifi wifi7/phase2/bringup-sequence.md change-me-please
 mac tools/ci/privacy-allow.txt
 mac tools/ci/device-smoke.sh 00:11:22:33:44:55
+mac tools/ci/test-ci.sh 00:1a:2b:3c:4d:5e
+home tools/ci/test-ci.sh alice
+email tools/ci/test-ci.sh corp.example.org
+imei tools/ci/test-ci.sh 356938035643809
+imei tools/ci/privacy-allow.txt 356938035643809

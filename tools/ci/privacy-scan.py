@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: GPL-2.0-only
 """
 Privacy and hygiene scan of the tracked files and of the new ones git does not
-ignore (or, with --staged, of what the index would commit).  Exit 0 = clean, 1 = findings.  Values that identify the
-unit are never printed, only where they are.
+ignore (or, with --staged, of what the index would commit).  Exit 0 = clean,
+1 = findings.  No matched value is ever printed (the output may end up in CI
+logs), only the check and where: <file>:<line>.
 
   ignored     a tracked file that .gitignore's safety nets exclude
   key         a private key block
@@ -112,8 +113,11 @@ def main():
 
     findings = []
 
-    def find(check, path, what):
-        findings.append((check, path, what))
+    def find(check, path, what, line=0):
+        findings.append((check, path, line, what))
+
+    def at(data, pos):
+        return data.count(b"\n", 0, pos) + 1
 
     ignored = [p.decode() for p in git("ls-files", "-z", "-ci", "--exclude-standard").split(b"\0") if p]
     for p in ignored:
@@ -135,42 +139,43 @@ def main():
         if b"\0" in data[:8192]:
             continue
         low = data.lower()
-        if KEY.search(data) and not allowed("key", path):
-            find("key", path, "private key block")
+        m = KEY.search(data)
+        if m and not allowed("key", path):
+            find("key", path, "private key block", at(data, m.start()))
         for name, value in (ids or {}).items():
-            if value in low and not allowed("unit-id", path):
-                find("unit-id", path, f"the unit's {name} (hwparam.json)")
+            i = low.find(value)
+            if i >= 0 and not allowed("unit-id", path):
+                find("unit-id", path, f"the unit's {name} (hwparam.json)", at(data, i))
         for m in MAC.finditer(data):
             v = m.group(0).decode().lower().replace("-", ":")
             if v in ("00:00:00:00:00:00", "ff:ff:ff:ff:ff:ff") or int(v[1], 16) & 2:
                 continue
             if not allowed("mac", path, v):
-                find("mac", path, v)
+                find("mac", path, "globally administered MAC address", at(data, m.start()))
         for m in NUM15.finditer(data):
             s = m.group(0).decode()
             if s[:2] in TAC and luhn(s) and not allowed("imei", path, s):
-                find("imei", path, s[:4] + "..." + " (IMEI-like)")
+                find("imei", path, "IMEI-like number", at(data, m.start()))
         for m in HOME.finditer(data):
             user = (m.group(1) or m.group(2) or b"").decode(errors="replace")
             if user in ("solis", "root") or allowed("home", path, user):
                 continue
-            find("home", path, m.group(0).decode(errors="replace"))
+            find("home", path, "home directory of a host user", at(data, m.start()))
         for m in EMAIL.finditer(data):
             domain = m.group(1).decode().lower()
             if domain.endswith(NOT_DOMAINS) or allowed("email", path, domain):
                 continue
-            find("email", path, "@" + domain)
+            find("email", path, "e-mail address outside the allowed domains", at(data, m.start()))
         for m in WIFI.finditer(data):
             if not allowed("wifi", path, (m.group(1) or m.group(2)).decode(errors="replace")):
-                find("wifi", path, "passphrase in clear")
+                find("wifi", path, "Wi-Fi passphrase in clear", at(data, m.start()))
         if any(fnmatch.fnmatchcase(path, g) for g in DOCS) and not any(fnmatch.fnmatchcase(path, g) for g in NOT_DOCS):
-            text = data.decode("utf-8", errors="replace")
-            for n, line in enumerate(text.splitlines(), 1):
+            for n, line in enumerate(data.decode("utf-8", errors="replace").splitlines(), 1):
                 if DASH.search(line) and not allowed("dash", path):
-                    find("dash", f"{path}:{n}", "em/en dash")
+                    find("dash", path, "em/en dash", n)
 
-    for check, path, what in sorted(set(findings)):
-        print(f"FAIL {check:8} {path}: {what}")
+    for check, path, line, what in sorted(set(findings)):
+        print(f"FAIL {check:8} {path}{':%d' % line if line else ''}: {what}")
     for i, (c, glob, v) in enumerate(allow):
         if i not in used and not args.staged:
             print(f"note: privacy-allow.txt entry '{c} {glob}{' ' + v if v else ''}' matched nothing: remove it")

@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            busybox curl dash gnupg gpgv perl python3 ruby shellcheck zstd
+            busybox curl dash gnupg gpgv make perl python3 ruby shellcheck zstd
 
       - name: actionlint
         uses: docker://rhysd/actionlint:1.7.12
@@ -38,9 +38,6 @@ jobs:
 
       - name: Fast checks (tools/ci/run.sh fast)
         run: tools/ci/run.sh --strict --work "$RUNNER_TEMP/ci" fast
-
-      - name: Device smoke check self-test
-        run: tools/ci/device-smoke.sh --self-test
 
       - name: Upload logs
         if: failure()

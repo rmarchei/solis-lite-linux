@@ -5,24 +5,43 @@
 # unprivileged namespace the build uses.  Exit status 0 = all passed.
 #
 #   verify.sh                 the image of debian/build.sh
-#   verify.sh --release DIR   a release (build-release.sh --out DIR, or its
-#                             downloaded assets): checksums, signature, boot
-#                             image, then the same checks on the tree unpacked
-#                             from its ext4 image
+#   verify.sh --release DIR [--allow-unsigned]
+#                             a release (build-release.sh --out DIR, or its
+#                             downloaded assets).  Before anything of it is
+#                             decompressed, unpacked or run: SHA256SUMS.asc is
+#                             the archive key's signature of SHA256SUMS (only
+#                             --allow-unsigned, for a local build, accepts no
+#                             .asc), SHA256SUMS lists exactly the boot image,
+#                             the rootfs .img.zst, the keyring (and the .deb
+#                             archive) and every one matches; RELEASE_META,
+#                             unsigned, only adds expectations.  Then the same
+#                             checks on the tree unpacked from its ext4 image.
 here=$(cd "$(dirname "$0")" && pwd)
 ns="$here/ns.sh"
+usage() {
+	sed -n '7,17p' "$0" >&2
+	exit 2
+}
 rel=""
-case "$#:${1:-}" in
-0:) ;;
-2:--release) rel=$(cd "$2" && pwd) || exit 2 ;;
-*) sed -n '7,11p' "$0" >&2; exit 2 ;;
-esac
+unsigned=0
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--release) [ $# -ge 2 ] || usage; rel=$(cd -- "$2" && pwd) || exit 2; shift 2 ;;
+	--allow-unsigned) unsigned=1; shift ;;
+	*) usage ;;
+	esac
+done
+[ -n "$rel" ] || [ "$unsigned" = 0 ] || usage
 if [ -z "$rel" ]; then
 	out=${SOLIS_DEBIAN_OUT:-$(cd "$here/.." && pwd)/out/debian}
 else
-	out=$(mktemp -d "${TMPDIR:-/tmp}/solis-verify-release.XXXXXX")
-	trap '"$ns" run rm -rf --one-file-system "$out"; rm -rf "$out"' EXIT
+	out=$(mktemp -d "${TMPDIR:-/tmp}/solis-verify-release.XXXXXX") || exit 1
+	trap '[ ! -e "$out/rootfs" ] || "$ns" run rm -rf --one-file-system "$out/rootfs"; rm -rf "$out"' EXIT
 fi
+# the checks below quote $out inside sh -c strings
+case "$out" in
+'' | *[!A-Za-z0-9._/+-]*) echo "verify.sh: the work directory '$out' holds characters other than A-Za-z0-9._/+-" >&2; exit 2 ;;
+esac
 R="$out/rootfs"
 img="$out/debian.img"
 fail=0
@@ -35,15 +54,18 @@ t() { # t <description> <command...>
 	if "$@" > "$out/verify.last" 2>&1; then ok "$d"; else bad "$d: $(tail -n 2 "$out/verify.last" | tr '\n' ' ')"; fi
 }
 inroot() { "$ns" chroot "$R" "$@"; }
-meta() { [ ! -f "$rel/RELEASE_META" ] || sed -n "s/^$1=//p" "$rel/RELEASE_META"; }
-one() { # one <glob in $rel>: the single file name that matches
-	n=0
-	for f in "$rel"/$1; do
-		[ -e "$f" ] || continue
-		n=$((n + 1))
-		m=${f##*/}
-	done
-	[ "$n" = 1 ] && echo "$m"
+meta() { [ ! -f "$rel/RELEASE_META" ] || sed -n "s/^$1=//p" "$rel/RELEASE_META" | head -n 1; }
+# refuse <reason>: a release that failed authentication; nothing of it is used
+refuse() {
+	echo "  FAIL  $*"
+	echo "SOME CHECKS FAILED (the release was not unpacked)"
+	exit 1
+}
+# valid <value> <ERE>: the whole value, one line without '..', matches
+valid() {
+	case "$1" in *..* | *"
+"*) return 1 ;; esac
+	printf '%s\n' "$1" | grep -Eqx -- "$2"
 }
 
 # unpack: the image's tree in $R, every entry's mode and owner as in the
@@ -92,27 +114,63 @@ PY
 
 if [ -n "$rel" ]; then
 	echo "== release $rel"
-	BOOT=$(meta BOOT_IMG)
-	[ -n "$BOOT" ] || BOOT=$(one 'solis-boot-*.img') || { echo "$rel: not one solis-boot-*.img" >&2; exit 1; }
-	ZST=$(meta ROOTFS_ZST)
-	[ -n "$ZST" ] || ZST=$(one 'solis-debian-13-armhf-r*.img.zst') || { echo "$rel: not one solis-debian-13-armhf-r*.img.zst" >&2; exit 1; }
+	keyring=$(cd "$here/.." && pwd)/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
+	[ -f "$rel/SHA256SUMS" ] || refuse "no SHA256SUMS"
+	if [ -f "$rel/SHA256SUMS.asc" ]; then
+		gpgv --keyring "$keyring" "$rel/SHA256SUMS.asc" "$rel/SHA256SUMS" > "$out/verify.last" 2>&1 ||
+			refuse "SHA256SUMS.asc is not the archive key's signature of SHA256SUMS: $(tail -n 2 "$out/verify.last" | tr '\n' ' ')"
+		ok "SHA256SUMS.asc is the archive key's signature of SHA256SUMS"
+	elif [ "$unsigned" = 1 ]; then
+		echo "  --    no SHA256SUMS.asc: an unsigned local build (--allow-unsigned)"
+	else
+		refuse "no SHA256SUMS.asc (a published release is signed; --allow-unsigned accepts a local build)"
+	fi
+	BOOT=""
+	ZST=""
+	DEBS=""
+	KEYS=0
+	while IFS= read -r line || [ -n "$line" ]; do
+		valid "$line" '[0-9a-f]{64}  [A-Za-z0-9][A-Za-z0-9._+~-]*' || refuse "SHA256SUMS line is not '<sha256>  <plain name>': $line"
+		name=${line#*  }
+		case "$name" in
+		solis-boot-*.img) [ -z "$BOOT" ] || refuse "SHA256SUMS lists two boot images"; BOOT=$name ;;
+		solis-debian-13-armhf-r*.img.zst) [ -z "$ZST" ] || refuse "SHA256SUMS lists two rootfs images"; ZST=$name ;;
+		solis-debs-r*.tar) [ -z "$DEBS" ] || refuse "SHA256SUMS lists two .deb archives"; DEBS=$name ;;
+		solis-archive-keyring.pgp) KEYS=$((KEYS + 1)) ;;
+		*) refuse "SHA256SUMS lists $name, which is not a release asset" ;;
+		esac
+	done < "$rel/SHA256SUMS"
+	[ -n "$BOOT" ] && [ -n "$ZST" ] && [ "$KEYS" = 1 ] ||
+		refuse "SHA256SUMS does not list exactly one boot image, one rootfs .img.zst and solis-archive-keyring.pgp"
 	REV=${ZST#solis-debian-13-armhf-r}
 	REV=${REV%.img.zst}
-	[ -z "$(meta REV)" ] || [ "$(meta REV)" = "$REV" ] || { echo "$rel: RELEASE_META REV $(meta REV) is not $ZST's" >&2; exit 1; }
-	keyring=$(cd "$here/.." && pwd)/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
-	t "SHA256SUMS verifies" sh -c "cd '$rel' && sha256sum --strict -c SHA256SUMS"
-	if [ -f "$rel/SHA256SUMS.asc" ]; then
-		t "SHA256SUMS.asc is a signature of the archive key" gpgv --keyring "$keyring" "$rel/SHA256SUMS.asc" "$rel/SHA256SUMS"
-	else
-		echo "  --    no SHA256SUMS.asc (an unsigned local build)"
-	fi
-	t "solis-archive-keyring.pgp is the repository's keyring" cmp "$rel/solis-archive-keyring.pgp" "$keyring"
+	valid "$REV" '[1-9][0-9]{0,5}' || refuse "$ZST does not name a revision"
+	[ -z "$DEBS" ] || [ "$DEBS" = "solis-debs-r$REV.tar" ] || refuse "$DEBS is not r$REV's"
+	(cd "$rel" && sha256sum --strict --quiet -c SHA256SUMS) > "$out/verify.last" 2>&1 ||
+		refuse "SHA256SUMS does not verify: $(tail -n 2 "$out/verify.last" | tr '\n' ' ')"
+	ok "SHA256SUMS lists exactly $BOOT, $ZST, ${DEBS:+$DEBS, }solis-archive-keyring.pgp, and all of them match"
+	cmp -s "$rel/solis-archive-keyring.pgp" "$keyring" || refuse "solis-archive-keyring.pgp is not the repository's keyring"
+	ok "solis-archive-keyring.pgp is the repository's keyring"
+	for k in BOOT_IMG ROOTFS_ZST REV KREL PKG_VER ROOTFS_RAW_SHA256 SIZE_MIB; do
+		v=$(meta "$k")
+		[ -n "$v" ] || continue
+		case "$k" in
+		BOOT_IMG) [ "$v" = "$BOOT" ] ;;
+		ROOTFS_ZST) [ "$v" = "$ZST" ] ;;
+		REV) [ "$v" = "$REV" ] ;;
+		KREL) valid "$v" '[0-9][a-z0-9.+~-]{0,63}' ;;
+		PKG_VER) valid "$v" '[0-9][A-Za-z0-9.+~:-]{0,127}' ;;
+		ROOTFS_RAW_SHA256) valid "$v" '[0-9a-f]{64}' ;;
+		SIZE_MIB) valid "$v" '[1-9][0-9]{2,4}' ;;
+		esac || refuse "RELEASE_META $k=$v does not fit this release"
+	done
 	t "$BOOT passes the LK checks" python3 "$here/../tools/mkbootimg_solis.py" check "$rel/$BOOT"
-	if [ -n "$(meta ROOTFS_RAW_SHA256)" ]; then
+	raw=$(meta ROOTFS_RAW_SHA256)
+	if [ -n "$raw" ]; then
 		t "$ZST decompresses to ROOTFS_RAW_SHA256" sh -c \
-			"zstd -q -dc '$rel/$ZST' > '$img' && [ \"\$(sha256sum < '$img' | cut -c1-64)\" = '$(meta ROOTFS_RAW_SHA256)' ]"
+			'zstd -q -dc -- "$1" > "$2" && [ "$(sha256sum < "$2" | cut -c1-64)" = "$3" ]' sh "$rel/$ZST" "$img" "$raw"
 	else
-		t "$ZST decompresses (no RELEASE_META: its raw SHA-256 is not known)" sh -c "zstd -q -dc '$rel/$ZST' > '$img'"
+		t "$ZST decompresses (no RELEASE_META: its raw SHA-256 is not known)" sh -c 'zstd -q -dc -- "$1" > "$2"' sh "$rel/$ZST" "$img"
 	fi
 	if ! unpack > "$out/unpack.log" 2>&1; then
 		bad "unpacking the image's tree: $(tail -n 3 "$out/unpack.log" | tr '\n' ' ')"
@@ -121,6 +179,7 @@ if [ -n "$rel" ]; then
 	ok "the image's tree unpacked: $(tail -n 1 "$out/unpack.log")"
 	KREL=$(meta KREL)
 	[ -n "$KREL" ] || KREL=$(cd "$R/boot" && ls solis-boot-*.img 2>/dev/null | sed 's/^solis-boot-//; s/\.img$//')
+	valid "$KREL" '[0-9][a-z0-9.+~-]{0,63}' || { bad "the image holds no single /boot/solis-boot-<kernel release>.img"; KREL=unknown; }
 	cp "$R/etc/solis/release" "$out/release.txt"
 	: > "$out/authorized_keys"
 	"$ns" run "$here/hash-tree.sh" "$R" > "$out/rootfs.sha256"
@@ -156,16 +215,17 @@ n=$(debugfs -R 'ls -l /dev' "$img" 2>/dev/null | grep . | grep -c -v ' \.\.\? *$
 if [ -n "$rel" ]; then
 	t "stage 3 boots it in direct mode (rootcheck.py, sandboxed)" "$here/sandbox.sh" --file "$img" --ro "$here" -- \
 		python3 "$here/rootcheck.py" /work/debian.img
-	grep -qx "revision: r$REV" "$out/release.txt" && grep -q "^kernel: $KREL " "$out/release.txt" &&
+	grep -qxF "revision: r$REV" "$out/release.txt" && awk -v k="$KREL" '$1 == "kernel:" && $2 == k { f = 1 } END { exit !f }' "$out/release.txt" &&
 		ok "/etc/solis/release names r$REV and $KREL" || bad "/etc/solis/release does not name r$REV and $KREL"
 	t "/boot/solis-boot-$KREL.img and the staged candidate are $BOOT" sh -c \
-		"cmp '$rel/$BOOT' '$R/boot/solis-boot-$KREL.img' && cmp '$rel/$BOOT' '$R/var/lib/solis/pending-boot/candidate.img'"
+		'cmp -- "$1" "$2/boot/solis-boot-$3.img" && cmp -- "$1" "$2/var/lib/solis/pending-boot/candidate.img"' sh "$rel/$BOOT" "$R" "$KREL"
 	t "dpkg --verify: the 4 Solis packages as installed" inroot sh -c \
 		'[ -z "$(dpkg --verify solis-archive-keyring solis-system "linux-image-$1" linux-image-solis)" ]' sh "$KREL"
 	pv=$(meta PKG_VER)
 	pv=${pv:-$(awk '$1 == "linux-image-solis" { print $2 }' "$out/packages.manifest")}
 	t "solis-system 1.0-solis$REV and linux-image-solis $pv (solis$REV) installed" sh -c \
-		"grep -qx 'solis-system 1.0-solis$REV armhf' '$out/packages.manifest' && grep -qx 'linux-image-solis $pv armhf' '$out/packages.manifest' && case '$pv' in *solis$REV) ;; *) exit 1 ;; esac"
+		'grep -qxF "solis-system 1.0-solis$1 armhf" "$3" && grep -qxF "linux-image-solis $2 armhf" "$3" && case "$2" in *"solis$1") ;; *) exit 1 ;; esac' \
+		sh "$REV" "$pv" "$out/packages.manifest"
 fi
 
 echo "== programs of the image under qemu-user"
@@ -833,7 +893,7 @@ done
 c() { # c <description> <test run as namespace root on the tree>
 	d=$1
 	shift
-	if "$ns" run sh -c "cd '$R' && $*" > /dev/null 2>&1; then ok "$d"; else bad "$d"; fi
+	if "$ns" run sh -c 'cd "$1" && eval "$2"' sh "$R" "$*" > /dev/null 2>&1; then ok "$d"; else bad "$d"; fi
 }
 c "watchdog: RuntimeWatchdogSec=15s, RebootWatchdogSec=30s" "grep -qx RuntimeWatchdogSec=15s etc/systemd/system.conf.d/solis-watchdog.conf && grep -qx RebootWatchdogSec=30s etc/systemd/system.conf.d/solis-watchdog.conf"
 c "journal volatile, no /var/log/journal" "grep -qx Storage=volatile etc/systemd/journald.conf.d/solis.conf && [ ! -e var/log/journal ]"

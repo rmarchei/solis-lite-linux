@@ -1,0 +1,321 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Offline self-tests of the CI tooling.  Exit 0 = every check passed.
+#   run.sh      refuses a work directory it cannot create, or that is not
+#               empty, and deletes nothing then; removes only its own tmp/
+#   Makefile    only YES=1 passes --yes to release.sh
+#   workflows   publish-apt needs a successful publish-release when one is
+#               asked for; release.sh, make gate and the workflow default
+#               build from the one SOLIS_RELEASE_SOURCE of pins.env
+#   privacy     privacy-scan.py names the check and <file>:<line>, never the
+#               value it found
+#   verify.sh   a release that fails authentication (signature, exact
+#               SHA256SUMS coverage, checksums, keyring, metadata) is refused
+#               before anything of it is decompressed, unpacked or run;
+#               metadata and paths never become code
+#   release.sh  --verify on a checkout without out/, with --no-pages, with the
+#               apt repository on this, a newer or an older revision; the
+#               dispatch (exact revision, or --no-pages)
+#   device      device-smoke.sh --self-test
+set -eu
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+K7=$REPO/kernel7
+KR=$K7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp
+export PYTHONDONTWRITEBYTECODE=1
+T=$(mktemp -d "${TMPDIR:-/tmp}/solis-ci-test.XXXXXX")
+SRV=""
+cleanup() {
+	[ -z "$SRV" ] || kill "$SRV" 2> /dev/null || true
+	if [ -d "$T/gnupg" ]; then
+		GNUPGHOME="$T/gnupg" gpgconf --kill all 2> /dev/null || true
+		GNUPGHOME="$T/gnupg" gpgconf --remove-socketdir 2> /dev/null || true
+	fi
+	chmod -R u+w "$T" 2> /dev/null || true
+	rm -rf "$T"
+}
+trap cleanup EXIT
+fails=0
+ok() { echo "  ok    $*"; }
+bad() {
+	echo "  FAIL  $*"
+	fails=$((fails + 1))
+}
+# expect <description> <exit status> <output substring> -- <command...>
+expect() {
+	d=$1 want=$2 sub=$3
+	shift 4
+	rc=0
+	"$@" > "$T/out" 2>&1 || rc=$?
+	if [ "$rc" = "$want" ] && grep -qF -- "$sub" "$T/out"; then
+		ok "$d"
+	else
+		bad "$d: exit $rc (wanted $want), output: $(tail -n 3 "$T/out" | tr '\n' ' ')"
+	fi
+}
+
+mkdir -p "$T/bin"
+cat > "$T/bin/rm" << 'EOF'
+#!/bin/sh
+for a in "$@"; do printf '%s\n' "$a"; done >> "$RM_LOG"
+exit 1
+EOF
+chmod 755 "$T/bin/rm"
+
+echo "== run.sh work directory"
+mkdir "$T/w1"
+echo keep > "$T/w1/keep"
+expect "a non-empty --work is refused" 1 "is not empty" -- "$HERE/run.sh" --work "$T/w1" fast
+[ "$(ls -A "$T/w1")" = keep ] && [ "$(cat "$T/w1/keep")" = keep ] && ok "... and left as it was" || bad "a refused --work was changed"
+: > "$T/wfile"
+expect "a --work that is a file is refused" 1 "is not a readable directory" -- "$HERE/run.sh" --work "$T/wfile" fast
+mkdir -p "$T/fake/tools/ci"
+cp "$HERE/run.sh" "$T/fake/tools/ci/"
+: > "$T/fake/out"
+RM_LOG=$T/rm1.log
+export RM_LOG
+expect "out/ci that cannot be made stops run.sh" 1 "cannot create" -- env PATH="$T/bin:$PATH" "$T/fake/tools/ci/run.sh" fast
+[ ! -e "$RM_LOG" ] && ok "... before any rm" || bad "run.sh ran rm after a failed setup: $(tr '\n' ' ' < "$RM_LOG")"
+mkdir "$T/ro"
+chmod 555 "$T/ro"
+RM_LOG=$T/rm2.log
+expect "a --work that cannot be made stops run.sh" 1 "cannot create --work" -- env PATH="$T/bin:$PATH" "$HERE/run.sh" --work "$T/ro/w" fast
+[ ! -e "$RM_LOG" ] && ok "... before any rm" || bad "run.sh ran rm after a failed setup: $(tr '\n' ' ' < "$RM_LOG")"
+RM_LOG=$T/rm3.log
+expect "a new --work runs the tier" 1 "packages: 0 passed, 1 failed" -- env PATH="$T/bin:$PATH" "$HERE/run.sh" --work "$T/w2" packages "$T/nothing"
+if grep -qx "$T/w2/tmp" "$RM_LOG" && ! grep -v -e '^-' -e "^$T/" "$RM_LOG" | grep -q .; then
+	ok "... and its cleanup removes only paths below the test directory, its own tmp/ among them"
+else
+	bad "cleanup rm arguments: $(tr '\n' ' ' < "$RM_LOG")"
+fi
+
+echo "== Makefile release"
+for y in "" 0 false no yes 11 "1 1"; do
+	if make -s -n -C "$REPO" release YES="$y" | grep -q -- --yes; then bad "YES='$y' dispatches"; fi
+done
+make -s -n -C "$REPO" release YES=1 | grep -q -- '--yes' && ok "only YES=1 passes --yes (not '', 0, false, no, yes, 11, '1 1')" ||
+	bad "YES=1 does not pass --yes"
+make -s -n -C "$REPO" release REV=32 | grep -q -- '--rev 32' && ok "REV=32 passes --rev 32" || bad "REV is not passed"
+
+echo "== workflows and the release source"
+WF=$REPO/.github/workflows/build-deb-kernel.yml
+cond=$(awk '/^  publish-apt:/ { f = 1 } f && /^    if:/ { print; exit }' "$WF")
+case "$cond" in
+*"inputs.publish_release != true || needs.publish-release.result == 'success'"*) ok "publish-apt needs publish-release to succeed when publish_release is asked for" ;;
+*) bad "publish-apt condition: $cond" ;;
+esac
+case "$cond" in *skipped*) bad "publish-apt still accepts a skipped publish-release" ;; esac
+src=$(sed -n 's/^SOLIS_RELEASE_SOURCE=//p' "$K7/deb-kernel/pins.env")
+wsrc=$(awk '/^      source:/ { f = 1 } f && /default:/ { print $2; exit }' "$WF")
+[ -n "$src" ] && [ "$wsrc" = "$src" ] && ok "the workflow's default source is SOLIS_RELEASE_SOURCE ($src)" || bad "workflow source default '$wsrc', pins.env '$src'"
+grep -q 'SOLIS_RELEASE_SOURCE' "$HERE/release.sh" && grep -q -- '-f "source=$SOURCE"' "$HERE/release.sh" &&
+	grep -q 'SOLIS_RELEASE_SOURCE' "$HERE/run.sh" && grep -q -- '--source "$src" --out "$WORK/release-deb"' "$HERE/run.sh" &&
+	ok "release.sh dispatches and make gate builds SOLIS_RELEASE_SOURCE" || bad "release.sh and make gate do not share SOLIS_RELEASE_SOURCE"
+
+echo "== privacy-scan.py output"
+P=$T/pscan
+mkdir -p "$P/tools/ci"
+cp "$HERE/privacy-scan.py" "$P/tools/ci/"
+: > "$P/tools/ci/privacy-allow.txt"
+(
+	cd "$P"
+	git init -q .
+	printf 'x\nmac 00:1A:2B:3C:4D:5E\n' > mac.txt
+	printf 'x\nx\nbuilt in /home/alice/src\n' > home.txt
+	printf 'mail bob@corp.example.org\n' > mail.txt
+	printf 'imei 356938035643809\n' > imei.txt
+	printf '{"meid": "AABBCCDDEEFF0011"}\n' > hwparam.json
+	printf 'id aabbccddeeff0011\n' > unit.txt
+	git add -A
+)
+rc=0
+(cd "$P" && python3 -I tools/ci/privacy-scan.py) > "$T/p.out" 2>&1 || rc=$?
+if [ "$rc" = 1 ] && grep -q '^FAIL mac      mac.txt:2: ' "$T/p.out" && grep -q '^FAIL home     home.txt:3: ' "$T/p.out" &&
+	grep -q '^FAIL email    mail.txt:1: ' "$T/p.out" && grep -q '^FAIL imei     imei.txt:1: ' "$T/p.out" &&
+	grep -q '^FAIL unit-id  unit.txt:1: ' "$T/p.out"; then
+	ok "every finding is reported as <check> <file>:<line>"
+else
+	bad "privacy-scan.py output: $(tr '\n' ' ' < "$T/p.out")"
+fi
+if grep -qi -e '1a:2b' -e '1a-2b' -e alice -e corp.example -e 356938 -e aabbccddeeff "$T/p.out"; then
+	bad "privacy-scan.py printed a value it found"
+else
+	ok "no MAC address, user name, e-mail domain, IMEI or unit identifier in the output"
+fi
+
+echo "== verify.sh --release refuses before unpacking"
+mkdir -p "$T/vbin" "$T/vtmp"
+for tool in zstd debugfs unshare e2fsck dumpe2fs; do
+	printf '#!/bin/sh\nprintf "%%s\\n" "$0" "$@" >> "%s/exec.log"\nexit 1\n' "$T" > "$T/vbin/$tool"
+	chmod 755 "$T/vbin/$tool"
+done
+B=solis-boot-7.3.6-solis-wifi7-r31.img
+Z=solis-debian-13-armhf-r31.img.zst
+mkrel() { # mkrel <dir>: boot image, rootfs and keyring of r31, listed in SHA256SUMS
+	mkdir -p "$1"
+	head -c 4096 /dev/urandom > "$1/$B"
+	head -c 4096 /dev/urandom | zstd -q -c > "$1/$Z"
+	cp "$KR" "$1/solis-archive-keyring.pgp"
+	(cd "$1" && sha256sum "$B" "$Z" solis-archive-keyring.pgp > SHA256SUMS)
+}
+vr() { # vr <dir> [--allow-unsigned]: verify.sh --release with no real zstd, debugfs or namespaces
+	rm -f "$T/exec.log"
+	PATH="$T/vbin:$PATH" TMPDIR="$T/vtmp" "$K7/debian/verify.sh" --release "$@"
+}
+refused() { # refused <description> <output substring> -- <vr args...>
+	d=$1 sub=$2
+	shift 3
+	expect "$d" 1 "$sub" -- vr "$@"
+	if [ -e "$T/exec.log" ] || [ -e "$T/canary" ]; then
+		bad "... but something of it was decompressed, unpacked or run: $(tr '\n' ' ' < "$T/exec.log" 2> /dev/null)"
+	fi
+	grep -q 'not unpacked' "$T/out" || bad "... without saying it was not unpacked"
+}
+mkrel "$T/r-plain"
+refused "no SHA256SUMS.asc without --allow-unsigned" "no SHA256SUMS.asc" -- "$T/r-plain"
+install -d -m 700 "$T/gnupg"
+GNUPGHOME=$T/gnupg gpg --batch --quiet --pinentry-mode loopback --passphrase '' \
+	--quick-gen-key 'Solis CI test key <test@example.invalid>' ed25519 sign 1d 2> /dev/null
+FPR=$(GNUPGHOME=$T/gnupg gpg --batch --with-colons --list-secret-keys 2> /dev/null | awk -F: '$1 == "fpr" { print $10; exit }')
+GNUPGHOME=$T/gnupg gpg --batch --export --export-options export-minimal "$FPR" > "$T/test-key.pgp"
+mkrel "$T/r-other"
+GNUPGHOME=$T/gnupg gpg --batch --quiet --pinentry-mode loopback --passphrase '' --local-user "$FPR" \
+	--armor --detach-sign --output "$T/r-other/SHA256SUMS.asc" "$T/r-other/SHA256SUMS"
+refused "a SHA256SUMS.asc of another key, even with --allow-unsigned" "not the archive key's signature" -- "$T/r-other" --allow-unsigned
+mkrel "$T/r-nozst"
+sed -i "/ $Z\$/d" "$T/r-nozst/SHA256SUMS"
+refused "SHA256SUMS without the rootfs image" "does not list exactly one" -- "$T/r-nozst" --allow-unsigned
+mkrel "$T/r-extra"
+echo 'echo hi' > "$T/r-extra/run.sh"
+(cd "$T/r-extra" && sha256sum run.sh >> SHA256SUMS)
+refused "SHA256SUMS listing a file that is no release asset" "not a release asset" -- "$T/r-extra" --allow-unsigned
+mkrel "$T/r-two"
+cp "$T/r-two/$B" "$T/r-two/solis-boot-other.img"
+(cd "$T/r-two" && sha256sum solis-boot-other.img >> SHA256SUMS)
+refused "SHA256SUMS listing two boot images" "two boot images" -- "$T/r-two" --allow-unsigned
+mkrel "$T/r-tamper"
+printf 'x' >> "$T/r-tamper/$Z"
+refused "a rootfs image that does not match SHA256SUMS" "SHA256SUMS does not verify" -- "$T/r-tamper" --allow-unsigned
+mkrel "$T/r-key"
+cp "$T/test-key.pgp" "$T/r-key/solis-archive-keyring.pgp"
+(cd "$T/r-key" && sha256sum "$B" "$Z" solis-archive-keyring.pgp > SHA256SUMS)
+refused "a keyring that is not the repository's" "not the repository's keyring" -- "$T/r-key" --allow-unsigned
+mkrel "$T/r-quote"
+cp "$T/r-quote/$B" "$T/r-quote/solis-boot-x'y.img"
+(cd "$T/r-quote" && sha256sum "solis-boot-x'y.img" "$Z" solis-archive-keyring.pgp > SHA256SUMS)
+refused "a SHA256SUMS name with a quote" "is not '<sha256>  <plain name>'" -- "$T/r-quote" --allow-unsigned
+mkrel "$T/r-meta1"
+printf "ROOTFS_ZST=x';touch %s/canary;'.img.zst\n" "$T" > "$T/r-meta1/RELEASE_META"
+refused "RELEASE_META naming another rootfs image (with shell code)" "RELEASE_META ROOTFS_ZST=" -- "$T/r-meta1" --allow-unsigned
+mkrel "$T/r-meta2"
+printf "KREL=7.3.6';touch %s/canary;'\n" "$T" > "$T/r-meta2/RELEASE_META"
+refused "RELEASE_META with shell code in KREL" "RELEASE_META KREL=" -- "$T/r-meta2" --allow-unsigned
+mkrel "$T/r-meta3"
+printf 'ROOTFS_RAW_SHA256=$(touch %s/canary)\n' "$T" > "$T/r-meta3/RELEASE_META"
+refused "RELEASE_META with shell code in ROOTFS_RAW_SHA256" "RELEASE_META ROOTFS_RAW_SHA256=" -- "$T/r-meta3" --allow-unsigned
+D="$T/rel it's here"
+mkrel "$D"
+printf 'REV=31\nBOOT_IMG=%s\nROOTFS_ZST=%s\nROOTFS_RAW_SHA256=%064d\nKREL=7.3.6-solis-wifi7\n' "$B" "$Z" 0 > "$D/RELEASE_META"
+rc=0
+vr "$D" --allow-unsigned > "$T/out" 2>&1 || rc=$?
+if grep -q "ok    SHA256SUMS lists exactly $B, $Z, solis-archive-keyring.pgp" "$T/out" &&
+	[ "$(sed -n 2,5p "$T/exec.log" 2> /dev/null | tr '\n' '|')" = "-q|-dc|--|$D/$Z|" ] && [ ! -e "$T/canary" ]; then
+	ok "an authentic unsigned build in a directory with a space and a quote passes the preflight; zstd gets its path as one argument"
+else
+	bad "authentic release: exit $rc, $(grep -E 'FAIL|ok ' "$T/out" | head -n 3 | tr '\n' ' ') zstd args: $(tr '\n' '|' < "$T/exec.log" 2> /dev/null)"
+fi
+expect "verify.sh --allow-unsigned without --release is a usage error" 2 "--allow-unsigned" -- "$K7/debian/verify.sh" --allow-unsigned
+
+echo "== release.sh"
+RS=$T/rs
+mkdir -p "$RS/repo/tools/ci" "$RS/repo/kernel7/debian" "$RS/repo/kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings" \
+	"$RS/repo/kernel7/deb-kernel/solis-archive-keyring/etc/apt/sources.list.d" "$RS/bin" "$RS/site"
+cp "$HERE/release.sh" "$RS/repo/tools/ci/"
+cp "$K7/deb-kernel/pins.env" "$K7/deb-kernel/make-apt-repo.py" "$RS/repo/kernel7/deb-kernel/"
+cp "$T/test-key.pgp" "$RS/repo/kernel7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
+printf '#!/bin/sh\nprintf "%%s\\n" "$*" >> "%s/verify.log"\n' "$RS" > "$RS/repo/kernel7/debian/verify.sh"
+cat > "$RS/bin/gh" << EOF
+#!/bin/sh
+case "\$1 \$2" in
+"auth status") exit 0 ;;
+"release download") mkdir -p "\$5"; : > "\$5/solis-debian-13-armhf-r\${3#r}.img.zst"; exit 0 ;;
+"release view") exit 1 ;;
+"workflow run") printf '%s\n' "\$*" >> "$RS/dispatch.log"; exit 0 ;;
+"run list") echo 42 ;;
+"run view") echo https://example.invalid/run/42 ;;
+"run watch") exit 0 ;;
+*) exit 1 ;;
+esac
+EOF
+chmod 755 "$RS/bin/gh" "$RS/repo/kernel7/debian/verify.sh"
+for n in 30 31 32; do
+	mkdir -p "$RS/stage$n/DEBIAN"
+	printf 'Package: solis-system\nVersion: 1.0-solis%s\nArchitecture: armhf\nMaintainer: Solis test <test@example.invalid>\nDescription: test\n' "$n" > "$RS/stage$n/DEBIAN/control"
+	python3 "$K7/deb-kernel/mkdeb.py" "$RS/stage$n" "$RS/debs$n/solis-system_1.0-solis${n}_armhf.deb" > /dev/null
+	GNUPGHOME=$T/gnupg python3 "$K7/deb-kernel/make-apt-repo.py" build --repo "$RS/r$n" --gpg-key "$FPR" --require-sign \
+		"$RS/debs$n/solis-system_1.0-solis${n}_armhf.deb" > /dev/null
+done
+python3 -I -u -m http.server --bind 127.0.0.1 --directory "$RS/site" 0 > "$RS/http.log" 2>&1 &
+SRV=$!
+PORT=""
+i=0
+while [ -z "$PORT" ] && [ $i -lt 100 ]; do
+	sleep 0.1
+	PORT=$(sed -n 's/^Serving HTTP on 127\.0\.0\.1 port \([0-9][0-9]*\) .*/\1/p' "$RS/http.log")
+	i=$((i + 1))
+done
+[ -n "$PORT" ] || bad "the loopback HTTP server did not start"
+printf 'Types: deb\nURIs: http://127.0.0.1:%s/\nSuites: trixie\n' "$PORT" > "$RS/repo/kernel7/deb-kernel/solis-archive-keyring/etc/apt/sources.list.d/solis.sources"
+site() { # site <rev>: the apt repository served is that of solis-system 1.0-solis<rev>
+	find "$RS/site" -mindepth 1 -delete
+	cp -r "$RS/r$1/." "$RS/site/"
+}
+rel() { env PATH="$RS/bin:$PATH" "$RS/repo/tools/ci/release.sh" "$@"; }
+site 31
+expect "--verify on a checkout without out/ (repository on this revision)" 0 "ok: release r31 and the apt repository (solis-system 1.0-solis31) verify" -- rel --verify r31
+if [ -d "$RS/repo/out/ci" ] && grep -q -- "--release $RS/repo/out/ci/release-r31" "$RS/verify.log" 2> /dev/null &&
+	! grep -q -- '--allow-unsigned' "$RS/verify.log"; then
+	ok "... ran verify.sh --release on the downloaded assets, without --allow-unsigned"
+else
+	bad "verify.sh calls: $(cat "$RS/verify.log" 2> /dev/null)"
+fi
+site 32
+expect "--verify of an older release: the repository has moved on (a warning)" 0 "warning: the apt repository has moved on to r32" -- rel --verify r31
+site 30
+expect "--verify of a release the repository does not serve yet" 1 "does not serve r31 (it serves r30)" -- rel --verify r31
+(
+	cd "$RS/repo"
+	printf 'out/\n' > .gitignore
+	git init -q -b main .
+	git add -A
+	git -c user.name=t -c user.email=t@example.invalid commit -q -m tree
+	git init -q --bare "$RS/origin.git"
+	git remote add origin "$RS/origin.git"
+	git push -q origin main 2> /dev/null
+)
+expect "a dispatch without --yes is a dry run" 0 "dry run: pass --yes to dispatch it" -- rel
+[ ! -e "$RS/dispatch.log" ] && ok "... and dispatches nothing" || bad "a dry run dispatched: $(cat "$RS/dispatch.log")"
+site 31
+expect "a dispatch verifies the release and the repository serving exactly its revision" 0 "ok: release r31 and the apt repository" -- rel --yes
+grep -q "source=$src" "$RS/dispatch.log" && grep -q 'publish_pages=true' "$RS/dispatch.log" &&
+	ok "... dispatched source=$src with publish_pages=true" || bad "dispatch: $(cat "$RS/dispatch.log")"
+site 32
+expect "after a dispatch, a repository on another revision fails" 1 "does not serve r31 (it serves r32)" -- rel --yes
+kill "$SRV" 2> /dev/null || true
+wait "$SRV" 2> /dev/null || true
+SRV=""
+expect "--verify --no-pages leaves the repository out" 0 "the apt repository was not checked (--no-pages)" -- rel --verify r31 --no-pages
+: > "$RS/dispatch.log"
+expect "a --no-pages dispatch verifies the release and leaves the repository out" 0 "not checked (--no-pages)" -- rel --no-pages --yes
+grep -q 'publish_pages=false' "$RS/dispatch.log" && ok "... dispatched with publish_pages=false" || bad "dispatch: $(cat "$RS/dispatch.log")"
+
+echo "== device-smoke.sh"
+if "$HERE/device-smoke.sh" --self-test > "$T/out" 2>&1; then
+	ok "device-smoke.sh --self-test ($(grep -c '^ok' "$T/out") cases)"
+else
+	bad "device-smoke.sh --self-test: $(grep '^FAIL' "$T/out" | head -n 3 | tr '\n' ' ')"
+fi
+
+[ "$fails" = 0 ] && echo "ALL CI TOOLING CHECKS PASSED" || echo "$fails CI TOOLING CHECKS FAILED"
+[ "$fails" = 0 ]

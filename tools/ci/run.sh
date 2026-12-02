@@ -7,7 +7,8 @@
 #
 #   fast             lint (shellcheck, sh/dash/ash -n, Python, Perl, JSON and
 #                    workflows), privacy and hygiene scan, patch manifests,
-#                    installer and backup suite; nothing is built
+#                    self-tests of this tooling (test-ci.sh), installer and
+#                    backup suite; nothing is built
 #   replay           linux-7.3.6.tar.xz + kernel7/patches replayed against
 #                    TREE_SHA (apply_patches.sh)
 #   packages [DIR]   test-deb-kernel.sh --debs on built packages
@@ -21,16 +22,19 @@
 #                    autoapply slow direct); SOLIS_QEMU_PRUNE=1 makes each
 #                    group's cards just before it and deletes them after
 #   gate             pre-release gate: clean tree, offline builds, fast,
-#                    replay, offline suites with the live repository checks,
-#                    and the published repository accepting these packages
+#                    replay, offline suites with the live repository checks;
+#                    then the packages a release ships (--source
+#                    SOLIS_RELEASE_SOURCE of pins.env, as release.sh
+#                    dispatches it): their checks, their release image, the
+#                    published repository accepting them, no such release yet
 #   release ...      dispatch the release workflow, then verify what it
 #                    published (tools/ci/release.sh --help)
 #   device ...       read-only smoke checks of a booted Solis over SSH
 #                    (tools/ci/device-smoke.sh --help)
 #
-# Every step logs to <work>/logs/<step>.log.  The work directory is
-# out/ci/<tier>.XXXXXX unless --work is given; its tmp/ is removed at the end
-# unless --keep.  A step that cannot run on this host reports SKIP; --strict
+# Every step logs to <work>/logs/<step>.log.  The work directory is a new
+# out/ci/<tier>.XXXXXX, or --work DIR (new or empty); its tmp/ is removed at
+# the end unless --keep.  A step that cannot run on this host reports SKIP; --strict
 # (implied by gate) makes a SKIP fail the tier.  Exit 0 = no step failed.
 set -u
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -41,7 +45,7 @@ KEEP=0
 STRICT=0
 
 usage() {
-	sed -n '3,34p' "$0" >&2
+	sed -n '3,38p' "$0" >&2
 	exit 2
 }
 
@@ -66,18 +70,29 @@ fast | replay | packages | offline | qemu | gate) ;;
 *) usage ;;
 esac
 
-mkdir -p "$REPO/out/ci"
+die() {
+	echo "run.sh: $*" >&2
+	exit 1
+}
+
 if [ -n "$WORK" ]; then
-	mkdir -p "$WORK"
-	WORK=$(cd "$WORK" && pwd)
+	if [ -e "$WORK" ] || [ -L "$WORK" ]; then
+		[ -d "$WORK" ] && [ ! -L "$WORK" ] && [ -r "$WORK" ] || die "--work $WORK is not a readable directory"
+		[ -z "$(find "$WORK" -mindepth 1 -maxdepth 1 -print -quit)" ] || die "--work $WORK is not empty"
+	else
+		mkdir -p -- "$WORK" || die "cannot create --work $WORK"
+	fi
+	WORK=$(cd -- "$WORK" && pwd -P) || die "cannot enter --work $WORK"
 else
-	WORK=$(mktemp -d "$REPO/out/ci/$TIER.XXXXXX")
+	mkdir -p "$REPO/out/ci" || die "cannot create $REPO/out/ci"
+	WORK=$(mktemp -d "$REPO/out/ci/$TIER.XXXXXX") || die "cannot create a work directory in $REPO/out/ci"
 fi
-mkdir -p "$WORK/logs" "$WORK/tmp"
-: > "$WORK/results"
+case "$WORK" in /?*) ;; *) die "the work directory '$WORK' is not an absolute path below /" ;; esac
+mkdir -- "$WORK/logs" "$WORK/tmp" || die "cannot create $WORK/logs and $WORK/tmp"
+: > "$WORK/results" || die "cannot write $WORK/results"
 export TMPDIR="$WORK/tmp" SOLIS_TEST_DIR="$WORK/tmp" PYTHONDONTWRITEBYTECODE=1
 cleanup() {
-	[ "$KEEP" = 1 ] || rm -rf "$WORK/tmp" 2>/dev/null || true
+	[ "$KEEP" = 1 ] || [ -z "$WORK" ] || [ "$WORK" = / ] || [ ! -d "$WORK/tmp" ] || rm -rf -- "$WORK/tmp"
 }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
@@ -203,6 +218,7 @@ fast() {
 	step lint-config "$HERE/lint.sh" config
 	step privacy python3 -I "$HERE/privacy-scan.py"
 	step patches "$HERE/check-patches.sh"
+	step ci-selftest "$HERE/test-ci.sh"
 	step installer "$K7/debian/test-install-release.sh"
 }
 
@@ -211,7 +227,6 @@ offline_builds() {
 		must step bootstrap "$K7/tools/bootstrap.sh"
 	fi
 	must step kernel "$K7/build.sh"
-	rm -rf "$WORK/deb" "$WORK/release"
 	must step debs "$K7/deb-kernel/build-deb.sh" --source local --out "$WORK/deb"
 	must step debian-image "$K7/debian/build.sh"
 	must step release-image "$K7/debian/build-release.sh" --deb-dir "$WORK/deb" --out "$WORK/release"
@@ -223,7 +238,7 @@ offline_suites() {
 	step solis-guard solis_guard
 	step deb-kernel env SOLIS_OFFLINE_ONLY=$off "$K7/deb-kernel/test-deb-kernel.sh"
 	step verify-debian-image "$K7/debian/verify.sh"
-	step verify-release-image "$K7/debian/verify.sh" --release "$WORK/release"
+	step verify-release-image "$K7/debian/verify.sh" --release "$WORK/release" --allow-unsigned
 	step migrate "$K7/debian/test-migrate.sh"
 	step release-repro "$K7/debian/test-release.sh" "$WORK/deb"
 	boot=$(sed -n 's/^BOOT_IMG=//p' "$WORK/release/RELEASE_META")
@@ -283,7 +298,13 @@ gate)
 	step replay replay
 	offline_suites 1
 	rev=$(sed -n 's/^SOLIS_REV=//p' "$K7/deb-kernel/pins.env")
-	step published-accepts published_accepts "$WORK/deb"
+	src=$(sed -n 's/^SOLIS_RELEASE_SOURCE=//p' "$K7/deb-kernel/pins.env")
+	must step release-debs "$K7/deb-kernel/build-deb.sh" --source "$src" --out "$WORK/release-deb"
+	step release-packages env SOLIS_OFFLINE_ONLY=1 "$K7/deb-kernel/test-deb-kernel.sh" --debs "$WORK/release-deb"
+	if step release-candidate "$K7/debian/build-release.sh" --deb-dir "$WORK/release-deb" --out "$WORK/release-candidate"; then
+		step verify-release-candidate "$K7/debian/verify.sh" --release "$WORK/release-candidate" --allow-unsigned
+	fi
+	step published-accepts published_accepts "$WORK/release-deb"
 	step release-tag-free release_tag_free "$rev"
 	;;
 esac

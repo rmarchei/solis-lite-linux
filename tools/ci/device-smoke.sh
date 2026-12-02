@@ -85,7 +85,7 @@ q units "$(for u in ssh solis-status solis-powerbtn solis-charge solis-usb-gadge
 q apply "$(rd /run/solis-boot-apply.status | grep -E "^(RESULT|REASON)=")"
 q bootid "$(rd /run/solis-boot.id | grep -E "^(BOOT_MODE|DEB_MODE|BOOT_APPLY)=")"
 q armed "$(if [ -e "$R/var/lib/solis/boot-apply.meta" ]; then echo yes; elif [ -d "$R/var/lib/solis" ]; then echo no; fi)"
-q bootimg "$(solis-bootimg status 2>&1 | grep -E "^(INTEGRITY|SOLIS_REV)=" )"
+q bootimg "$(if [ "${PROBE_SUDO:-0}" = 1 ]; then sudo -n solis-bootimg status; else solis-bootimg status; fi 2>&1 | sed -n "s/^[[:space:]]*\(INTEGRITY=[^[:space:]]*\).*/\1/p")"
 q charger "$(for a in online status health charge_guard; do printf "%s:%s " "$a" "$(rd /sys/class/power_supply/bq256xx-charger/$a)"; done)"
 q battery "$(rd /sys/class/power_supply/battery/capacity)"
 q usb0 "$(rd /sys/class/net/usb0/operstate)"
@@ -96,12 +96,21 @@ fi
 q probe_end ok
 '
 
+# redact: MAC addresses, SSIDs, IPv6 addresses (compressed ones too) and every
+# IPv4 address but the USB link's 172.16.42.x, each token on its own
 redact() {
-	sed -E -e 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g' \
-		-e 's/(^|[^0-9.])(172\.16\.42\.[0-9]{1,3})([^0-9.]|$)/\1\2\3/g' \
-		-e '/172\.16\.42\./!s/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/x.x.x.x/g' \
-		-e 's/\b([0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b/x:x::x/g' \
-		-e 's/([Ss][Ss][Ii][Dd][=: ]+)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ]+)/\1<ssid>/g'
+	python3 -I -c '
+import re, sys
+mac = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
+v4 = re.compile(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9])")
+v6 = re.compile(r"(?<![0-9A-Za-z:.])(?=[0-9A-Fa-f:]*::|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f])[0-9A-Fa-f:]{2,39}(?![0-9A-Za-z:])")
+ssid = re.compile(r"(?i)(ssid[=: ]+)(\"[^\"]*\"|\x27[^\x27]*\x27|\S+)")
+for line in sys.stdin:
+    line = mac.sub("xx:xx:xx:xx:xx:xx", line)
+    line = v4.sub(lambda m: m.group(0) if m.group(0).startswith("172.16.42.") else "x.x.x.x", line)
+    line = v6.sub("x:x::x", line)
+    sys.stdout.write(ssid.sub(lambda m: m.group(1) + "<ssid>", line))
+'
 }
 
 get() { sed -n "s/^$1=//p" "$OUT" | tr '\037' '\n'; }
@@ -288,8 +297,9 @@ self_test() {
 		echo running > "$r/state"
 		cat > "$r/bin/solis-bootimg" <<-EOF
 		#!/bin/sh
-		echo INTEGRITY=OK
+		printf 'Staged boot candidate:\n  Kernel:      7.3.6-solis-wifi7 (r31)\n  Status:      up to date (matches running kernel)\n  INTEGRITY=%s\n' "\$(cat "\$R/integrity")"
 		EOF
+		echo OK > "$r/integrity"
 		cat > "$r/bin/sudo" <<-EOF
 		#!/bin/sh
 		echo "sudo must not run without --sudo" >&2
@@ -337,7 +347,7 @@ self_test() {
 	SUDO=1
 	PROBE_SUDO=0
 	mk "$ST/g2"
-	printf '#!/bin/sh\nshift\ncase "$1" in journalctl) echo "wlan0: SSID=HomeNet 00:11:22:33:44:55 x";; *) : ;; esac\n' > "$ST/g2/bin/sudo"
+	printf '#!/bin/sh\nshift\ncase "$1" in journalctl) echo "wlan0: SSID=HomeNet 00:11:22:33:44:55 x";; dmesg) : ;; *) exec "$@" ;; esac\n' > "$ST/g2/bin/sudo"
 	chmod 755 "$ST/g2/bin/sudo"
 	export PROBE_SUDO=1
 	run_case healthy 0 "$ST/g2" -
@@ -346,6 +356,22 @@ self_test() {
 		fails=$((fails + 1))
 	else
 		echo "ok    self-test redact (MAC address and SSID masked)"
+	fi
+	got=$(printf '%s\n' "peer 172.16.42.2 via 192.168.1.5/24 gw 10.0.0.1 dns 172.16.42.1, fe80::1%wlan0 2001:db8::42/64 \
+2a01:4f8:1c1c:abcd::1 ::1 2001:0db8:0000:0000:0000:ff00:0042:8329 at 21:12:25 std::vector ssid 'Cafe Net' 00-11-22-33-44-55" | redact)
+	want="peer 172.16.42.2 via x.x.x.x/24 gw x.x.x.x dns 172.16.42.1, x:x::x%wlan0 x:x::x/64 \
+x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
+	if [ "$got" = "$want" ]; then
+		echo "ok    self-test redact (each IPv4 but 172.16.42.x, compressed and full IPv6, times and C++ names kept)"
+	else
+		echo "FAIL  self-test redact: $got"
+		fails=$((fails + 1))
+	fi
+	if grep -q "printf '  INTEGRITY=%s" "$REPO/kernel7/deb-kernel/solis-boot-tools/usr/sbin/solis-bootimg"; then
+		echo "ok    self-test: the solis-bootimg stub prints INTEGRITY= indented as solis-bootimg status does"
+	else
+		echo "FAIL  self-test: solis-bootimg status no longer prints '  INTEGRITY=': update the probe and its stub"
+		fails=$((fails + 1))
 	fi
 	export PROBE_SUDO=0
 	SUDO=0
@@ -381,6 +407,9 @@ self_test() {
 	cp -r "$ST/g2" "$ST/nocharger"
 	rm -rf "$ST/nocharger/sys/class/power_supply/bq256xx-charger"
 	run_case no-charger-evidence 3 "$ST/nocharger" -
+	cp -r "$ST/g2" "$ST/integrity"
+	echo MISMATCH > "$ST/integrity/integrity"
+	run_case boot-candidate-mismatch 1 "$ST/integrity" "INTEGRITY=OK"
 	cp -r "$ST/g2" "$ST/krel"
 	run_case wrong-expected-krel 1 "$ST/krel" "expected 7.3.6-solis-wifi7-r99" --expect-krel 7.3.6-solis-wifi7-r99
 	[ "$fails" = 0 ] && echo "self-test passed" || echo "self-test: $fails failed"
