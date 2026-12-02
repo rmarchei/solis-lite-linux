@@ -1149,7 +1149,7 @@ ok "signed repository has pool/main, dists/trixie/main/binary-{armhf,all}/Packag
 
 gpgv --keyring "$WORK/expected.pgp" "$D/InRelease" 2>/dev/null
 gpgv --keyring "$WORK/expected.pgp" "$D/Release.gpg" "$D/Release" 2>/dev/null
-gpgv --keyring "$WORK/expected.pgp" --output "$WORK/inrel.txt" "$D/InRelease" 2>/dev/null
+gpgv --keyring "$WORK/expected.pgp" --output - "$D/InRelease" > "$WORK/inrel.txt" 2>/dev/null
 python3 - "$HERE/make-apt-repo.py" "$WORK/inrel.txt" "$D/Release" <<'PY'
 import runpy, sys
 m = runpy.run_path(sys.argv[1])
