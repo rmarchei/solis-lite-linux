@@ -1,0 +1,15 @@
+mac kernel7/debian/qemu/test_bt.py 00:00:46:66:22:01
+mac kernel7/debian/qemu/test_bt.py 00:00:46:12:34:01
+mac wifi7/tools/test-wlan-regression.py 00:11:22:33:44:55
+mac wifi7/patches/0022-misc-mediatek-import-wlan-gen2-driver-alps-mp-o1.mp1.patch
+email * daemonzone.net
+email * example.invalid
+email * openssh.com
+email *.patch
+home wifi7/phase1/01-stock-stack.md release
+size wifi7/patches/0019-misc-mediatek-import-WMT-common-driver-alps-mp-o1.mp1.patch
+size wifi7/patches/0022-misc-mediatek-import-wlan-gen2-driver-alps-mp-o1.mp1.patch
+wifi kernel7/debian/overlay/etc/hostapd/solis-ap0.conf.example change-me-please
+wifi wifi7/phase2/bringup-sequence.md change-me-please
+mac tools/ci/privacy-allow.txt
+mac tools/ci/device-smoke.sh 00:11:22:33:44:55

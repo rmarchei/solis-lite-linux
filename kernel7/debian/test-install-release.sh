@@ -25,8 +25,9 @@ MKBOOT_PY="$K7/tools/mkbootimg_solis.py"
 REPO_KEYRING="$K7/deb-kernel/solis-archive-keyring/usr/share/keyrings/solis-archive-keyring.pgp"
 
 # Put WORK on workspace disk (not /tmp tmpfs) so large ext4 tests never hit tmpfs quota
-mkdir -p "$REPO/kernel7/out"
-WORK=$(mktemp -d "$REPO/kernel7/out/.solis-test-inst.XXXXXX")
+TEST_DIR=${SOLIS_TEST_DIR:-$REPO/kernel7/out}
+mkdir -p "$TEST_DIR"
+WORK=$(mktemp -d "$TEST_DIR/.solis-test-inst.XXXXXX")
 SRV_PID=""
 # shellcheck disable=SC2329
 cleanup() {

@@ -22,6 +22,8 @@ End-to-end tests of the stage 3 image under qemu (see run.sh, mkdisk.sh, qemu.py
                      journal recovery, refusals, solis-debian, migration from
                      loop mode, solis-flash)
   test.py all        fallback, rescue, debian, wifi, bt, charger, flash, slow, direct
+  test.py cards G..  the mkdisk.sh cards groups G boot (all groups but failsafe
+                     without G)
 
 Each run works on its own copy of out/debian/qemu/emmc-<variant>.img and leaves
 its console logs in out/debian/qemu/logs/.  Set SOLIS_QEMU_WORK to a tmpfs
@@ -141,6 +143,24 @@ FALLBACK = {
     "badname": (r"is named 'userdata2', expected 'userdata'", False),
     "nof2fs": (r"no f2fs on mmcblk0p33", False),
     "corrupt": (r"e2fsck -p exit [48]", True),
+}
+
+# the mkdisk.sh cards each group of main() boots (test.py cards <group>...)
+CARDS = {
+    "fallback": tuple(FALLBACK),
+    "rescue": ("disabled", "normal"),
+    "debian": ("normal",),
+    "wifi": ("normal", "wifioff", "wifisrc"),
+    "bt": ("normal", "wifisrc"),
+    "charger": ("normal",),
+    "flash": ("normal",),
+    "autoapply": ("direct", "normal"),
+    "slow": ("needsfsck", "normal"),
+    "failsafe": ("normal",),
+    "direct": ("direct", "directoff", "directlabel", "directbig", "directhigh", "directdual", "directnoinit",
+               "directtrap", "directcorrupt", "directfix", "directjdev", "directswap", "directswapnomask",
+               "gptmissing", "gptoverlap", "gptdup", "gptnoname", "gptmoved", "traploop", "oldsys", "f2fsdevs1",
+               "ready", "readybad", "readyref", "normal"),
 }
 
 
@@ -1368,6 +1388,10 @@ solis-wifi enable >/dev/null
 
 def main():
     what = sys.argv[1] if len(sys.argv) > 1 else "all"
+    if what == "cards":
+        groups = sys.argv[2:] or [g for g in CARDS if g != "failsafe"]
+        print(" ".join(sorted({c for g in groups for c in CARDS[g]})))
+        return
     if what in ("fallback", "all"):
         for v in (sys.argv[2:] or FALLBACK):
             test_fallback(v)

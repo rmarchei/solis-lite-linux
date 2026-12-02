@@ -1,0 +1,429 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Read-only smoke checks of a booted Solis Lite over SSH (USB: solis@172.16.42.1),
+# typically right after a reboot into a new kernel.  One SSH session runs one
+# probe that only reads (/proc, /sys, /run, dpkg and systemd queries); nothing
+# is written, started, stopped, flashed or rebooted, no pty is opened (so no
+# login record), and the charger is judged from its driver's sysfs only (REG09
+# is never probed).  With --sudo, the boot's journal and kernel log are read
+# through "sudo -n" (NOPASSWD for solis), otherwise they are UNKNOWN.
+#
+#   device-smoke.sh [--host H] [--user U] [--port P] [--wait SECONDS]
+#                   [--expect-rev N|any] [--expect-krel KREL]
+#                   [--booted-after EPOCH] [--sudo] [--report FILE]
+#   device-smoke.sh --self-test     (PROBE_SH: the shell running the probe)
+#
+# --expect-rev defaults to SOLIS_REV of kernel7/deb-kernel/pins.env; --wait
+# retries the connection that long (the device rebooting); --booted-after
+# requires a boot after that time (date +%s before the reboot).  Each check is
+# PASS, FAIL or UNKNOWN (evidence missing); the report, with MAC and IP
+# addresses and SSIDs masked, goes to stdout and to --report (default
+# out/ci/device/smoke-<UTC time>.txt).  Exit 0 = all PASS, 1 = a FAIL,
+# 3 = UNKNOWN but no FAIL.
+set -u
+HERE=$(cd "$(dirname "$0")" && pwd)
+REPO=$(cd "$HERE/../.." && pwd)
+HOST=172.16.42.1
+USER_NAME=solis
+PORT=22
+WAIT=0
+EXPECT_REV=$(sed -n 's/^SOLIS_REV=//p' "$REPO/kernel7/deb-kernel/pins.env")
+EXPECT_KREL=""
+BOOTED_AFTER=""
+SUDO=0
+REPORT=""
+SELF_TEST=0
+USERDATA_WINDOW="3948544 11288543"
+
+usage() {
+	sed -n '3,23p' "$0" >&2
+	exit 2
+}
+
+while [ $# -gt 0 ]; do
+	case "$1" in
+	--host) [ $# -ge 2 ] || usage; HOST=$2; shift 2 ;;
+	--user) [ $# -ge 2 ] || usage; USER_NAME=$2; shift 2 ;;
+	--port) [ $# -ge 2 ] || usage; PORT=$2; shift 2 ;;
+	--wait) [ $# -ge 2 ] || usage; WAIT=$2; shift 2 ;;
+	--expect-rev) [ $# -ge 2 ] || usage; EXPECT_REV=$2; shift 2 ;;
+	--expect-krel) [ $# -ge 2 ] || usage; EXPECT_KREL=$2; shift 2 ;;
+	--booted-after) [ $# -ge 2 ] || usage; BOOTED_AFTER=$2; shift 2 ;;
+	--sudo) SUDO=1; shift ;;
+	--report) [ $# -ge 2 ] || usage; REPORT=$2; shift 2 ;;
+	--self-test) SELF_TEST=1; shift ;;
+	*) usage ;;
+	esac
+done
+case "$WAIT" in '' | *[!0-9]*) usage ;; esac
+case "$BOOTED_AFTER" in *[!0-9]*) usage ;; esac
+case "$EXPECT_REV" in any | [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;; *) usage ;; esac
+
+# The probe, run by the device's /bin/sh.  $R (empty on the device) and the
+# PATH of the self-test redirect it to a fake tree.  Every value is one line.
+PROBE='
+export LC_ALL=C
+R=${R:-}
+q() { printf "%s=%s\n" "$1" "$(printf "%s" "$2" | tr "\n\t" "\037 ")"; }
+rd() { cat "$R$1" 2>/dev/null; }
+q krel "$(uname -r 2>/dev/null)"
+q kver "$(uname -v 2>/dev/null)"
+q os "$(. "$R/etc/os-release" 2>/dev/null && echo "$ID $VERSION_ID")"
+q pid1 "$(rd /proc/1/comm)"
+q uptime "$(rd /proc/uptime | cut -d" " -f1)"
+q now "$(date +%s)"
+q root "$(awk "\$5 == \"/\" { for (i = 7; i <= NF; i++) if (\$i == \"-\") { print \$3, \$(i + 1); break } }" "$R/proc/self/mountinfo" 2>/dev/null | tail -n 1)"
+q userdata "$(rd /sys/class/block/mmcblk0p33/dev) $(sed -n "s/^PARTNAME=//p" "$R/sys/class/block/mmcblk0p33/uevent" 2>/dev/null)"
+q force_ro "$(rd /sys/block/mmcblk0/force_ro)"
+q window "$(rd /sys/block/mmcblk0/write_window)"
+q release "$(rd /etc/solis/release)"
+q pkgs "$(dpkg-query -W -f "\${Package} \${Version} \${db:Status-Abbrev}\n" solis-system solis-archive-keyring linux-image-solis 2>/dev/null)"
+q state "$(systemctl is-system-running 2>/dev/null)"
+q failed "$(systemctl --failed --no-legend --plain 2>/dev/null | awk "{ print \$1 }")"
+q units "$(for u in ssh solis-status solis-powerbtn solis-charge solis-usb-gadget systemd-networkd; do printf "%s:%s " "$u" "$(systemctl is-active "$u" 2>/dev/null)"; done)"
+q apply "$(rd /run/solis-boot-apply.status | grep -E "^(RESULT|REASON)=")"
+q bootid "$(rd /run/solis-boot.id | grep -E "^(BOOT_MODE|DEB_MODE|BOOT_APPLY)=")"
+q armed "$(if [ -e "$R/var/lib/solis/boot-apply.meta" ]; then echo yes; elif [ -d "$R/var/lib/solis" ]; then echo no; fi)"
+q bootimg "$(solis-bootimg status 2>&1 | grep -E "^(INTEGRITY|SOLIS_REV)=" )"
+q charger "$(for a in online status health charge_guard; do printf "%s:%s " "$a" "$(rd /sys/class/power_supply/bq256xx-charger/$a)"; done)"
+q battery "$(rd /sys/class/power_supply/battery/capacity)"
+q usb0 "$(rd /sys/class/net/usb0/operstate)"
+if [ "${PROBE_SUDO:-0}" = 1 ]; then
+	j=$(sudo -n journalctl -b -p err --no-pager -q -o cat 2>/dev/null); q journal_rc "$?"; q journal "$j"
+	k=$(sudo -n dmesg --level=emerg,alert,crit,err 2>/dev/null); q kmsg_rc "$?"; q kmsg "$k"
+fi
+q probe_end ok
+'
+
+redact() {
+	sed -E -e 's/([0-9A-Fa-f]{2}[:-]){5}[0-9A-Fa-f]{2}/xx:xx:xx:xx:xx:xx/g' \
+		-e 's/(^|[^0-9.])(172\.16\.42\.[0-9]{1,3})([^0-9.]|$)/\1\2\3/g' \
+		-e '/172\.16\.42\./!s/\b([0-9]{1,3}\.){3}[0-9]{1,3}\b/x.x.x.x/g' \
+		-e 's/\b([0-9a-fA-F]{1,4}:){3,7}[0-9a-fA-F]{1,4}\b/x:x::x/g' \
+		-e 's/([Ss][Ss][Ii][Dd][=: ]+)("[^"]*"|'"'"'[^'"'"']*'"'"'|[^ ]+)/\1<ssid>/g'
+}
+
+get() { sed -n "s/^$1=//p" "$OUT" | tr '\037' '\n'; }
+
+NPASS=0
+NFAIL=0
+NUNK=0
+res() { # res PASS|FAIL|UNKNOWN <check> [detail]
+	case $1 in
+	PASS) NPASS=$((NPASS + 1)) ;;
+	FAIL) NFAIL=$((NFAIL + 1)) ;;
+	*) NUNK=$((NUNK + 1)) ;;
+	esac
+	printf '%-8s %s%s\n' "$1" "$2" "${3:+   [$3]}"
+}
+info() { printf '%-8s %s\n' INFO "$*"; }
+
+evaluate() {
+	if [ "$(get probe_end)" != ok ]; then
+		res FAIL "probe completed" "the probe output is cut short"
+		return
+	fi
+	krel=$(get krel)
+	if [ -z "$krel" ]; then
+		res UNKNOWN "kernel release"
+	elif [ -n "$EXPECT_KREL" ]; then
+		[ "$krel" = "$EXPECT_KREL" ] && res PASS "kernel release $krel" || res FAIL "kernel release $krel" "expected $EXPECT_KREL"
+	else
+		case "$krel" in 7.*-solis*) res PASS "kernel release $krel is a Solis kernel" ;; *) res FAIL "kernel release $krel" "not a Solis kernel (7.x-solis*)" ;; esac
+	fi
+	os=$(get os)
+	case "$os" in
+	"debian 13") res PASS "Debian 13 userspace" ;;
+	"") res UNKNOWN "Debian 13 userspace" "no /etc/os-release" ;;
+	*) res FAIL "Debian 13 userspace" "os-release: $os" ;;
+	esac
+	pid1=$(get pid1)
+	case "$pid1" in
+	systemd) res PASS "PID 1 is systemd" ;;
+	"") res UNKNOWN "PID 1 is systemd" ;;
+	*) res FAIL "PID 1 is systemd" "PID 1 is $pid1" ;;
+	esac
+	rootdev=$(get root | cut -d' ' -f1)
+	rootfs=$(get root | cut -s -d' ' -f2)
+	uddev=$(get userdata | cut -d' ' -f1)
+	udname=$(get userdata | cut -s -d' ' -f2)
+	if [ -z "$rootdev" ] || [ -z "$uddev" ]; then
+		res UNKNOWN "root is the ext4 on userdata (direct mode)" "root ${rootdev:-?} ${rootfs:-?}, userdata ${uddev:-?}"
+	elif [ "$rootdev" = "$uddev" ] && [ "$rootfs" = ext4 ] && [ "$udname" = userdata ]; then
+		res PASS "root is the ext4 on userdata (direct mode, $rootdev)"
+	else
+		res FAIL "root is the ext4 on userdata (direct mode)" "root $rootdev $rootfs, mmcblk0p33 $uddev $udname"
+	fi
+	fro=$(get force_ro)
+	win=$(get window)
+	if [ -z "$fro" ]; then
+		res UNKNOWN "eMMC locked except userdata"
+	elif [ "$fro" = 1 ] && [ "$win" = "$USERDATA_WINDOW" ]; then
+		res PASS "eMMC locked except userdata (force_ro=1, write window = userdata)"
+	else
+		res FAIL "eMMC locked except userdata" "force_ro=$fro write_window=$win"
+	fi
+	up=$(get uptime)
+	now=$(get now)
+	if [ -n "$BOOTED_AFTER" ]; then
+		if [ -z "$up" ] || [ -z "$now" ]; then
+			res UNKNOWN "booted after $BOOTED_AFTER"
+		else
+			boot=$(awk -v n="$now" -v u="$up" 'BEGIN { printf "%d", n - u }')
+			[ "$boot" -gt "$BOOTED_AFTER" ] && res PASS "booted after $BOOTED_AFTER (boot at $boot)" ||
+				res FAIL "booted after $BOOTED_AFTER" "booted at $boot: no reboot since"
+		fi
+	fi
+	[ -n "$up" ] && info "uptime ${up%.*} s"
+	if [ "$EXPECT_REV" != any ]; then
+		kver=$(get kver)
+		kr=$(printf '%s\n' "$kver" | sed -n 's/.* Solis r\([0-9][0-9]*\).*/\1/p')
+		case "$kr" in
+		"") res UNKNOWN "kernel is r$EXPECT_REV" "uname -v names no Solis revision: $kver" ;;
+		"$EXPECT_REV") res PASS "kernel is r$EXPECT_REV" ;;
+		*) res FAIL "kernel is r$EXPECT_REV" "running r$kr" ;;
+		esac
+		sv=$(get pkgs | awk '$1 == "solis-system" { print $2, $3 }')
+		case "$sv" in
+		"") res UNKNOWN "solis-system 1.0-solis$EXPECT_REV installed" ;;
+		"1.0-solis$EXPECT_REV ii") res PASS "solis-system 1.0-solis$EXPECT_REV installed" ;;
+		*) res FAIL "solis-system 1.0-solis$EXPECT_REV installed" "dpkg: $sv" ;;
+		esac
+	fi
+	get pkgs | sed 's/^/INFO     package /'
+	state=$(get state)
+	failed=$(get failed | tr '\n' ' ')
+	case "$state" in
+	running) res PASS "systemd: running, no failed unit" ;;
+	degraded) res FAIL "systemd: running, no failed unit" "degraded: $failed" ;;
+	"") res UNKNOWN "systemd: running, no failed unit" ;;
+	*) res UNKNOWN "systemd: running, no failed unit" "state $state${failed:+, failed: $failed}" ;;
+	esac
+	units=$(get units)
+	if [ -z "$units" ]; then
+		res UNKNOWN "core units active"
+	else
+		down=$(printf '%s\n' "$units" | tr ' ' '\n' | grep . | grep -v ':active$' | tr '\n' ' ')
+		[ -z "$down" ] && res PASS "core units active (ssh, solis-status, solis-powerbtn, solis-charge, solis-usb-gadget, systemd-networkd)" ||
+			res FAIL "core units active" "$down"
+	fi
+	usb0=$(get usb0)
+	case "$usb0" in up) res PASS "usb0 up" ;; "") res UNKNOWN "usb0 up" ;; *) res FAIL "usb0 up" "operstate $usb0" ;; esac
+	armed=$(get armed)
+	apply=$(get apply | tr '\n' ' ')
+	case "$armed" in
+	no) res PASS "no kernel update left armed${apply:+ (last apply: $apply)}" ;;
+	yes) res FAIL "no kernel update left armed" "boot-apply.meta present${apply:+, last apply: $apply}" ;;
+	*) res UNKNOWN "no kernel update left armed" ;;
+	esac
+	bi=$(get bootimg | tr '\n' ' ')
+	case "$bi" in
+	*INTEGRITY=OK*) res PASS "solis-bootimg status: INTEGRITY=OK" ;;
+	*INTEGRITY=*) res FAIL "solis-bootimg status: INTEGRITY=OK" "$bi" ;;
+	*) res UNKNOWN "solis-bootimg status: INTEGRITY=OK" ;;
+	esac
+	chg=$(get charger)
+	case "$chg" in
+	*"health: "* | *"online: "* | "") res UNKNOWN "charger driver evidence" "${chg:-no bq256xx-charger in sysfs}" ;;
+	*) info "charger (driver sysfs; REG09 deliberately not probed): $chg battery $(get battery)%" ;;
+	esac
+	if [ "$SUDO" = 1 ]; then
+		for k in journal kmsg; do
+			if [ "$(get "${k}_rc")" != 0 ]; then
+				res UNKNOWN "$k errors of this boot" "sudo -n failed"
+			else
+				n=$(get "$k" | grep -c .)
+				info "$k errors of this boot: $n"
+				[ "$n" = 0 ] || get "$k" | grep . | tail -n 10 | sed 's/^/INFO       | /'
+			fi
+		done
+	else
+		res UNKNOWN "journal and kernel log errors" "not read (--sudo reads them)"
+	fi
+}
+
+self_test() {
+	ST=$(mktemp -d "${TMPDIR:-/tmp}/solis-smoke-test.XXXXXX")
+	trap 'rm -rf "$ST"' EXIT
+	fails=0
+	mk() { # mk <dir>: a healthy fake device
+		r=$1
+		mkdir -p "$r/proc/1" "$r/proc/self" "$r/sys/class/block/mmcblk0p33" "$r/sys/block/mmcblk0" "$r/etc/solis" \
+			"$r/run" "$r/var/lib/solis" "$r/sys/class/power_supply/bq256xx-charger" "$r/sys/class/power_supply/battery" \
+			"$r/sys/class/net/usb0" "$r/bin"
+		echo systemd > "$r/proc/1/comm"
+		echo "120.50 300.00" > "$r/proc/uptime"
+		echo "25 1 179:33 / / rw,relatime shared:1 - ext4 /dev/root rw" > "$r/proc/self/mountinfo"
+		echo "179:33" > "$r/sys/class/block/mmcblk0p33/dev"
+		printf 'MAJOR=179\nPARTNAME=userdata\n' > "$r/sys/class/block/mmcblk0p33/uevent"
+		echo 1 > "$r/sys/block/mmcblk0/force_ro"
+		echo "$USERDATA_WINDOW" > "$r/sys/block/mmcblk0/write_window"
+		printf 'ID=debian\nVERSION_ID="13"\n' > "$r/etc/os-release"
+		echo "Solis Lite Debian release image" > "$r/etc/solis/release"
+		printf 'RESULT=complete\n' > "$r/run/solis-boot-apply.status"
+		printf 'BOOT_MODE=normal\nDEB_MODE=direct\nBOOT_APPLY=1\n' > "$r/run/solis-boot.id"
+		for a in online:1 status:Charging health:Good charge_guard:ok; do echo "${a#*:}" > "$r/sys/class/power_supply/bq256xx-charger/${a%%:*}"; done
+		echo 80 > "$r/sys/class/power_supply/battery/capacity"
+		echo up > "$r/sys/class/net/usb0/operstate"
+		cat > "$r/bin/uname" <<-EOF
+		#!/bin/sh
+		case "\$1" in -r) cat "\$R/krel" ;; -v) echo "#1 Solis r\$(cat "\$R/rev") SMP PREEMPT" ;; esac
+		EOF
+		echo 7.3.6-solis-wifi7 > "$r/krel"
+		echo "$EXPECT_REV_T" > "$r/rev"
+		echo "$EXPECT_REV_T" > "$r/sysrev"
+		cat > "$r/bin/dpkg-query" <<-EOF
+		#!/bin/sh
+		echo "solis-system 1.0-solis\$(cat "\$R/sysrev") ii "
+		EOF
+		cat > "$r/bin/systemctl" <<-EOF
+		#!/bin/sh
+		case "\$1" in
+		is-system-running) cat "\$R/state" ;;
+		--failed) [ "\$(cat "\$R/state")" = running ] || echo "solis-wifi.service loaded failed failed x" ;;
+		is-active) echo active ;;
+		esac
+		EOF
+		echo running > "$r/state"
+		cat > "$r/bin/solis-bootimg" <<-EOF
+		#!/bin/sh
+		echo INTEGRITY=OK
+		EOF
+		cat > "$r/bin/sudo" <<-EOF
+		#!/bin/sh
+		echo "sudo must not run without --sudo" >&2
+		exit 1
+		EOF
+		chmod 755 "$r/bin/"*
+	}
+	run_case() { # run_case <name> <want exit> <dir> <the one FAIL's check, or -> [options]
+		name=$1 want=$2 dir=$3 why=$4
+		shift 4
+		rc=0
+		R=$dir PATH="$dir/bin:$PATH" ${PROBE_SH:-sh} -c "$PROBE" > "$ST/$name.probe" 2> "$ST/$name.err" || rc=$?
+		[ "$rc" = 0 ] || { echo "FAIL self-test $name: the probe exited $rc: $(cat "$ST/$name.err")"; fails=$((fails + 1)); return; }
+		rc=0
+		(
+			OUT=$ST/$name.probe
+			while [ $# -gt 0 ]; do
+				case "$1" in
+				--booted-after) BOOTED_AFTER=$2; shift 2 ;;
+				--expect-krel) EXPECT_KREL=$2; shift 2 ;;
+				--expect-rev) EXPECT_REV=$2; shift 2 ;;
+				esac
+			done
+			evaluate > "$ST/$name.report"
+			[ "$NFAIL" = 0 ] || exit 1
+			[ "$NUNK" = 0 ] || exit 3
+		) || rc=$?
+		fl=$(grep '^FAIL ' "$ST/$name.report")
+		if [ "$rc" = "$want" ] && { { [ "$why" = - ] && [ -z "$fl" ]; } ||
+			{ [ "$(printf '%s\n' "$fl" | grep -c .)" = 1 ] && printf '%s\n' "$fl" | grep -qF -- "$why"; }; }; then
+			echo "ok    self-test $name (exit $rc${fl:+: $fl})"
+		else
+			echo "FAIL  self-test $name: exit $rc, wanted $want and FAIL only for '$why'"
+			sed 's/^/      | /' "$ST/$name.report"
+			fails=$((fails + 1))
+		fi
+	}
+	EXPECT_REV_T=$EXPECT_REV
+	[ "$EXPECT_REV_T" != any ] || EXPECT_REV_T=31
+	EXPECT_REV=$EXPECT_REV_T
+	SUDO=1
+	mk "$ST/good"
+	SUDO=0
+	run_case unknown-logs 3 "$ST/good" -
+	SUDO=1
+	PROBE_SUDO=0
+	mk "$ST/g2"
+	printf '#!/bin/sh\nshift\ncase "$1" in journalctl) echo "wlan0: SSID=HomeNet 00:11:22:33:44:55 x";; *) : ;; esac\n' > "$ST/g2/bin/sudo"
+	chmod 755 "$ST/g2/bin/sudo"
+	export PROBE_SUDO=1
+	run_case healthy 0 "$ST/g2" -
+	if ! grep -q 'HomeNet' "$ST/healthy.report" || redact < "$ST/healthy.report" | grep -q '00:11:22\|HomeNet'; then
+		echo "FAIL  self-test redact: the journal line is missing, or a MAC address or SSID survived masking"
+		fails=$((fails + 1))
+	else
+		echo "ok    self-test redact (MAC address and SSID masked)"
+	fi
+	export PROBE_SUDO=0
+	SUDO=0
+	cp -r "$ST/g2" "$ST/stock"
+	echo 4.4.146 > "$ST/stock/krel"
+	run_case stock-kernel 1 "$ST/stock" "kernel release 4.4.146"
+	cp -r "$ST/g2" "$ST/oldrev"
+	echo 30 > "$ST/oldrev/rev"
+	run_case old-kernel-revision 1 "$ST/oldrev" "kernel is r"
+	cp -r "$ST/g2" "$ST/oldsys"
+	echo 30 > "$ST/oldsys/sysrev"
+	run_case old-solis-system 1 "$ST/oldsys" "solis-system 1.0-solis"
+	cp -r "$ST/g2" "$ST/degraded"
+	echo degraded > "$ST/degraded/state"
+	run_case degraded 1 "$ST/degraded" "systemd: running"
+	cp -r "$ST/g2" "$ST/loop"
+	echo "25 1 7:0 / / rw - ext4 /dev/loop0 rw" > "$ST/loop/proc/self/mountinfo"
+	run_case root-not-userdata 1 "$ST/loop" "root is the ext4 on userdata"
+	cp -r "$ST/g2" "$ST/alias"
+	echo "25 1 179:34 / / rw - ext4 /dev/root rw" > "$ST/alias/proc/self/mountinfo"
+	run_case root-alias-other-partition 1 "$ST/alias" "root is the ext4 on userdata"
+	cp -r "$ST/g2" "$ST/unlocked"
+	echo 0 > "$ST/unlocked/sys/block/mmcblk0/force_ro"
+	run_case emmc-unlocked 1 "$ST/unlocked" "eMMC locked"
+	cp -r "$ST/g2" "$ST/armed"
+	: > "$ST/armed/var/lib/solis/boot-apply.meta"
+	run_case update-still-armed 1 "$ST/armed" "left armed"
+	cp -r "$ST/g2" "$ST/norestart"
+	run_case not-rebooted 1 "$ST/norestart" "booted after" --booted-after 99999999999
+	cp -r "$ST/g2" "$ST/nosys"
+	rm -rf "$ST/nosys/sys/class/block" "$ST/nosys/sys/block"
+	run_case no-sysfs-evidence 3 "$ST/nosys" -
+	cp -r "$ST/g2" "$ST/nocharger"
+	rm -rf "$ST/nocharger/sys/class/power_supply/bq256xx-charger"
+	run_case no-charger-evidence 3 "$ST/nocharger" -
+	cp -r "$ST/g2" "$ST/krel"
+	run_case wrong-expected-krel 1 "$ST/krel" "expected 7.3.6-solis-wifi7-r99" --expect-krel 7.3.6-solis-wifi7-r99
+	[ "$fails" = 0 ] && echo "self-test passed" || echo "self-test: $fails failed"
+	[ "$fails" = 0 ]
+}
+
+if [ "$SELF_TEST" = 1 ]; then
+	self_test
+	exit $?
+fi
+
+[ -n "$REPORT" ] || REPORT=$REPO/out/ci/device/smoke-$(date -u +%Y%m%dT%H%M%SZ).txt
+mkdir -p "$(dirname "$REPORT")"
+CTL=$(mktemp -d "${TMPDIR:-/tmp}/solis-smoke.XXXXXX")
+OUT=$CTL/probe
+sshc() {
+	ssh -T -p "$PORT" -o ControlMaster=auto -o ControlPath="$CTL/c" -o ControlPersist=60 \
+		-o ConnectTimeout=5 -o ServerAliveInterval=5 "$USER_NAME@$HOST" "$@"
+}
+trap 'ssh -o ControlPath="$CTL/c" -O exit "$USER_NAME@$HOST" > /dev/null 2>&1; rm -rf "$CTL"' EXIT
+
+deadline=$(($(date +%s) + WAIT))
+while :; do
+	if sshc true 2> "$CTL/err"; then
+		break
+	fi
+	if [ "$(date +%s)" -ge "$deadline" ]; then
+		echo "cannot reach $USER_NAME@$HOST: $(tail -n 1 "$CTL/err")" >&2
+		exit 1
+	fi
+	sleep 5
+done
+if ! printf '%s\n' "$PROBE" | sshc "PROBE_SUDO=$SUDO sh -s" > "$OUT" 2> "$CTL/err"; then
+	echo "the probe failed on $HOST: $(tail -n 3 "$CTL/err")" >&2
+fi
+{
+	echo "Solis smoke check of $USER_NAME@$HOST at $(date -u +%Y-%m-%dT%H:%M:%SZ) (tree $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null), expect r$EXPECT_REV)"
+	evaluate
+	echo "$NPASS PASS, $NFAIL FAIL, $NUNK UNKNOWN"
+} | redact | tee "$REPORT"
+NFAIL=$(sed -n 's/^[0-9]* PASS, \([0-9]*\) FAIL, [0-9]* UNKNOWN$/\1/p' "$REPORT")
+NUNK=$(sed -n 's/^[0-9]* PASS, [0-9]* FAIL, \([0-9]*\) UNKNOWN$/\1/p' "$REPORT")
+echo "report: $REPORT"
+[ "${NFAIL:-1}" = 0 ] || exit 1
+[ "${NUNK:-1}" = 0 ] || exit 3
+exit 0

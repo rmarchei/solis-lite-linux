@@ -12,9 +12,15 @@ if [ -x "$H/usr/bin/qemu-system-arm" ] && [ -x "$H/usr/sbin/mkfs.f2fs" ]; then
 	echo "helper already built: $H"
 	exit 0
 fi
-echo "$AMD64_ROOTFS_SHA256  $out/dl/trixie-amd64-rootfs.tar.gz" | sha256sum -c -
+f="$out/dl/trixie-amd64-rootfs.tar.gz"
+if [ ! -s "$f" ]; then
+	mkdir -p "$out/dl"
+	curl -fL --retry 3 -o "$f.tmp" "$ARTIFACTS_URL/$AMD64_COMMIT/trixie/oci/blobs/rootfs.tar.gz"
+	mv -f "$f.tmp" "$f"
+fi
+echo "$AMD64_ROOTFS_SHA256  $f" | sha256sum -c -
 mkdir -p "$H"
-"$here/../ns.sh" run tar -xzf "$out/dl/trixie-amd64-rootfs.tar.gz" -C "$H" --numeric-owner
+"$here/../ns.sh" run tar -xzf "$f" -C "$H" --numeric-owner
 "$here/../ns.sh" run sh -c "cat > '$H/etc/apt/sources.list.d/debian.sources'" <<SRC
 Types: deb
 URIs: http://snapshot.debian.org/archive/debian/$SNAPSHOT

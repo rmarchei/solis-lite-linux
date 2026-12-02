@@ -1,5 +1,5 @@
 #!/bin/sh
-# mkdisk.sh <variant>...
+# mkdisk.sh <variant>... | all   (all: every card test.py boots)
 # Build a stand-in for the device's eMMC for the emulator tests:
 # out/debian/qemu/emmc-<variant>.img, an (8 GiB, sparse) card image with the
 # device's GPT - all 34 partitions with their real names, sizes and positions
@@ -574,6 +574,11 @@ part_start() { # part_start <name> -> start sector
 # three), and writes the manifest (each file's device, inode, size and mtime)
 # only once every file is in place; qemu.py takes nothing of a group that
 # does not match it.
+if [ "$*" = all ]; then
+	cards=$(python3 -B "$here/test.py" cards) && [ -n "$cards" ] || { echo "mkdisk: test.py cards failed" >&2; exit 1; }
+	# shellcheck disable=SC2086
+	set -- $cards
+fi
 case " $* " in
 *" ready "* | *" readybad "* | *" readyref "*)
 	for gv in ready readybad readyref; do
