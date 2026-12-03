@@ -54,7 +54,7 @@ Interactive demos (Ctrl-C restores previous mode):
 Targets (comma-separated allowed, e.g. bar0,bar7,wifi_white):
   Groups:  all, ring (bar/bars), icons, white, red, state, wifi, data, signal
   LEDs:    state_bar0..state_bar7 (aliases: bar0..bar7, 0..7), state_red (max 20)
-           signal_white, signal_red, data_white, data_red, wifi_white, wifi_red (max 255)
+           signal_white, signal_red, data_white, data_red, wifi_white, wifi_red (max 127)
 EOF
 }
 
@@ -126,10 +126,17 @@ trigger_supported() { # trigger_supported <led_path> <trigger_name>
 led_max() {
 	_lm=$(read_line "$LED_DIR/$1/max_brightness")
 	if is_uint "$_lm" && [ "$(strip_zeros "$_lm")" -gt 0 ]; then
-		strip_zeros "$_lm"
+		_lm=$(strip_zeros "$_lm")
 	else
-		printf '255'
+		_lm=255
 	fi
+	# ET6034A brightness registers are 7-bit (0..127); kernels before the
+	# driver clamp report max_brightness=255 on the six icon LEDs, where
+	# 128 (0x80) wraps to 0 (off).
+	if in_word_list "$1" "$ICON_LEDS" && [ "$_lm" -gt 127 ]; then
+		_lm=127
+	fi
+	printf '%s' "$_lm"
 }
 
 parse_brightness() { # parse_brightness <spec> <max_b> <led_name>

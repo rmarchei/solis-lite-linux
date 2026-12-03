@@ -234,7 +234,7 @@ EOF
 	)
 	[ -f "$BP_SRC/Makefile" ] || { echo "failed to extract kernel Makefile into $BP_SRC" >&2; exit 1; }
 
-	echo "== Applying Solis Lite base (0001-0073) and Wi-Fi/BT (wifi.series) patches onto Debian $DEB_VER..."
+	echo "== Applying Solis Lite base (series) and Wi-Fi/BT (wifi.series) patches onto Debian $DEB_VER..."
 	G="git -C $BP_SRC"
 	$G init -q -b solis-deb-bp
 	$G config user.name "solis-port"

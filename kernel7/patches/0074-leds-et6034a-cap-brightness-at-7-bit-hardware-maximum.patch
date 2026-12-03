@@ -1,0 +1,88 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: solis-port <solis-port@localhost>
+Date: Thu, 3 Dec 2026 12:00:00 +0100
+Subject: [PATCH] leds: et6034a: cap brightness at 7-bit hardware maximum
+
+The ET6034A brightness registers (0x02..0x09 and 0x0c..0x12) use only
+bits [6:0] for 128 linear current steps (0..127) and ignore bit 7.
+
+Leaving the default max_brightness at LED_FULL (255) caused values in
+128..255 to wrap modulo 128, and specifically caused 128 (0x80, e.g.
+50% of 255) to write zero current and turn the LED off.
+
+Cap default and DT max_brightness at 127 (0x7f) and defensively clamp
+in et6034a_brightness_set().
+
+diff --git a/Documentation/devicetree/bindings/leds/etek,et6034a.yaml b/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
+index b00c5ad875ff93facc5c303ef6929cc63a6d75cc..b289bb97132bc970c6c250fd08d5c3df5251c8c8 100644
+--- a/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
++++ b/Documentation/devicetree/bindings/leds/etek,et6034a.yaml
+@@ -10,8 +10,8 @@ maintainers:
+   - Linux LED subsystem <linux-leds@vger.kernel.org>
+ 
+ description:
+-  The ET6034A drives up to 15 LEDs with an individual 8-bit brightness
+-  setting per output and is controlled over I2C.
++  The ET6034A drives up to 15 LEDs with an individual 7-bit (0..127)
++  brightness setting per output and is controlled over I2C.
+ 
+ properties:
+   compatible:
+diff --git a/drivers/leds/leds-et6034a.c b/drivers/leds/leds-et6034a.c
+index 8a82e9649707dd17438e3107deba618421b3450c..7574e82161687f7f2ad9a2ecbe1be8085115f0f6 100644
+--- a/drivers/leds/leds-et6034a.c
++++ b/drivers/leds/leds-et6034a.c
+@@ -8,8 +8,12 @@
+  *
+  *   0x00       configuration: 0x00 = operating, 0x01 = software shutdown
+  *   0x01       written 0x3f to turn the outputs on, 0x00 on shutdown
+- *   0x02..0x09 brightness of outputs 0..7,  one byte each, 0 = off
+- *   0x0c..0x12 brightness of outputs 8..14, one byte each, 0 = off
++ *   0x02..0x09 brightness of outputs 0..7,  7-bit (0..127), 0 = off
++ *   0x0c..0x12 brightness of outputs 8..14, 7-bit (0..127), 0 = off
++ *
++ * Each channel brightness register implements 128 linear current steps in
++ * bits [6:0] and ignores bit 7, so writing 128 (0x80) turns the output off
++ * and values above 127 wrap modulo 128.
+  *
+  * The vendor driver never reads the chip back, so neither does this one.
+  */
+@@ -30,6 +34,7 @@
+ #define ET6034A_REG_MAX			0x12
+ 
+ #define ET6034A_NUM_LEDS		15
++#define ET6034A_MAX_BRIGHTNESS		0x7f
+ #define ET6034A_INIT_RETRIES		3
+ 
+ struct et6034a;
+@@ -91,6 +96,9 @@ static int et6034a_brightness_set(struct led_classdev *cdev,
+ 	struct et6034a *chip = led->chip;
+ 	int ret;
+ 
++	if (brightness > ET6034A_MAX_BRIGHTNESS)
++		brightness = ET6034A_MAX_BRIGHTNESS;
++
+ 	mutex_lock(&chip->lock);
+ 	ret = regmap_write(chip->regmap, led->reg, brightness);
+ 	mutex_unlock(&chip->lock);
+@@ -136,7 +144,7 @@ static int et6034a_probe(struct i2c_client *client)
+ 	device_for_each_child_node_scoped(dev, child) {
+ 		struct led_init_data init_data = { .fwnode = child };
+ 		struct et6034a_led *led;
+-		u32 output, max_brightness = LED_FULL;
++		u32 output, max_brightness = ET6034A_MAX_BRIGHTNESS;
+ 
+ 		ret = fwnode_property_read_u32(child, "reg", &output);
+ 		if (ret || output >= ET6034A_NUM_LEDS)
+@@ -149,8 +157,9 @@ static int et6034a_probe(struct i2c_client *client)
+ 
+ 		fwnode_property_read_u32(child, "max-brightness",
+ 					 &max_brightness);
+-		if (max_brightness == 0 || max_brightness > LED_FULL)
+-			max_brightness = LED_FULL;
++		if (max_brightness == 0 ||
++		    max_brightness > ET6034A_MAX_BRIGHTNESS)
++			max_brightness = ET6034A_MAX_BRIGHTNESS;
+ 
+ 		led = &chip->leds[count++];
+ 		led->chip = chip;

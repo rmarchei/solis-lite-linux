@@ -539,6 +539,30 @@ MVEOF2
 	 printf "ok\n" > "$d/chg/charge_guard"
 	 wait_eq "$d/leds/state_red/brightness" "0"
 	 kill "$spid" 2>/dev/null || true; wait "$spid" 2>/dev/null || true; spid=""
+	 #    4f. ET6034A icon LEDs are 7-bit (0..127): clamp even if an older kernel reports 255,
+	 #        so 50% writes 64 (never 128/0x80 which turns hardware off) and 128 is rejected.
+	 mkdir -p "$d/leds/signal_white" "$d/leds/signal_red"
+	 printf "255\n" > "$d/leds/signal_white/max_brightness"
+	 printf "127\n" > "$d/leds/signal_red/max_brightness"
+	 printf "0\n" > "$d/leds/signal_white/brightness"; printf "0\n" > "$d/leds/signal_red/brightness"
+	 printf "[none] timer pattern\n" > "$d/leds/signal_white/trigger"
+	 printf "[none] timer pattern\n" > "$d/leds/signal_red/trigger"
+	 SOLIS_LED_DIR="$d/leds" SOLIS_LED_MANUAL="$d/manual-lock" SOLIS_LED_RESTORE="$d/restore-req" \
+	   SOLIS_LED_POWER_CONF="$d/power.conf" /usr/sbin/solis-led set signal 50% >/dev/null
+	 grep -qx "64" "$d/leds/signal_white/brightness"
+	 grep -qx "64" "$d/leds/signal_red/brightness"
+	 SOLIS_LED_DIR="$d/leds" SOLIS_LED_MANUAL="$d/manual-lock" SOLIS_LED_RESTORE="$d/restore-req" \
+	   SOLIS_LED_POWER_CONF="$d/power.conf" /usr/sbin/solis-led set signal_white max >/dev/null
+	 grep -qx "127" "$d/leds/signal_white/brightness"
+	 if SOLIS_LED_DIR="$d/leds" SOLIS_LED_MANUAL="$d/manual-lock" SOLIS_LED_RESTORE="$d/restore-req" \
+	   SOLIS_LED_POWER_CONF="$d/power.conf" /usr/sbin/solis-led set signal_white 128 >/dev/null 2>&1; then
+	   echo "solis-led unexpectedly accepted brightness 128 on ET6034A icon LED" >&2
+	   exit 1
+	 fi
+	 test_out=$(SOLIS_LED_DIR="$d/leds" SOLIS_LED_MANUAL="$d/manual-lock" SOLIS_LED_RESTORE="$d/restore-req" \
+	   SOLIS_LED_POWER_CONF="$d/power.conf" /usr/sbin/solis-led test 0.02)
+	 printf "%s\n" "$test_out" | grep -q "signal_white   (64/127)"
+	 printf "%s\n" "$test_out" | grep -q "signal_red     (64/127)"
 	 printf "0\n" > "$d/chg/online"
 	 # 5. powerbtn strict single-authority isolation: short-press animations (both known AND unknown capacity) MUST NEVER write state_red!
 	 printf "20\n" > "$d/leds/state_red/brightness"

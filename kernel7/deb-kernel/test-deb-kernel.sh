@@ -624,10 +624,18 @@ for _l in state_bar0 state_bar1 state_bar2 state_bar3 state_bar4 state_bar5 stat
 	printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/$_l/trigger"
 	for _a in delay_on delay_off pattern repeat device_name link tx rx; do : > "$LEDT/leds/$_l/$_a"; done
 done
-for _l in signal_white signal_red data_white data_red wifi_white wifi_red; do
+for _l in signal_white data_white wifi_white; do
 	mkdir -p "$LEDT/leds/$_l"
 	printf '0\n' > "$LEDT/leds/$_l/brightness"
+	# Simulate older kernels that report 255; solis-led must still clamp ET6034A icons to 127
 	printf '255\n' > "$LEDT/leds/$_l/max_brightness"
+	printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/$_l/trigger"
+	for _a in delay_on delay_off pattern repeat device_name link tx rx; do : > "$LEDT/leds/$_l/$_a"; done
+done
+for _l in signal_red data_red wifi_red; do
+	mkdir -p "$LEDT/leds/$_l"
+	printf '0\n' > "$LEDT/leds/$_l/brightness"
+	printf '127\n' > "$LEDT/leds/$_l/max_brightness"
 	printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/$_l/trigger"
 	for _a in delay_on delay_off pattern repeat device_name link tx rx; do : > "$LEDT/leds/$_l/$_a"; done
 done
@@ -646,18 +654,18 @@ solis_led_run() {
 }
 solis_led_run status | grep -q '^Mode: auto '
 solis_led_run triggers | grep -q 'pattern'
-# Unmanaged LED does not pause solis-status manual lock
+# Unmanaged LED does not pause solis-status manual lock, and clamps to 7-bit 127 max
 solis_led_run set signal_white 100% >/dev/null
-[ "$(cat "$LEDT/leds/signal_white/brightness")" = 255 ]
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 127 ]
 [ ! -e "$LEDT/manual" ]
-# Managed LEDs pause solis-status and scale percentages across max=20 and max=255
+# Managed LEDs pause solis-status and scale percentages across max=20 and 7-bit max=127
 solis_led_run set all 50% >/dev/null
 [ -e "$LEDT/manual" ]
 [ "$(cat "$LEDT/leds/state_bar0/brightness")" = 10 ]
-[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 128 ]
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
 solis_led_run set all 1% >/dev/null
 [ "$(cat "$LEDT/leds/state_bar0/brightness")" = 1 ]
-[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 3 ]
+[ "$(cat "$LEDT/leds/wifi_white/brightness")" = 1 ]
 # Ring count + aliases
 solis_led_run ring 3 100% >/dev/null
 [ "$(cat "$LEDT/leds/state_bar0/brightness")" = 20 ]
@@ -672,7 +680,7 @@ solis_led_run blink signal_white 150 350 50% >/dev/null
 [ "$(cat "$LEDT/leds/signal_white/trigger")" = timer ]
 [ "$(cat "$LEDT/leds/signal_white/delay_on")" = 150 ]
 [ "$(cat "$LEDT/leds/signal_white/delay_off")" = 350 ]
-[ "$(cat "$LEDT/leds/signal_white/brightness")" = 128 ]
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 64 ]
 printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/state_bar0/trigger"
 solis_led_run breathe state_bar0 1600 100% >/dev/null
 [ "$(cat "$LEDT/leds/state_bar0/trigger")" = pattern ]
@@ -685,11 +693,11 @@ solis_led_run netdev signal_red wlan0 traffic 25% >/dev/null
 [ "$(cat "$LEDT/leds/signal_red/link")" = 1 ]
 [ "$(cat "$LEDT/leds/signal_red/tx")" = 1 ]
 [ "$(cat "$LEDT/leds/signal_red/rx")" = 1 ]
-[ "$(cat "$LEDT/leds/signal_red/brightness")" = 64 ]
+[ "$(cat "$LEDT/leds/signal_red/brightness")" = 32 ]
 printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/signal_white/trigger"
 solis_led_run heartbeat signal_white 40% >/dev/null
 [ "$(cat "$LEDT/leds/signal_white/trigger")" = heartbeat ]
-[ "$(cat "$LEDT/leds/signal_white/brightness")" = 102 ]
+[ "$(cat "$LEDT/leds/signal_white/brightness")" = 51 ]
 # Idle policy read/write preserves other keys in power.conf
 solis_led_run idle dim >/dev/null
 [ "$(solis_led_run idle)" = "LED_BATTERY_IDLE=dim" ]
@@ -704,14 +712,16 @@ solis_led_run auto >/dev/null
 [ "$(cat "$LEDT/leds/signal_red/brightness")" = 0 ]
 [ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
 [ "$(cat "$LEDT/leds/wifi_red/brightness")" = 0 ]
-# Interactive test sweep walks all 15 LEDs and restores auto mode on exit (capture full output to avoid SIGPIPE)
+# Interactive test sweep walks all 15 LEDs (icons at 64/127, never 128/0x80) and restores auto mode on exit
 LED_TEST_OUT=$(solis_led_run test 0.02)
-printf '%s\n' "$LED_TEST_OUT" | grep -q 'wifi_red'
+printf '%s\n' "$LED_TEST_OUT" | grep -q 'signal_white   (64/127)'
+printf '%s\n' "$LED_TEST_OUT" | grep -q 'wifi_red       (64/127)'
 [ ! -e "$LEDT/manual" ]
 [ "$(cat "$LEDT/leds/wifi_white/brightness")" = 64 ]
 # Negative fail-closed checks (rejects bad values/targets without touching LEDs)
 printf '[none] timer heartbeat pattern netdev\n' > "$LEDT/leds/signal_white/trigger"
 if solis_led_run set state_bar0 25 >/dev/null 2>&1; then fail "solis-led accepted brightness > max_brightness"; fi
+if solis_led_run set signal_white 128 >/dev/null 2>&1; then fail "solis-led accepted 128 (> 7-bit 127 max) on ET6034A icon LED"; fi
 if solis_led_run set wifi_white,bogus 50% >/dev/null 2>&1; then fail "solis-led accepted unknown LED in list"; fi
 if solis_led_run set ../etc 10 >/dev/null 2>&1; then fail "solis-led accepted path traversal target"; fi
 if solis_led_run set bar0, 10 >/dev/null 2>&1; then fail "solis-led accepted trailing comma target"; fi

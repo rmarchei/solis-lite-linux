@@ -1,5 +1,5 @@
 #!/bin/sh
-# Export the canonical kernel7 base patch stack (0001-0073, v7.3.6-pristine..solis-base-r24)
+# Export the canonical kernel7 base patch stack (v7.3.6-pristine..solis-base-r24)
 # plus wifi.series (the Wi-Fi/BT patches from ../wifi7/patches/ on top of solis-base-r24)
 # and SHA256SUMS + TREE_SHA deterministically.  --wifi-series only prints wifi.series.
 set -eu
