@@ -52,6 +52,33 @@ The suites also run on their own:
 
 CI: `.github/workflows/checks.yml` runs `fast`, actionlint and `replay` on every push and pull request. `build-deb-kernel.yml` builds the packages (the revision defaults to `SOLIS_REV` in `kernel7/deb-kernel/pins.env`), runs `test-deb-kernel.sh --debs` on them, and checks the release image it builds with `verify.sh --release`. `heavy-checks.yml` runs the QEMU suite, `test-solis-guard.sh`, `test-migrate.sh` and `test-release.sh` on demand (workflow_dispatch) and on pushes to `main` that change `kernel7/initramfs/`, `kernel7/debian/build-release.sh` or `kernel7/debian/qemu/`.
 
+### Cutting a Release
+
+Every published release (signed GitHub Release images + signed GitHub Pages APT repository) follows this sequence on `main`:
+
+1. **Bump the release revision:** Increment `SOLIS_REV` in `kernel7/deb-kernel/pins.env` (and update `BACKPORTS_VERSION` if targeting a newer Debian `trixie-backports` kernel). Leave `kernel7/deb-kernel/solis-archive-keyring/VERSION` unchanged unless the signing key or `solis.sources` changed.
+2. **Commit on `main`:** Commit the bump locally with a DCO sign-off (`git commit -s`) so the working tree is clean.
+3. **Run the pre-release gate locally:**
+   ```bash
+   make gate
+   ```
+   This verifies a clean tree, builds local and `SOLIS_RELEASE_SOURCE` (`debian-backports`) packages and release images, runs `fast`, `replay`, all offline and live APT suites, confirms the live GitHub Pages repo accepts the upgrade, and verifies no `r<SOLIS_REV>` GitHub Release exists yet. When boot, initramfs, rootfs, Wi-Fi/BT, LED, or systemd behavior changed, also run `make qemu`.
+4. **Push `main`:**
+   ```bash
+   git push origin main
+   ```
+   `make release` refuses to dispatch unless local `main` is clean and equal to `origin/main`.
+5. **Dry-run, dispatch, and verify the published release:**
+   ```bash
+   make release        # dry run: prints the exact gh workflow run command
+   make release YES=1  # dispatches build-deb-kernel.yml, watches it, and verifies both GitHub Release and Pages APT repo
+   ```
+   After the workflow succeeds, `tools/ci/release.sh` automatically downloads the published `r<SOLIS_REV>` assets, runs `kernel7/debian/verify.sh --release` (requiring a valid archive-key signature on `SHA256SUMS.asc`, exact revision match, and `solis-debs-r<rev>.tar`), and fetches the live GitHub Pages APT repository to confirm it serves `solis-system 1.0-solis<rev>`. To re-verify any published tag later, run `./tools/ci/release.sh --verify r<rev>`.
+6. **Hardware smoke test (optional, recommended):** After running `solis upgrade` (or flashing with `./install.sh`) on a Solis Lite, run:
+   ```bash
+   make smoke SMOKE_ARGS="--wait 300 --booted-after $(date +%s) --sudo"
+   ```
+
 ## 3. Rescue Shell & On-Device Kernel Promotion (`solis-flash`)
 
 The stage-3 initramfs embedded in every Solis boot image includes an Alpine-based rescue environment over USB serial (`/dev/ttyACM0` on Linux, `/dev/cu.usbmodem*` on macOS).

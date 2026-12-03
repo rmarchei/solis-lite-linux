@@ -143,11 +143,17 @@ The workflow deploys with the official `actions/configure-pages`, `actions/uploa
 
 ### Publish a release
 
+Use the standard release procedure documented in [`docs/building.md`](../../docs/building.md#cutting-a-release):
+
 ```bash
-gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
-    -f source=debian-backports -f rev=25 -f publish_pages=true
-gh run watch --repo rmarchei/solis-lite-linux
+# After bumping SOLIS_REV in kernel7/deb-kernel/pins.env and committing on main:
+make gate
+git push origin main
+make release        # dry run
+make release YES=1  # dispatches build-deb-kernel.yml, watches it, and verifies Release + Pages APT repo
 ```
+
+`make release YES=1` runs `tools/ci/release.sh`, which dispatches `build-deb-kernel.yml` on `main` using `SOLIS_RELEASE_SOURCE` and `SOLIS_REV` from `pins.env` with `build_images=true`, `publish_release=true`, and `publish_pages=true`, watches the workflow, and verifies both the signed GitHub Release and the published GitHub Pages APT repository.
 
 `publish_pages` defaults to `false`, and the publish job runs only on `main`. It holds the only `pages: write` / `id-token: write` permissions (the workflow default stays `contents: read`) and runs one at a time. It checks the built packages against `SHA256SUMS`, imports the key into an ephemeral `0700` `GNUPGHOME`, fetches and verifies the published pool, verifies strict version upgrades via `check-upgrade`, builds the single-release repository (`--date-from`, `SOURCE_DATE_EPOCH` = commit time), signs `InRelease` and `Release.gpg`, exports `solis-archive-keyring.pgp`, verifies both signatures with `gpgv` and every `Release` and `Packages` hash, deletes the key, and deploys.
 
@@ -159,16 +165,10 @@ gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main
 
 ### Ready-to-flash GitHub Releases (`build-release.sh`)
 
-The same workflow can also build reproducible, GPG-signed initial-install images from the exact `.deb` packages built in `build-deb` and publish them as a GitHub Release (`publish_release=true`, `main` branch only; `publish-release` is the only job with `contents: write` and refuses to overwrite an existing tag or release):
+The same workflow builds reproducible, GPG-signed initial-install images from the exact `.deb` packages built in `build-deb` and publishes them as a GitHub Release (`publish_release=true`, `main` branch only; `publish-release` is the only job with `contents: write` and refuses to overwrite an existing tag or release). Normal releases publish both GitHub Pages and the GitHub Release via `make release YES=1`; for a release-only dispatch without updating Pages:
 
 ```bash
-# Publish both the GitHub Pages apt repo and a signed GitHub Release from one build:
-gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
-    -f source=debian-backports -f rev=26 -f publish_pages=true -f publish_release=true
-
-# Or publish only a signed GitHub Release (e.g. for an already-published rev):
-gh workflow run build-deb-kernel.yml --repo rmarchei/solis-lite-linux --ref main \
-    -f source=debian-backports -f rev=25 -f publish_pages=false -f publish_release=true
+./tools/ci/release.sh --no-pages --yes
 ```
 
 To build or test release images locally without root or `dpkg-deb`:
@@ -222,4 +222,4 @@ Architectures: armhf
 Signed-By: /usr/share/keyrings/solis-archive-keyring.pgp
 ```
 
-Once `linux-image-solis` and `solis-system` are installed, `sudo apt full-upgrade` automatically tracks newer versions of `solis-boot-tools`, `solis-system`, and new Debian kernel releases (via `linux-image-solis` pulling the latest `linux-image-<krel>`). Older kernels stay in the pool. As with `dpkg -i`, installing a kernel only stages `/var/lib/solis/pending-boot/candidate.img`; promote it with `solis-flash` or `mtkclient`.
+Once `linux-image-solis` and `solis-system` are installed, `solis upgrade` (or `sudo apt update && sudo apt full-upgrade`) automatically tracks newer versions of `solis-system` and new Debian kernel releases (via `linux-image-solis` pulling the latest `linux-image-<krel>`). Installing a kernel stages `/var/lib/solis/pending-boot/candidate.img` and, with the default `AUTO_APPLY=yes` in `/etc/solis/boot.conf`, arms it so the stage-3 initramfs flashes and read-back verifies `boot` on the next reboot. Run `solis boot auto off` to keep updates staged-only, or `./install.sh --tag <previous-tag> --mode boot-only` over USB to roll back without touching `userdata`.
