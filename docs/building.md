@@ -50,7 +50,7 @@ The suites also run on their own:
 ./kernel7/debian/test-release.sh kernel7/out/deb         # two release builds, byte for byte
 ```
 
-CI: `.github/workflows/checks.yml` runs `fast`, actionlint and `replay` on every push and pull request. `build-deb-kernel.yml` builds the packages (the revision defaults to `SOLIS_REV` in `kernel7/deb-kernel/pins.env`), runs `test-deb-kernel.sh --debs` on them, and checks the release image it builds with `verify.sh --release`. `heavy-checks.yml` runs the QEMU suite, `test-solis-guard.sh`, `test-migrate.sh` and `test-release.sh` on demand (workflow_dispatch) and on pushes to `main` that change `kernel7/initramfs/`, `kernel7/debian/build-release.sh` or `kernel7/debian/qemu/`.
+CI: `.github/workflows/checks.yml` runs `fast`, actionlint and `replay` on every push and pull request. `build-deb-kernel.yml` builds the packages (the revision defaults to `SOLIS_REV` in `kernel7/deb-kernel/pins.env`), runs `test-deb-kernel.sh --debs` on them, and checks the release image it builds with `verify.sh --release`. `heavy-checks.yml` runs the QEMU suite, `test-solis-guard.sh`, `test-migrate.sh` and `test-release.sh` on demand (`workflow_dispatch`).
 
 ### Cutting a Release
 

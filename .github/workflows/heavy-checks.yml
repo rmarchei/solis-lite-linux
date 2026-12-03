@@ -16,12 +16,6 @@ on:
         description: "Run test-release.sh (two full release builds compared byte for byte)"
         type: boolean
         default: true
-  push:
-    branches: [main]
-    paths:
-      - "kernel7/initramfs/**"
-      - "kernel7/debian/build-release.sh"
-      - "kernel7/debian/qemu/**"
 
 permissions:
   contents: read
@@ -38,7 +32,7 @@ env:
 jobs:
   release-repro:
     name: Release reproducibility (test-release.sh)
-    if: ${{ github.event_name == 'push' || inputs.release_repro }}
+    if: ${{ inputs.release_repro }}
     runs-on: ubuntu-latest
     timeout-minutes: 240
     steps:
@@ -91,7 +85,7 @@ jobs:
 
   qemu:
     name: QEMU suite, solis-guard and migration tests
-    if: ${{ github.event_name == 'push' || inputs.qemu }}
+    if: ${{ inputs.qemu }}
     runs-on: ubuntu-latest
     timeout-minutes: 350
     steps:

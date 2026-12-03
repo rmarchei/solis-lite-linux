@@ -149,7 +149,7 @@ def ramdisk_tree_id(path):
 
 def virt_notes_sha():
     """SHA-256 of the emulator kernel's ELF .notes, what /sys/kernel/notes shows."""
-    objcopy = subprocess.run(["sh", "-c", '. "$1/env.sh" && command -v "${CROSS_COMPILE}objcopy"', "sh", str(K7)],
+    objcopy = subprocess.run(["sh", "-c", 'K7=$1; . "$1/env.sh" && command -v "${CROSS_COMPILE}objcopy"', "sh", str(K7)],
                              capture_output=True, text=True, check=True).stdout.strip()
     out = WORK / f"virt-notes-{os.getpid()}.bin"
     subprocess.run([objcopy, "-O", "binary", "-j", ".notes", str(K7 / "out/build-virt/vmlinux"), str(out)], check=True)

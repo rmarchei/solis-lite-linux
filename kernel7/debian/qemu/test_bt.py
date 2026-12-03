@@ -642,17 +642,20 @@ printf '#!/bin/sh\\necho "$*" >> /run/standin-modprobe.calls\\nexit 0\\n' > /usr
 chmod +x /usr/local/sbin/modprobe
 printf 'phase=up boot=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d uptime=151 kernel=k mode=mgmt\\n' > /var/lib/solis/bt/attempt
 sync
+systemctl reset-failed solis-bt.service 2>/dev/null || true
 systemctl start solis-bt.service || true
 echo RES=$(systemctl show -P Result solis-bt.service)
 echo DIS_EXISTS=$([ -f /var/lib/solis/bt/disabled ] && echo yes || echo no) DIS_MODE=$(stat -c %a /var/lib/solis/bt/disabled 2>/dev/null)
 echo "DIS_TXT=$(cat /var/lib/solis/bt/disabled 2>/dev/null)"
 echo ATT_EXISTS=$([ -e /var/lib/solis/bt/attempt ] && echo yes || echo no)
 n=$(dmesg | grep -c 'solis-debian: bt: ')
+systemctl reset-failed solis-bt.service 2>/dev/null || true
 systemctl start solis-bt.service || true
 echo NEXT_COND=$(systemctl show -P ConditionResult solis-bt.service) NEXT_RAN=$(( $(dmesg | grep -c 'solis-debian: bt: ') - n ))
 solis-bt enable > /dev/null
 echo AFTER_EN=$([ -e /var/lib/solis/bt/disabled ] && echo yes || echo no)
 printf 'phase=down boot=0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d uptime=300 kernel=k mode=on\\n' > /var/lib/solis/bt/attempt
+systemctl reset-failed solis-bt.service 2>/dev/null || true
 systemctl start solis-bt.service || true
 echo "DOWN_TXT=$(cat /var/lib/solis/bt/disabled 2>/dev/null)"
 solis-bt disable > /dev/null 2>&1

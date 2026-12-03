@@ -134,7 +134,18 @@ mkdir -p "$W/sbx/imgdir"
 echo image > "$W/sbx/imgdir/one.img"
 echo secret > "$W/sbx/imgdir/sibling"
 cat > "$W/sbx/probe.py" <<'PY'
-import ctypes, errno, os, sys
+import os
+# Scan inherited descriptors before importing ctypes: libffi on Python 3.14
+# (CPython #135893) opens an internal fd on import.
+fds = []
+for fd in range(3, 4096):
+    try:
+        os.fstat(fd)
+        fds.append(fd)
+    except OSError:
+        pass
+print("fds=" + ",".join(map(str, fds)))
+import ctypes, errno, sys
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 libc.prctl.restype = ctypes.c_int
@@ -172,14 +183,6 @@ nnp = libc.prctl(39, 0, 0, 0, 0)
 if nnp < 0:
     sys.exit("probe: prctl(PR_GET_NO_NEW_PRIVS): " + os.strerror(ctypes.get_errno()))
 print("caps=%d bounding=%d ambient=%d nnp=%d" % (sum(x.e | x.p | x.i for x in d), count_caps(23), count_caps(47, 1), nnp))
-fds = []
-for fd in range(3, 4096):
-    try:
-        os.fstat(fd)
-        fds.append(fd)
-    except OSError:
-        pass
-print("fds=" + ",".join(map(str, fds)))
 PY
 has() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
 rc=0
