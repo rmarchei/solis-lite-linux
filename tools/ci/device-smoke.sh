@@ -77,6 +77,8 @@ q root "$(awk "\$5 == \"/\" { for (i = 7; i <= NF; i++) if (\$i == \"-\") { prin
 q userdata "$(rd /sys/class/block/mmcblk0p33/dev) $(sed -n "s/^PARTNAME=//p" "$R/sys/class/block/mmcblk0p33/uevent" 2>/dev/null)"
 q force_ro "$(rd /sys/block/mmcblk0/force_ro)"
 q window "$(rd /sys/block/mmcblk0/write_window)"
+q boot_fro "$(rd /sys/block/mmcblk0boot0/force_ro):$(rd /sys/block/mmcblk0boot1/force_ro)"
+q rw_parts "$(for b in "$R"/sys/class/block/mmcblk0p*; do if [ -r "$b/ro" ] && [ "$(cat "$b/ro" 2>/dev/null)" = 0 ]; then printf "%s " "${b##*/}"; fi; done)"
 q release "$(rd /etc/solis/release)"
 q pkgs "$(dpkg-query -W -f "\${Package} \${Version} \${db:Status-Abbrev}\n" solis-system solis-archive-keyring linux-image-solis 2>/dev/null)"
 q state "$(systemctl is-system-running 2>/dev/null)"
@@ -181,12 +183,14 @@ evaluate() {
 	fi
 	fro=$(get force_ro)
 	win=$(get window)
-	if [ -z "$fro" ]; then
+	bfro=$(get boot_fro)
+	rwp=$(get rw_parts | sed 's/ *$//')
+	if [ -z "$fro" ] || [ -z "$win" ]; then
 		res UNKNOWN "eMMC locked except userdata"
-	elif [ "$fro" = 1 ] && [ "$win" = "$USERDATA_WINDOW" ]; then
-		res PASS "eMMC locked except userdata (force_ro=1, write window = userdata)"
+	elif [ "$fro" = 0 ] && [ "$win" = "$USERDATA_WINDOW" ] && [ "$bfro" = "1:1" ] && [ "$rwp" = "mmcblk0p33" ]; then
+		res PASS "eMMC locked except userdata (force_ro=0, write_window=userdata, boot0/1=ro, rw=mmcblk0p33)"
 	else
-		res FAIL "eMMC locked except userdata" "force_ro=$fro write_window=$win"
+		res FAIL "eMMC locked except userdata" "force_ro=$fro write_window=$win boot0/1=$bfro rw_parts=${rwp:-none}"
 	fi
 	up=$(get uptime)
 	now=$(get now)
@@ -273,7 +277,8 @@ self_test() {
 	fails=0
 	mk() { # mk <dir>: a healthy fake device
 		r=$1
-		mkdir -p "$r/proc/1" "$r/proc/self" "$r/sys/class/block/mmcblk0p33" "$r/sys/block/mmcblk0" "$r/etc/solis" \
+		mkdir -p "$r/proc/1" "$r/proc/self" "$r/sys/class/block/mmcblk0p25" "$r/sys/class/block/mmcblk0p33" \
+			"$r/sys/block/mmcblk0" "$r/sys/block/mmcblk0boot0" "$r/sys/block/mmcblk0boot1" "$r/etc/solis" \
 			"$r/run" "$r/var/lib/solis" "$r/sys/class/power_supply/bq256xx-charger" "$r/sys/class/power_supply/battery" \
 			"$r/sys/class/net/usb0" "$r/bin"
 		echo systemd > "$r/proc/1/comm"
@@ -281,8 +286,12 @@ self_test() {
 		echo "25 1 179:33 / / rw,relatime shared:1 - ext4 /dev/root rw" > "$r/proc/self/mountinfo"
 		echo "179:33" > "$r/sys/class/block/mmcblk0p33/dev"
 		printf 'MAJOR=179\nPARTNAME=userdata\n' > "$r/sys/class/block/mmcblk0p33/uevent"
-		echo 1 > "$r/sys/block/mmcblk0/force_ro"
+		echo 0 > "$r/sys/class/block/mmcblk0p33/ro"
+		echo 1 > "$r/sys/class/block/mmcblk0p25/ro"
+		echo 0 > "$r/sys/block/mmcblk0/force_ro"
 		echo "$USERDATA_WINDOW" > "$r/sys/block/mmcblk0/write_window"
+		echo 1 > "$r/sys/block/mmcblk0boot0/force_ro"
+		echo 1 > "$r/sys/block/mmcblk0boot1/force_ro"
 		printf 'ID=debian\nVERSION_ID="13"\n' > "$r/etc/os-release"
 		echo "Solis Lite Debian release image" > "$r/etc/solis/release"
 		printf 'RESULT=complete\n' > "$r/run/solis-boot-apply.status"
@@ -426,9 +435,15 @@ x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
 	cp -r "$ST/g2" "$ST/alias"
 	echo "25 1 179:34 / / rw - ext4 /dev/root rw" > "$ST/alias/proc/self/mountinfo"
 	run_case root-alias-other-partition 1 "$ST/alias" "root is the ext4 on userdata"
-	cp -r "$ST/g2" "$ST/unlocked"
-	echo 0 > "$ST/unlocked/sys/block/mmcblk0/force_ro"
-	run_case emmc-unlocked 1 "$ST/unlocked" "eMMC locked"
+	cp -r "$ST/g2" "$ST/widewin"
+	echo "0 16777216" > "$ST/widewin/sys/block/mmcblk0/write_window"
+	run_case emmc-wide-window 1 "$ST/widewin" "eMMC locked"
+	cp -r "$ST/g2" "$ST/boot0rw"
+	echo 0 > "$ST/boot0rw/sys/block/mmcblk0boot0/force_ro"
+	run_case emmc-boot0-unlocked 1 "$ST/boot0rw" "eMMC locked"
+	cp -r "$ST/g2" "$ST/partrw"
+	echo 0 > "$ST/partrw/sys/class/block/mmcblk0p25/ro"
+	run_case emmc-other-part-rw 1 "$ST/partrw" "eMMC locked"
 	cp -r "$ST/g2" "$ST/armed"
 	: > "$ST/armed/var/lib/solis/boot-apply.meta"
 	run_case update-still-armed 1 "$ST/armed" "left armed"
