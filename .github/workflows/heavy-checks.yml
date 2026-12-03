@@ -155,7 +155,7 @@ jobs:
 
       - name: solis-guard host tests (test-solis-guard.sh)
         if: ${{ !cancelled() }}
-        run: ./kernel7/tools/test-solis-guard.sh
+        run: TMPDIR=/var/tmp ./kernel7/tools/test-solis-guard.sh
 
       - name: Migration tests (test-migrate.sh)
         if: ${{ !cancelled() }}

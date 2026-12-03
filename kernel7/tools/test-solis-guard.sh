@@ -396,7 +396,7 @@ deep() { # deep <command...>: run it in the deep directory (made on first use)
 		while [ "$i" -lt 18 ]; do
 			c=$(printf '%0250d' "$i")
 			mkdir -p "$c"
-			cd "$c"
+			cd -P "$c"
 			i=$((i + 1))
 		done
 		[ -e sbin ] || (cd "$r" && tar cf - .) | tar xf -
@@ -565,7 +565,38 @@ wait "$hx" "$hy" 2>/dev/null || true
 g umount-tree "$B/lz" "$top" || { echo "after release: status $?"; exit 1; }
 echo T10
 EOF
+	cat > "$W/probe-mntid.c" <<'EOF'
+typedef unsigned int u32;
+typedef unsigned long long u64;
+static u64 sx[32];
+static inline long sc5(long n, long a, long b, long c, long d, long e) {
+	register long r7 __asm__("r7") = n, r0 __asm__("r0") = a, r1 __asm__("r1") = b,
+		      r2 __asm__("r2") = c, r3 __asm__("r3") = d, r4 __asm__("r4") = e;
+	__asm__ volatile("svc 0" : "+r"(r0) : "r"(r7), "r"(r1), "r"(r2), "r"(r3), "r"(r4) : "memory");
+	return r0;
+}
+void _start(void) {
+	u32 mask = 0;
+	u64 id = 0;
+	long r = sc5(397, -100, (long)"/", 0x100 | 0x4000, 0x1000, (long)sx);
+	if (r == 0) {
+		mask = (u32)(sx[0] & 0xffffffffULL);
+		id = sx[18];
+	}
+	sc5(248, (r == 0 && (mask & 0x1000) && id != 0) ? 0 : 1, 0, 0, 0, 0);
+}
+EOF
+	"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -Werror -ffreestanding -nostdlib -static -fno-ident \
+		-Wl,--build-id=none "$W/probe-mntid.c" -o "$W/probe-mntid"
+	arm_mntid=0
+	if "$W/probe-mntid"; then
+		arm_mntid=1
+	fi
 	for k in $GUARDS; do
+		if [ "$k" = arm ] && [ "$arm_mntid" = 0 ]; then
+			echo "  SKIP  [arm] mount helper tests (host qemu-arm drops statx stx_mnt_id; requires qemu-user >= 11.0; [san] verifies all 11 natively)"
+			continue
+		fi
 		B=$W/mnt-$k
 		mkdir -p "$B"
 		rc=0

@@ -194,6 +194,8 @@ sysdeb() { # the newest built solis-system package
 
 K7=$(cd "$here/../.." && pwd)
 VIRT=$K7/out/build-virt
+WIFI_DTB=$K7/out/build-arm-wifi/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb
+STAGE2_DTB=$K7/out/build-arm-wifi/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-stage2.dtb
 # the inputs of the cutover-gate cards: the published 1.0-solis24 packages
 # (pinned), this build's, the emulator's kernel, the rescue kernel (another
 # kernel's candidate), the reference image for the recovery slot, and what
@@ -241,7 +243,7 @@ EOF
 	for gi in "$sys24" "$bt24" \
 		"$(sysdeb)" "$VIRT/arch/arm/boot/zImage" "$VIRT/vmlinux" \
 		"$VIRT/System.map" "$VIRT/.config" "$VIRT/include/config/kernel.release" "$K7/out/build-arm/arch/arm/boot/zImage" \
-		"$out/../merged_wifi.dtb" "$out/../merged_stage2.dtb" "$K7/boot_mainline7_stage2.img" \
+		"$WIFI_DTB" "$STAGE2_DTB" "$K7/boot_mainline7_stage2.img" \
 		"$K7/deb-kernel/pack-linux-image.sh" "$K7/deb-kernel/mkdeb.py"; do
 		[ -s "$gi" ] || { echo "gate cards need $gi" >&2; exit 1; }
 		echo "$gi"
@@ -293,7 +295,7 @@ candidates() {
 	printf 'a stand-in module\n' > "$cn_d/mods/kernel/drivers/solis-test/solis-test.ko"
 	printf 'kernel/drivers/solis-test/solis-test.ko\n' > "$cn_d/mods/modules.order"
 	"$K7/deb-kernel/pack-linux-image.sh" "$cn_rel" "$cn_rel-qemu25" "$VIRT/arch/arm/boot/zImage" "$VIRT/System.map" \
-		"$VIRT/.config" "$out/../merged_wifi.dtb" "$out/../merged_stage2.dtb" "$cn_d/notes.bin" "$cn_d/mods" \
+		"$VIRT/.config" "$WIFI_DTB" "$STAGE2_DTB" "$cn_d/notes.bin" "$cn_d/mods" \
 		"the emulator's kernel, packaged as a Solis kernel for the cutover gate tests" "$cn_d/linux-image-test.deb" > /dev/null
 	for cn_deb in "$(sysdeb)" "$cn_d/linux-image-test.deb"; do
 		rm -rf "$cn_d/x"
@@ -304,10 +306,10 @@ candidates() {
 	cn_mkb=$cn_d/root/usr/lib/solis-boot/mkbootimg_solis
 	cn_base=$cn_d/root/usr/lib/solis-boot/initramfs_debian.cpio.gz
 	pk() { # pk <out> <zimage> <ramdisk> [cmdline]
-		perl "$cn_mkb" pack --zimage "$2" --dtb "$out/../merged_wifi.dtb" --ramdisk "$3" ${4:+--cmdline "$4"} -o "$1" > /dev/null
+		perl "$cn_mkb" pack --zimage "$2" --dtb "$WIFI_DTB" --ramdisk "$3" ${4:+--cmdline "$4"} -o "$1" > /dev/null
 	}
 	bun() { # bun <out> <zimage> <notes.sha256>: a consistent bundle for that kernel
-		perl "$cn_mkb" pack-bundle --base "$cn_base" --zimage "$2" --dtb "$out/../merged_wifi.dtb" --notes-sha256 "$3" \
+		perl "$cn_mkb" pack-bundle --base "$cn_base" --zimage "$2" --dtb "$WIFI_DTB" --notes-sha256 "$3" \
 			--variant debian_wifi --modules-dir "$cn_d/root/lib/modules/$cn_rel" --krel "$cn_rel" -o "$1"
 	}
 	python3 -I - "$cn_d" <<'PY2'
@@ -498,7 +500,10 @@ CMDS
 		return 0
 	fi
 	truncate -s $((UD_SIZE * 512)) "$f"
-	[ "$1" = nof2fs ] && return 0
+	if [ "$1" = nof2fs ]; then
+		p33_publish "$1"
+		return 0
+	fi
 	src="$T/src-$1"
 	rm -rf "$src"
 	mkdir -p "$src/data/com.example.app" "$src/misc" "$src/local/tmp"
@@ -644,7 +649,8 @@ done
 
 for g in $groups; do
 	for f in $(group_files "$g"); do
-		id=$(stat -c '%d:%i:%s:%.9Y' -- "$W/$f") || { echo "mkdisk: $W/$f missing: group $g not committed" >&2; exit 1; }
+		id=$(python3 -I -c 'import os,sys; s=os.stat(sys.argv[1]); print(f"{s.st_dev}:{s.st_ino}:{s.st_size}:{s.st_mtime_ns//10**9}.{s.st_mtime_ns%10**9:09d}")' "$W/$f") ||
+			{ echo "mkdisk: $W/$f missing: group $g not committed" >&2; exit 1; }
 		echo "$f $id"
 	done > "$T/fixture-$g.manifest"
 	mv -f "$T/fixture-$g.manifest" "$W/fixture-$g.manifest"

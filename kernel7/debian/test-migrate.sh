@@ -136,6 +136,8 @@ echo secret > "$W/sbx/imgdir/sibling"
 cat > "$W/sbx/probe.py" <<'PY'
 import ctypes, os
 libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+libc.prctl.restype = ctypes.c_int
 print("work=" + ",".join(sorted(os.listdir("/work"))))
 for p in ("/usr", "/work", "/tmp", "/dev/null", "/") + tuple("/work/" + n for n in os.listdir("/work")):
     f = os.statvfs(p).f_flag
@@ -158,16 +160,18 @@ for fd in range(3, 4096):
 print("fds=" + ",".join(map(str, fds)))
 PY
 has() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
-o=$("$SB" --file "$W/sbx/imgdir/one.img" -- python3 -I - < "$W/sbx/probe.py" 2>&1 9< "$W/sbx/canary")
+o=$("$SB" --file "$W/sbx/imgdir/one.img" -- python3 -IS - < "$W/sbx/probe.py" 2>&1 9< "$W/sbx/canary")
 v=1
 has "$o" work=one.img && has "$o" 'flags /usr=ro,nosuid,nodev' && has "$o" 'flags /work=ro,nosuid,nodev,noexec' &&
 	has "$o" 'flags /work/one.img=ro,nosuid,nodev,noexec' && has "$o" 'flags /tmp=rw,nosuid,nodev,noexec' &&
 	has "$o" 'flags /dev/null=rw,nosuid,noexec' && has "$o" 'flags /=rw,nosuid,nodev' && v=0
 [ "$v" = 0 ] || printf '        %s\n' "$o"
 res "--file: /work holds only that file (not its sibling); every mount from this host nodev and nosuid, /work, the file and /tmp noexec too, /work read-only" "$v"
-res "... no capability left (effective, permitted, inheritable, bounding, ambient), no_new_privs, no descriptor above 2 (fd 9 was open)" \
-	"$(has "$o" 'caps=0 bounding=0 ambient=0 nnp=1' && has "$o" fds= && echo 0 || echo 1)"
-o=$("$SB" --work "$W/sbx/work" -- python3 -I - < "$W/sbx/probe.py" 2>&1)
+v2=1
+has "$o" 'caps=0 bounding=0 ambient=0 nnp=1' && has "$o" fds= && v2=0
+[ "$v2" = 0 ] || printf '        %s\n' "$o"
+res "... no capability left (effective, permitted, inheritable, bounding, ambient), no_new_privs, no descriptor above 2 (fd 9 was open)" "$v2"
+o=$("$SB" --work "$W/sbx/work" -- python3 -IS - < "$W/sbx/probe.py" 2>&1)
 res "--work: writable, nodev, nosuid, noexec" "$(has "$o" 'flags /work=rw,nosuid,nodev,noexec' && echo 0 || echo 1)"
 ln -s one.img "$W/sbx/imgdir/link.img"
 rc=0

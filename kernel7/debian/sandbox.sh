@@ -116,17 +116,20 @@ unshare --user --map-root-user --mount --pid --net --ipc --uts --fork --kill-chi
 	cd "$r"
 	pivot_root . old
 	cd /
-	python3 -I -c "import ctypes, os, sys; libc = ctypes.CDLL(None, use_errno=True); libc.umount2(b\"/old\", 2) == 0 or sys.exit(\"sandbox: cannot detach the old root: \" + os.strerror(ctypes.get_errno()))"
+	python3 -IS -c "import ctypes, os, sys; libc = ctypes.CDLL(None, use_errno=True); libc.umount2(b\"/old\", 2) == 0 or sys.exit(\"sandbox: cannot detach the old root: \" + os.strerror(ctypes.get_errno()))"
 	rmdir /old
 	cd /work
 	export PATH=${path}/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/work TMPDIR=/tmp LC_ALL=C
-	exec python3 -I -c "
+	exec python3 -IS -c "
 import ctypes, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
+libc.syscall.restype = ctypes.c_long
+libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
+libc.prctl.restype = ctypes.c_int
 def ok(r, what):
     if r != 0:
         sys.exit(\"sandbox: %s: %s\" % (what, os.strerror(ctypes.get_errno())))
-ok(libc.syscall(436, 3, ctypes.c_uint(0xffffffff), 0), \"close_range\")
+ok(libc.syscall(ctypes.c_long(436), ctypes.c_uint(3), ctypes.c_uint(0xffffffff), ctypes.c_uint(0)), \"close_range\")
 ok(libc.prctl(38, 1, 0, 0, 0), \"no_new_privs\")
 ok(libc.prctl(47, 4, 0, 0, 0), \"clearing the ambient set\")
 c = 0
