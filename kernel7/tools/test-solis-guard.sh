@@ -565,6 +565,24 @@ wait "$hx" "$hy" 2>/dev/null || true
 g umount-tree "$B/lz" "$top" || { echo "after release: status $?"; exit 1; }
 echo T10
 EOF
+	cat > "$W/mounts-xdev.sh" <<'EOF'
+G=$1 B=$2 X=$3
+g() { "$G" "$@"; }
+mkdir "$B/m"
+mount -t tmpfs t "$B/m"
+mkdir "$B/m/sub"
+mount -t tmpfs t "$B/m/sub"
+if g measure "$B/m" 2>/dev/null; then echo "measure crossed into another mount"; exit 1; fi
+echo T6
+mount -t tmpfs t "$X/etc/osm"
+printf 'ID=elsewhere\n' > "$X/etc/osm/os-release"
+rc=0
+o=$(g inspect-root "$X" 2>&1) || rc=$?
+umount "$X/etc/osm"
+[ "$rc" = 1 ] && case "$o" in *"/etc/os-release: crosses into another mount"*) true ;; *) false ;; esac ||
+	{ echo "an /etc/os-release in another mount: status $rc: $o"; exit 1; }
+echo T11
+EOF
 	cat > "$W/probe-mntid.c" <<'EOF'
 typedef unsigned int u32;
 typedef unsigned long long u64;
@@ -579,22 +597,31 @@ void _start(void) {
 	u32 mask = 0;
 	u64 id = 0;
 	long r = sc5(397, -100, (long)"/", 0x100 | 0x4000, 0x1000, (long)sx);
+	long rc = 1;
 	if (r == 0) {
 		mask = (u32)(sx[0] & 0xffffffffULL);
 		id = sx[18];
+		rc = ((mask & 0x1000) && id != 0) ? 0 : 42;
 	}
-	sc5(248, (r == 0 && (mask & 0x1000) && id != 0) ? 0 : 1, 0, 0, 0, 0);
+	sc5(248, rc, 0, 0, 0, 0);
 }
 EOF
 	"${CROSS_COMPILE}gcc" -O2 -Wall -Wextra -Werror -ffreestanding -nostdlib -static -fno-ident \
 		-Wl,--build-id=none "$W/probe-mntid.c" -o "$W/probe-mntid"
 	arm_mntid=0
-	if "$W/probe-mntid"; then
-		arm_mntid=1
-	fi
+	probe_rc=0
+	"$W/probe-mntid" || probe_rc=$?
+	case "$probe_rc" in
+	0) arm_mntid=1 ;;
+	42) arm_mntid=0 ;;
+	*)
+		check "[arm] statx stx_mnt_id capability probe" 1 "unexpected probe exit $probe_rc"
+		arm_mntid=-1
+		;;
+	esac
+	skipped=0
 	for k in $GUARDS; do
-		if [ "$k" = arm ] && [ "$arm_mntid" = 0 ]; then
-			echo "  SKIP  [arm] mount helper tests (host qemu-arm drops statx stx_mnt_id; requires qemu-user >= 11.0; [san] verifies all 11 natively)"
+		if [ "$k" = arm ] && [ "$arm_mntid" -lt 0 ]; then
 			continue
 		fi
 		B=$W/mnt-$k
@@ -604,6 +631,19 @@ EOF
 		rm "$X/etc/os-release"
 		mkdir "$X/etc/osm"
 		ln -s osm/os-release "$X/etc/os-release"
+		if [ "$k" = arm ] && [ "$arm_mntid" = 0 ]; then
+			echo "  SKIP  [arm] 9 statx stx_mnt_id mount helper tests (host qemu-arm drops stx_mnt_id; requires qemu-user >= 11.0; [san] verifies all 11 natively)"
+			skipped=$((skipped + 9))
+			out=$(unshare --user --map-root-user --mount sh -eu "$W/mounts-xdev.sh" "$(guard "$k")" "$B" "$X" 2>&1) || rc=$?
+			for t in "T6:measure refuses to cross into another mount" \
+				"T11:an /etc/os-release in another mount is final (crosses into another mount): no fallback to /usr/lib/os-release"; do
+				case "$out" in
+				*"${t%%:*}"*) check "[$k] ${t#*:}" 0 "" ;;
+				*) check "[$k] ${t#*:}" 1 "rc=$rc: $out" ;;
+				esac
+			done
+			continue
+		fi
 		out=$(unshare --user --map-root-user --mount sh -eu "$W/mounts.sh" "$(guard "$k")" "$B" "$X" 2>&1) || rc=$?
 		for t in "T1:unmounts a tree below a mount point with spaces, tabs, newlines, backslashes, stacked mounts" \
 			"T2:a busy mount of a listed device is reported; nothing is detached lazily meanwhile" \
@@ -631,5 +671,9 @@ if [ -e "$W/EXECUTED" ]; then
 else
 	echo "  ok    nothing from any tested root was executed"
 fi
-echo "$((n - fails)) of $n solis-guard checks passed (each case on the ARM build and the ASan/UBSan host build)"
+if [ "${skipped:-0}" = 0 ]; then
+	echo "$((n - fails)) of $n solis-guard checks passed (each case on the ARM build and the ASan/UBSan host build)"
+else
+	echo "$((n - fails)) of $n solis-guard checks passed ($skipped [arm] statx stx_mnt_id mount checks skipped under qemu-user < 11.0; [san] verified all 11 natively)"
+fi
 [ "$fails" = 0 ]

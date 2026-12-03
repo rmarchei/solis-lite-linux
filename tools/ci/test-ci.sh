@@ -215,6 +215,10 @@ mkrel "$T/r-two"
 cp "$T/r-two/$B" "$T/r-two/solis-boot-other.img"
 (cd "$T/r-two" && sha256sum solis-boot-other.img >> SHA256SUMS)
 refused "SHA256SUMS listing two boot images" "two boot images" -- "$T/r-two" --allow-unsigned
+mkrel "$T/r-bootrev"
+mv "$T/r-bootrev/$B" "$T/r-bootrev/solis-boot-7.3.6-solis-wifi7-r30.img"
+(cd "$T/r-bootrev" && sha256sum solis-boot-7.3.6-solis-wifi7-r30.img "$Z" "$A" solis-archive-keyring.pgp > SHA256SUMS)
+refused "a boot image whose filename names another revision" "solis-boot-7.3.6-solis-wifi7-r30.img is not r31's" -- "$T/r-bootrev" --allow-unsigned
 mkrel "$T/r-tamper"
 printf 'x' >> "$T/r-tamper/$Z"
 refused "a rootfs image that does not match SHA256SUMS" "SHA256SUMS does not verify" -- "$T/r-tamper" --allow-unsigned
@@ -324,6 +328,11 @@ unset GH_ASSET_REV
 )
 expect "a dispatch without --yes is a dry run" 0 "dry run: pass --yes to dispatch it" -- rel
 [ ! -e "$RS/dispatch.log" ] && ok "... and dispatches nothing" || bad "a dry run dispatched: $(cat "$RS/dispatch.log")"
+expect "a dispatch with mismatched canonical tag is refused" 2 "does not match --rev" -- rel --rev 31 --tag r32 --yes
+expect "a dispatch with leading-zero canonical tag is refused" 2 "does not match --rev" -- rel --rev 31 --tag r031 --yes
+expect "--verify rejects a leading-zero canonical tag" 1 "invalid canonical release tag" -- rel --verify r031 --no-pages
+expect "--verify checks 4+-digit canonical tags against assets" 1 "release r10000 holds r30, not r10000" -- env GH_ASSET_REV=30 PATH="$RS/bin:$PATH" "$RS/repo/tools/ci/release.sh" --verify r10000 --no-pages
+[ ! -e "$RS/dispatch.log" ] && ok "... and none of those dispatched" || bad "refused dispatch ran gh: $(cat "$RS/dispatch.log")"
 site 31
 expect "a dispatch verifies the release and the repository serving exactly its revision" 0 "ok: release r31 and the apt repository" -- rel --yes
 grep -q "source=$src" "$RS/dispatch.log" && grep -q 'publish_pages=true' "$RS/dispatch.log" &&
@@ -357,6 +366,13 @@ if grep -q -e secret-box -e '192\.168' "$T/out" "$T/smoke2.txt"; then
 	bad "... but the host or its address reached the output or the report"
 else
 	ok "... no host name or address in the output or the report ($(sed -n 1p "$T/smoke2.txt" | cut -d' ' -f4-5))"
+fi
+expect "a hostname beginning with 172.16.42. is masked in the report header" 1 "the probe failed: Connection closed" -- \
+	env PATH="$T/ssh2:$PATH" "$HERE/device-smoke.sh" --host 172.16.42.box.lan --report "$T/smoke3.txt"
+if grep -q 'box\.lan' "$T/out" "$T/smoke3.txt" || ! grep -q 'solis@<host>' "$T/smoke3.txt"; then
+	bad "... hostname 172.16.42.box.lan leaked into report header: $(sed -n 1p "$T/smoke3.txt")"
+else
+	ok "... 172.16.42.box.lan was masked to <host>"
 fi
 if "$HERE/device-smoke.sh" --self-test > "$T/out" 2>&1; then
 	ok "device-smoke.sh --self-test ($(grep -c '^ok' "$T/out") cases)"

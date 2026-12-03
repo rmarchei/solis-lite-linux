@@ -289,7 +289,7 @@ candidates() {
 	cn_rel=$(cat "$VIRT/include/config/kernel.release")
 	mkdir -p "$cn_d/mods/kernel/drivers/solis-test" "$cn_d/root"
 	# shellcheck disable=SC2016
-	cn_objcopy=$(sh -c '. "$1/env.sh" && command -v "${CROSS_COMPILE}objcopy"' sh "$K7") ||
+	cn_objcopy=$(sh -c 'K7=$1; . "$1/env.sh" && command -v "${CROSS_COMPILE}objcopy"' sh "$K7") ||
 		{ echo "no ${CROSS_COMPILE:-cross} objcopy (kernel7/tools/bootstrap.sh)" >&2; exit 1; }
 	"$cn_objcopy" -O binary -j .notes "$VIRT/vmlinux" "$cn_d/notes.bin"
 	printf 'a stand-in module\n' > "$cn_d/mods/kernel/drivers/solis-test/solis-test.ko"
@@ -501,7 +501,7 @@ CMDS
 	fi
 	truncate -s $((UD_SIZE * 512)) "$f"
 	if [ "$1" = nof2fs ]; then
-		p33_publish "$1"
+		mv -f "$f" "$W/p33-$1.img"
 		return 0
 	fi
 	src="$T/src-$1"

@@ -147,6 +147,10 @@ if [ -n "$rel" ]; then
 	REV=${ZST#solis-debian-13-armhf-r}
 	REV=${REV%.img.zst}
 	valid "$REV" '[1-9][0-9]{0,5}' || refuse "$ZST does not name a revision"
+	case "$BOOT" in
+	solis-boot-*-r"$REV".img) ;;
+	*) refuse "$BOOT is not r$REV's" ;;
+	esac
 	[ "$DEBS" = "solis-debs-r$REV.tar" ] || refuse "$DEBS is not r$REV's"
 	for f in "$rel"/solis-debs-*.tar; do
 		[ -e "$f" ] || [ -L "$f" ] || continue

@@ -73,10 +73,12 @@ Every published release (signed GitHub Release images + signed GitHub Pages APT 
    make release        # dry run: prints the exact gh workflow run command
    make release YES=1  # dispatches build-deb-kernel.yml, watches it, and verifies both GitHub Release and Pages APT repo
    ```
-   After the workflow succeeds, `tools/ci/release.sh` automatically downloads the published `r<SOLIS_REV>` assets, runs `kernel7/debian/verify.sh --release` (requiring a valid archive-key signature on `SHA256SUMS.asc`, exact revision match, and `solis-debs-r<rev>.tar`), and fetches the live GitHub Pages APT repository to confirm it serves `solis-system 1.0-solis<rev>`. To re-verify any published tag later, run `./tools/ci/release.sh --verify r<rev>`.
-6. **Hardware smoke test (optional, recommended):** After running `solis upgrade` (or flashing with `./install.sh`) on a Solis Lite, run:
+   After the workflow succeeds, `tools/ci/release.sh` automatically downloads the published `r<SOLIS_REV>` assets, runs `kernel7/debian/verify.sh --release` (requiring a valid archive-key signature on `SHA256SUMS.asc`, exact revision match, and `solis-debs-r<rev>.tar`), and fetches the live GitHub Pages APT repository to confirm it serves `solis-system 1.0-solis<rev>`. To re-verify a published tag later from a compatible checkout, run `./tools/ci/release.sh --verify r<rev>`.
+6. **Hardware smoke test (optional, recommended):** Record the host timestamp before rebooting the Solis Lite after `solis upgrade` (or flashing with `./install.sh`), wait for the old SSH session to drop during reboot, then run:
    ```bash
-   make smoke SMOKE_ARGS="--wait 300 --booted-after $(date +%s) --sudo"
+   T=$(date +%s)
+   # reboot the Solis Lite now, then wait for the new boot:
+   make smoke SMOKE_ARGS="--wait 300 --booted-after $T --sudo"
    ```
 
 ## 3. Rescue Shell & On-Device Kernel Promotion (`solis-flash`)

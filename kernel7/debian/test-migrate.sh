@@ -134,10 +134,12 @@ mkdir -p "$W/sbx/imgdir"
 echo image > "$W/sbx/imgdir/one.img"
 echo secret > "$W/sbx/imgdir/sibling"
 cat > "$W/sbx/probe.py" <<'PY'
-import ctypes, os
+import ctypes, errno, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 libc.prctl.restype = ctypes.c_int
+libc.capget.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+libc.capget.restype = ctypes.c_int
 print("work=" + ",".join(sorted(os.listdir("/work"))))
 for p in ("/usr", "/work", "/tmp", "/dev/null", "/") + tuple("/work/" + n for n in os.listdir("/work")):
     f = os.statvfs(p).f_flag
@@ -147,9 +149,29 @@ class Head(ctypes.Structure):
 class Data(ctypes.Structure):
     _fields_ = [("e", ctypes.c_uint32), ("p", ctypes.c_uint32), ("i", ctypes.c_uint32)]
 d = (Data * 2)()
-libc.capget(ctypes.byref(Head(0x20080522, 0)), d)
-print("caps=%d bounding=%d ambient=%d nnp=%d" % (sum(x.e | x.p | x.i for x in d), sum(libc.prctl(23, c, 0, 0, 0) == 1 for c in range(64)),
-      sum(libc.prctl(47, 1, c, 0, 0) == 1 for c in range(64)), libc.prctl(39, 0, 0, 0, 0)))
+ctypes.set_errno(0)
+if libc.capget(ctypes.byref(Head(0x20080522, 0)), d) != 0:
+    sys.exit("probe: capget: " + os.strerror(ctypes.get_errno()))
+def count_caps(op, extra=None):
+    n = 0
+    c = 0
+    while True:
+        ctypes.set_errno(0)
+        r = libc.prctl(op, c, 0, 0, 0) if extra is None else libc.prctl(op, extra, c, 0, 0)
+        if r < 0:
+            err = ctypes.get_errno()
+            if err != errno.EINVAL or c == 0:
+                sys.exit("probe: prctl(%d, cap %d): %s" % (op, c, os.strerror(err)))
+            return n
+        if r not in (0, 1):
+            sys.exit("probe: prctl(%d, cap %d) returned %d" % (op, c, r))
+        n += r
+        c += 1
+ctypes.set_errno(0)
+nnp = libc.prctl(39, 0, 0, 0, 0)
+if nnp < 0:
+    sys.exit("probe: prctl(PR_GET_NO_NEW_PRIVS): " + os.strerror(ctypes.get_errno()))
+print("caps=%d bounding=%d ambient=%d nnp=%d" % (sum(x.e | x.p | x.i for x in d), count_caps(23), count_caps(47, 1), nnp))
 fds = []
 for fd in range(3, 4096):
     try:
@@ -160,19 +182,24 @@ for fd in range(3, 4096):
 print("fds=" + ",".join(map(str, fds)))
 PY
 has() { printf '%s\n' "$1" | grep -qxF -- "$2"; }
-o=$("$SB" --file "$W/sbx/imgdir/one.img" -- python3 -IS - < "$W/sbx/probe.py" 2>&1 9< "$W/sbx/canary")
+rc=0
+o=$("$SB" --file "$W/sbx/imgdir/one.img" -- python3 -IS - < "$W/sbx/probe.py" 2>&1 9< "$W/sbx/canary") || rc=$?
 v=1
-has "$o" work=one.img && has "$o" 'flags /usr=ro,nosuid,nodev' && has "$o" 'flags /work=ro,nosuid,nodev,noexec' &&
+[ "$rc" = 0 ] && has "$o" work=one.img && has "$o" 'flags /usr=ro,nosuid,nodev' && has "$o" 'flags /work=ro,nosuid,nodev,noexec' &&
 	has "$o" 'flags /work/one.img=ro,nosuid,nodev,noexec' && has "$o" 'flags /tmp=rw,nosuid,nodev,noexec' &&
 	has "$o" 'flags /dev/null=rw,nosuid,noexec' && has "$o" 'flags /=rw,nosuid,nodev' && v=0
-[ "$v" = 0 ] || printf '        %s\n' "$o"
+[ "$v" = 0 ] || printf '        rc=%s %s\n' "$rc" "$o"
 res "--file: /work holds only that file (not its sibling); every mount from this host nodev and nosuid, /work, the file and /tmp noexec too, /work read-only" "$v"
 v2=1
-has "$o" 'caps=0 bounding=0 ambient=0 nnp=1' && has "$o" fds= && v2=0
-[ "$v2" = 0 ] || printf '        %s\n' "$o"
+[ "$rc" = 0 ] && has "$o" 'caps=0 bounding=0 ambient=0 nnp=1' && has "$o" fds= && v2=0
+[ "$v2" = 0 ] || printf '        rc=%s %s\n' "$rc" "$o"
 res "... no capability left (effective, permitted, inheritable, bounding, ambient), no_new_privs, no descriptor above 2 (fd 9 was open)" "$v2"
-o=$("$SB" --work "$W/sbx/work" -- python3 -IS - < "$W/sbx/probe.py" 2>&1)
-res "--work: writable, nodev, nosuid, noexec" "$(has "$o" 'flags /work=rw,nosuid,nodev,noexec' && echo 0 || echo 1)"
+rc=0
+o=$("$SB" --work "$W/sbx/work" -- python3 -IS - < "$W/sbx/probe.py" 2>&1) || rc=$?
+v3=1
+[ "$rc" = 0 ] && has "$o" 'flags /work=rw,nosuid,nodev,noexec' && v3=0
+[ "$v3" = 0 ] || printf '        rc=%s %s\n' "$rc" "$o"
+res "--work: writable, nodev, nosuid, noexec" "$v3"
 ln -s one.img "$W/sbx/imgdir/link.img"
 rc=0
 o=$("$SB" --file "$W/sbx/imgdir/link.img" -- true 2>&1) || rc=$?

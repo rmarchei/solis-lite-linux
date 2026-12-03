@@ -58,7 +58,7 @@ while [ $# -gt 0 ]; do
 done
 case "$WAIT" in '' | *[!0-9]*) usage ;; esac
 case "$BOOTED_AFTER" in *[!0-9]*) usage ;; esac
-case "$EXPECT_REV" in any | [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;; *) usage ;; esac
+case "$EXPECT_REV" in any) ;; '' | 0* | *[!0-9]* | ???????*) usage ;; esac
 
 # The probe, run by the device's /bin/sh.  $R (empty on the device) and the
 # PATH of the self-test redirect it to a fake tree.  Every value is one line.
@@ -78,7 +78,32 @@ q userdata "$(rd /sys/class/block/mmcblk0p33/dev) $(sed -n "s/^PARTNAME=//p" "$R
 q force_ro "$(rd /sys/block/mmcblk0/force_ro)"
 q window "$(rd /sys/block/mmcblk0/write_window)"
 q boot_fro "$(rd /sys/block/mmcblk0boot0/force_ro):$(rd /sys/block/mmcblk0boot1/force_ro)"
-q rw_parts "$(for b in "$R"/sys/class/block/mmcblk0p*; do if [ -r "$b/ro" ] && [ "$(cat "$b/ro" 2>/dev/null)" = 0 ]; then printf "%s " "${b##*/}"; fi; done)"
+q part_check "$(
+	bad=""; rw=""; ok=0; i=1
+	while [ "$i" -le 34 ]; do
+		p="mmcblk0p$i"
+		r=$(cat "$R/sys/class/block/$p/ro" 2>/dev/null || true)
+		if [ "$p" = mmcblk0p33 ]; then
+			if [ "$r" = 0 ]; then rw="${rw:+$rw }$p"; else bad="${bad:+$bad }$p=${r:-missing}"; fi
+		elif [ "$r" = 1 ]; then
+			ok=$((ok + 1))
+		else
+			bad="${bad:+$bad }$p=${r:-missing}"
+		fi
+		i=$((i + 1))
+	done
+	for b in "$R"/sys/class/block/mmcblk0p*; do
+		[ -e "$b" ] || continue
+		p=${b##*/}
+		idx=${p#mmcblk0p}
+		case "$idx" in "" | *[!0-9]*) bad="${bad:+$bad }$p=unexpected"; continue ;; esac
+		if [ "$idx" -lt 1 ] || [ "$idx" -gt 34 ]; then
+			r=$(cat "$b/ro" 2>/dev/null || true)
+			[ "$r" = 1 ] || bad="${bad:+$bad }$p=${r:-missing}"
+		fi
+	done
+	printf "ok=%s rw=%s bad=%s" "$ok" "${rw:-none}" "${bad:-none}"
+)"
 q release "$(rd /etc/solis/release)"
 q pkgs "$(dpkg-query -W -f "\${Package} \${Version} \${db:Status-Abbrev}\n" solis-system solis-archive-keyring linux-image-solis 2>/dev/null)"
 q state "$(systemctl is-system-running 2>/dev/null)"
@@ -98,19 +123,26 @@ fi
 q probe_end ok
 '
 
-# redact: every IPv4 address but the USB link's 172.16.42.x, then IPv6
-# addresses (compressed, full, or behind a "label:"), then MAC addresses (a
-# full IPv6 address holds MAC-like runs) and SSIDs, each token on its own
+# redact: IPv6 addresses (compressed, full, IPv4-mapped/embedded, or behind a
+# "label:"), then every IPv4 address except valid USB link 172.16.42.<0-255>,
+# then MAC addresses and SSIDs, each token on its own
 redact() {
 	python3 -I -c '
 import re, sys
+v6 = re.compile(
+    r"(?<![0-9A-Za-z:.])(?:([A-Za-z][A-Za-z0-9_-]*:))??"
+    r"(?=[0-9A-Fa-f:]*::|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]|(?:[0-9A-Fa-f]{1,4}:){6}[0-9]{1,3}(?:\.[0-9]{1,3}){3})"
+    r"(?:[0-9A-Fa-f:]+(?:\.[0-9]{1,3}){3}|[0-9A-Fa-f:]{2,39})(?![0-9A-Za-z:]|\.[0-9A-Za-z])"
+)
 v4 = re.compile(r"(?<![0-9.])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9])")
-v6 = re.compile(r"(?<![0-9A-Za-z:.])(?:([A-Za-z][A-Za-z0-9_-]*:))??(?=[0-9A-Fa-f:]*::|(?:[0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f])[0-9A-Fa-f:]{2,39}(?![0-9A-Za-z:.])")
 mac = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{2}([:-])(?:[0-9A-Fa-f]{2}\1){4}[0-9A-Fa-f]{2}(?![0-9A-Fa-f])")
 ssid = re.compile(r"(?i)(ssid[=: ]+)(\"[^\"]*\"|\x27[^\x27]*\x27|\S+)")
+def is_usb_v4(s):
+    parts = s.split(".")
+    return len(parts) == 4 and parts[:3] == ["172", "16", "42"] and parts[3].isdigit() and (parts[3] == "0" or not parts[3].startswith("0")) and int(parts[3]) <= 255
 for line in sys.stdin:
-    line = v4.sub(lambda m: m.group(0) if m.group(0).startswith("172.16.42.") else "x.x.x.x", line)
     line = v6.sub(lambda m: (m.group(1) or "") + "x:x::x", line)
+    line = v4.sub(lambda m: m.group(0) if is_usb_v4(m.group(0)) else "x.x.x.x", line)
     line = mac.sub("xx:xx:xx:xx:xx:xx", line)
     sys.stdout.write(ssid.sub(lambda m: m.group(1) + "<ssid>", line))
 '
@@ -184,13 +216,13 @@ evaluate() {
 	fro=$(get force_ro)
 	win=$(get window)
 	bfro=$(get boot_fro)
-	rwp=$(get rw_parts | sed 's/ *$//')
+	pchk=$(get part_check)
 	if [ -z "$fro" ] || [ -z "$win" ]; then
 		res UNKNOWN "eMMC locked except userdata"
-	elif [ "$fro" = 0 ] && [ "$win" = "$USERDATA_WINDOW" ] && [ "$bfro" = "1:1" ] && [ "$rwp" = "mmcblk0p33" ]; then
-		res PASS "eMMC locked except userdata (force_ro=0, write_window=userdata, boot0/1=ro, rw=mmcblk0p33)"
+	elif [ "$fro" = 0 ] && [ "$win" = "$USERDATA_WINDOW" ] && [ "$bfro" = "1:1" ] && [ "$pchk" = "ok=33 rw=mmcblk0p33 bad=none" ]; then
+		res PASS "eMMC locked except userdata (force_ro=0, write_window=userdata, boot0/1=ro, 33/33 other parts ro, rw=mmcblk0p33)"
 	else
-		res FAIL "eMMC locked except userdata" "force_ro=$fro write_window=$win boot0/1=$bfro rw_parts=${rwp:-none}"
+		res FAIL "eMMC locked except userdata" "force_ro=$fro write_window=$win boot0/1=$bfro $pchk"
 	fi
 	up=$(get uptime)
 	now=$(get now)
@@ -277,17 +309,25 @@ self_test() {
 	fails=0
 	mk() { # mk <dir>: a healthy fake device
 		r=$1
-		mkdir -p "$r/proc/1" "$r/proc/self" "$r/sys/class/block/mmcblk0p25" "$r/sys/class/block/mmcblk0p33" \
+		mkdir -p "$r/proc/1" "$r/proc/self" "$r/sys/class/block" \
 			"$r/sys/block/mmcblk0" "$r/sys/block/mmcblk0boot0" "$r/sys/block/mmcblk0boot1" "$r/etc/solis" \
 			"$r/run" "$r/var/lib/solis" "$r/sys/class/power_supply/bq256xx-charger" "$r/sys/class/power_supply/battery" \
 			"$r/sys/class/net/usb0" "$r/bin"
 		echo systemd > "$r/proc/1/comm"
 		echo "120.50 300.00" > "$r/proc/uptime"
 		echo "25 1 179:33 / / rw,relatime shared:1 - ext4 /dev/root rw" > "$r/proc/self/mountinfo"
+		mi=1
+		while [ "$mi" -le 34 ]; do
+			mkdir -p "$r/sys/class/block/mmcblk0p$mi"
+			if [ "$mi" = 33 ]; then
+				echo 0 > "$r/sys/class/block/mmcblk0p$mi/ro"
+			else
+				echo 1 > "$r/sys/class/block/mmcblk0p$mi/ro"
+			fi
+			mi=$((mi + 1))
+		done
 		echo "179:33" > "$r/sys/class/block/mmcblk0p33/dev"
 		printf 'MAJOR=179\nPARTNAME=userdata\n' > "$r/sys/class/block/mmcblk0p33/uevent"
-		echo 0 > "$r/sys/class/block/mmcblk0p33/ro"
-		echo 1 > "$r/sys/class/block/mmcblk0p25/ro"
 		echo 0 > "$r/sys/block/mmcblk0/force_ro"
 		echo "$USERDATA_WINDOW" > "$r/sys/block/mmcblk0/write_window"
 		echo 1 > "$r/sys/block/mmcblk0boot0/force_ro"
@@ -391,10 +431,10 @@ x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
 		echo "FAIL  self-test redact: $got"
 		fails=$((fails + 1))
 	fi
-	got=$(printf '%s\n' "full 2001:db8:11:22:33:44:55:66 peer:2001:db8::17 addr=fe80::7 dead:beef::1 mac 0a:1b:2c:3d:4e:5f" | redact)
-	want="full x:x::x peer:x:x::x addr=x:x::x x:x::x mac xx:xx:xx:xx:xx:xx"
+	got=$(printf '%s\n' "full 2001:db8:11:22:33:44:55:66 peer:2001:db8::17. addr=fe80::7 dead:beef::1 mapped ::ffff:192.0.2.1 nat64 64:ff9b::192.0.2.33. mac 0a:1b:2c:3d:4e:5f" | redact)
+	want="full x:x::x peer:x:x::x. addr=x:x::x x:x::x mapped x:x::x nat64 x:x::x. mac xx:xx:xx:xx:xx:xx"
 	if [ "$got" = "$want" ]; then
-		echo "ok    self-test redact (a full IPv6 address is not taken for a MAC address; label:IPv6)"
+		echo "ok    self-test redact (full IPv6, trailing period, IPv4-mapped IPv6, label:IPv6)"
 	else
 		echo "FAIL  self-test redact: $got"
 		fails=$((fails + 1))
@@ -444,6 +484,12 @@ x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
 	cp -r "$ST/g2" "$ST/partrw"
 	echo 0 > "$ST/partrw/sys/class/block/mmcblk0p25/ro"
 	run_case emmc-other-part-rw 1 "$ST/partrw" "eMMC locked"
+	cp -r "$ST/g2" "$ST/partmiss"
+	rm -f "$ST/partmiss/sys/class/block/mmcblk0p25/ro"
+	run_case emmc-missing-part-ro 1 "$ST/partmiss" "eMMC locked"
+	cp -r "$ST/g2" "$ST/partbad"
+	echo nope > "$ST/partbad/sys/class/block/mmcblk0p25/ro"
+	run_case emmc-malformed-part-ro 1 "$ST/partbad" "eMMC locked"
 	cp -r "$ST/g2" "$ST/armed"
 	: > "$ST/armed/var/lib/solis/boot-apply.meta"
 	run_case update-still-armed 1 "$ST/armed" "left armed"
@@ -494,7 +540,11 @@ if ! printf '%s\n' "$PROBE" | sshc "PROBE_SUDO=$SUDO sh -s" > "$OUT" 2> "$CTL/er
 	echo "the probe failed: $(ssh_reason "$CTL/err")" >&2
 fi
 {
-	case "$HOST" in 172.16.42.*) shown=$HOST ;; *) shown="<host>" ;; esac
+	shown="<host>"
+	case "$HOST" in
+	172.16.42.[0-9] | 172.16.42.[1-9][0-9] | 172.16.42.1[0-9][0-9] | 172.16.42.2[0-4][0-9] | 172.16.42.25[0-5])
+		shown=$HOST ;;
+	esac
 	echo "Solis smoke check of $USER_NAME@$shown at $(date -u +%Y-%m-%dT%H:%M:%SZ) (tree $(git -C "$REPO" rev-parse --short HEAD 2>/dev/null), expect r$EXPECT_REV)"
 	evaluate
 	echo "$NPASS PASS, $NFAIL FAIL, $NUNK UNKNOWN"

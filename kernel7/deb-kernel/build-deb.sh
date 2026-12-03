@@ -412,11 +412,12 @@ if [ "${1:-}" = upgrade ] && [ -f "$TRIAL_DROPIN" ] && [ ! -L "$TRIAL_DROPIN" ];
 	fi
 fi
 # Capture masked legacy radio timers before dpkg unpack removes obsolete
-# non-conffile /etc/systemd/system/solis-{wifi,bt}.timer paths.
+# non-conffile /etc/systemd/system/solis-{wifi,bt}.timer paths.  Systemd
+# treats both a /dev/null symlink and a zero-length unit file as masked.
 if [ "${1:-}" = upgrade ]; then
 	for u in solis-wifi solis-bt; do
 		tm="$R/etc/systemd/system/${u}.timer"
-		if [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; then
+		if { [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; } || { [ -f "$tm" ] && [ ! -s "$tm" ]; }; then
 			install -d -m 755 "$R/var/lib/solis"
 			: > "$R/var/lib/solis/.${u}.timer-masked"
 		fi
@@ -508,7 +509,7 @@ if [ "${1:-}" = configure ]; then
 		had_timer=0
 		timer_masked=0
 		[ -L "$tw" ] && had_timer=1
-		if [ -f "$tm_mark" ] || { [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; }; then
+		if [ -f "$tm_mark" ] || { [ -L "$tm" ] && [ "$(readlink "$tm")" = /dev/null ]; } || { [ -f "$tm" ] && [ ! -s "$tm" ]; }; then
 			timer_masked=1
 		fi
 		if [ -f "$R/etc/systemd/system/${u}.service" ] && [ ! -e "$sw" ] && [ ! -L "$sw" ]; then

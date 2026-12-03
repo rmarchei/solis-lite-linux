@@ -49,8 +49,16 @@ while [ $# -gt 0 ]; do
 	*) usage ;;
 	esac
 done
-case "$REV" in [1-9] | [1-9][0-9] | [1-9][0-9][0-9]) ;; *) echo "invalid --rev $REV" >&2; exit 2 ;; esac
+case "$REV" in '' | 0* | *[!0-9]* | ???????*) echo "invalid --rev $REV" >&2; exit 2 ;; esac
 TAG=${TAG:-r$REV}
+if [ -z "$VERIFY" ]; then
+	case "$TAG" in
+	r*[!0-9]*) ;;
+	r[0-9]*)
+		[ "$TAG" = "r$REV" ] || { echo "release: canonical tag '$TAG' does not match --rev $REV" >&2; exit 2; }
+		;;
+	esac
+fi
 
 die() {
 	echo "release: $*" >&2
@@ -102,7 +110,13 @@ verify() {
 
 if [ -n "$VERIFY" ]; then
 	case "$VERIFY" in
-	r[1-9] | r[1-9][0-9] | r[1-9][0-9][0-9] | r[1-9][0-9][0-9][0-9]) want=${VERIFY#r} ;;
+	r*[!0-9]*) want="" ;;
+	r[0-9]*)
+		case "${VERIFY#r}" in
+		0* | ???????*) die "invalid canonical release tag '$VERIFY'" ;;
+		*) want=${VERIFY#r} ;;
+		esac
+		;;
 	*) want="" ;;
 	esac
 	if [ "$PAGES" = true ]; then verify "$VERIFY" newer-ok "$want"; else verify "$VERIFY" skip "$want"; fi

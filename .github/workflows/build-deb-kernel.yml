@@ -95,11 +95,24 @@ jobs:
         id: rev
         env:
           REV_INPUT: ${{ inputs.rev }}
+          RAW_TAG: ${{ inputs.release_tag }}
+          PUB_REL: ${{ inputs.publish_release }}
         run: |
           rev=${REV_INPUT:-$(sed -n 's/^SOLIS_REV=//p' kernel7/deb-kernel/pins.env)}
           if ! [[ "$rev" =~ ^[1-9][0-9]{0,5}$ ]]; then
             echo "::error::invalid rev '$rev': expected positive decimal integer (1..999999)"
             exit 1
+          fi
+          if [[ "$PUB_REL" == "true" ]]; then
+            tag="${RAW_TAG:-r${rev}}"
+            if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]] || [[ "$tag" == *".."* ]]; then
+              echo "::error::invalid release tag: $tag"
+              exit 1
+            fi
+            if [[ "$tag" =~ ^r[0-9]+$ ]] && [[ "$tag" != "r${rev}" ]]; then
+              echo "::error::canonical release tag '$tag' does not match rev $rev (expected r${rev})"
+              exit 1
+            fi
           fi
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
           echo "Solis revision: r$rev"
@@ -393,6 +406,10 @@ jobs:
           tag="${RAW_TAG:-r${REV}}"
           if ! [[ "$tag" =~ ^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$ ]] || [[ "$tag" == *".."* ]]; then
             echo "::error::invalid release tag: $tag"
+            exit 1
+          fi
+          if [[ "$tag" =~ ^r[0-9]+$ ]] && [[ "$tag" != "r${REV}" ]]; then
+            echo "::error::canonical release tag '$tag' does not match rev $REV (expected r${REV})"
             exit 1
           fi
           if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then

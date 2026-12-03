@@ -121,11 +121,13 @@ unshare --user --map-root-user --mount --pid --net --ipc --uts --fork --kill-chi
 	cd /work
 	export PATH=${path}/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/work TMPDIR=/tmp LC_ALL=C
 	exec python3 -IS -c "
-import ctypes, os, sys
+import ctypes, errno, os, sys
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_ulong]
 libc.prctl.restype = ctypes.c_int
+libc.capset.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+libc.capset.restype = ctypes.c_int
 def ok(r, what):
     if r != 0:
         sys.exit(\"sandbox: %s: %s\" % (what, os.strerror(ctypes.get_errno())))
@@ -133,7 +135,14 @@ ok(libc.syscall(ctypes.c_long(436), ctypes.c_uint(3), ctypes.c_uint(0xffffffff),
 ok(libc.prctl(38, 1, 0, 0, 0), \"no_new_privs\")
 ok(libc.prctl(47, 4, 0, 0, 0), \"clearing the ambient set\")
 c = 0
-while libc.prctl(23, c, 0, 0, 0) >= 0:
+while True:
+    ctypes.set_errno(0)
+    r = libc.prctl(23, c, 0, 0, 0)
+    if r < 0:
+        err = ctypes.get_errno()
+        if err != errno.EINVAL or c == 0:
+            sys.exit(\"sandbox: probing the bounding set (cap %d): %s\" % (c, os.strerror(err)))
+        break
     ok(libc.prctl(24, c, 0, 0, 0), \"clearing the bounding set\")
     c += 1
 class Head(ctypes.Structure):
