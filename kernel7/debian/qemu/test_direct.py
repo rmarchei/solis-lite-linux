@@ -105,6 +105,10 @@ MKBOOT = K7 / "deb-kernel/solis-boot-tools/usr/lib/solis-boot/mkbootimg_solis"
 UD_BYTES = UD_SIZE * 512
 FULL_BLOCKS = UD_BYTES // 4096
 CONF = (K7 / "initramfs/overlay-debian/etc/solis-debian.conf").read_text()
+_REV_M = re.search(r"^SOLIS_REV=(\S+)$", (K7 / "deb-kernel/pins.env").read_text(), re.M)
+if not _REV_M:
+    raise RuntimeError("SOLIS_REV not found in deb-kernel/pins.env")
+SOLIS_SYSTEM_VER = f"1.0-solis{_REV_M.group(1)}"
 
 
 def ramdisk_tree_id(path):
@@ -813,7 +817,7 @@ def d6(check):
                              "test -x /usr/sbin/solis-bootimg && echo bootimg_ok=1", 300)
                 check("D6: dpkg -i of unified solis-system on the old system; its postinst masks the generator in /etc "
                       "and installs solis-grow-root + solis-bootimg",
-                      "rc=0" in o and "1.0-solis26" in o and "/usr/share/solis-system/gpt-auto-generator.mask" in o
+                      "rc=0" in o and SOLIS_SYSTEM_VER in o and "/usr/share/solis-system/gpt-auto-generator.mask" in o
                       and "grow_ok=1" in o and "bootimg_ok=1" in o, o)
                 rc, o = m.sh("solis-grow-root; echo rc=$?")
                 check("D6: solis-grow-root refuses a loop-mode root (device number is not mmcblk0p33)",
@@ -959,7 +963,7 @@ def d12(check):
 
 
 def d12_run(check, img, rd, split):
-    print("== direct D12: 1.0-solis24 two-package split upgraded to unified 1.0-solis26 solis-system, candidate matches boot slot", flush=True)
+    print(f"== direct D12: 1.0-solis24 two-package split upgraded to unified {SOLIS_SYSTEM_VER} solis-system, candidate matches boot slot", flush=True)
     pristine = outside_userdata(img)
     m, ok = boot(check, img, "direct-12a", mode="loop", initrd=rd, qemu_args=("-dtb", str(virt_dtb("normal"))))
     try:
@@ -974,9 +978,9 @@ def d12_run(check, img, rd, split):
                          "readlink /etc/systemd/system-generators/systemd-gpt-auto-generator; "
                          "solis boot verify /var/lib/solis/pending-boot/candidate.img; echo ver=$?; "
                          "solis boot verify /root/cand-corrupt.img; echo badver=$?", 900)
-            check("D12: unified solis-system (1.0-solis26 armhf) replaces/removes solis-boot-tools, masks generator, and kernel postinst stages candidate matching boot slot",
+            check(f"D12: unified solis-system ({SOLIS_SYSTEM_VER} armhf) replaces/removes solis-boot-tools, masks generator, and kernel postinst stages candidate matching boot slot",
                   "rc=0" in o and "krc=0" in o and "staged=boot-slot" in o and "VARIANT=debian_wifi" in o
-                  and "install ok installed|1.0-solis26|armhf" in o
+                  and f"install ok installed|{SOLIS_SYSTEM_VER}|armhf" in o
                   and ("not-installed" in o or "deinstall" in o or "no packages found" in o)
                   and "/usr/share/solis-system/gpt-auto-generator.mask" in o
                   and "ver=0" in o and "badver=1" in o, o)
