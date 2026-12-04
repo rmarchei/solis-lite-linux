@@ -534,19 +534,19 @@ fi
 
 echo "== 7. Cryptographic & image-format tampering refusals"
 # 7a. Tampered keyring
-cp -r "$WORK/cache1" "$WORK/tamper-kr"
+cp -R "$WORK/cache1" "$WORK/tamper-kr"
 printf 'x' >> "$WORK/tamper-kr/solis-archive-keyring.pgp"
 expect_fail "tampered keyring refused" "SHA-256 mismatch" \
 	run_inst --mode download-only --local-dir "$WORK/tamper-kr" --dir "$WORK/out-tkr"
 
 # 7b. Tampered signature
-cp -r "$WORK/cache1" "$WORK/tamper-sig"
+cp -R "$WORK/cache1" "$WORK/tamper-sig"
 sed -i 's/a/b/g' "$WORK/tamper-sig/SHA256SUMS.asc"
 expect_fail "tampered SHA256SUMS.asc refused" "signature verification FAILED" \
 	run_inst --mode download-only --local-dir "$WORK/tamper-sig" --dir "$WORK/out-tsig"
 
 # 7c. Signed malformed boot image (passes GPG + SHA-256, fails LK header check!)
-cp -r "$WORK/cache1" "$WORK/bad-boot-fmt"
+cp -R "$WORK/cache1" "$WORK/bad-boot-fmt"
 printf 'NOTANDROID!' | dd of="$WORK/bad-boot-fmt/$BOOT_NAME" bs=1 conv=notrunc 2>/dev/null
 (
 	cd "$WORK/bad-boot-fmt"
@@ -557,7 +557,7 @@ expect_fail "signed malformed boot image rejected by LK check" "LK boot image va
 	run_inst --mode download-only --local-dir "$WORK/bad-boot-fmt" --dir "$WORK/out-bbf"
 
 # 7d. Signed malformed ext4 (wrong volume label)
-cp -r "$WORK/cache1" "$WORK/bad-ext4"
+cp -R "$WORK/cache1" "$WORK/bad-ext4"
 cp "$RAW_IMG" "$WORK/bad-raw.img"
 printf 'wrong-label\0' | dd of="$WORK/bad-raw.img" bs=1 seek=$((1024 + 0x78)) conv=notrunc 2>/dev/null
 zstd -q -1 -f -o "$WORK/bad-ext4/$ZST_NAME" "$WORK/bad-raw.img"

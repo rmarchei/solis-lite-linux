@@ -393,7 +393,7 @@ if [ -x "$ROOTFS/usr/bin/perl" ] && [ -e /proc/sys/fs/binfmt_misc/qemu-arm ] && 
 	cp "$MKBOOT" "$REF_IMG" "$K7/out/initramfs_debian.cpio.gz" "$KW/arch/arm/boot/zImage" \
 		"$KW/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dtb" "$WORK/armhf/"
 	grep '^KERNEL_NOTES=' "$WORK/boot_mainline7_debian_wifi.img.id" | cut -d= -f2 > "$WORK/armhf/notes.sha256"
-	cp -r "$K7/out/modules-wifi-raw/lib/modules/$(cat "$KW/include/config/kernel.release")" "$WORK/armhf/mods"
+	cp -R "$K7/out/modules-wifi-raw/lib/modules/$(cat "$KW/include/config/kernel.release")" "$WORK/armhf/mods"
 	# shellcheck disable=SC2016
 	unshare --user --map-root-user --mount sh -euc '
 		R=$1 A=$2 K=$3
@@ -1023,8 +1023,8 @@ ok "solis-bootimg auto-apply lifecycle (legacy refusal, --no-apply, auto off dis
 PB="$SIM/var/lib/solis/pending-boot"
 K2=$KREL-b
 cp "$SIM/boot/vmlinuz-$KREL" "$SIM/boot/vmlinuz-$K2"
-cp -r "$SIM/usr/lib/solis-kernel/$KREL" "$SIM/usr/lib/solis-kernel/$K2"
-cp -r "$SIM/lib/modules/$KREL" "$SIM/lib/modules/$K2"
+cp -R "$SIM/usr/lib/solis-kernel/$KREL" "$SIM/usr/lib/solis-kernel/$K2"
+cp -R "$SIM/lib/modules/$KREL" "$SIM/lib/modules/$K2"
 rm "$PB"
 mkdir "$PB"
 printf 'old\n' > "$PB/candidate.img"
@@ -1274,7 +1274,7 @@ fi
 cmp -s "$DEB1/$SYS_DEB" "$RM/pool/main/$SYS_DEB"
 ok "same filename with different content is refused and the repository is left untouched"
 
-cp -r "$R" "$WORK/t-pkg"
+cp -R "$R" "$WORK/t-pkg"
 printf 'x' >> "$WORK/t-pkg/dists/trixie/main/binary-armhf/Packages.gz"
 if repo verify --repo "$WORK/t-pkg" --keyring "$WORK/expected.pgp" >/dev/null 2>&1; then
 	fail "verify accepted a tampered Packages.gz"
@@ -1284,7 +1284,7 @@ if (cd "$WORK/t-pkg/dists/trixie" && sha256sum -c --quiet "$WORK/SHA256.list") >
 fi
 ok "tampered Packages.gz is rejected (Release hash mismatch)"
 
-cp -r "$R" "$WORK/t-inrel"
+cp -R "$R" "$WORK/t-inrel"
 sed -i 's/^Label: Solis Lite Linux$/Label: Solis Lite Linux!/' "$WORK/t-inrel/dists/trixie/InRelease"
 if cmp -s "$R/dists/trixie/InRelease" "$WORK/t-inrel/dists/trixie/InRelease"; then
 	fail "InRelease was not changed for the tamper test"
@@ -1297,7 +1297,7 @@ if repo verify --repo "$WORK/t-inrel" --keyring "$WORK/expected.pgp" >/dev/null 
 fi
 ok "tampered InRelease is rejected by gpgv and verify"
 
-cp -r "$R" "$WORK/t-pool"
+cp -R "$R" "$WORK/t-pool"
 printf 'x' >> "$WORK/t-pool/pool/main/$SYS_DEB"
 if repo verify --repo "$WORK/t-pool" --keyring "$WORK/expected.pgp" >/dev/null 2>&1; then
 	fail "verify accepted a tampered pool .deb"
@@ -1352,7 +1352,7 @@ fi
 repo check-upgrade --repo "$WORK/f-empty" --keyring "$WORK/expected.pgp" --allow-empty "$DEB1"/*.deb >/dev/null
 ok "a site with no repository (HTTP 404): fetch and check-upgrade refuse it, unless --allow-empty (the first publication)"
 
-cp -r "$RM/." "$SITE/"
+cp -R "$RM/." "$SITE/"
 repo fetch --url "$URL" --keyring "$WORK/expected.pgp" --out "$WORK/f-pub" >/dev/null
 diff -r "$RM/pool" "$WORK/f-pub/pool"
 diff -r "$RM/dists" "$WORK/f-pub/dists"
@@ -1509,7 +1509,7 @@ PUB=$("$HERE/fetch-published.sh" --copy "$WORK/pub")
 [ "$PUB" = "$WORK/pub" ] || fail "fetch-published --copy gave $PUB"
 PUB_FIRST=$(find "$PUB/pool/main" -maxdepth 1 -name '*.deb' | LC_ALL=C sort | head -n 1)
 [ -n "$PUB_FIRST" ] || fail "fetched published repository has no .deb files"
-cp -r "$PUB" "$WORK/pub-fixture"
+cp -R "$PUB" "$WORK/pub-fixture"
 [ "$(SOLIS_PUBLISHED_FIXTURE="$WORK/pub-fixture" "$HERE/fetch-published.sh")" = "$WORK/pub-fixture" ]
 if "$HERE/fetch-published.sh" --copy "$WORK/pub" > /dev/null 2>&1; then
 	fail "fetch-published --copy wrote over an existing directory"
@@ -1540,7 +1540,7 @@ mkdir -p "$WORK/nopool"
 if repo check-upgrade --repo "$WORK/nopool" --keyring "$KR" "$DEB1"/*.deb > /dev/null 2>&1; then
 	fail "check-upgrade accepted a missing repository"
 fi
-cp -r "$PUB" "$WORK/pub-tampered"
+cp -R "$PUB" "$WORK/pub-tampered"
 rm -f "$WORK/pub-tampered/pool/main/$(basename "$PUB_FIRST")"
 if repo check-upgrade --repo "$WORK/pub-tampered" --keyring "$KR" "$DEB1"/*.deb > /dev/null 2>&1; then
 	fail "check-upgrade accepted a repository whose pool disagrees with its signed Packages"

@@ -15,9 +15,9 @@
 #   device-smoke.sh --self-test     (PROBE_SH: the shell running the probe)
 #
 # --expect-rev defaults to SOLIS_REV of kernel7/deb-kernel/pins.env; --wait
-# retries the connection that long (the device rebooting); --booted-after
-# requires a boot after that time (date +%s before the reboot).  Each check is
-# PASS, FAIL or UNKNOWN (evidence missing); the report, with MAC and IP
+# retries SSH and waits for systemd to reach a settled state that long;
+# --booted-after requires a boot after that time (date +%s before reboot).  Each
+# check is PASS, FAIL or UNKNOWN (evidence missing); the report, with MAC and IP
 # addresses and SSIDs masked, goes to stdout and to --report (default
 # out/ci/device/smoke-<UTC time>.txt).  Exit 0 = all PASS, 1 = a FAIL,
 # 3 = UNKNOWN but no FAIL.
@@ -457,54 +457,54 @@ x:x::x x:x::x x:x::x at 21:12:25 std::vector ssid <ssid> xx:xx:xx:xx:xx:xx"
 	fi
 	export PROBE_SUDO=0
 	SUDO=0
-	cp -r "$ST/g2" "$ST/stock"
+	cp -R "$ST/g2" "$ST/stock"
 	echo 4.4.146 > "$ST/stock/krel"
 	run_case stock-kernel 1 "$ST/stock" "kernel release 4.4.146"
-	cp -r "$ST/g2" "$ST/oldrev"
+	cp -R "$ST/g2" "$ST/oldrev"
 	echo $((EXPECT_REV_T - 1)) > "$ST/oldrev/rev"
 	run_case old-kernel-revision 1 "$ST/oldrev" "kernel is r"
-	cp -r "$ST/g2" "$ST/oldsys"
+	cp -R "$ST/g2" "$ST/oldsys"
 	echo $((EXPECT_REV_T - 1)) > "$ST/oldsys/sysrev"
 	run_case old-solis-system 1 "$ST/oldsys" "solis-system 1.0-solis"
-	cp -r "$ST/g2" "$ST/degraded"
+	cp -R "$ST/g2" "$ST/degraded"
 	echo degraded > "$ST/degraded/state"
 	run_case degraded 1 "$ST/degraded" "systemd: running"
-	cp -r "$ST/g2" "$ST/loop"
+	cp -R "$ST/g2" "$ST/loop"
 	echo "25 1 7:0 / / rw - ext4 /dev/loop0 rw" > "$ST/loop/proc/self/mountinfo"
 	run_case root-not-userdata 1 "$ST/loop" "root is the ext4 on userdata"
-	cp -r "$ST/g2" "$ST/alias"
+	cp -R "$ST/g2" "$ST/alias"
 	echo "25 1 179:34 / / rw - ext4 /dev/root rw" > "$ST/alias/proc/self/mountinfo"
 	run_case root-alias-other-partition 1 "$ST/alias" "root is the ext4 on userdata"
-	cp -r "$ST/g2" "$ST/widewin"
+	cp -R "$ST/g2" "$ST/widewin"
 	echo "0 16777216" > "$ST/widewin/sys/block/mmcblk0/write_window"
 	run_case emmc-wide-window 1 "$ST/widewin" "eMMC locked"
-	cp -r "$ST/g2" "$ST/boot0rw"
+	cp -R "$ST/g2" "$ST/boot0rw"
 	echo 0 > "$ST/boot0rw/sys/block/mmcblk0boot0/force_ro"
 	run_case emmc-boot0-unlocked 1 "$ST/boot0rw" "eMMC locked"
-	cp -r "$ST/g2" "$ST/partrw"
+	cp -R "$ST/g2" "$ST/partrw"
 	echo 0 > "$ST/partrw/sys/class/block/mmcblk0p25/ro"
 	run_case emmc-other-part-rw 1 "$ST/partrw" "eMMC locked"
-	cp -r "$ST/g2" "$ST/partmiss"
+	cp -R "$ST/g2" "$ST/partmiss"
 	rm -f "$ST/partmiss/sys/class/block/mmcblk0p25/ro"
 	run_case emmc-missing-part-ro 1 "$ST/partmiss" "eMMC locked"
-	cp -r "$ST/g2" "$ST/partbad"
+	cp -R "$ST/g2" "$ST/partbad"
 	echo nope > "$ST/partbad/sys/class/block/mmcblk0p25/ro"
 	run_case emmc-malformed-part-ro 1 "$ST/partbad" "eMMC locked"
-	cp -r "$ST/g2" "$ST/armed"
+	cp -R "$ST/g2" "$ST/armed"
 	: > "$ST/armed/var/lib/solis/boot-apply.meta"
 	run_case update-still-armed 1 "$ST/armed" "left armed"
-	cp -r "$ST/g2" "$ST/norestart"
+	cp -R "$ST/g2" "$ST/norestart"
 	run_case not-rebooted 1 "$ST/norestart" "booted after" --booted-after 99999999999
-	cp -r "$ST/g2" "$ST/nosys"
+	cp -R "$ST/g2" "$ST/nosys"
 	rm -rf "$ST/nosys/sys/class/block" "$ST/nosys/sys/block"
 	run_case no-sysfs-evidence 3 "$ST/nosys" -
-	cp -r "$ST/g2" "$ST/nocharger"
+	cp -R "$ST/g2" "$ST/nocharger"
 	rm -rf "$ST/nocharger/sys/class/power_supply/bq256xx-charger"
 	run_case no-charger-evidence 3 "$ST/nocharger" -
-	cp -r "$ST/g2" "$ST/integrity"
+	cp -R "$ST/g2" "$ST/integrity"
 	echo MISMATCH > "$ST/integrity/integrity"
 	run_case boot-candidate-mismatch 1 "$ST/integrity" "INTEGRITY=OK"
-	cp -r "$ST/g2" "$ST/krel"
+	cp -R "$ST/g2" "$ST/krel"
 	run_case wrong-expected-krel 1 "$ST/krel" "expected 7.3.6-solis-wifi7-r99" --expect-krel 7.3.6-solis-wifi7-r99
 	[ "$fails" = 0 ] && echo "self-test passed" || echo "self-test: $fails failed"
 	[ "$fails" = 0 ]
@@ -523,18 +523,103 @@ sshc() {
 	ssh -T -p "$PORT" -o ControlMaster=auto -o ControlPath="$CTL/c" -o ControlPersist=60 \
 		-o ConnectTimeout=5 -o ServerAliveInterval=5 "$USER_NAME@$HOST" "$@"
 }
+run_bounded() {
+	rb_sec=$1
+	shift
+	python3 -I -c '
+import subprocess, sys
+sec = float(sys.argv[1])
+try:
+    p = subprocess.Popen(sys.argv[2:])
+except OSError as exc:
+    sys.stderr.write(f"{sys.argv[2]}: {exc.strerror or exc}\n")
+    sys.exit(127)
+try:
+    rc = p.wait(timeout=sec)
+except subprocess.TimeoutExpired:
+    p.terminate()
+    try:
+        p.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    sys.exit(124)
+except KeyboardInterrupt:
+    p.terminate()
+    try:
+        p.wait(timeout=1)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait()
+    sys.exit(130)
+sys.exit(128 - rc if rc < 0 else rc)
+' "$rb_sec" "$@"
+}
+sshc_wait() {
+	sw_rem=$1
+	shift
+	sw_ct=$sw_rem
+	[ "$sw_ct" -le 5 ] || sw_ct=5
+	run_bounded "$sw_rem" ssh -T -p "$PORT" -o ControlMaster=auto -o ControlPath="$CTL/c" -o ControlPersist=60 \
+		-o "ConnectTimeout=$sw_ct" -o ServerAliveInterval=5 "$USER_NAME@$HOST" "$@"
+}
 trap 'ssh -o ControlPath="$CTL/c" -O exit "$USER_NAME@$HOST" > /dev/null 2>&1; rm -rf "$CTL"' EXIT
 
+wait_sleep() {
+	now_s=$(date +%s)
+	rem=$((deadline - now_s))
+	[ "$rem" -gt 1 ] || return 1
+	ws=1
+	[ "$rem" -le 5 ] || ws=5
+	sleep "$ws"
+}
+
 deadline=$(($(date +%s) + WAIT))
+tried=0
 while :; do
-	if sshc true 2> "$CTL/err"; then
-		break
+	if [ "$WAIT" -gt 0 ]; then
+		rem=$((deadline - $(date +%s)))
+		if [ "$rem" -le 0 ]; then
+			if [ "$tried" = 0 ]; then
+				rem=1
+			else
+				echo "cannot reach the device over SSH: $(ssh_reason "$CTL/err")" >&2
+				exit 1
+			fi
+		fi
+		tried=1
+		sshc_wait "$rem" true 2> "$CTL/err"
+		rc=$?
+		[ "$rc" = 0 ] && break
+		[ "$rc" = 130 ] && exit 130
+		[ "$rc" = 124 ] && [ ! -s "$CTL/err" ] && echo "Operation timed out" > "$CTL/err"
+	else
+		sshc true 2> "$CTL/err"
+		rc=$?
+		[ "$rc" = 0 ] && break
+		[ "$rc" = 130 ] && exit 130
 	fi
-	if [ "$(date +%s)" -ge "$deadline" ]; then
+	if ! wait_sleep; then
 		echo "cannot reach the device over SSH: $(ssh_reason "$CTL/err")" >&2
 		exit 1
 	fi
-	sleep 5
+done
+# When --wait is set, also wait for systemd to reach a settled state
+# (e.g. post-boot oneshot units like solis-wifi.service finishing after sshd).
+while :; do
+	rem=$((deadline - $(date +%s)))
+	[ "$rem" -gt 0 ] || break
+	: > "$CTL/sys_state"
+	sshc_wait "$rem" 'command -v systemctl >/dev/null 2>&1 || { echo no-systemd; exit 0; }; systemctl is-system-running 2>/dev/null; true' > "$CTL/sys_state" 2> "$CTL/err"
+	rc=$?
+	[ "$rc" = 130 ] && exit 130
+	if [ "$rc" = 0 ]; then
+		sys_state=$(cat "$CTL/sys_state")
+		case "$sys_state" in
+		running | degraded | maintenance | stopping | offline | no-systemd) break ;;
+		esac
+	fi
+	wait_sleep || break
 done
 if ! printf '%s\n' "$PROBE" | sshc "PROBE_SUDO=$SUDO sh -s" > "$OUT" 2> "$CTL/err"; then
 	echo "the probe failed: $(ssh_reason "$CTL/err")" >&2

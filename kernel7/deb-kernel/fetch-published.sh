@@ -34,7 +34,7 @@ give() {
 		echo "$1"
 		return 0
 	fi
-	cp -r -- "$1" "$copy"
+	cp -R -- "$1" "$copy"
 	verify "$copy" || { echo "fetch-published: the copy $copy does not verify" >&2; exit 1; }
 	(cd "$copy" && pwd)
 }

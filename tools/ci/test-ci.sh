@@ -295,7 +295,7 @@ done
 printf 'Types: deb\nURIs: http://127.0.0.1:%s/\nSuites: trixie\n' "$PORT" > "$RS/repo/kernel7/deb-kernel/solis-archive-keyring/etc/apt/sources.list.d/solis.sources"
 site() { # site <rev>: the apt repository served is that of solis-system 1.0-solis<rev>
 	find "$RS/site" -mindepth 1 -delete
-	cp -r "$RS/r$1/." "$RS/site/"
+	cp -R "$RS/r$1/." "$RS/site/"
 }
 rel() { env PATH="$RS/bin:$PATH" "$RS/repo/tools/ci/release.sh" "$@"; }
 site 31
@@ -378,6 +378,248 @@ if "$HERE/device-smoke.sh" --self-test > "$T/out" 2>&1; then
 	ok "device-smoke.sh --self-test ($(grep -c '^ok' "$T/out") cases)"
 else
 	bad "device-smoke.sh --self-test: $(grep '^FAIL' "$T/out" | head -n 3 | tr '\n' ' ')"
+fi
+mkdir -p "$T/ssh3" "$T/ssh4" "$T/ssh5"
+printf '#!/bin/sh\nexit 0\n' > "$T/ssh3/sleep"
+printf '#!/bin/sh\necho unexpected-timeout-call >&2\nexit 99\n' > "$T/ssh4/timeout"
+cat > "$T/ssh3/ssh" <<'EOF'
+#!/bin/sh
+for a; do last=$a; done
+case "$*" in *" -O exit "*) exit 0 ;; esac
+[ "$last" = true ] && exit 0
+case "$last" in
+*"systemctl is-system-running"*)
+	n=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
+	n=$((n + 1))
+	echo "$n" > "$STATE_FILE"
+	case "$n" in
+	1) echo unknown ;;
+	2) echo "" ;;
+	3) echo initializing ;;
+	4) echo starting ;;
+	*) echo "${FINAL_STATE:-running}" ;;
+	esac
+	exit 0
+	;;
+*)
+	echo "probe" >> "$STATE_FILE.calls"
+	printf 'probe_end=ok\n'
+	exit 0
+	;;
+esac
+EOF
+cat > "$T/ssh4/ssh" <<'EOF'
+#!/bin/sh
+for a; do last=$a; done
+case "$*" in *" -O exit "*) exit 0 ;; esac
+[ "$last" = true ] && exit 0
+case "$last" in
+*"systemctl is-system-running"*)
+	n=$(cat "$STATE_FILE" 2>/dev/null || echo 0)
+	n=$((n + 1))
+	echo "$n" > "$STATE_FILE"
+	"$REAL_SLEEP" 8 &
+	echo "$!" > "$STATE_FILE.bgpid"
+	wait
+	;;
+*)
+	echo "probe" >> "$STATE_FILE.calls"
+	printf 'probe_end=ok\n'
+	exit 0
+	;;
+esac
+EOF
+cat > "$T/ssh5/ssh" <<'EOF'
+#!/bin/sh
+for a; do last=$a; done
+case "$*" in *" -O exit "*) exit 0 ;; esac
+if [ "$last" = true ]; then
+	echo attempt >> "$STATE_FILE.attempts"
+	printf 'pass:' > /dev/tty
+	IFS= read -r ans < /dev/tty || exit 130
+	printf '%s\n' "$ans" > "$STATE_FILE"
+	exit 0
+fi
+case "$last" in
+*"systemctl is-system-running"*)
+	echo running
+	exit 0
+	;;
+*)
+	echo "probe" >> "$STATE_FILE.calls"
+	printf 'probe_end=ok\n'
+	exit 0
+	;;
+esac
+EOF
+chmod 755 "$T/ssh3/ssh" "$T/ssh3/sleep" "$T/ssh4/ssh" "$T/ssh4/timeout" "$T/ssh5/ssh"
+rm -f "$T/s3" "$T/s3.calls"
+STATE_FILE="$T/s3" FINAL_STATE=running PATH="$T/ssh3:$PATH" "$HERE/device-smoke.sh" --wait 10 --report "$T/smoke4.txt" > /dev/null 2>&1 || true
+if [ "$(cat "$T/s3" 2>/dev/null || true)" = 5 ] && [ "$(grep -c '^probe$' "$T/s3.calls" 2>/dev/null || true)" = 1 ]; then
+	ok "device-smoke.sh --wait retries unknown/empty/initializing/starting before probing"
+else
+	bad "device-smoke.sh --wait poll count=$(cat "$T/s3" 2>/dev/null || true) probes=$(grep -c '^probe$' "$T/s3.calls" 2>/dev/null || true)"
+fi
+rm -f "$T/s4" "$T/s4.calls"
+echo 4 > "$T/s4"
+STATE_FILE="$T/s4" FINAL_STATE=degraded PATH="$T/ssh3:$PATH" "$HERE/device-smoke.sh" --wait 10 --report "$T/smoke5.txt" > /dev/null 2>&1 || true
+if [ "$(cat "$T/s4" 2>/dev/null || true)" = 5 ] && [ "$(grep -c '^probe$' "$T/s4.calls" 2>/dev/null || true)" = 1 ]; then
+	ok "device-smoke.sh --wait stops polling immediately on degraded state"
+else
+	bad "device-smoke.sh --wait degraded poll count=$(cat "$T/s4" 2>/dev/null || true) probes=$(grep -c '^probe$' "$T/s4.calls" 2>/dev/null || true)"
+fi
+REAL_SLEEP=$(command -v sleep)
+rm -f "$T/s5" "$T/s5.calls" "$T/s5.bgpid"
+t0=$(date +%s)
+STATE_FILE="$T/s5" REAL_SLEEP="$REAL_SLEEP" PATH="$T/ssh4:$PATH" "$HERE/device-smoke.sh" --wait 2 --report "$T/smoke6.txt" > /dev/null 2>&1 || true
+dt=$(($(date +%s) - t0))
+bgpid=$(cat "$T/s5.bgpid" 2>/dev/null || true)
+[ -n "$bgpid" ] && kill "$bgpid" 2> /dev/null || true
+if [ "$dt" -lt 6 ] && [ "$(cat "$T/s5" 2>/dev/null || true)" = 1 ] && [ "$(grep -c '^probe$' "$T/s5.calls" 2>/dev/null || true)" = 1 ]; then
+	ok "device-smoke.sh --wait bounds a hung systemctl poll with surviving child stdout (${dt}s)"
+else
+	bad "device-smoke.sh --wait hung poll dt=${dt}s count=$(cat "$T/s5" 2>/dev/null || true) probes=$(grep -c '^probe$' "$T/s5.calls" 2>/dev/null || true)"
+fi
+rm -f "$T/s6" "$T/s6.calls" "$T/s6.attempts"
+python3 -I - "$T/ssh5" "$T/s6" "$HERE/device-smoke.sh" "$T/smoke7.txt" <<'PY'
+import fcntl, os, pty, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+def attach():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+env = os.environ.copy()
+env["PATH"] = sys.argv[1] + ":" + env.get("PATH", "")
+env["STATE_FILE"] = sys.argv[2]
+p = subprocess.Popen(
+    [sys.argv[3], "--wait", "5", "--report", sys.argv[4]],
+    stdin=slave, stdout=slave, stderr=slave,
+    preexec_fn=attach, close_fds=True, env=env,
+)
+os.close(slave)
+sent = False
+buf = b""
+end = time.monotonic() + 8.0
+while time.monotonic() < end:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if not sent and b"pass:" in buf:
+            os.write(master, b"ok-tty\n")
+            sent = True
+    elif p.poll() is not None:
+        break
+os.close(master)
+if p.poll() is None:
+    p.kill()
+p.wait()
+PY
+if [ "$(cat "$T/s6" 2>/dev/null || true)" = ok-tty ] && [ "$(grep -c '^probe$' "$T/s6.calls" 2>/dev/null || true)" = 1 ]; then
+	ok "device-smoke.sh --wait preserves foreground TTY reads for interactive SSH prompts"
+else
+	bad "device-smoke.sh --wait TTY auth=$(cat "$T/s6" 2>/dev/null || true) probes=$(grep -c '^probe$' "$T/s6.calls" 2>/dev/null || true)"
+fi
+rm -f "$T/s7" "$T/s7.calls" "$T/s7.attempts"
+pty_rc=$(python3 -I - "$T/ssh5" "$T/s7" "$HERE/device-smoke.sh" "$T/smoke8.txt" <<'PY'
+import fcntl, os, pty, select, subprocess, sys, termios, time
+master, slave = pty.openpty()
+def attach():
+    os.setsid()
+    fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+env = os.environ.copy()
+env["PATH"] = sys.argv[1] + ":" + env.get("PATH", "")
+env["STATE_FILE"] = sys.argv[2]
+p = subprocess.Popen(
+    [sys.argv[3], "--wait", "5", "--report", sys.argv[4]],
+    stdin=slave, stdout=slave, stderr=slave,
+    preexec_fn=attach, close_fds=True, env=env,
+)
+os.close(slave)
+sent = False
+buf = b""
+end = time.monotonic() + 8.0
+while time.monotonic() < end:
+    r, _, _ = select.select([master], [], [], 0.1)
+    if r:
+        try:
+            chunk = os.read(master, 4096)
+        except OSError:
+            break
+        if not chunk:
+            break
+        buf += chunk
+        if not sent and b"pass:" in buf:
+            os.write(master, b"\x03")
+            sent = True
+    elif p.poll() is not None:
+        break
+os.close(master)
+if p.poll() is None:
+    p.kill()
+rc = p.wait()
+print(128 - rc if rc < 0 else rc)
+PY
+)
+if [ "$pty_rc" = 130 ] && [ "$(grep -c '^attempt$' "$T/s7.attempts" 2>/dev/null || true)" = 1 ] && [ ! -s "$T/s7.calls" ]; then
+	ok "device-smoke.sh --wait propagates Ctrl-C without retrying interactive SSH"
+else
+	bad "device-smoke.sh --wait Ctrl-C rc=$pty_rc attempts=$(grep -c '^attempt$' "$T/s7.attempts" 2>/dev/null || true) calls=$(cat "$T/s7.calls" 2>/dev/null || true)"
+fi
+mkdir -p "$T/ssh6"
+REAL_DATE=$(command -v date)
+cat > "$T/ssh6/date" <<'EOF'
+#!/bin/sh
+if [ "${1:-}" = +%s ]; then
+	cat "$CLOCK_FILE"
+	exit 0
+fi
+exec "$REAL_DATE" "$@"
+EOF
+cat > "$T/ssh6/sleep" <<'EOF'
+#!/bin/sh
+now=$(cat "$CLOCK_FILE")
+echo $((now + ${1:-1})) > "$CLOCK_FILE"
+EOF
+cat > "$T/ssh6/ssh" <<'EOF'
+#!/bin/sh
+case "$*" in
+*"-O exit"*) exit 0 ;;
+*"is-system-running"*)
+	echo running
+	exit 0
+	;;
+*" true")
+	echo "attempt" >> "$STATE_FILE.attempts"
+	now=$(cat "$CLOCK_FILE")
+	if [ "$now" -lt 1001 ]; then
+		echo "ssh: connect to host example port 22: Connection refused" >&2
+		exit 255
+	fi
+	exit 0
+	;;
+*)
+	echo "probe" >> "$STATE_FILE.calls"
+	printf 'probe_end=ok\n'
+	exit 0
+	;;
+esac
+EOF
+chmod 755 "$T/ssh6/date" "$T/ssh6/sleep" "$T/ssh6/ssh"
+rm -f "$T/s8.attempts" "$T/s8.calls" "$T/smoke9.txt"
+echo 1000 > "$T/clk6"
+REAL_DATE="$REAL_DATE" CLOCK_FILE="$T/clk6" STATE_FILE="$T/s8" PATH="$T/ssh6:$PATH" "$HERE/device-smoke.sh" --wait 5 --report "$T/smoke9.txt" > /dev/null 2>&1 || true
+if [ -s "$T/smoke9.txt" ] \
+	&& [ "$(grep -c '^attempt$' "$T/s8.attempts" 2>/dev/null || true)" = 2 ] \
+	&& [ "$(grep -c '^probe$' "$T/s8.calls" 2>/dev/null || true)" = 1 ] \
+	&& [ "$(cat "$T/clk6")" -lt 1005 ]; then
+	ok "device-smoke.sh --wait 5 retries after an immediate SSH refusal within budget"
+else
+	bad "device-smoke.sh --wait 5 retry attempts=$(grep -c '^attempt$' "$T/s8.attempts" 2>/dev/null || true) probes=$(grep -c '^probe$' "$T/s8.calls" 2>/dev/null || true) clk=$(cat "$T/clk6" 2>/dev/null || true)"
 fi
 
 [ "$fails" = 0 ] && echo "ALL CI TOOLING CHECKS PASSED" || echo "$fails CI TOOLING CHECKS FAILED"
