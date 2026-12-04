@@ -151,3 +151,5 @@
 ../../wifi7/patches/0179-ARM-configs-solis_wifi-enable-MTK_LK_CCCI_RECLAIM.patch
 ../../wifi7/patches/0180-wlan_gen2-demote-TX-backpressure-and-filled-RX-bubble-logs.patch
 ../../wifi7/patches/0181-wlan_gen2-fix-ExtCap-IE-length-and-silence-normal-scan-assoc-warns.patch
+../../wifi7/patches/0182-wlan_gen2-skip-WEXT-events-on-unregistered-netdevs.patch
+../../wifi7/patches/0183-wlan_gen2-propagate-P2P-registration-failures.patch

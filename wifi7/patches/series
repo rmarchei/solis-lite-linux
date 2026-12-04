@@ -163,3 +163,5 @@
 0179-ARM-configs-solis_wifi-enable-MTK_LK_CCCI_RECLAIM.patch
 0180-wlan_gen2-demote-TX-backpressure-and-filled-RX-bubble-logs.patch
 0181-wlan_gen2-fix-ExtCap-IE-length-and-silence-normal-scan-assoc-warns.patch
+0182-wlan_gen2-skip-WEXT-events-on-unregistered-netdevs.patch
+0183-wlan_gen2-propagate-P2P-registration-failures.patch

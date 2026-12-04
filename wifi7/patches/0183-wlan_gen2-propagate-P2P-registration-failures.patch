@@ -1,0 +1,585 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 4 Dec 2026 12:10:32 +0100
+Subject: [PATCH] wlan_gen2: propagate P2P registration failures
+
+p2pNetRegister() previously left rP2PNetRegState stuck at
+ENUM_NET_REG_STATE_REGISTERING when register_netdevice() failed,
+returned TRUE on every non-registering state, and set_p2p_mode_handler()
+ignored kalIoctl(), fgIsP2PRegistered, and p2pNetRegister() failures
+while returning 0 to /dev/wmtWifi writes.
+
+Fix the failure, timeout, reset, and retry lifecycle end-to-end:
+- Add a dedicated exclusive-ownership handoff (GLUE_FLAG_P2P_MODE_BIT
+  and refcounted GL_P2P_MODE_REQ_T) for wlanoidSetP2pMode in kalIoctl()
+  and tx_thread with a true 30 s msecs_to_jiffies(30000) timeout so
+  each P2P/AP mode switch owns its own payload, status, and completion,
+  never shares OidEntry/rPendComp with ordinary OIDs, reclaims unclaimed
+  requests on timeout, keeps the slot occupied while tx_thread is still
+  running a timed-out request, and returns WLAN_STATUS_ADAPTER_NOT_READY
+  during whole-chip reset.
+- In glRegisterP2P(), free the allocated P2P structures via
+  p2PFreeInfo() when alloc_netdev_mq() fails so failed registration does
+  not leak them if the adapter is removed before a retry.
+- In p2pNetRegister(), require dev->reg_state == NETREG_UNINITIALIZED
+  before transitioning to REGISTERING (preventing BUG_ON in
+  register_netdevice() on a NETREG_UNREGISTERED net_device), return TRUE
+  for an already-registered interface only when rP2PNetRegState is
+  ENUM_NET_REG_STATE_REGISTERED, and reset rP2PNetRegState to
+  ENUM_NET_REG_STATE_UNREGISTERED when register_netdevice() fails.
+- In p2pLaunch(), when fgIsP2PRegistered is TRUE but rP2PNetRegState
+  is ENUM_NET_REG_STATE_UNREGISTERED (for example after a failed
+  register_netdevice() whose rollback did not complete), tear down the
+  stale unregistered instance with p2pRemove() so the retry allocates a
+  fresh NETREG_UNINITIALIZED net_device.
+- In set_p2p_mode_handler(), fail early with -ENODEV on removal or
+  -EBUSY during whole-chip reset (before calling p2pNetUnregister()),
+  propagate kalIoctl()/fgIsP2PRegistered failures, and roll back via
+  wlanoidSetP2pMode(enable=0) when p2pNetRegister() fails.
+- In wmt_chrdev_wifi.c, preserve the handler errno on failed mode-switch
+  and mode-enable writes, log the expected -EBUSY during reset-start at
+  INFO level, and clear wlan_mode to WLAN_MODE_HALT on both mode
+  switches and power-off ('0') writes whenever pf_set_p2p_mode(enable=0)
+  did not bail out with -EBUSY/-ENODEV.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+index 99deecedf3e92e58a7f0ce06c43dc618364474c6..40890adb6784a714440a82763823b7acd0bd6f70 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
++++ b/drivers/misc/mediatek/connectivity/wlan/adaptor/wmt_chrdev_wifi.c
+@@ -239,10 +239,14 @@ INT32 wifi_reset_start_gen(UINT32 *gen)
+ 			p2pmode.u4Mode = 0;
+ 
+ 			if (pf_set_p2p_mode) {
+-				if (pf_set_p2p_mode(netdev, p2pmode) != 0)
+-					WIFI_ERR_FUNC("Turn off p2p/ap mode fail");
+-				else
++				int p2p_ret = pf_set_p2p_mode(netdev, p2pmode);
++
++				if (p2p_ret == 0)
+ 					WIFI_INFO_FUNC("Turn off p2p/ap mode");
++				else if (p2p_ret == -EBUSY)
++					WIFI_INFO_FUNC("Skip p2p/ap mode off during chip reset");
++				else
++					WIFI_ERR_FUNC("Turn off p2p/ap mode fail (%d)", p2p_ret);
+ 			}
+ 			dev_put(netdev);
+ 			netdev = NULL;
+@@ -444,8 +448,12 @@ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff
+ 				p2pmode.u4Mode = 0;
+ 
+ 				if (pf_set_p2p_mode) {
+-					if (pf_set_p2p_mode(netdev, p2pmode) != 0) {
++					int p2p_ret = pf_set_p2p_mode(netdev, p2pmode);
++
++					if (p2p_ret != 0) {
+ 						WIFI_ERR_FUNC("Turn off p2p/ap mode fail");
++						if (p2p_ret != -EBUSY && p2p_ret != -ENODEV)
++							wlan_mode = WLAN_MODE_HALT;
+ 					} else {
+ 						WIFI_INFO_FUNC("Turn off p2p/ap mode");
+ 						wlan_mode = WLAN_MODE_HALT;
+@@ -517,29 +525,43 @@ ssize_t WIFI_write(struct file *filp, const char __user *buf, size_t count, loff
+ 
+ 			if ((wlan_mode == WLAN_MODE_AP && (local[0] == 'S' || local[0] == 'P')) ||
+ 			    (wlan_mode == WLAN_MODE_STA_P2P && (local[0] == 'A'))) {
++				int p2p_ret;
++
+ 				p2pmode.u4Enable = 0;
+ 				p2pmode.u4Mode = 0;
+-				if (pf_set_p2p_mode(netdev, p2pmode) != 0) {
+-					WIFI_ERR_FUNC("Turn off p2p/ap mode fail");
++				p2p_ret = pf_set_p2p_mode(netdev, p2pmode);
++				if (p2p_ret != -EBUSY && p2p_ret != -ENODEV)
++					wlan_mode = WLAN_MODE_HALT;
++				if (p2p_ret != 0) {
++					WIFI_ERR_FUNC("Turn off p2p/ap mode fail (%d)", p2p_ret);
++					retval = p2p_ret;
+ 					goto done;
+ 				}
+ 			}
+ 
+ 			if (local[0] == 'S' || local[0] == 'P') {
++				int p2p_ret;
++
+ 				p2pmode.u4Enable = 1;
+ 				p2pmode.u4Mode = 0;
+-				if (pf_set_p2p_mode(netdev, p2pmode) != 0) {
+-					WIFI_ERR_FUNC("Set wlan mode fail\n");
++				p2p_ret = pf_set_p2p_mode(netdev, p2pmode);
++				if (p2p_ret != 0) {
++					WIFI_ERR_FUNC("Set wlan mode fail (%d)\n", p2p_ret);
++					retval = p2p_ret;
+ 				} else {
+ 					WIFI_INFO_FUNC("Set wlan mode %d --> %d\n", wlan_mode, WLAN_MODE_STA_P2P);
+ 					wlan_mode = WLAN_MODE_STA_P2P;
+ 					retval = count;
+ 				}
+ 			} else if (local[0] == 'A') {
++				int p2p_ret;
++
+ 				p2pmode.u4Enable = 1;
+ 				p2pmode.u4Mode = 1;
+-				if (pf_set_p2p_mode(netdev, p2pmode) != 0) {
+-					WIFI_ERR_FUNC("Set wlan mode fail\n");
++				p2p_ret = pf_set_p2p_mode(netdev, p2pmode);
++				if (p2p_ret != 0) {
++					WIFI_ERR_FUNC("Set wlan mode fail (%d)\n", p2p_ret);
++					retval = p2p_ret;
+ 				} else {
+ 					WIFI_INFO_FUNC("Set wlan mode %d --> %d\n", wlan_mode, WLAN_MODE_AP);
+ 					wlan_mode = WLAN_MODE_AP;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+index 9b3a496cbeeb0a2eba711d353942741d3549e58b..3115ce32f5b92adb74e07262d71861fe0c2a5a19 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_init.c
+@@ -2463,6 +2463,7 @@ static struct wireless_dev *wlanNetCreate(PVOID pvData)
+ 	prGlueInfo->fgP2pClosing = FALSE;
+ 	prGlueInfo->fgP2pAllowDisconn = FALSE;
+ 	prGlueInfo->fgP2pGcDisconnSent = FALSE;
++	prGlueInfo->prPendingP2pModeReq = NULL;
+ #endif
+ #if CFG_SUPPORT_NCHO
+ 	init_completion(&prGlueInfo->rAisChGrntComp);
+@@ -2862,6 +2863,7 @@ int set_p2p_mode_handler(struct net_device *netdev, PARAM_CUSTOM_P2P_SET_STRUCT_
+ 	WLAN_STATUS rWlanStatus = WLAN_STATUS_SUCCESS;
+ 	BOOLEAN fgIsP2PEnding;
+ 	UINT_32 u4BufLen = 0;
++	int i4Ret = 0;
+ 
+ 	GLUE_SPIN_LOCK_DECLARATION();
+ 
+@@ -2878,14 +2880,22 @@ int set_p2p_mode_handler(struct net_device *netdev, PARAM_CUSTOM_P2P_SET_STRUCT_
+ 		GLUE_ACQUIRE_THE_SPIN_LOCK(&g_p2p_lock);
+ 		g_u4P2POnOffing = 0;
+ 		GLUE_RELEASE_THE_SPIN_LOCK(&g_p2p_lock);
+-		return 0;
++		return -ENODEV;
++	}
++
++	if (fgIsResetting != FALSE) {
++		/* skip before unregistering so reset recovery keeps active mode */
++		GLUE_ACQUIRE_THE_SPIN_LOCK(&g_p2p_lock);
++		g_u4P2POnOffing = 0;
++		GLUE_RELEASE_THE_SPIN_LOCK(&g_p2p_lock);
++		return -EBUSY;
+ 	}
+ 
+ 	rSetP2P.u4Enable = p2pmode.u4Enable;
+ 	rSetP2P.u4Mode = p2pmode.u4Mode;
+ 
+ #if !CFG_SUPPORT_PERSIST_NETDEV
+-	if ((!rSetP2P.u4Enable) && (fgIsResetting == FALSE))
++	if (!rSetP2P.u4Enable)
+ 		p2pNetUnregister(prGlueInfo, TRUE);
+ #endif
+ 	/* move out to caller to avoid kalIoctrl & suspend/resume deadlock problem ALPS00844864 */
+@@ -2910,19 +2920,36 @@ int set_p2p_mode_handler(struct net_device *netdev, PARAM_CUSTOM_P2P_SET_STRUCT_
+ 
+ 	rWlanStatus = kalIoctl(prGlueInfo, wlanoidSetP2pMode, (PVOID) &rSetP2P,/* pu4IntBuf[0]is used as input SubCmd */
+ 			       sizeof(PARAM_CUSTOM_P2P_SET_STRUCT_T), FALSE, FALSE, TRUE, FALSE, &u4BufLen);
++	if (rWlanStatus != WLAN_STATUS_SUCCESS) {
++		if (rSetP2P.u4Enable && rWlanStatus == WLAN_STATUS_ADAPTER_NOT_READY && fgIsResetting != FALSE)
++			i4Ret = -EBUSY;
++		else
++			i4Ret = -EIO;
++	} else if (rSetP2P.u4Enable) {
++		/*
++		 * Need to check fgIsP2PRegistered, in case of whole chip reset.
++		 * in this case, prGlueInfo->prP2PInfo may be NULL
++		 */
++		if (fgIsResetting != FALSE) {
++			i4Ret = -EBUSY;
++		} else if (!prGlueInfo->prAdapter->fgIsP2PRegistered) {
++			i4Ret = -EIO;
++		}
+ #if !CFG_SUPPORT_PERSIST_NETDEV
+-	/*
+-	 * Need to check fgIsP2PRegistered, in case of whole chip reset.
+-	 * in this case, kalIOCTL return success always,
+-	 * and prGlueInfo->prP2pInfo may be NULL
+-	 */
+-	if ((rSetP2P.u4Enable) && (prGlueInfo->prAdapter->fgIsP2PRegistered) && (fgIsResetting == FALSE))
+-		p2pNetRegister(prGlueInfo, TRUE);
++		else if (!p2pNetRegister(prGlueInfo, TRUE)) {
++			PARAM_CUSTOM_P2P_SET_STRUCT_T rRollback = { 0, 0 };
++			UINT_32 u4RollbackLen = 0;
++
++			kalIoctl(prGlueInfo, wlanoidSetP2pMode, (PVOID) &rRollback,
++				 sizeof(rRollback), FALSE, FALSE, TRUE, FALSE, &u4RollbackLen);
++			i4Ret = -EIO;
++		}
+ #endif
++	}
+ 	GLUE_ACQUIRE_THE_SPIN_LOCK(&g_p2p_lock);
+ 	g_u4P2POnOffing = 0;
+ 	GLUE_RELEASE_THE_SPIN_LOCK(&g_p2p_lock);
+-	return 0;
++	return i4Ret;
+ #endif
+ }
+ 
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+index 48e67b38c97a10cc903d1667cf985239b8526bc9..3ec454bb72916c8717ae05ab9a02a5b099a2e8eb 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_kal.c
+@@ -1657,6 +1657,27 @@ VOID kalOidClearance(IN P_GLUE_INFO_T prGlueInfo)
+ /* currently, return -1 */
+ /*  */
+ 
++#if CFG_ENABLE_WIFI_DIRECT
++static VOID glP2pModeReqPut(P_GLUE_INFO_T prGlueInfo, P_GL_P2P_MODE_REQ_T prReq)
++{
++	BOOLEAN fgFree = FALSE;
++	GLUE_SPIN_LOCK_DECLARATION();
++
++	if (!prReq)
++		return;
++
++	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++	ASSERT(prReq->u4RefCnt > 0);
++	prReq->u4RefCnt--;
++	if (prReq->u4RefCnt == 0)
++		fgFree = TRUE;
++	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++	if (fgFree)
++		kfree(prReq);
++}
++#endif
++
+ /* static GL_IO_REQ_T OidEntry; */
+ 
+ WLAN_STATUS
+@@ -1671,7 +1692,11 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 	P_ADAPTER_T prAdapter = NULL;
+ 
+ 	if (fgIsResetting == TRUE) {
+-		if (pfnOidHandler == wlanoidSetCfg80211Connect)
++		if (pfnOidHandler == wlanoidSetCfg80211Connect
++#if CFG_ENABLE_WIFI_DIRECT
++		    || pfnOidHandler == wlanoidSetP2pMode
++#endif
++		   )
+ 			return WLAN_STATUS_ADAPTER_NOT_READY;
+ 		return WLAN_STATUS_SUCCESS;
+ 	}
+@@ -1824,6 +1849,113 @@ kalIoctl(IN P_GLUE_INFO_T prGlueInfo,
+ 		return ret;
+ 	}
+ 
++#if CFG_ENABLE_WIFI_DIRECT
++	/*
++	 * Dedicated exclusive-ownership handoff for P2P/AP mode switches:
++	 * keeps request payload, completion, and status per-request and never
++	 * shares OidEntry, GLUE_FLAG_OID_BIT, or rPendComp with ordinary OIDs.
++	 */
++	if (pfnOidHandler == wlanoidSetP2pMode && pvInfoBuf) {
++		P_GL_P2P_MODE_REQ_T prP2pReq;
++		BOOLEAN fgQueued = FALSE;
++		GLUE_SPIN_LOCK_DECLARATION();
++
++		if (u4InfoBufLen < sizeof(PARAM_CUSTOM_P2P_SET_STRUCT_T)) {
++			ret = WLAN_STATUS_INVALID_LENGTH;
++			up(&prGlueInfo->ioctl_sem);
++			rHaltCtrl.fgHeldByKalIoctl = FALSE;
++			kalHaltUnlock();
++			return ret;
++		}
++
++		prP2pReq = kzalloc(sizeof(*prP2pReq), GFP_KERNEL);
++		if (!prP2pReq) {
++			ret = WLAN_STATUS_RESOURCES;
++			up(&prGlueInfo->ioctl_sem);
++			rHaltCtrl.fgHeldByKalIoctl = FALSE;
++			kalHaltUnlock();
++			return ret;
++		}
++
++		prP2pReq->rSetP2P = *((P_PARAM_CUSTOM_P2P_SET_STRUCT_T) pvInfoBuf);
++		init_completion(&prP2pReq->rDoneComp);
++		prP2pReq->rStatus = WLAN_STATUS_FAILURE;
++		prP2pReq->eState = P2P_MODE_REQ_PENDING;
++		prP2pReq->u4RefCnt = 2; /* caller + pending slot */
++
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++		if (prGlueInfo->prPendingP2pModeReq == NULL) {
++			prGlueInfo->prPendingP2pModeReq = prP2pReq;
++			fgQueued = TRUE;
++		}
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++		if (!fgQueued) {
++			DBGLOG(OID, WARN, "kalIoctl: p2p mode slot busy!\n");
++			kfree(prP2pReq);
++			ret = WLAN_STATUS_FAILURE;
++			up(&prGlueInfo->ioctl_sem);
++			rHaltCtrl.fgHeldByKalIoctl = FALSE;
++			kalHaltUnlock();
++			return ret;
++		}
++
++		set_bit(GLUE_FLAG_P2P_MODE_BIT, &prGlueInfo->ulFlag);
++		wake_up_interruptible(&prGlueInfo->waitq);
++
++		if (wait_for_completion_timeout(&prP2pReq->rDoneComp, msecs_to_jiffies(30000))) {
++			GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			ret = prP2pReq->rStatus;
++			GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			if (pu4QryInfoLen)
++				*pu4QryInfoLen = sizeof(PARAM_CUSTOM_P2P_SET_STRUCT_T);
++			if (ret != WLAN_STATUS_SUCCESS)
++				DBGLOG(OID, WARN, "kalIoctl: p2p mode ret ErrCode: %d\n", ret);
++		} else {
++			BOOLEAN fgReclaimed = FALSE;
++
++			DBGLOG(OID, WARN, "kalIoctl: wait_for_completion_timeout occurred (p2p mode)!\n");
++			wlanDebugCommandRecodDump();
++			wlanDumpTcResAndTxedCmd(NULL, 0);
++			cmdBufDumpCmdQueue(&prAdapter->rPendingCmdQueue, "waiting response CMD queue");
++			wlanDumpCommandFwStatus();
++
++			GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			if (prGlueInfo->prPendingP2pModeReq == prP2pReq &&
++			    prP2pReq->eState == P2P_MODE_REQ_PENDING) {
++				prGlueInfo->prPendingP2pModeReq = NULL;
++				prP2pReq->eState = P2P_MODE_REQ_CANCELLED;
++				clear_bit(GLUE_FLAG_P2P_MODE_BIT, &prGlueInfo->ulFlag);
++				fgReclaimed = TRUE;
++				ret = WLAN_STATUS_FAILURE;
++			} else if (prP2pReq->eState == P2P_MODE_REQ_DONE) {
++				ret = prP2pReq->rStatus;
++			} else {
++				/*
++				 * Still executing in tx_thread: leave
++				 * prPendingP2pModeReq occupied until the worker
++				 * finishes so retries cannot collide with it.
++				 */
++				ret = WLAN_STATUS_FAILURE;
++			}
++			GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++			if (fgReclaimed)
++				glP2pModeReqPut(prGlueInfo, prP2pReq);
++			else if (ret == WLAN_STATUS_SUCCESS && pu4QryInfoLen)
++				*pu4QryInfoLen = sizeof(PARAM_CUSTOM_P2P_SET_STRUCT_T);
++		}
++
++		glP2pModeReqPut(prGlueInfo, prP2pReq);
++
++		DBGLOG(OID, TEMP, "kalIoctl: done\n");
++		up(&prGlueInfo->ioctl_sem);
++		rHaltCtrl.fgHeldByKalIoctl = FALSE;
++		kalHaltUnlock();
++		return ret;
++	}
++#endif
++
+ 	/* <2> TODO: thread-safe */
+ 
+ 	/* <3> point to the OidEntry of Glue layer */
+@@ -2271,6 +2403,41 @@ int tx_thread(void *data)
+ 			}
+ 		}
+ 
++#if CFG_ENABLE_WIFI_DIRECT
++		if (test_and_clear_bit(GLUE_FLAG_P2P_MODE_BIT, &prGlueInfo->ulFlag)) {
++			P_GL_P2P_MODE_REQ_T prP2pReq = NULL;
++
++			GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++			if (prGlueInfo->prPendingP2pModeReq &&
++			    prGlueInfo->prPendingP2pModeReq->eState == P2P_MODE_REQ_PENDING) {
++				prP2pReq = prGlueInfo->prPendingP2pModeReq;
++				prP2pReq->eState = P2P_MODE_REQ_RUNNING;
++			}
++			GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++			if (prP2pReq) {
++				UINT_32 u4LocalInfoLen = 0;
++				WLAN_STATUS rP2pStatus;
++
++				rP2pStatus = wlanSetInformation(prGlueInfo->prAdapter,
++								wlanoidSetP2pMode,
++								&prP2pReq->rSetP2P,
++								sizeof(prP2pReq->rSetP2P),
++								&u4LocalInfoLen);
++
++				GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++				prP2pReq->rStatus = rP2pStatus;
++				prP2pReq->eState = P2P_MODE_REQ_DONE;
++				if (prGlueInfo->prPendingP2pModeReq == prP2pReq)
++					prGlueInfo->prPendingP2pModeReq = NULL;
++				GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++				complete(&prP2pReq->rDoneComp);
++				glP2pModeReqPut(prGlueInfo, prP2pReq);
++			}
++		}
++#endif
++
+ 		do {
+ 			if (test_and_clear_bit(GLUE_FLAG_OID_BIT, &prGlueInfo->ulFlag)) {
+ 				/* get current prIoReq */
+@@ -2464,6 +2631,27 @@ int tx_thread(void *data)
+ 			wlanCfg80211ConnectReqPut(prGlueInfo, prConnReq);
+ 		}
+ 	}
++#if CFG_ENABLE_WIFI_DIRECT
++	clear_bit(GLUE_FLAG_P2P_MODE_BIT, &prGlueInfo->ulFlag);
++	{
++		P_GL_P2P_MODE_REQ_T prP2pReq = NULL;
++
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++		if (prGlueInfo->prPendingP2pModeReq &&
++		    prGlueInfo->prPendingP2pModeReq->eState == P2P_MODE_REQ_PENDING) {
++			prP2pReq = prGlueInfo->prPendingP2pModeReq;
++			prGlueInfo->prPendingP2pModeReq = NULL;
++			prP2pReq->eState = P2P_MODE_REQ_DONE;
++			prP2pReq->rStatus = WLAN_STATUS_ADAPTER_NOT_READY;
++		}
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_CMD_QUE);
++
++		if (prP2pReq) {
++			complete(&prP2pReq->rDoneComp);
++			glP2pModeReqPut(prGlueInfo, prP2pReq);
++		}
++	}
++#endif
+ 	{
+ 		QUE_T rTempCmdQue;
+ 		QUE_T rDropCmdQue;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+index 0c51689e89b7d6c0fb8ddc18f9c613f5cb28d292..9d2495e8ccf009fb96c4debce9ce8d42dcb2d018 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p.c
+@@ -652,13 +652,20 @@ BOOLEAN p2pNetRegister(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgIsRtnlLockAcquired)
+ 
+ 	GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+ 	if (prGlueInfo->prAdapter->rP2PNetRegState == ENUM_NET_REG_STATE_UNREGISTERED) {
+-		prGlueInfo->prAdapter->rP2PNetRegState = ENUM_NET_REG_STATE_REGISTERING;
+-		fgDoRegister = TRUE;
++		if (prGlueInfo->prP2PInfo && prGlueInfo->prP2PInfo->prDevHandler &&
++		    READ_ONCE(prGlueInfo->prP2PInfo->prDevHandler->reg_state) == NETREG_UNINITIALIZED) {
++			prGlueInfo->prAdapter->rP2PNetRegState = ENUM_NET_REG_STATE_REGISTERING;
++			fgDoRegister = TRUE;
++		} else {
++			ret = FALSE;
++		}
++	} else {
++		ret = (prGlueInfo->prAdapter->rP2PNetRegState == ENUM_NET_REG_STATE_REGISTERED) ? TRUE : FALSE;
+ 	}
+ 	GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+ 
+ 	if (!fgDoRegister)
+-		return TRUE;
++		return ret;
+ 
+ 	prDev = prGlueInfo->prP2PInfo->prDevHandler;
+ 	prNet = dev_net(prDev);
+@@ -677,6 +684,9 @@ BOOLEAN p2pNetRegister(P_GLUE_INFO_T prGlueInfo, BOOLEAN fgIsRtnlLockAcquired)
+ 		DBGLOG(P2P, WARN, "unable to register netdevice for p2p\n");
+ 		/* free dev in glUnregisterP2P() */
+ 		/* free_netdev(prGlueInfo->prP2PInfo->prDevHandler); */
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
++		prGlueInfo->prAdapter->rP2PNetRegState = ENUM_NET_REG_STATE_UNREGISTERED;
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
+ 
+ 		ret = FALSE;
+ 	} else {
+@@ -1229,6 +1239,7 @@ BOOLEAN glRegisterP2P(P_GLUE_INFO_T prGlueInfo, const char *prDevName, BOOLEAN f
+ 				       ether_setup, CFG_MAX_TXQ_NUM);
+ 	if (!prDevHandler) {
+ 		DBGLOG(P2P, ERROR, "unable to allocate netdevice for p2p\n");
++		p2PFreeInfo(prGlueInfo);
+ 		return FALSE;
+ 	}
+ 	prGlueInfo->prP2PInfo->prDevHandler = prDevHandler;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_init.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_init.c
+index b365c3e3000d1a773a5d79bbb733751ebea71931..085a6af99a05cb9b31c6ccccc0710f6b52582866 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_init.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/gl_p2p_init.c
+@@ -263,12 +263,33 @@ void p2pHandleSystemResume(void)
+ /*----------------------------------------------------------------------------*/
+ BOOLEAN p2pLaunch(P_GLUE_INFO_T prGlueInfo)
+ {
++#if !CFG_SUPPORT_PERSIST_NETDEV
++	ENUM_NET_REG_STATE_T rRegState;
++	GLUE_SPIN_LOCK_DECLARATION();
++#endif
+ 
+ 	DBGLOG(P2P, TRACE, "p2pLaunch\n");
+ 
+ 	if (prGlueInfo->prAdapter->fgIsP2PRegistered == TRUE) {
+-		DBGLOG(P2P, INFO, "p2p is already registered\n");
+-		return FALSE;
++#if !CFG_SUPPORT_PERSIST_NETDEV
++		GLUE_ACQUIRE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
++		rRegState = prGlueInfo->prAdapter->rP2PNetRegState;
++		GLUE_RELEASE_SPIN_LOCK(prGlueInfo, SPIN_LOCK_NET_DEV);
++		if (rRegState == ENUM_NET_REG_STATE_UNREGISTERED) {
++			/*
++			 * A prior register_netdevice() failed and its rollback did
++			 * not complete; tear down the unregistered (and possibly
++			 * NETREG_UNREGISTERED) net_device so this retry allocates a
++			 * fresh NETREG_UNINITIALIZED instance.
++			 */
++			DBGLOG(P2P, WARN, "p2pLaunch: tearing down unregistered stale P2P instance\n");
++			p2pRemove(prGlueInfo);
++		} else
++#endif
++		{
++			DBGLOG(P2P, INFO, "p2p is already registered\n");
++			return FALSE;
++		}
+ 	}
+ 
+ 	if (!glRegisterP2P(prGlueInfo, ifname, (BOOLEAN) mode)) {
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+index 153d11fadc2cdc3a204136ede320e677b903a575..cf5b6d2640f3692f992665a3f754e53a1680b8c3 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_os.h
+@@ -265,6 +265,8 @@ extern const INT_32 mtk_sta_iface_combos_num;
+ #define GLUE_FLAG_RX             BIT(GLUE_FLAG_RX_BIT)
+ #define GLUE_FLAG_CONNECT_BIT       (12)
+ #define GLUE_FLAG_CONNECT        BIT(GLUE_FLAG_CONNECT_BIT)
++#define GLUE_FLAG_P2P_MODE_BIT      (13)
++#define GLUE_FLAG_P2P_MODE       BIT(GLUE_FLAG_P2P_MODE_BIT)
+ #define GLUE_FLAG_RX_PROCESS (GLUE_FLAG_HALT | GLUE_FLAG_RX)
+ 
+ #define GLUE_BOW_KFIFO_DEPTH        (1024)
+@@ -418,6 +420,23 @@ struct FT_IES {
+ */
+ typedef struct _GL_P2P_INFO_T GL_P2P_INFO_T, *P_GL_P2P_INFO_T;
+ 
++#if CFG_ENABLE_WIFI_DIRECT
++typedef enum _ENUM_P2P_MODE_REQ_STATE_T {
++	P2P_MODE_REQ_PENDING = 0,
++	P2P_MODE_REQ_RUNNING,
++	P2P_MODE_REQ_DONE,
++	P2P_MODE_REQ_CANCELLED,
++} ENUM_P2P_MODE_REQ_STATE_T;
++
++typedef struct _GL_P2P_MODE_REQ_T {
++	PARAM_CUSTOM_P2P_SET_STRUCT_T rSetP2P;
++	struct completion rDoneComp;
++	WLAN_STATUS rStatus;
++	ENUM_P2P_MODE_REQ_STATE_T eState;
++	UINT_32 u4RefCnt;
++} GL_P2P_MODE_REQ_T, *P_GL_P2P_MODE_REQ_T;
++#endif
++
+ struct _GLUE_INFO_T {
+ 	/* Device handle */
+ 	struct net_device *prDevHandler;
+@@ -462,6 +481,10 @@ struct _GLUE_INFO_T {
+ 
+ 	/* exclusive handoff slot for atomic cfg80211 connect requests */
+ 	PVOID pvPendingCfg80211Connect;
++#if CFG_ENABLE_WIFI_DIRECT
++	/* exclusive handoff slot for P2P/AP mode switch requests */
++	P_GL_P2P_MODE_REQ_T prPendingP2pModeReq;
++#endif
+ 
+ 	/* registry info */
+ 	REG_INFO_T rRegInfo;
