@@ -152,7 +152,7 @@ hardware access, one `pr_info_once()` stating the boot-chain assumption (or a de
 | PMIC raw | `_pmic_config_interface`, `_pmic_read_interface`, `_upmu_set_reg_value` | refused | WARN_ONCE, -EOPNOTSUPP (only the dropped DCXO probe used them) |
 | clock buffer | `clk_buf_ctrl(CLK_BUF_CONN, x)` | inert | pr_info_once "XO_WCN assumed enabled by the boot chain, as on stock" (audit §4.3) |
 | RTC 32k | `rtc_gpio_*_32k` | inert | external-combo path only |
-| EMI MPU | `emi_mpu_set_region_protection` | inert | pr_info_once (no SMC, as before) |
+| EMI MPU | `emi_mpu_set_region_protection` | inert by default; **real** with `emi_mpu` 1 or 2 (patches 0184-0195) | was pr_info_once (no SMC). Opted in, the wmt probe's region 22 call sets regions 22 and 21 (and the shim then 23 with `emi_mpu=2`) through ATF SMC 0x82000209, read back, and wlan's region 21 call only verifies region 21; the default `emi_mpu=0` only logs once (`EMI MPU not programmed (emi_mpu=0): the CONSYS memory is not fenced`) and returns 0 (WIFI_PORT_NOTES §3.8) |
 | SPM write-enable (POWERON_CONFIG_EN) | — | untouched | neither stock nor the port writes it (audit §4.3) |
 | SPM/PPM, AEE, show_stack, conn_md, cmb stub bridge, SDIO glue, `mtk_wcn_strncpy` | unchanged | inert/real as in the API port | |
 
@@ -454,7 +454,8 @@ the stock module (diff of the lists empty).
    recommends this). It aborts the power-on like the other failures.
 3. ldisc number 16 question from the API port is moot (not built for MT6739).
 4. The remaining "inert" services (clock buffer, RTC 32k, EMI MPU, SPM write-enable) rely on the boot
-   chain; check them on first boot (section p).
+   chain; check them on first boot (section p). With patches 0184-0195 the EMI MPU is programmed by the shim
+   when `emi_mpu` is 1 or 2; the default 0 leaves it to the boot chain (WIFI_PORT_NOTES §3.8).
 
 ---
 
@@ -491,6 +492,7 @@ Writes through the aliases remain only in code that is not compiled: P/mt6739.c:
 
 Untouched by design, one-time `pr_info_once` each: EMI MPU (no SMC), clock buffer (XO_WCN assumed on),
 RTC 32k (internal on SOC), and no SPM POWERON_CONFIG_EN write (neither stock nor mainline writes it).
+With patches 0184-0195 the EMI MPU is programmed when `emi_mpu` is 1 or 2; the default 0 issues no SMC (WIFI_PORT_NOTES §3.8).
 
 ---
 
@@ -776,7 +778,7 @@ clean. Nothing was run on hardware.
 | B4 IRQ drain | `btif_dma_plat.c:1014` and PIO `btif_plat.c:794/845` drain in hard IRQ while data keeps arriving | budget one vFIFO (8 KiB) / 256 B PIO per IRQ; remainder: Rx IER off, `rx_pending`, picked up by the Rx bottom half (`btif_rx_data_consummer` → same drain, `cond_resched` between chunks), IER back on only when empty; nothing found → `IRQ_NONE` (a0b29b396) | ordering: single drain function in pointer order under `g_clk_cg_spinlock` into the ring read in order; a stuck line returns `IRQ_NONE` repeatedly → IRQ core disables it, so no livelock; a zero-length step ends the loop | PIO path in tasklet context does not `cond_resched` (not used: DMA mode on MT6739) |
 | B4 clock refcount | `btif_dma_plat.c:287`, `btif_plat.c:360` counted before `clk_enable`, kept on failure | rollback on failure, no underflow on disable (a0b29b396) | count changes only with a successful enable/disable | — |
 | B4 init failures ignored | `mtk_btif.c:1358` and Tx twin ignored DMA hw init and IRQ request | propagated: open fails, WMT function-on fails; IRQ request failure undoes and falls back to PIO (a0b29b396); `kthread_create` ERR_PTR (8086d67cf) | traced `hal_btif_dma_hw_init` → `_btif_rx/tx_dma_setup` → controller setup → `_btif_init` → `btif_open` → `mtk_wcn_btif_open` → STP open → func_on | — |
-| B5 firmware EMI addresses | `mtk_wcn_consys_hw.c:837`, `stp_dbg_soc.c:216` (paged dump), `:384` (paged trace), `wmt_lib_get_fwinfor_from_emi` used firmware offsets/lengths into the 343 KiB mapping unchecked | one helper `mtk_wcn_consys_emi_range_get(offset, len)` (overflow-safe, `pr_err_once`, NULL) used by every caller, wrapper `wmt_plat_get_emi_virt_range` (fce77c4ed) | grep of every `pEmibaseaddr` / `emi_virt_addr_get` user: all go through the helper | firmware can still write anywhere in EMI it can master (EMI MPU is the boot chain's job) |
+| B5 firmware EMI addresses | `mtk_wcn_consys_hw.c:837`, `stp_dbg_soc.c:216` (paged dump), `:384` (paged trace), `wmt_lib_get_fwinfor_from_emi` used firmware offsets/lengths into the 343 KiB mapping unchecked | one helper `mtk_wcn_consys_emi_range_get(offset, len)` (overflow-safe, `pr_err_once`, NULL) used by every caller, wrapper `wmt_plat_get_emi_virt_range` (fce77c4ed) | grep of every `pEmibaseaddr` / `emi_virt_addr_get` user: all go through the helper | firmware can still write anywhere in EMI it can master (EMI MPU is the boot chain's job; with patches 0184-0195 the shim programs it when `emi_mpu` is 1 or 2, WIFI_PORT_NOTES §3.8) |
 | B5 0x408/0x40c through a 0x200 resource | `wmt_plat.h:223` DEBUG_CR1/2 read via the 0x200-byte reg[0] mapping | reads bounded by the mapped size (`mcu_size`), not read when outside; CONN debug reads only when confirmed on and no fault (fce77c4ed) | DT resource unchanged | DEBUG_CR1/2 values are lost from coredump logs (they were out-of-bounds reads) |
 | EMI reservation contract | probe accepted any region; remap truncated an unaligned or high base; a small region was cleared beyond its end | reject unaligned (2 MiB), base > 13-bit field, size < 0xd5c00 (= 512 KiB Wi-Fi/FW + 0x55c00 WMT window) before the remap write and before any clear (642b37df0) | `MTK_WCN_CONSYS_EMI_MIN_SIZE` derived from the users: FW view at +0 (Wi-Fi's first 512 KiB), WMT window `CONSYS_EMI_MEM_SIZE` at +0x80000; BUILD_BUG_ON ties them | — |
 | reset-callback lifetime | dispatch read the pointer and called it while `_unreg()` only cleared it (`wmt_lib.c:1568/1863`, wlan reg/unreg) → module text freed under an in-flight callback | rw_semaphore per kind, read-held per invocation, write-held by reg/unreg; contract in `wmt_exp.h` (eb55962a5) | see (r) and the deadlock analysis in the commit | a callback that blocks forever blocks `_unreg()` forever (by contract) |

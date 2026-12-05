@@ -376,7 +376,7 @@ not exported) compiled out; MET procfs knobs kept (they only set fields).
 | `connectivity_export_tracing_record_cmdline()` | BSP adapter | no-op (only used by the compiled-out MET markers) | no | `KERNEL_event_trace_printk` |
 | `spm_resource_req(5, 0x1f/0)` | MTK SPM: keep SoC out of deep idle/SODI | `pr_warn_once`, returns false | **yes** (no SPM idle on mainline MT6739) | `kalBoostCpu` (plat/mt6739) from `kalPerMonHandler/kalPerMonStop` |
 | `mt_ppm_sysboost_freq(BOOST_BY_WIFI, 23400000/0)` | MTK PPM CPU frequency floor | `pr_warn_once` | **yes** (perf; a cpufreq QoS request would be the equivalent) | `kalBoostCpu` |
-| `emi_mpu_set_region_protection()` + `SET_ACCESS_PERMISSON` etc. | EMI MPU region 21 via ATF SMC 0x82000209 (AP forbidden on first 512 KiB of CONSYS memory, APC 0x00b6da2d) | `pr_warn_once`, returns -ENODEV; permission word still computed identically | **yes** (protection only; see 02-soc §3) | `HifPdmaInit` (hif/ahb/mt6739) |
+| `emi_mpu_set_region_protection()` + `SET_ACCESS_PERMISSON` etc. | EMI MPU region 21 via ATF SMC 0x82000209 (AP forbidden on first 512 KiB of CONSYS memory, APC 0x00b6da2d) | `pr_warn_once`, returns -ENODEV; permission word still computed identically. With patches 0184-0195: imported from `mtk_wcn_mainline`, which sets region 21 at the wmt probe when `emi_mpu` is 1 or 2 and, for this call, only verifies that it holds these words (the default 0 returns 0 without an SMC); a failed verification refuses the Wi-Fi start (WIFI_PORT_NOTES §3.8) | **yes** (protection only; see 02-soc §3) | `HifPdmaInit` (hif/ahb/mt6739) |
 | `extern phys_addr_t gConEmiPhyBase` | BSP reserved-mem hook | must be exported by the WMT side | - | `HifPdmaInit` log + MPU call |
 | `fb_register_client/unregister`, `FB_EVENT_BLANK`, `FB_BLANK_*`, `struct fb_event` | fb notifier blank events (screen on/off policy) | registration is a no-op (pr_info), callback never runs = "screen always on" | no | `kalFbNotifierReg/UnReg` (initWlan/exitWlan), `wlan_fb_notifier_callback` |
 | `gl_compat_sched_setscheduler()` | `sched_setscheduler()` (unexported) | `sched_setattr_nocheck()` with same policy/prio, nice kept | no | `kalChangeSchedParams`; `wfdAdjustThread` (compiled out) |
@@ -442,6 +442,8 @@ Merge notes (from reading `phase2/wmt-port-notes.md`, not from building against 
   `connectivity_export_show_stack/_tracing_record_cmdline`. gen2 does not import them: its static-inline shims in
   `gl_mainline_compat.h` take precedence and warn instead of pretending success (the WMT shim returns success/0 for
   SPM and EMI MPU). Keep only one behaviour at merge if you want (recommendation: keep gen2 independent).
+  With patches 0184-0195 gen2 imports `emi_mpu_set_region_protection` from the shim (extern prototype in
+  `gl_mainline_compat.h`); the others stay local.
 
 ---------------------------------------------------------------------------------------------------
 
@@ -619,7 +621,8 @@ Full list: see `wifi7/tmp/wlan/wlan_drv_gen2.class`, `wmt_chrdev_wifi.class`.
 
 Most likely to be wrong at run time (ordered):
 1. **gConEmiPhyBase / CONSYS memory**: comes from the WMT shim (reserved-memory lookup); must be correct, and the AP
-   must not touch the first 512 KiB (EMI MPU region 21 is not programmed). Coordination item with the WMT port.
+   must not touch the first 512 KiB (EMI MPU region 21 is not programmed; with patches 0184-0195 it is, at the wmt probe, when `emi_mpu`
+   is 1 or 2, WIFI_PORT_NOTES §3.8). Coordination item with the WMT port.
 2. **wext standard handlers on wlan0** (new mapping): GET commands through the core's extra buffer were written from
    reading the code only; `iwconfig`/`iwlist` behaviour may differ in details (lengths, events). nl80211 users are not
    affected.
@@ -906,7 +909,8 @@ TRACE, the scan-done INFO line no longer prints the address. Remaining INFO/WARN
 
 - Compat shims stay local to gen2. EMI MPU region 21: one-time **pr_info** stating the assumption (not programmed; the
   boot chain leaves the range open, `phase1/02-soc-dependencies.md` §3); `spm_resource_req()` and
-  `mt_ppm_sysboost_freq()` are silent no-ops.
+  `mt_ppm_sysboost_freq()` are silent no-ops. With patches 0184-0195, when `emi_mpu` is 1 or 2, the shim sets region 21
+  at the wmt probe and this call verifies it through the shim export (WIFI_PORT_NOTES §3.8).
 - Wext table reachability (stock `CONFIG_CFG80211_WEXT` was **not set**, `kernel7/phase1/stock_kernel.config:1082`;
   ours is `=y`):
 
@@ -950,7 +954,8 @@ TRACE, the scan-done INFO line no longer prints the address. Remaining INFO/WARN
 
 ## (s) Most likely to be wrong at run time (refreshed)
 
-1. **gConEmiPhyBase / CONSYS memory** from the WMT shim; region 21 not programmed (assumption stated at run time).
+1. **gConEmiPhyBase / CONSYS memory** from the WMT shim; region 21 not programmed (assumption stated at run time;
+   programmed at the wmt probe with patches 0184-0195 when `emi_mpu` is 1 or 2, WIFI_PORT_NOTES §3.8).
 2. **NVRAM required**: a missing or wrongly sized `mediatek/mt6739/nvram/WIFI` now stops Wi-Fi (intended); bring-up
    needs the staged file or `allow_missing_nvram=1`.
 3. **Regulatory**: the device starts on the world domain (staged NVRAM country 0): 2.4 GHz 12–13 and all of 5 GHz
@@ -1011,7 +1016,7 @@ New commits (integration step):
 - Headers: only the two include paths. gen2 still does not include `mtk_wcn_mainline.h` (nor
   `connectivity_build_in_adapter.h`; only the unbuilt mt6755/mt6763 plat files do), so its local static-inline shims in
   `gl_mainline_compat.h` (`spm_resource_req`, `mt_ppm_sysboost_freq`, `emi_mpu_set_region_protection` with the
-  region-21 pr_info, `connectivity_export_show_stack`, `connectivity_export_tracing_record_cmdline`, aee/wakelock/fb
+  region-21 pr_info (an extern prototype of the shim export with patches 0184-0195), `connectivity_export_show_stack`, `connectivity_export_tracing_record_cmdline`, aee/wakelock/fb
   shims) never meet the shim module's exported definitions of the same names: no symbol is defined twice (static
   inline creates none), the signatures are identical to the shim's prototypes anyway, and `SPM_RESOURCE_*` values
   agree. None conflicts, so none was removed. `gConEmiPhyBase` is imported with the shim's type (`phys_addr_t`);
@@ -1121,7 +1126,8 @@ before wlan_drv_gen2 is loaded": func_on fails (-EIO), chip powered off; a later
 the probe directly (`gWifiProbed`, WE:516) — refused by the STP-ready check instead of touching the power-gated block;
 write `1` again.
 **(b) gConEmiPhyBase/gConEmiSize**: set in the consys probe (shim, from `memory-region`) during `wmt_drv` init; wlan
-reads `gConEmiPhyBase` only in `HifPdmaInit` (P:270; log + EMI MPU pr_info) during `wlanProbe`, after a successful
+reads `gConEmiPhyBase` only in `HifPdmaInit` (P:270; log + EMI MPU pr_info; region 21 verified through the shim with
+patches 0184-0195 when `emi_mpu` is 1 or 2) during `wlanProbe`, after a successful
 CONSYS power-on. Ordering holds (unchanged).
 **(c) Unload**: dependency order is enforced by modprobe/rmmod (wlan_drv_gen2 → wmt_chrdev_wifi → wmt_drv → btif →
 mtk_wcn_mainline). With Wi-Fi up, `rmmod wlan_drv_gen2` fails "in use"; a func-on racing rmmod is refused by

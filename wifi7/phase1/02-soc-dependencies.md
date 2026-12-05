@@ -9,7 +9,8 @@ and talk to it. Read-only work; nothing was run on the device.
 **Can CONSYS be powered up on mainline from what was recovered? Yes.** The whole platform sequence was
 rebuilt from the stock binaries, and the GPL MT6739 platform source that has since appeared in `wifi7/ref/`
 matches it instruction for instruction. Every register in it is a plain AP-side MMIO or PMIC write, plus
-one optional EL3 SMC. Mainline already contains most of the building blocks:
+the EMI MPU region sets, which go through EL3 SMCs (§3; not needed for function; done by the port with patches
+0184-0195 when `emi_mpu` is 1 or 2, off by default). Mainline already contains most of the building blocks:
 
 - the CONN power domain is bit-for-bit the MT8183 one in `mtk-pm-domains`;
 - the TOPRGU reset controller exists in `mtk_wdt` (MT6739 just needs `toprgu_sw_rst_num`);
@@ -41,7 +42,7 @@ Conventions:
 
 - `@0xNNNN` without a prefix is a `.text` offset in `stock/vendor/lib/modules/wmt_drv.ko`. `wlan@0x…` means `wlan_drv_gen2.ko`.
 - `0xc0……` is a stock 4.4 kernel address (`kernel7/phase1/stock_Image`, symbols from `stock_kallsyms.txt`).
-- ATF addresses are `atfx.py` virtual addresses.
+- ATF addresses are `atfx.py` virtual addresses: the BL31 address minus 0x44600000 (the ATF image in the dump is identical to the live one).
 - All listings are under `wifi7/phase1/analysis-soc/` (§14).
 - "Source" means `wifi7/ref/moto-kmod-connectivity/common@25bdf47d-o1-snapshot-2018-06-02/common_main/platform/{mt6739.c,include/mt6739.h,mtk_wcn_consys_hw.c}`. That is the Android-O-era MT6739 platform code; it was cross-checked against the binary, and differences are listed in §13.
 
@@ -192,12 +193,12 @@ These are identical to `CONSYS_EMI_FW_PHY_BASE`/`CONSYS_EMI_*_OFFSET` in mt6739.
   - At probe wmt ioremaps it and zeroes it (`mtk_wmt_probe` @0x5900–0x5948: `ioremap(base+0x80000, 0x55c00)`, `mmioset(…,0,0x55c00)`).
   - It is shared host/firmware memory: the "fw dbg mode" word (`wmt_plat_set_dbg_mode` @0x55f8), host/chip sync counters (offset table `mtk_wcn_emi_state_off` .data 0x178), firmware info (`wmt_lib_get_fwinfor_from_emi`), and the paged trace, paged coredump and full coredump areas.
   - Stock logs print `fw dbg mode register value(0x00000000)` (pstore line 980), which shows this window in use.
-- The rest of the 2 MiB is covered by MPU region 22 (§3). Its use is not determined.
+- The rest of the 2 MiB, up to base+0x1fffff, has no known use. EMI MPU region 22 (§3) covers [base+0x80000, base+0x1fffff]: the 343 KiB shared window and this remainder.
 
 **Mainline status.**
 
-- The base DTS (`arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts` 41–100) reserves only the pstore megabyte.
-- LK rewrites `/memory` to the full 1 GiB and adds only its own `mblock-*` children. 0x77800000–0x779fffff is therefore **ordinary System RAM under mainline**, which PORT_NOTES §3.5 notes was done deliberately.
+- The base DTS (`arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts` `reserved-memory`) reserves the pstore megabyte and, with patch 0184, this window: the node below is its last child, so the stage 1, stage 2 and Wi-Fi DTBs all reserve 0x77800000-0x779fffff.
+- LK rewrites `/memory` to the full 1 GiB and adds only its own `mblock-*` children. Without the node, 0x77800000-0x779fffff would be **ordinary System RAM under mainline**.
 - No-map is **mandatory**, not cosmetic:
   - ARM32 `ioremap()` refuses mapped RAM (`arch/arm/mm/ioremap.c:285`, `WARN_ON(memblock_is_map_memory(...))`), so the vendor `ioremap(base+0x80000)` only works on a no-map region.
   - Region 21 forbids AP accesses, so a linear mapping could cause speculative-access MPU violations.
@@ -221,41 +222,138 @@ reserved-memory {
 
 ## 3. EMI MPU
 
-The stock stack programs **two** regions, both through EL3:
+The stock system programs **three** regions, all through EL3 (SMC 0x82000209):
 
-| Region | Range | APC word | Meaning | Set by |
+| Region | Range | APC word | Meaning (D0..D7) | Set by |
 | :-- | :-- | :-- | :-- | :-- |
-| 22 | [base+0x80000, base+gConEmiSize−1] = 0x77880000–0x779fffff | 0x04b6da28 | lock=1; D0 (AP) no-protect, D1 (MD) forbidden, **D2 (CONN) no-protect**, D3–D7 forbidden | wmt `consys_emi_mpu_set_region_protection` @0x242c (probe) |
-| 21 | [base, base+0x7ffff] = 0x77800000–0x7787ffff | 0x00b6da2d | unlocked; **D0 (AP) forbidden**, D1 forbidden, D2 (CONN) no-protect, others forbidden | wlan `HifPdmaInit` wlan@0x5dc2c–0x5dc4c, log "[wlan] MPU region 21, 0x%08x - 0x%08x" |
+| 23 ("AP region") | [0x40000000, 0x40000000+DRAM size-1] = 0x40000000-0x7fffffff | 0x04ba8b68 | lock=1; D0 (AP) and D4 no-protect, D6 SEC_R_NSEC_RW, **D2 (CONN)** and D1, D3, D5, D7 forbidden (0-5-5-5-0-5-6-5) | stock kernel `emi_mpu_mod_init` 0xc0f31380 (device_initcall; the call is at 0xc0f31498-0xc0f314c8), at every boot, before any Wi-Fi module |
+| 22 | [base+0x80000, base+gConEmiSize-1] = 0x77880000-0x779fffff | 0x04b6da28 | lock=1; D0 (AP) no-protect, D1 (MD) forbidden, **D2 (CONN) no-protect**, D3-D7 forbidden (0-5-0-5-5-5-5-5) | wmt `consys_emi_mpu_set_region_protection` @0x242c, in the probe, before the remap, the ioremap and the clear |
+| 21 | [base, base+0x7ffff] = 0x77800000-0x7787ffff | 0x00b6da2d | unlocked; **D0 (AP) forbidden**, D1 forbidden, D2 (CONN) no-protect, others forbidden (5-5-0-5-5-5-5-5) | wlan `HifPdmaInit` wlan@0x5dc2c-0x5dc4c, log "[wlan] MPU region 21, 0x%08x - 0x%08x" |
 
-The decoding uses the 3-bit-per-domain layout (FORBIDDEN=5, NO_PROTECTION=0, lock = bit 26). Source mt6739.c line 998 ff. writes
-`SET_ACCESS_PERMISSON(LOCK, FORBIDDEN×5, NO_PROTECTION, FORBIDDEN, NO_PROTECTION)` for region 22 (mt6739.c:1008), which agrees.
+The decoding uses the 3-bit-per-domain layout, D0 in bits 2:0: 0 NO_PROTECTION, 1 SEC_RW, 2 SEC_RW_NSEC_R,
+3 SEC_RW_NSEC_W, 4 SEC_R_NSEC_R, 5 FORBIDDEN, 6 SEC_R_NSEC_RW. In the SMC argument, bit 26 is the lock and bits 31:27 the
+region. The value meanings come from the vendor source; ATF writes bits 23:0 and treats bit 26 only as its own software
+lock. Source mt6739.c line 998 ff. writes `SET_ACCESS_PERMISSON(LOCK, FORBIDDEN x5, NO_PROTECTION, FORBIDDEN, NO_PROTECTION)`
+for region 22 (mt6739.c:1008), which agrees. Region 23 is not in the WMT platform source: the stock kernel's own
+`emi_mpu` driver sets it (stock kernel binary). That driver has no other caller of the region set except the sysfs
+file `/sys/bus/platform/drivers/emi_mpu_ctrl/mpu_config` (0644).
+
+**Nesting.** *Inferred:* where regions overlap, the lower region number decides. On that rule region 23 is the default
+for all DRAM, and regions 21 and 22 carve the CONSYS window out of it: CONN (D2) reaches the 2 MiB window and nothing
+else, and the AP is kept off the first 512 KiB. Stock sets region 21 only at the Wi-Fi start, so until then (and in a
+session that starts Bluetooth only) CONN is forbidden from [base, base+0x7ffff] as well (the port sets it at the wmt
+probe, below). The rule is not stated in
+any source found. It rests on three design-level observations, none of them an observed denial: the stock 23-vs-22/21
+nesting only works this way; LK's stricter regions 7..17 lie inside its region 18 and would have no effect under a
+"union of permissions" rule; and
+the public MT8192 TF-A places a catch-all in a higher region than its specific protections.
 
 **Call chain.** The stock kernel's `emi_mpu_set_region_protection` @0xc04ab12c does:
 
-1. `mt_secure_call(0x82000208, 4, 0, 0)`. ATF handler at 0x5b8c writes w1 to 0x10226000+w0, i.e. **EMI_MPU+0x004 := 0**. *Inferred* name: MPU debug/violation register.
-2. `mt_secure_call_all(0x82000209, start>>16, end>>16, (region<<27)|(perm & 0x04ffffff), …)`. ATF handler at 0x5aec:
-   - rejects region > 23 and regions already locked;
-   - latches the lock bit 26;
-   - subtracts 0x4000 (the 0x40000000 DRAM base, in 64 KiB units) from start and end;
-   - writes `0x10226100+4r := start`, `0x10226200+4r := end`, `0x10226300+4r := apc & 0xffffff`.
+1. `mt_secure_call(0x82000208, 4, 0, 0)`: a dummy READ. 0x82000208 dispatches (0xa854-0xa860) to 0xb190, the READ
+   handler 0x5bbc. It returns the 32-bit word at EMI_MPU+0x004 in r0 and writes nothing. The stock kernel discards
+   it (r0 is overwritten at 0xc04ab174). What +0x004 is, and whether reading it has side effects, is unknown.
+   (0x5b8c, named here in earlier versions of this note, is the handler of 0x82000207: a raw WRITE `EMI_MPU+off := value`.)
+2. `mt_secure_call_all(0x82000209, start>>16, end>>16, (region<<27)|(perm & 0x04ffffff), ...)`. r4 repeats the
+   packed word; ATF ignores it. The stock kernel ignores the return value. ATF handler at 0x5aec, in this order:
+   1. region (bits 31:27) > 23: returns -3;
+   2. the region's ATF lock flag is set: returns -4, whatever the values, also for identical ones;
+   3. bit 26 set: sets the lock flag, a byte in a BL31 .bss table (0x4461ea88[region]; zeroed at cold boot, never
+      cleared). This happens **before** the range check, and bit 26 is never written to hardware;
+   4. start = end = 0: SA = EA = 0 are written as they are (this is how a region is cleared);
+   5. otherwise 0x4000 (the 0x40000000 DRAM base in 64 KiB units) is subtracted from both; end < start returns -3,
+      with the lock flag of step 3 already set on an unprogrammed region;
+   6. writes `0x10226100+4r := SA`, then `0x10226200+4r := EA`, then `0x10226300+4r := word & 0xffffff`, each after
+      `dsb sy`, and returns 0.
 
-   Listing: `analysis-soc/atf_emimpu_handlers.dis.txt`.
+   There is no DRAM-bounds or secure-memory check. Listing: `analysis-soc/atf_emimpu_handlers.dis.txt`.
 
-For base 0x77800000, region 22 therefore becomes SA 0x3788, EA 0x379f, APC 0xb6da28.
+**SMC rules** (ATF disassembly, all verified there):
+- From an AArch32 caller only the 0x8200020x IDs work; the 0xc200020x forms return -1 (0xffffffff).
+- Only r0 (`res.a0`) is meaningful; a1..a3 come back stale.
+- 0x82000207 and 0x82000208 bound the offset by 0x91c only and check no alignment. An EL3 fault ends in a `wfi`
+  loop (0x157e4): the CPU hangs.
+- The lock is ATF software state only. A locked region cannot be set again until the next reset (-4), but
+  0x82000207 could still overwrite its registers.
+- ATF programs nothing at boot and locks nothing in advance. Apart from the three SiP handlers, its only EMI MPU
+  code is the AMMS (modem) handlers 0xe084/0xe270, which program region 6, unlocked, at run time on a modem request.
 
-**Does the bootloader leave it open?**
+For base 0x77800000, region 22 therefore becomes SA 0x3788, EA 0x379f, APC 0xb6da28; region 21 SA 0x3780, EA 0x3787,
+APC 0xb6da2d; stock region 23 (SMC arguments 0x4000, 0x7fff, 0xbcba8b68) SA 0, EA 0x3fff, APC 0xba8b68.
 
-- LK's only EMI MPU writer (0x4601af4c, log "LK set emi mpu region protection…") is called solely from the modem loader 0x4602159c (`apmd1_smem`, `md1md3_smem`, …). `lkx.py xref` shows a single caller.
-- ATF's only MPU code is the AMMS (modem) handler.
-- Nothing programs a region over 0x77800000 before the kernel does. In a recovery boot LK loads no modem and sets no regions at all.
+**What the boot chain programs.**
 
-**Mainline: nothing is required for function.** *Inferred:* addresses outside every MPU region are unrestricted (standard MediaTek EMI MPU behaviour). Neither stock region grants CONN anything it would otherwise lack: region 22 forbids other masters, and region 21 *removes* AP access. Optionally reproduce both regions for parity with an `arm_smccc_smc(0x82000209, sa>>16, ea>>16, (r<<27)|apc, …)` call from the consys glue:
+- **LK, normal boot**: regions 7..20, through the same SMC 0x82000209. The writer 0x4601af4c (log "LK set emi mpu
+  region protection...") has one caller, at 0x460218d6 in the modem loader (function from 0x460210cc, which contains
+  0x4602159c; `lkx.py xref`). It loops over a table at 0x46081438. The LK console of two normal boots (`kernel7`
+  trials 2 and 5b, logs not committed) shows identical ranges. Regions 7..18 are locked, 19 and 20 are not. **All 14
+  words forbid D2.** Expected read-back: SA and EA = (address - 0x40000000) >> 16, APC = logged word & 0xffffff.
 
-- `CONFIG_HAVE_ARM_SMCCC=y` in the built `.config`;
-- the handlers were verified in the live ATF.
+  | Region | Range | apc (logged) | D0..D7 | Content | Read-back SA, EA, APC |
+  | :-- | :-- | :-- | :-- | :-- | :-- |
+  | 7 | 0x66600000-0x6660ffff | 0x3c96db64 | 4-4-5-5-5-5-5-4 | modem image part | 0x2660, 0x2660, 0x96db64 |
+  | 8 | 0x62000000-0x6325ffff | 0x4496db64 | 4-4-5-5-5-5-5-4 | modem image (ROM) | 0x2200, 0x2325, 0x96db64 |
+  | 9 | 0x64800000-0x65c8ffff | 0x4c96db44 | 4-0-5-5-5-5-5-4 | modem image | 0x2480, 0x25c8, 0x96db44 |
+  | 10 | 0x63c00000-0x6400ffff | 0x5416db64 | 4-4-5-5-5-5-5-0 | modem image | 0x23c0, 0x2400, 0x16db64 |
+  | 11 | 0x69000000-0x696fffff | 0x5c96db64 | 4-4-5-5-5-5-5-4 | md1dsp | 0x2900, 0x296f, 0x96db64 |
+  | 12 | 0x69700000-0x69c4ffff | 0x6416db44 | 4-0-5-5-5-5-5-0 | md1dsp | 0x2970, 0x29c4, 0x16db44 |
+  | 13 | 0x65c90000-0x6650ffff | 0x6c16db44 | 4-0-5-5-5-5-5-0 | modem image | 0x25c9, 0x2650, 0x16db44 |
+  | 14 | 0x69000000-0x69c4ffff | 0x7416db44 | 4-0-5-5-5-5-5-0 | padding split | 0x2900, 0x29c4, 0x16db44 |
+  | 15 | 0x66600000-0x6660ffff | 0x7c16db44 | 4-0-5-5-5-5-5-0 | padding split | 0x2660, 0x2660, 0x16db44 |
+  | 16 | 0x66520000-0x6652ffff | 0x8416db44 | 4-0-5-5-5-5-5-0 | padding split | 0x2652, 0x2652, 0x16db44 |
+  | 17 | 0x66540000-0x6656ffff | 0x8c16db44 | 4-0-5-5-5-5-5-0 | padding split | 0x2654, 0x2656, 0x16db44 |
+  | 18 | 0x62000000-0x71ffffff | 0x94ba8b60 | 0-4-5-5-0-5-6-5 | whole 256 MiB modem block | 0x2200, 0x31ff, 0xba8b60 |
+  | 19 | 0x76000000-0x76bfffff | 0x9816db40 | 0-0-5-5-5-5-5-0 | CCB, unlocked | 0x3600, 0x36bf, 0x16db40 |
+  | 20 | 0x72000000-0x720fffff | 0xa016db40 | 0-0-5-5-5-5-5-0 | AP-MD1 share, unlocked | 0x3200, 0x320f, 0x16db40 |
 
-This is only safe with the no-map reservation, because of region 21. Recommendation: **skip in phase 1**, keep as a hardening item.
+- **LK, recovery boot**: no modem is loaded, so *inferred* no region is set.
+- **ATF**: nothing at boot (above); region 6 only for the modem at run time, which the port never requests.
+- **Preloader**: regions 0..5 are **unknown**; nothing in the repository shows whether it uses any.
+- So on a normal boot no region over 0x77800000 is known to be set before the kernel, and regions 21..23 are empty
+  unless something unknown sets them. The port reads the table on the device (WIFI_PORT_NOTES §3.8, `emi_mpu_state`).
+
+**Domains.** D0 = AP is verified (`MPU_DOMAIN_ID_AP = 0`). Everything else about the master-to-domain map is set by
+the preloader or by reset defaults, is not in the repository and cannot be read from the normal world (the DEVAPC
+MAS_DOM registers are secure-only; a read raises SPI 142). *Inferred (strong):* CONSYS is D2, and no AP-side DMA master
+(AP_DMA with the PDMA and BTIF channels, MSDC0, USB20) is in D2. The two bases: stock ran all of them under region
+23, which forbids D2 on all DRAM outside the window; and the port has run them since Rev 24 on reclaimed memory of the
+modem block that only LK region 18 covers (D2 forbidden), including an 808 MiB fill-and-verify. Neither is an
+observed blocked access.
+
+**Uncovered addresses** allow access: verified for D0 (the port runs from all of DRAM with no region 23) and for
+CONSYS (Wi-Fi worked in the port with no region over the window), assuming the preloader left nothing there.
+**Unknown**:
+- whether an all-zero region (SA = EA = APC = 0) is inert, or covers 0x40000000-0x4000ffff with every domain
+  NO_PROTECTION (on the lower-wins rule an empty region 0..22 would then open that 64 KiB to D2; stock had the same
+  exposure);
+- whether the region registers survive a reset;
+- what the hardware does to a violating access (blocked, bus error, hang), and the hardware register widths and end
+  inclusiveness;
+- what EMI_MPU+0x004 is.
+
+**Violation reporting** (stock `mpu_check_violation`). The status is plain MMIO in CEN_EMI 0x10219000:
+- EMI_MPUS +0x1f0: master ID [15:0] = AXI ID << 3 | port, port [2:0] = 0 APMCU, 1 MM, 2 INFRA, 3 MDMCU, 4 MDDMA,
+  5 MFG; CONNSYS is master 0x12 (port 2, AXI 0x2); region [20:16]; domain [24:21]; out of range [28:27];
+  read/write [30:29] (1 = write, 2 = read).
+- Address = EMI_MPUT (+0x1f8) + ((EMI_MPUT_2ND (+0x1fc) & 0xf) << 32) + 0x40000000.
+- Clear: 0xffffffff to +0x160+4d and 3 to +0x200+4d for d = 0..7, then 0x80000000 to +0x1f0.
+- SPI 144, level low, goes to Linux; ATF has no handler. Stock showed `mt_emi_mpu` with count 0 (§7).
+
+**Mainline.** Nothing is required for function: Wi-Fi ran in the port with no region over the window. The earlier
+version of this note said that neither stock region gives CONN anything it would otherwise lack. That holds for 21
+and 22 alone, but it misses region 23: stock took all DRAM outside the window away from CONN, and 21/22 gave the
+window back. Stock therefore did confine the CONN MCU; reproducing only 21 and 22 would not.
+
+**What the port does** (patches 0184-0195; design, modes and evidence in WIFI_PORT_NOTES §3.8). The default
+`emi_mpu=0` programs nothing. Opted in, the shim `mtk_wcn_mainline` programs region 22 from the stock wmt-probe call
+(the stock word without the lock, 0x00b6da28) and region 21 right after it, at the same probe, and with `emi_mpu=2`
+then region 23 over all DRAM with **only D2 forbidden** (word 0x00000140, unlocked), not the stock word. Stock sets
+region 21 at wlan init (`HifPdmaInit`, the Wi-Fi start); the port keeps that call but only verifies the region there.
+The reasons: every 0x82000209 of the port runs with CONSYS confirmed stopped, which a Wi-Fi start cannot promise
+(CONSYS may run for Bluetooth), and region 23 must never stand without 21 and 22, as it did on stock until the first
+Wi-Fi start. Nothing on the AP side maps the first 512 KiB, so setting region 21 early takes nothing away. It uses
+only 0x82000208 (at stock-read offsets) and 0x82000209, never 0x82000207, and only on a machine that is MT6739 with
+SMCCC conduit SMC. This remains safe only with the no-map reservation, because region 21 forbids the AP.
 
 ---
 
@@ -455,7 +553,7 @@ Failure handling at step 16: after 10 misses the code prints 0x10007018, 0x10006
 | SPI 112 | btif idx 0 | line 39: "mtk btif irq", count 1 | stock BTIF `_btif_irq_reg` 0xc071274c | flags from DT cell |
 | SPI 108 | btif idx 1 | line 40: "mtk btif tx dma irq", ~3900 | BTIF DMA | — |
 | SPI 109 | btif idx 2 | line 41: "mtk btif rx dma irq", ~4700 | BTIF DMA | — |
-| SPI 144 | emi idx 1 | line 21: mt_emi_mpu, 0 | EMI MPU driver (n/a for mainline) | — |
+| SPI 144 | emi idx 1 | line 21: mt_emi_mpu, 0 | EMI MPU driver. Port: the shim's violation handler "mtk_emi_mpu", Wi-Fi DTB only (patches 0184-0195, §3) | level low |
 
 - Mainline writes these as `<GIC_SPI n IRQ_TYPE_LEVEL_LOW>`. The root `interrupt-parent = <&sysirq>` in `mt6739.dtsi` inverts polarity as on stock.
 - The vendor code reads cell [2] raw and passes it to `request_irq`: 8 = IRQF_TRIGGER_LOW, consistent.
@@ -513,7 +611,7 @@ Imports were taken from `nm -u` on each module (listings `analysis-soc/*.nm.txt`
 | CONSYS power glue (`clk "conn"`, regulators, EMI globals `gConEmiPhyBase/gConEmiSize`) | wmt, wlan | **Yes** | §2, §4.4, §5 |
 | PMIC register API (`connectivity_export_pmic_set_register_value/config_interface/read_interface`) | wmt | Yes (VCN18 SW_OP_EN); others for parity | Shim that maps the six field IDs (table in §4.2) to `regmap_update_bits` on the pwrap regmap; drop the 0x701E/0x7000 co-clock detect |
 | Clock buffer (`connectivity_export_clk_buf_ctrl`) | wmt | No (no-op on stock in this configuration) | Stub returning 0 |
-| EMI MPU (`emi_mpu_set_region_protection`) | wmt, wlan | No | Stub, or `arm_smccc_smc(0x82000209, …)` |
+| EMI MPU (`emi_mpu_set_region_protection`) | wmt, wlan | No (protection only) | `arm_smccc_smc(0x82000209, ...)` with the checks of §3; done by the port with patches 0184-0195 when `emi_mpu` is 1 or 2 (§3) |
 | RTC 32k (`rtc_gpio_enable_32k`) | wmt combo path only | No | Stub |
 | conn_md bridge (`mtk_conn_md_bridge_reg/unreg/send_msg`) | wmt (LTE IDC coexistence with the modem; `CONFIG_MTK_CONN_MD=y`) | No | Stub returning 0 (no modem stack on mainline) |
 | Combo/build-in adapter (`wmt_export_platform_bridge_register/unregister`, `wmt_export_mtk_wcn_cmb_sdio_disable_eirq`, `wmt_export_mtk_wcn_sdio_irq_flag_set`, `mtk_wcn_cmb_sdio_pm_cb/_data`, `wifi_irq`, `connectivity_export_mmc_io_rw_direct`, `sdio_*`) | wmt SDIO/external-combo paths | No | Stubs; compile out the SDIO HIF (otherwise wmt needs `CONFIG_MMC` for `sdio_*`) |
@@ -534,7 +632,7 @@ Imports were taken from `nm -u` on each module (listings `analysis-soc/*.nm.txt`
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | EMI reservation 0x77800000 | dynamic reserved-memory + `RESERVEDMEM_OF_DECLARE` → `gConEmiPhyBase` | absent; region is System RAM | static `no-map` node + `memory-region` + `of_reserved_mem_lookup` in consys probe | S | High |
 | EMI remap | INFRACFG_AO+0x380 \|= base>>21 \| BIT13 | infracfg syscon exists | regmap write in consys probe | S | High |
-| EMI MPU regions 21/22 | SMC 0x82000209 via kernel `emi_mpu` | none | skip (optional SMC) | S | Medium (inferred "open by default") |
+| EMI MPU regions 21/22/23 | SMC 0x82000209 via kernel `emi_mpu` (23 at boot, 22 at wmt probe, 21 at Wi-Fi start) | none | not needed for function; with patches 0184-0195 the port programs 22 and then 21 at the wmt probe with `emi_mpu` 1 or 2 (21 only verified at the Wi-Fi start), and a D2-only region 23 after them with 2; the default 0 programs none (§3) | S | High for the SMC path; the domain map and overlap rule are inferred (§3) |
 | CONN power domain | stock clk pg `pg_conn` → `spm_mtcmos_ctrl_conn` | `mtk-pm-domains` supports the identical MT8183 domain; no MT6739 data; `MTK_SCPSYS_PM_DOMAINS` off | add `mt6739-pm-domains.h` (CONN only, `BUS_PROT_WR_IGN`), binding header, SPM syscon node; port replaces `clk "conn"` with `pm_runtime_get_sync` | M | High |
 | SPM POWERON_CONFIG_EN | set by boot firmware (no kernel write) | same | verify; optionally write 0x0b160001 if bit 0 is clear | S | Medium |
 | CONN MCU reset | TOPRGU+0x18 bit 12, key 0x88 | `mtk_wdt` reset controller, MT6739 `toprgu_sw_rst_num` missing | add `rst_num` + binding define + `#reset-cells`; port uses `reset_control_assert/deassert` | S | High |
@@ -712,7 +810,7 @@ Run each check with Wi-Fi **up**, then with Wi-Fi **down** (`svc wifi disable`; 
 | 6 | 0x18070008, 0x18070110 (only while up) | 0x00000699; bit 18 set |
 | 7 | PMIC 0x1a58, 0x1a5a, 0x1b1c, 0x1b2a, 0x1b1e, 0x1b24, 0x1b88, 0x1b8a, 0x1b90, 0x1c1c | `OP_EN`/`OP_CFG`/`EN` bits as in §4.2, vsel [9:8] = 1. **Also capture them right after boot before Wi-Fi starts**: this answers "what LK leaves on". |
 | 8 | PMIC 0x788 (DCXO_CW00) bits [5:3], 0x44a bit 0 | expected `XO_EXTBUF2_MODE` = 3, `RG_SRCLKEN_IN3_EN` = 1, permanently. Confirms the §4.3 inference. `cat` the clkbuf `clk_buf_ctrl` sysfs node (`find /sys -name clk_buf_ctrl`) for the driver's view. |
-| 9 | EMI MPU: `cat` the emi_mpu `mpu_config` attribute (`find /sys -name mpu_config`) | R21/R22 ranges as in §3; after boot and before Wi-Fi, **no region covering 0x77800000** |
+| 9 | EMI MPU: `cat` the emi_mpu `mpu_config` attribute (`find /sys -name mpu_config`) | R23 over all DRAM (APC 0xba8b68) from boot, R22 from the wmt probe, R21 only after the first Wi-Fi start, R07..R20 as in §3 (LK). An earlier version expected "no region covering 0x77800000" before Wi-Fi; that was wrong, region 23 covers it. |
 | 10 | Clean early `dmesg` right after boot: `dmesg \| grep -E "CONNADP\|PHY layout\|consys"` | `reserve_memory_consys_fn: … base: 0x77800000, size: 0x200000`. The pstore copy is bit-flipped. |
 | 11 | `cat /sys/kernel/debug/clk/clk_summary`, `/proc/interrupts` with Wi-Fi off | `pg_conn` 0; IRQ 233 freed |
 | 12 | pinmux of GPIO142–153 right after boot, before wmt starts (`mt_gpio` node in gpio_state.txt) | mode 1 already set by the bootloader |
@@ -721,6 +819,8 @@ Run each check with Wi-Fi **up**, then with Wi-Fi **down** (`svc wifi disable`; 
 ### On the first mainline boot with the glue (before turning Wi-Fi on)
 
 Read the same registers through debugfs/regmap: items 1–3, 5, 7, 8 and 12. Then power on and confirm that the chip-ID poll returns 0x699 within 10 tries.
+
+The EMI MPU table (item 9) is read on mainline with `cat /sys/module/mtk_wcn_mainline/parameters/emi_mpu_state` (patches 0184-0195, in every mode; plan in WIFI_PORT_NOTES §10.3).
 
 ---
 
@@ -740,8 +840,14 @@ Read the same registers through debugfs/regmap: items 1–3, 5, 7, 8 and 12. The
 | SPM POWERON_CONFIG_EN set by firmware | **Inferred** | no kernel or module writer found |
 | EMI address 0x77800000 | **Verified** (with bit-flip caveat) | DT allocation constraints + LK mblocks + pstore line 7 + PORT_NOTES §3.5 |
 | EMI remap formula and register | **Verified** | @0x2838; source (binary drops the redundant `& 0x1fff`) |
-| EMI MPU regions 21/22: values and SMC path | **Verified** | wmt, wlan, kernel, ATF disassembly; source macro for region 22 |
-| "No MPU region covers CONSYS memory before the kernel; MPU not needed" | **Inferred** | LK writer only called by the modem loader; ATF only AMMS; default-allow semantics assumed |
+| EMI MPU regions 21/22/23: values, call sites and SMC path; ATF handler order (lock before range check, -3/-4) | **Verified** | wmt, wlan, stock kernel, ATF disassembly; source macro for region 22 (§3) |
+| LK programs regions 7..20 (all forbid D2) on a normal boot; ATF programs nothing at boot | **Verified** | LK and ATF disassembly; two LK console logs (§3) |
+| Regions 0..5 at kernel entry (preloader) | **Unknown** | not analysed; read on the device (`emi_mpu_state`) |
+| No region over the CONSYS window before the kernel; regions 21..23 empty at entry | **Inferred** | nothing found that programs them; not yet read on the device |
+| Uncovered addresses unrestricted; MPU not needed for function | **Verified** for D0 and CONSYS by live port runs | assumes the preloader left nothing there |
+| Overlap rule "lower region number wins" | **Inferred** | stock 23-vs-22/21 nesting, LK 7..17 inside 18, public MT8192 TF-A (§3) |
+| CONSYS = D2; no AP-side DMA master in D2 | **Inferred (strong)** | stock ran everything under a D2-forbidden region 23; the port has run on reclaimed memory under LK region 18 since Rev 24. The master-to-domain map itself (preloader) is not provable. |
+| All-zero region inert; region registers survive a reset; hardware response to a violation; meaning of EMI_MPU+0x004 | **Unknown** | §3 |
 | Contents of the first 512 KiB (CONN private) | **Inferred** | region-21 permissions; never mapped by the AP |
 | Regulators needed and states | **Verified** | regulator_summary + disassembly. VCN33_BT is always on with CONSYS: verified in code. |
 | Rail state at kernel entry | **Unknown** | §12 item 7 |

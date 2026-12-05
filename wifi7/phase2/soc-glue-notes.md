@@ -216,6 +216,9 @@ switches CONN explicitly. The exact sequence is in §5a.
 
 ## 4. Reserved memory: 2 MiB no-map at 0x77800000
 
+The node is in the base board tree (`mt6739-skyroam-solis-lite.dts`, the last child of `reserved-memory`, patch 0184),
+so the stage 1, stage 2 and Wi-Fi DTBs all reserve the window; the trial-3 boot cited below ran a tree without it.
+
 **Inside declared RAM.**
 - LK rewrites `/memory` to 0x40000000 + 0x40000000 (live FDT :221-227; PORT_NOTES §3.2/§3.5). The base DTS
   placeholder `memory@40000000` is matched by libfdt's "/memory" lookup.
@@ -603,7 +606,7 @@ board file. `reset_control_get(dev, "conn")` on consys resolves `reset-names` in
 | :-- | :-- | :-- | :-- | :-- |
 | SPM POWERON_CONFIG_EN, SPM+0x000 = 0x0b160001 (bit 0 = SPM register write enable; key 0x0b16) | set by preloader/ATF/LK and never cleared | no literal 0x0b16000x or `movt #0xb16` in stock_Image; the vendor write is commented out (mt6739.c:453-454) | SPM writes ignored: the CONN power-on ack poll times out after 1 s and `pm_runtime_resume_and_get` returns -ETIMEDOUT at the first Wi-Fi power-on (§5a). scpsys itself prints nothing. | stock #1; mainline: read SPM+0x0 through the SPM syscon regmap in debugfs |
 | 26 MHz XO_WCN (PMIC DCXO XO_EXTBUF2 mode 3, `RG_SRCLKEN_IN3_EN` = 1) | preloader enables it permanently; stock `clk_buf_ctrl(CONN)` only records the request | audit §4.3 (`clk_buf_ctrl` @0xc04d7b70, `clk_buf_init_pmic_swctrl` @0xc04d91c0); mainline has no clock-buffer driver | CONSYS has no clock: the chip-ID poll (0x699) fails | stock #8 (PMIC 0x788 [5:3], 0x44a bit 0); mainline: the same PMIC registers through the pwrap regmap |
-| EMI MPU | no region covers 0x77800000 before the kernel; access outside regions is unrestricted | LK's only MPU writer is called only by the modem loader; ATF only handles AMMS (audit §3) | CONSYS EMI accesses blocked: firmware download or shared-memory failures | stock #9 (`mpu_config` after boot, before Wi-Fi) |
+| EMI MPU (state at entry; with patches 0184-0195 the shim programs regions 21-23 itself when `emi_mpu` is 1 or 2, off by default, WIFI_PORT_NOTES §3.8) | no region covers 0x77800000 before the kernel; access outside regions is unrestricted | LK programs regions 7..20 from the modem loader only, all outside the window; ATF programs nothing at boot (audit §3) | a region over the window: CONSYS EMI accesses blocked, and the shim refuses to program (wmt probe fails in `emi_mpu` 1 and 2) | mainline: `emi_mpu_state` (WIFI_PORT_NOTES §10.3); stock #9 |
 | RF pinmux GPIO142-153 mode 1, SRCLKENA GPIO56/57/136 mode 1 | bootloader muxes them; stage-2 pinctrl does not change modes | live gpio_state.txt; stock never claims them | no RF link to the MT6625LN | stock #12; mainline: `/sys/kernel/debug/pinctrl/*/pinmux-pins` and the mode registers |
 | INFRACFG_AO+0x380 (EMI remap) | 0 at kernel entry on a cold boot; the vendor driver programs it in probe | — | none: the driver programs it before the first power-on, and CONN is never powered before that (§5a) | stock #3; mainline: infracfg syscon regmap |
 
@@ -638,7 +641,7 @@ overlaps below are where a future base revision is most likely to conflict.
   - `solis_wifi.config` also overrides `CONFIG_LOCALVERSION` ("-solis" -> "-solis-wifi7").
 - If the base series later moves `#reset-cells` into the .dtsi, drop it from the wifi board (dtc would not complain
   about the duplicate, but it is redundant).
-- The stage-1/2 DTBs gain disabled nodes, and their phandles from 0x0a up shift by one (§11). The overlay is
+- The stage-1/2 DTBs gain disabled nodes and the CONSYS reservation (§4), and their phandles from 0x0a up shift by one (§11). The overlay is
   unaffected, since libufdt resolves labels to paths.
 
 ## 10. First hardware boot: checks in order (read-only first)

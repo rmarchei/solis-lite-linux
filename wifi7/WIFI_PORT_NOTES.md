@@ -23,8 +23,9 @@ Commits that are not on `wifi` are always labelled as such:
 | `wifi` tip | `b830251e495d3111176c1168a77f763129e89200` |
 | `wifi` tree | `5c9f32648bb10d52539efa813b292d2fee8d4be7` |
 | Base | Tag `solis-base-r7` = 61ada060a, tree `9aeb7a546ab98d296afc4baa6309d19b524aa9ac` = `v7.3.6-pristine` (tree `bc4caf7c84845bbd19117a4986759bb29508a0c0`) + `base-patches/0001-0016`. These are a byte-identical snapshot of outer-repository commit `385747ccdd57efd1769696ecde0938d8818d3ed6` ("kernel7: Stage 2 (Rev 7) eMMC/pinctrl/PMIC/RTC verified live (Trial #4)"), `kernel7/patches/`. |
-| Patches | `patches/0017` … `patches/0171`: 155 patches (series, `README.md`, `AUDIT-FIX-MAP.txt`). Groups: import 0017-0024 (8), SoC glue 0025-0029 (5), BTIF + WMT 0030-0065 (36), Wi-Fi 0066-0105 (40), config 0106 (1), audit & hardware fixes 0107-0171 (65). |
-| sha256 of `patches/SHA256SUMS` | `e8539893a664c679871f096a2901e13b05e20f35d11d4abeed6bb8bdaef99cba` |
+| Original handover patches | `patches/0017` … `patches/0171`: 155 patches (series, `README.md`, `AUDIT-FIX-MAP.txt`). Groups: import 0017-0024 (8), SoC glue 0025-0029 (5), BTIF + WMT 0030-0065 (36), Wi-Fi 0066-0105 (40), config 0106 (1), audit & hardware fixes 0107-0171 (65). |
+| Current patch series | 180 patches (0017-0196). The unified kernel applies 74 base patches and 168 Wi-Fi/BT patches. |
+| Handover sha256 of `patches/SHA256SUMS` | `e8539893a664c679871f096a2901e13b05e20f35d11d4abeed6bb8bdaef99cba` |
 | sha256 of `base-patches/SHA256SUMS` | `a401d35dd9a6041822bbcbcf9fe053c8801fac78099c5c8b78c135b909b0edf3` |
 | Kernel release | `7.3.6-solis-wifi7`. MODVERSIONS is off, so the zImage, the DTB and the modules of one build belong together (§7.4). Every module's vermagic is `7.3.6-solis-wifi7 SMP mod_unload ARMv7 p2v8` (`out/RELEASE.txt`). |
 | Toolchain | `arm-linux-gnueabi-gcc (GCC) 14.2.0` from `../kernel7/toolchain` (`env.sh`). The build is deterministic (`KBUILD_BUILD_TIMESTAMP`, `SOURCE_DATE_EPOCH`, `LOCALVERSION=`). |
@@ -58,17 +59,17 @@ Commits that are not on `wifi` are always labelled as such:
 
 **State.**
 - **Live Step 1 (`preflight_only=1`, read-only) PASSED on physical Solis Lite silicon** (`logs_trial_step1/` on `04679dea4`, and clean re-check `logs_trial_step1_recheck/` on `9ad76c4a6`):
-  - Read-only `[CONSYS preflight]` passed with **0 `MISMATCH` lines** and **0 fault latches**; `consys@77800000` reserved cleanly with `/proc/iomem` hole; `mmcblk0/force_ro = 1`; `conn off-0`; all 4 VCN rails off at exact voltages; all 15 CONSYS/WB pins (GPIO56, 57, 136, 142–153) confirmed mode 1 via `/sys/kernel/debug/pinctrl/*/pins`.
+  - Read-only `[CONSYS preflight]` passed with **0 `MISMATCH` lines** and **0 fault latches**; `consys@77800000` reserved cleanly with `/proc/iomem` hole; `mmcblk0/force_ro = 1`; `conn off-0`; all 4 VCN rails off at exact voltages; all 15 CONSYS/WB pins (GPIO56, 57, 136, 142-153) confirmed mode 1 via `/sys/kernel/debug/pinctrl/*/pins`.
   - Clean `rmmod wmt_drv btif mtk_wcn_mainline` completed with `rc=0` in 1.7 ms; device rebooted cleanly back to Stock Android 8.1.
 - **Live Step 2 PASSED on physical MT6739 + MT6625LN silicon (`b830251e4`, Codex explicit `GO` on `e05a4dcb…`, `logs_trial_step2/`):**
   - **58/58 hard checks passed (`exit 0`, `0` kernel warnings, `Not tainted`, `0` regulatory warnings, `0` forbidden/trouble strings).**
   - **Pre-check & normal load:** `consys@77800000` reserved with `/proc/iomem` hole, `mmcblk0/force_ro = 1`, `conn off`, normal `modprobe` chain (`mtk_wcn_mainline -> wmt_drv -> wmt_chrdev_wifi -> wlan_drv_gen2`), `EMI remap INFRACFG_AO+0x380: old 0x00000000, vendor value 0x000023bc`, `iw reg set DE` accepted with zero subband-truncation warnings.
   - **Cycle 1 ON & dual-band live scan:** `CONSYS-HW-PWR-ON finish(0)`, `retry(8)consys chipId(0x00000699)`, `SOC_CONSYS.E2 (0x8b00/0x8a00)`, both ROM patches downloaded (`ROMv2_lm_patch_1_1_hdr.bin` `1/2` + `1_0` `2/2`, `frag(320, 724) ok` + `frag(180, 891) ok`), `WIFI_RAM_CODE_6755`, 1024-byte NVRAM (`NVRAM 5G Enable(1)`), `ProductID: 0x6571 FwVer: 0xb01.8d`, `wlan0` registered, `WMT turn on WIFI success!`, `conn` active, `vcn18`/`vcn33_bt`/`vcn33_wifi` `use=1` (`vcn28` released). Live `iw dev wlan0 scan` found **14 APs** (**10 on 2.4 GHz**, **4 on 5 GHz**: 2437, 2442, 2457, 2462, 2472, 5180, 5220 MHz; raw scan kept strictly in gitignored `logs_trial_step2/`).
   - **Cycle 1 OFF -> Cycle 2 ON/OFF -> unload:** Clean `CONSYS-HW-PWR-OFF finish(0)`, `WMT turn off WIFI OK!`, `wlan0` gone, `conn off`, all `vcn*` rails `use=0`. Cycle 2 cleanly powered CONSYS back on (`chipId 0x00000699`, both ROM patches re-downloaded from WMT's cached patch list `frag(320, 724) ok` + `frag(180, 891) ok`, `WIFI_RAM_CODE_6755` + NVRAM reloaded, `wlan0` up), then powered cleanly back off (`conn off`, `vcn* use=0`). Clean `modprobe -r` unloaded all 5 modules (`lsmod` empty, `Not tainted`, `0` warnings; `vsnprintf` and `vfree` bugs fixed in Patch `0168` verified gone). Patch `0169` I2C parity ran 67 clean I2C1 transfers on `leds-et6034a` (`CLOCK_DIV = 0x0404`, `CONTROL = 0x032c`, `dma->main`) with 0 errors. Device rebooted cleanly back to Stock Android (`para = 75d35621…`).
-  - **Early-boot freeze stability update (Patch `0169` — 12/12 consecutive freeze-free boots):**
-    - Following Step 2 on `b830251e4`, two 5-boot automated recovery stability batches (10 additional boots, 35 s live hold each, 167 I2C1 transfers/boot, gitignored `logs_trial_stability/`) plus Step 2 and the Rev 14 Debian+Wi-Fi live boot all booted cleanly with **0 freezes (12/12 consecutive clean boots since Patch `0169`**, vs ~31–37% pre-`0169` freeze rate).
+  - **Early-boot freeze stability update (Patch `0169` - 12/12 consecutive freeze-free boots):**
+    - Following Step 2 on `b830251e4`, two 5-boot automated recovery stability batches (10 additional boots, 35 s live hold each, 167 I2C1 transfers/boot, gitignored `logs_trial_stability/`) plus Step 2 and the Rev 14 Debian+Wi-Fi live boot all booted cleanly with **0 freezes (12/12 consecutive clean boots since Patch `0169`**, vs ~31-37% pre-`0169` freeze rate).
     - Patch `0170` live boot telemetry confirmed `armpll_ll con0=0xb00001e1 con1=0x811244ec (~949999 kHz) mcucfg_mux=0x100 ckdiv1=0x0` and `mtk-wdt inherited: mode 0x5d length 0x5000 status 0x0 req_mode 0x3a0033 req_irq_en 0x3a0030`.
-  - **Patch `0172`–`0173` & Unified `kernel7` Rev 14–15 Debian 13.8 + Wi-Fi (STA + AP) LIVE PASS:**
+  - **Patch `0172`-`0173` & Unified `kernel7` Rev 14-15 Debian 13.8 + Wi-Fi (STA + AP) LIVE PASS:**
     - Patch `0172` (`patches/0172-wlan_gen2-stop-dumping-RegInfo-aucMacAddr-in-glLoadNvram.patch`, verified by `WLAN-0c` in `tools/test-wlan-regression.py`) removes `DBGLOG_MEM8_IE_ONE_LINE(INIT, INFO, "RegInfo", ...)` in `glLoadNvram()`, eliminating both the unit MAC leak to `dmesg`/`pstore` and a `REG_INFO_T` over-read.
     - Patch `0173` (`patches/0173-wlan_gen2-align-WIPHY_FLAG_PS_ON_BY_DEFAULT-with-initial-firmware-PS.patch`, verified by `WLAN-0d` in `tools/test-wlan-regression.py`) preserves `WIPHY_FLAG_PS_ON_BY_DEFAULT` in `gl_init.c` and `gl_p2p.c` when `CFG_INIT_POWER_SAVE_PROF != ENUM_PSP_CONTINUOUS_ACTIVE` under `CFG_SUPPORT_PWR_MGT`, keeping cfg80211's `wdev->ps` aligned with firmware's initial `ENUM_PSP_FAST_SWITCH` so `iw dev wlan0 get power_save` reports `Power save: on` initially and the very first `iw dev wlan0 set power_save off` immediately transitions the firmware to `CAM (0)`.
     - The unified `kernel7` Rev 14 build (`../kernel7/boot_mainline7_debian_wifi.img` `b674a9ae…` + blob-free `debian.img` `851134be…`) passed Codex `GO` and live silicon testing (STA scan 16 APs + AP `hostapd` `ap0` ch 6 + clean teardowns). Rev 15 (`38981621…` + `2fda12ed…`) passed Codex `GO` and live silicon verification of Patch `0173` (`initial: Power save: on` -> first `set power_save off` logged `Set Wi-Fi PS mode to CAM (0)` -> `set power_save on` logged `Set Wi-Fi PS mode to FAST PS (2)`), `wifi_white` LED hook, and battery/charger telemetry. See `../kernel7/PORT_NOTES.md`.
@@ -81,6 +82,7 @@ Commits that are not on `wifi` are always labelled as such:
   - 17 findings: 12 from the audit (B1-B6, I1-I6) and 5 minors from the port's internal review (M1-M5). B1 was fixed by the base rebase and the amended config commit (0106); I6 by the bring-up notes and 0124; all others by the audit-fix commits.
   - 8 follow-ups found by the port's own review: F1-F8 (§1.3), including the two late items F7 (reset-bound text, 0132) and F8 (pre-flight launcher guard, 0133). F3 was refuted.
   - 27 commits: 14 audit fixes (0107-0120), 4 WMT follow-ups (0121-0124), 6 WLAN audit fixes (0125-0130), 1 WLAN follow-up (0131) and 2 late WMT commits (0132-0133).
+- **EMI MPU fence of the CONSYS MCU (patches 0184-0195): built and checked statically, not yet run on hardware, off by default.** The default `emi_mpu=0` programs nothing and issues no SMC on its own. Opted in through `/etc/modprobe.d`, `emi_mpu=1` programs the stock regions 21 and 22 through ATF (22 without the ATF lock), and `emi_mpu=2` also region 23 over all DRAM with only D2 (CONSYS, inferred) forbidden, provided LK's `orig_dram_info` confirms the DRAM end; in these two modes a region that cannot be set and read back fails the Wi-Fi/CONSYS start (fail closed). The CONSYS window is reserved in the stage 1, stage 2 and Wi-Fi trees alike. Design, lifecycle per mode and evidence levels: §3.8. Risks: §10.1 R4, R21-R23. Hardware verification plan (not executed): §10.3. Settled and open decisions: §10.4. Which report lines stop the radios: §3.8 "Report and start-script contract".
 - The author does not give a GO; that is the auditor's call.
 
 **Evidence classes used throughout.**
@@ -116,6 +118,7 @@ Commits that are not on `wifi` are always labelled as such:
    - None of these may appear: "NOT confirmed", "fault latched", "deliberately leaked", "still busy after", "Maybe has a consys power on issue".
 9. After `printf 0`: CONN is off in `pm_genpd_summary`, and the vcn18, vcn33_bt and vcn33_wifi use counts are back to 0.
 10. Set the country (`iw reg set XX`) before associating. TX power is not limited by the regulatory core (§5).
+11. EMI MPU (patches 0184-0195): the default `emi_mpu=0` needs no setting and programs nothing; §10.3 opts into 1, then 2.
 
 ---
 
@@ -136,7 +139,7 @@ How the "Verification" column was done, unless a row says more:
 | B2 | CONN SPM power-on/off confirmation fails open in both directions:<br>- generic scpsys accepts either ack clearing;<br>- the shim accepted a single bit on ON;<br>- rail votes were released and POWER_OFF recorded after a failed shutdown;<br>- bookkeeping was cleared after a failed disable. | **Fixed differently** (why: see the Verification cell) | "misc: mediatek: mtk_wcn_mainline: confirm CONN power transitions with both SPM acks, latch faults (14a3aad8e, 0107)"<br>"wmt: consys: account every rail operation individually (3c1bdc4d2, 0108)"<br>"wmt: keep CONSYS rails and WMT state while CONN is not confirmed off (f0cb577ca, 0109)"<br>"wmt: core: a failed hardware reset fails the whole-chip reset step (755ba7683, 0120)" | **Why "differently"**: the generic `mtk-pm-domains` code is left untouched. Its off-poll still ends when either bit clears (soc-glue §1.4 D2). Instead the shim adds its own confirmation on top of genpd, with the rules in §3.4:<br>- **on**: both acks set within 1 s;<br>- **off**: `GENPD_NOTIFY_OFF` plus both acks clear within 1 s;<br>- otherwise a file-static `conn_fault` latches. While it is latched, rails stay on, WMT does not record POWER_OFF, and power-on and reset refuse until a confirmed off.<br>**Checked**: re-read `mtk_wcn_conn_wait_acks`, `mtk_wcn_conn_off_locked`, `mtk_wcn_conn_retry_off_locked`, `mtk_wcn_mainline_conn_pwr_on/off` and the probe-time ack check (`drivers/misc/mediatek/mtk_wcn_mainline.c`), plus `g_pwr_off_unconfirmed` in `wmt_core.c:1057-1191`. The failure table is in wmt-port-notes §(l). | The 1 s bound and the meaning of the two acks are unverified on hardware. Stock waits without any bound (S). Mainline still clears PWR_ON_2ND before PWR_ON on power-off (D1, stock does the reverse). A domain that never confirms off keeps the CORE rails on until reboot (intended). A faulted unbind leaks regulator handles on purpose (wmt-port-notes §(m)). |
 | B3 | WLAN PDMA can start with an invalid DMA address and outlive its mapping:<br>- failed clock lookup ignored;<br>- PDMA marked enabled early;<br>- `dma_mapping_error` ignored on RX/TX;<br>- stop on timeout only masks the IRQ;<br>- 36-bit DMA mask on ARM32. | **Fixed** | "wlan: ahb: PDMA - fail setup errors, never start on a bad address, prove the engine idle (be620732d, 0125)" | **Checked: matches the description.**<br>**Setup**:<br>- `glSetHifInfo()` now returns -errno. It looks up the `wifi-dma` clock once per binding and checks the ioremaps; `wlanNetCreate()` then fails the start (`gl_init.c:2346`).<br>- `HifPdmaInit()` checks the clock, the AP-DMA ioremap, the mask and the buffer, and proves the channel idle. Only then, as its last two statements, does it set `DmaOps` and `fgDmaEnable` (`ahb_pdma.c:270-341`).<br>**Address**:<br>- the mask is 32 bits (`DMA_MASK_BITS 32`, `ahb_pdma.c:94`);<br>- there is one bounce buffer, mapped once with `dma_mapping_error` checked;<br>- it is refused if `pa + size - 1 > DMA_BIT_MASK(32)` (`HifPdmaBufGet`, `:204-255`).<br>No per-transfer mapping remains, and caller or stack memory is never a DMA target.<br>**Transfer** (`HifAhbDmaXfer`, `ahb.c:840`):<br>- size and clock are checked before the engine is touched;<br>- after INT or the 5 s timeout: mask, ack, bounded EN poll;<br>- then `HifPdmaReset()`: warm RST=1 with a 1000 µs poll, then hard RST=2, 1 ms, RST=0 with a 100 µs poll (`ahb_pdma.c:729`);<br>- the clock is gated and the buffer synced back only when EN reads 0.<br>**Quarantine** (when EN never clears): `HifPdmaQuarantine()` keeps the clock reference and leaves the buffer mapped and allocated. `WlanDmaFatalErr` then refuses every transfer and register access, and the chip-reset trigger runs. The next `HifPdmaInit()` must prove the channel idle again. `glResetHif()` enables the clock around its own idle proof. | EN is the only idle indicator; the meaning of `DEBUG_STATUS` is unknown. A channel that never stops keeps Wi-Fi off until reboot. Each data-port transfer costs a memcpy (at most 89 600 B), and there is one extra allocation at platform probe. Transfers are serialised by having one HIF owner context at a time, as on stock (`AP_DMA_HIF_LOCK` is a no-op). **Coordinator's decision**: the engine uses one module-lifetime bounce buffer, so that caller-owned or stack memory is never a DMA target and nothing is unmapped under a possibly running engine (§1.4 item 3). |
 | B4 | BTIF: unbounded spin loops, unbounded IRQ FIFO drain, clock refcount leak, ignored init failure. | **Fixed** | "btif: bound the DMA polls and the IRQ drains, fix the clock refcount, propagate init failures (70acc0070, 0112)"<br>"wmt, btif: kthread_create() failure is an ERR_PTR, not NULL (bfab63055, 0118)" | **Polls**: `readx_poll_timeout_atomic`, 1 µs period, 1 ms bound (`BTIF_DMA_POLL_TIMEOUT_US`, `btif_dma_plat.c:416-432`). The bound comes from mainline `mtk-uart-apdma.c` (same AP-DMA VFF block, 100 µs) with a 10x margin.<br>**IRQ drain**: budget of one vFIFO (8 KiB) or 256 B in PIO (`BTIF_PIO_RX_BUDGET`, `btif_plat.c:750`). The rest is deferred with Rx IER off and `rx_pending` set; IER is re-enabled only when empty.<br>**Clock count**: changes only after a successful enable or disable.<br>**Init errors**: propagated up to function-on (wmt-port-notes §(q) B4). | A DMA channel that needs more than 1 ms to reset now fails the open (none is known). The PIO path in tasklet context does not `cond_resched`; MT6739 uses DMA mode. |
-| B5 | WMT fault reporting can fault the AP:<br>- firmware-supplied EMI addresses unchecked (`mtk_wcn_consys_hw.c`, `stp_dbg_soc.c` paged dump and paged trace);<br>- MCU debug reads at 0x408/0x40c through a 0x200-byte DT resource. | **Fixed** | "wmt: validate firmware-supplied EMI ranges; no CONN debug reads outside the mapping or the domain (c28cff69d, 0110)" | **EMI ranges**: one overflow-safe helper, `mtk_wcn_consys_emi_range_get(offset, len)` (`mtk_wcn_consys_hw.c:989`). It returns NULL, logged once, unless the whole range is inside the 0x55c00-byte window. Every user was re-found with `git grep`: `wmt_lib_get_fwinfor_from_emi` (`wmt_lib.c:2268-2302`), paged dump and paged trace (`stp_dbg_soc.c:251`, `:409`), and the control words and dynamic dump.<br>**Debug reads**: DEBUG_CR1/CR2 are skipped when outside `mcu_size` (`stp_dbg_soc.c:535`). CONN registers are read only when `mtk_wcn_mainline_conn_confirmed_on()` (`stp_dbg_soc.c:510`, `mtk_wcn_consys_hw.c:1071`). | The firmware can still write anywhere it can master, because the EMI MPU is not programmed (§3.8, §9.4). DEBUG_CR1/2 no longer appear in coredump logs. The DT resource stays at 0x200 (the stock DT). |
+| B5 | WMT fault reporting can fault the AP:<br>- firmware-supplied EMI addresses unchecked (`mtk_wcn_consys_hw.c`, `stp_dbg_soc.c` paged dump and paged trace);<br>- MCU debug reads at 0x408/0x40c through a 0x200-byte DT resource. | **Fixed** | "wmt: validate firmware-supplied EMI ranges; no CONN debug reads outside the mapping or the domain (c28cff69d, 0110)" | **EMI ranges**: one overflow-safe helper, `mtk_wcn_consys_emi_range_get(offset, len)` (`mtk_wcn_consys_hw.c:989`). It returns NULL, logged once, unless the whole range is inside the 0x55c00-byte window. Every user was re-found with `git grep`: `wmt_lib_get_fwinfor_from_emi` (`wmt_lib.c:2268-2302`), paged dump and paged trace (`stp_dbg_soc.c:251`, `:409`), and the control words and dynamic dump.<br>**Debug reads**: DEBUG_CR1/CR2 are skipped when outside `mcu_size` (`stp_dbg_soc.c:535`). CONN registers are read only when `mtk_wcn_mainline_conn_confirmed_on()` (`stp_dbg_soc.c:510`, `mtk_wcn_consys_hw.c:1071`). | Outside the window the firmware is limited only by the EMI MPU. With patches 0184-0195 the opt-in `emi_mpu=2` forbids D2 (CONSYS, inferred) on all DRAM outside the window, as stock did; this is stock parity, not verified on hardware, and with the default `emi_mpu=0` or with `1` the firmware can still write anywhere it can master (§3.8, §9.4, §10.1 R4). DEBUG_CR1/2 no longer appear in coredump logs. The DT resource stays at 0x200 (the stock DT). |
 | B6 | WLAN teardown without owning the halt lock: `wlanRemove` ignores the 3 s `kalHaltLock` timeout and unlocks unconditionally; probe does not check `kthread_run`. | **Fixed** | "wlan: teardown - quiesce entries, own the halt lock, check thread creation (9109f3bca, 0126)" | **Checked: matches, with one harmless gap.**<br>**Quiesce flag** `kalSetHalted()`/`kalIsHalted()` (`WRITE_ONCE` + `smp_mb` / `READ_ONCE`, `gl_kal.c:4327-4336`). It is checked:<br>- first in `kalIoctl()` (`gl_kal.c:1692`);<br>- through `GLUE_QUIESCE_RETURN(-ENETDOWN)` in the cfg80211 ops of both wiphys (27 + 28 uses);<br>- in the vendor commands, TDLS, wext and private gates, SIOCDEVPRIVATE and xmit, which drops.<br>The one op without the check is `mtk_cfg80211_mgmt_tx_cancel_wait`, an unimplemented stub that returns -EINVAL and touches nothing.<br>**`wlanRemove()` order** (`gl_init.c:3606-3698`):<br>1. IRQ freed;<br>2. flag set;<br>3. `glQuiesceEntries()`: `synchronize_net`, rtnl, both wiphy mutexes;<br>4. `kalHaltLockDrain()`: waits in 1 s slices, reports every 5 s, never proceeds without the lock;<br>5. main thread stopped, then `glResetHif` and `wlanAdapterStop`;<br>6. `kalHaltUnlock()` as owner.<br>`kalHaltUnlock()` refuses a non-owner with `WARN_ON_ONCE` (`gl_kal.c:4272`).<br>**Threads**: `kthread_run` is `IS_ERR`-checked, and failure unwinds through `THREAD_START_FAIL` (`gl_init.c:3163-3179`). Later probe failures quiesce, drain and stop the same way (`:3385-3397`). | By design, teardown waits as long as an owner holds the lock, and reports every 5 s. The worst case is about 35 s for a `kalIoctl` owner. The WMT waits around it: a function-off waiter gives up after 12 s and abandons the op to `mtk_wmtd`, which never recycles it while it still runs. The chip-reset HW_RST wait is now 90 s, and a reset never overlaps another (§1.3 F1, F2). |
 
 ### 1.2 Important
@@ -173,12 +176,12 @@ These items were not in the auditor's list:
 | :-- | :-- | :-- | :-- | :-- | :-- |
 | F1 | A WMT op is returned to the free queue when its waiter times out, or when a reset wakes it, while `mtk_wmtd` still holds it queued or is running it. It is then handed out twice, its parameters are overwritten, and results are written into a returned waiter's stack. Raised by the WLAN worker; open at the audit. | **Fixed** | "wmt: lib: never recycle a WMT op that mtk_wmtd can still touch (2796b80f9, 0121)" | **Checked: matches.**<br>**Owner states** of a synchronous op, under `wmt_op_own_lock` (`wmt_lib.c:930-1063`): FREE → QUEUED → RUNNING → DONE, or ABANDONED.<br>**Who frees it**:<br>- DONE: the waiter.<br>- ABANDONED while still queued: `mtk_wmtd` drops it without running it (`wmt_lib_op_start`).<br>- ABANDONED while running: `mtk_wmtd` frees it after the handler and logs "finished after its waiter gave up … discarded" (`wmt_lib_op_finish`).<br>**Other rules**:<br>- `wmt_lib_state_init` completes a drained, never-run op with -1, or frees it if it was abandoned.<br>- A late successful FUNC_ON is undone by an asynchronous FUNC_OFF.<br>- The reset "kick" only completes the signal of an op in RUNNING (`wmt_lib_kick_current_op`).<br>- Ops whose parameters point into the waiter's memory (REG_RW, EFUSE_RW, LPBK, CMD_TEST, BGW_DS, ADIE_LPBK_TEST, FLASH_PATCH_DOWN, ANT_RAM_DOWN) are abandoned only while queued. A running one is waited for. | **Vendor pattern, kept**: after a *successful* wait the op is already back in the FIFO free queue when callers read its integer result fields. 15 other allocations would have to come first (16 ops). A waiter on a running caller-memory op waits without its own bound, relying on the handler's STP/WMT command timeouts. |
 | F2 | The HW_RST wait (2 s) was shorter than the Wi-Fi function-off inside it and the op queued in front of it. Every timeout queued another HW_RST, and they ran one after another after RESET_END_FAIL. | **Fixed** | "wmt: reset: bound the HW_RST wait by the real worst case, never queue overlapping resets (2af1db5ed, 0122)" | **Checked: matches.**<br>- `MAX_HW_RST_TIME` = 90 000 ms (`core/include/wmt_lib.h:114`). The derivation is in the comment: queueing about 35 s + Wi-Fi function-off about 35 s + CONSYS power cycle with fault retries about 16 s = 86 s.<br>- `wmt_lib_cmb_rst` (`wmt_lib.c:2004`) leaves the loop on -ETIMEDOUT (abandoned attempt). It retries only attempts that ended with an error, at most 10 times.<br>- The SW_RST wait stays `MAX_FUNC_ON_TIME` (18.5 s). | The 90 s is derived, not measured. "RESET_END_FAIL at the latest about 90 s after RESET_START" (contract point 5) holds when an attempt is abandoned. With errors returned and retried, the code's bound is 10 × (GPIO_STATE 2 s + HW_RST 90 s + SW_RST 18.5 s) plus the RESET_START dispatch (§1.5 item 1). |
-| F3 | A registered callback read twice (check, then call) | **Refuted**: already covered by 141e04875 (0113). The cleanup is in 3b5265fb5 (0123). | "wmt: reset: exactly one RESET_END per RESET_START, one reset at a time (3b5265fb5, 0123)" | `wmt_cdev_rstmsg_snd` reads `fDrvRst[i]` once into a local, with `wmt_msgcb_rwsem` held for reading. reg/unreg take it for writing (`wmt_lib.c:1764-1800`, `:2115-2150`). | — |
+| F3 | A registered callback read twice (check, then call) | **Refuted**: already covered by 141e04875 (0113). The cleanup is in 3b5265fb5 (0123). | "wmt: reset: exactly one RESET_END per RESET_START, one reset at a time (3b5265fb5, 0123)" | `wmt_cdev_rstmsg_snd` reads `fDrvRst[i]` once into a local, with `wmt_msgcb_rwsem` held for reading. reg/unreg take it for writing (`wmt_lib.c:1764-1800`, `:2115-2150`). | - |
 | F4 | Every RESET_START must be followed by exactly one RESET_END or END_FAIL. Before: overlapping resets, END to callbacks registered mid-reset, START before the previous END. | **Fixed** | 3b5265fb5 (0123) (above) | **Checked: matches.**<br>- `wmt_rst_lock` (trylock; a second trigger gets ONGOING) spans START..END.<br>- A per-type bit `wmt_rst_started` is set when START is delivered. END/END_FAIL goes only to types whose bit is set (test-and-clear).<br>- reg and unreg clear the bit under the write lock.<br>- Every path out of the retry loop reaches the END send.<br>Contract point 5 is in `include/wmt_exp.h`. | A registration removed between START and END gets no END, by design. The WLAN side then ends its adaptor state itself (`glResetUninit` → `wifi_reset_abort`, I1). |
 | F5 | Read-only pre-flight report before the first CONSYS write, and a mode in which the stack writes nothing (auditor request, I6) | **New** | "misc: mediatek: read-only CONSYS pre-flight report at probe, pre-flight-only mode (67795daf9, 0124)" | **Checked: matches, with the notes in §1.5.** What it reads, where it runs, what the mode blocks and which writes still happen: §10.2 TA3. | The expected values are inferences from the stock analysis. The read of SPM POWERON_CONFIG_EN is supported only by a stock string; its call site was not traced. |
-| F6 | The vendor's unbounded `-EAGAIN` loop around the Wi-Fi RAM code request (found while checking the Wi-Fi fixes against the code, §1.4 item 4) | **Fixed** | "wlan: firmware - bound the -EAGAIN retry of the Wi-Fi RAM code request (79fdb6883, 0131)" | **Checked: matches.** At most 10 tries (`WLAN_FW_EAGAIN_RETRIES`) with 100 ms between them (`WLAN_FW_EAGAIN_DELAY_MS`, `gl_kal.c:133-195`). The final failure fails the Wi-Fi start. | — |
+| F6 | The vendor's unbounded `-EAGAIN` loop around the Wi-Fi RAM code request (found while checking the Wi-Fi fixes against the code, §1.4 item 4) | **Fixed** | "wlan: firmware - bound the -EAGAIN retry of the Wi-Fi RAM code request (79fdb6883, 0131)" | **Checked: matches.** At most 10 tries (`WLAN_FW_EAGAIN_RETRIES`) with 100 ms between them (`WLAN_FW_EAGAIN_DELAY_MS`, `gl_kal.c:133-195`). The final failure fails the Wi-Fi start. | - |
 | F7 | The documented reset bound ("RESET_END_FAIL at the latest about 90 s") did not match the code's retry loop (found by this document, §1.5 item 1) | **Fixed** (comments only) | "wmt: correct the documented whole-chip reset bound (comments only) (45d9be49e, 0132)" | **Checked on `wifi`.** Contract point 5 in `include/wmt_exp.h` now states: 90 s after an abandoned attempt; otherwise up to 10 attempts of 2 + 90 + 18.5 s, "about 10 x 110.5 s (~18 min)" plus the RESET_START dispatch. `core/include/wmt_lib.h:94-114` says the 90 s is "Derived from those estimates, not measured" and that it bounds one attempt only. No code line changed. | The bound is derived, not measured. |
-| F8 | In pre-flight mode the in-kernel launcher still attempted the FW-log-mode EMI write and logged two error lines; nothing was written (found by this document, §1.5 item 5) | **Fixed** | "wmt: in-kernel launcher: skip the FW log mode write in pre-flight mode (2b280819b, 0133)" | **Checked on `wifi`.** `wmt_dev_launcher_init()` (`linux/wmt_dev.c:1092-1094`) now checks `mtk_wcn_mainline_preflight_only()` first and logs only `in-kernel launcher: pre-flight mode, FW log mode word untouched`. | — |
+| F8 | In pre-flight mode the in-kernel launcher still attempted the FW-log-mode EMI write and logged two error lines; nothing was written (found by this document, §1.5 item 5) | **Fixed** | "wmt: in-kernel launcher: skip the FW log mode write in pre-flight mode (2b280819b, 0133)" | **Checked on `wifi`.** `wmt_dev_launcher_init()` (`linux/wmt_dev.c:1092-1094`) now checks `mtk_wcn_mainline_preflight_only()` first and logs only `in-kernel launcher: pre-flight mode, FW log mode word untouched`. | - |
 
 Fixed while working on the list: "wmt: wmt_conf: do not store an uninitialised value for a bad number (dee4a6cdb, 0116)" and "wmt: stop the STP timers synchronously before their owners go away (94313d863, 0119)". Also, inside 70acc0070 (0112), the BTIF PIO Rx chunk accounting and the Tx zero-length retry loop.
 
@@ -223,11 +226,11 @@ The dependency chain is taken from `.modinfo depends=` (wlan-port-notes §(v)); 
 
 | Module | Depends on | Role | Exports |
 | :-- | :-- | :-- | :-- |
-| `mtk_wcn_mainline.ko` (`drivers/misc/mediatek/mtk_wcn_mainline.c`) | — | **New.** Stands in for BSP-only kernel services, and contains the real MT6739 CONSYS glue: reserved memory, CONN power domain with confirmation, MCU reset, EMI remap, the six PMIC fields, SPM ack reads. Everything else is an inert stand-in that logs once: clock buffer, EMI MPU, RTC 32k, conn_md, AEE, SPM/PPM. It also holds the read-only pre-flight report and the `preflight_only` parameter (67795daf9, 0124). | 62 |
+| `mtk_wcn_mainline.ko` (`drivers/misc/mediatek/mtk_wcn_mainline.c`) | - | **New.** Stands in for BSP-only kernel services, and contains the real MT6739 CONSYS glue: reserved memory, CONN power domain with confirmation, MCU reset, EMI remap, the six PMIC fields, SPM ack reads. Everything else is an inert stand-in that logs once: clock buffer, RTC 32k, conn_md, AEE, SPM/PPM. It also holds the read-only pre-flight report and the `preflight_only` parameter (67795daf9, 0124), and, from patches 0184-0195, the EMI MPU regions through ATF, the `emi_mpu` and `emi_mpu_state` parameters and the platform driver for the central EMI node with its violation handler (§3.8). | 70 |
 | `btif.ko` (`drivers/misc/mediatek/btif/`) | mtk_wcn_mainline | Vendor BTIF UART + AP-DMA driver. It carries STP, the WMT command channel, to CONSYS. Wi-Fi data does not go through it. | 13 |
 | `wmt_drv.ko` (`connectivity/wmt/`) | btif, mtk_wcn_mainline, zlib_deflate | Vendor WMT common driver: CONSYS power sequencing (`platform/mt6739.c`, `mtk_wcn_consys_hw.c`), STP mux, ROM-patch download, whole-chip reset, plus the in-kernel loader and launcher (§2.3). | 78, identical to stock |
 | `wmt_chrdev_wifi.ko` (`connectivity/wlan/adaptor/`) | wmt_drv | `/dev/wmtWifi` (major 153). Its writes `0`/`1`/`A`/`P`/`S` switch Wi-Fi power and mode. | 3 |
-| `wlan_drv_gen2.ko` (`connectivity/wlan/gen2/`) | wmt_drv, wmt_chrdev_wifi, mtk_wcn_mainline | gen2 cfg80211 driver. It owns two wiphys (station; P2P/AP), registered at module load. The HIF is AHB at 0x180f0000 plus an AP-DMA channel and SPI 234. It also handles NVRAM and firmware load and the MAC address, and follows the regulatory domain. | — |
+| `wlan_drv_gen2.ko` (`connectivity/wlan/gen2/`) | wmt_drv, wmt_chrdev_wifi, mtk_wcn_mainline | gen2 cfg80211 driver. It owns two wiphys (station; P2P/AP), registered at module load. The HIF is AHB at 0x180f0000 plus an AP-DMA channel and SPI 234. It also handles NVRAM and firmware load and the MAC address, and follows the regulatory domain. | - |
 
 `modprobe wlan_drv_gen2` loads the whole chain. Unload order is the reverse. `rmmod wlan_drv_gen2` is refused while Wi-Fi is up, by "wlan: gen2: no rmmod while Wi-Fi is up; undo the wiphys when module init fails (a00c94ae0)".
 
@@ -311,7 +314,7 @@ After the port:
 | :-- | :-- | :-- |
 | BT, GPS, FM function drivers (stock `bt_drv.ko`, `gps_drv.ko`, FM) | Not imported. The WMT side keeps their hooks, with the vendor-Kconfig emulation of `MTK_FMRADIO`, `COMBO_GPS` and `COMBO_BT` so the WMT code paths match stock. | wmt-port-notes §(c) |
 | conn_md / LTE coexistence | The conn_md bridge is a stub in the shim: `mtk_conn_md_bridge_send_msg` returns `CONN_MD_ERR_OTHERS`. gen2 builds with `CFG_WMT_LTE_COEX_HANDLING=0`, as stock did, and there is no ABI hazard. | `mtk_wcn_mainline.c` §K; wmt-port-notes §(o) |
-| EMI MPU programming (stock regions 21 and 22 via ATF SMC 0x82000209) | Not done. Both shims log the assumption once. | §3.8 |
+| Stock EMI MPU region 23 word (0x04ba8b68: D1, D2, D3, D5, D7 forbidden, D6 limited, locked) | Not reproduced. With the opt-in `emi_mpu=2` (patches 0184-0195) the port's region 23 forbids only D2, unlocked; with `emi_mpu` 1 or 2 regions 21 and 22 are programmed as on stock, region 22 without the ATF lock. The default `emi_mpu=0` programs none. | §3.8 |
 | Android interfaces: `/dev/stpwmt`, `/dev/wmtdetect`, `/dev/btif`, BGW netlink, STP_DBG genl, `/proc/driver/wmt_aee` | Behind `MTK_COMBO_LEGACY_UAPI` (default n) | §9.1 |
 | Android Wi-Fi HAL vendor nl80211 commands and events; nl80211 testmode | `MTK_COMBO_WIFI_ANDROID_VENDOR` and `NL80211_TESTMODE` (default n) | §9.1 |
 | N_MTKSTP tty line discipline (`stp_uart.c`) | Not built for MT6739. A stub keeps its two exports. | "wmt: do not build the N_MTKSTP line discipline for the BTIF-only MT6739 (cff096219)" |
@@ -331,26 +334,26 @@ Stock addresses: `@0x…` is an offset in the stock `wmt_drv.ko`, `0xc0…` an a
 
 | # | Register / action | Value | Delay | Stock evidence (S) | Port: where, how (C) | Status |
 | :-- | :-- | :-- | :-- | :-- | :-- | :-- |
-| 1-2 | PMIC 0x1a58 bit 0 (VCN18_EN), 0x1a5a bit 0 (VCN18_SW_OP_EN) | 1, 1 | — | `vcn18_ctrl` @0x24d4/@0x24e0 | CORE vote → `mt6739.c` rail function. Shim field writes through the pwrap regmap. | Wrapper writes work: L (Trial #4 PMIC readback). These fields were never written live: U. |
-| 3 | regulator vcn18 | 1.8 V, enable | — | @0x24f8 | `devm_regulator_get("vcn18")`; DT fixed 1.8 V | C |
-| 4 | regulator vcn33_bt | 3.3 V, enable (also for Wi-Fi only) | — | @0x2528; vendor source mt6739.c (02 §4.2) | same | C |
-| 5-6 | PMIC 0x1b1e bit 1, 0x1b24 bit 1 (VCN33 HW0 OP_EN/CFG) | 0, 0 | — | @0x255c/@0x2568 | shim fields | C / U |
-| 7 | — | — | udelay(150) | @0x5c2c (constant ÷ 322122) | `udelay(150)` | S / C |
-| 8 | `clk_buf_ctrl(CONN, 1)` | no register write on stock | — | 02 §4.3 | inert, logs once | I (XO_WCN left on by the preloader) |
-| 9 | PMIC 0x1b8a bit 1, 0x1b90 bit 1 (VCN28 HW0) | 0, 0 | — | @0x2b2c | shim fields, checked | C / U |
-| 10 | regulator vcn28 (efuse read) | 2.8 V, enable | — | @0x5798 → @0x2d2c | EFUSE vote | C |
-| 11 | TOPRGU 0x10007018: assert CONN MCU reset | `\|= 0x88000000 \| BIT(12)` | — | @0x28b4 | `reset_control_assert`. mtk_wdt does the same RMW (soc-glue §2). | S / C |
-| 12 | spm_clk_gating | empty | — | @0x2e14 | empty | S |
-| 13a-b | SPM 0x1000632c PWR_ON (bit 2), then PWR_ON_2ND (bit 3) | set | — | 0xc08b3be4/…bfc | `pm_runtime_resume_and_get(pd)` → `scpsys_power_on` | S / C |
+| 1-2 | PMIC 0x1a58 bit 0 (VCN18_EN), 0x1a5a bit 0 (VCN18_SW_OP_EN) | 1, 1 | - | `vcn18_ctrl` @0x24d4/@0x24e0 | CORE vote → `mt6739.c` rail function. Shim field writes through the pwrap regmap. | Wrapper writes work: L (Trial #4 PMIC readback). These fields were never written live: U. |
+| 3 | regulator vcn18 | 1.8 V, enable | - | @0x24f8 | `devm_regulator_get("vcn18")`; DT fixed 1.8 V | C |
+| 4 | regulator vcn33_bt | 3.3 V, enable (also for Wi-Fi only) | - | @0x2528; vendor source mt6739.c (02 §4.2) | same | C |
+| 5-6 | PMIC 0x1b1e bit 1, 0x1b24 bit 1 (VCN33 HW0 OP_EN/CFG) | 0, 0 | - | @0x255c/@0x2568 | shim fields | C / U |
+| 7 | - | - | udelay(150) | @0x5c2c (constant ÷ 322122) | `udelay(150)` | S / C |
+| 8 | `clk_buf_ctrl(CONN, 1)` | no register write on stock | - | 02 §4.3 | inert, logs once | I (XO_WCN left on by the preloader) |
+| 9 | PMIC 0x1b8a bit 1, 0x1b90 bit 1 (VCN28 HW0) | 0, 0 | - | @0x2b2c | shim fields, checked | C / U |
+| 10 | regulator vcn28 (efuse read) | 2.8 V, enable | - | @0x5798 → @0x2d2c | EFUSE vote | C |
+| 11 | TOPRGU 0x10007018: assert CONN MCU reset | `\|= 0x88000000 \| BIT(12)` | - | @0x28b4 | `reset_control_assert`. mtk_wdt does the same RMW (soc-glue §2). | S / C |
+| 12 | spm_clk_gating | empty | - | @0x2e14 | empty | S |
+| 13a-b | SPM 0x1000632c PWR_ON (bit 2), then PWR_ON_2ND (bit 3) | set | - | 0xc08b3be4/…bfc | `pm_runtime_resume_and_get(pd)` → `scpsys_power_on` | S / C |
 | 13c | SPM 0x180 and 0x184 bit 1 | poll until both set | stock: unbounded | 0xc08b3c14-…c30 | genpd: both, 10 µs / 1 s. Then the shim waits again for **both** set, 1 s. Otherwise it runs the off path and returns -EIO. | C; the bound is U |
-| 13d-f | 0x32c CLK_DIS:=0, ISO:=0, RST_B:=1 | — | — | 0xc08b3c34-…c60 | genpd, same order | S / C |
-| 13g | INFRACFG_AO 0x100012a4 (bus-protect CLR) | 0x6000, no ack wait | — | 0xc08b3c78 | `BUS_PROT_WR_IGN` | S / C |
-| 14 | — | — | udelay(10) | @0x5ce0 | same | S / C |
+| 13d-f | 0x32c CLK_DIS:=0, ISO:=0, RST_B:=1 | - | - | 0xc08b3c34-…c60 | genpd, same order | S / C |
+| 13g | INFRACFG_AO 0x100012a4 (bus-protect CLR) | 0x6000, no ack wait | - | 0xc08b3c78 | `BUS_PROT_WR_IGN` | S / C |
+| 14 | - | - | udelay(10) | @0x5ce0 | same | S / C |
 | 16 | CONN MCU 0x18070008 | read until 0x00000699, at most 10 tries | msleep(20) per miss | @0x2640; stock boot log: first read 0x0 | Same loop, but **fails with -ETIMEDOUT** (stock returned 0). Reached only with CONN confirmed on. | C |
-| 18 | CONN MCU 0x18070110 (ACR) | `\|= BIT(18)` | — | @0x2204 | same | S / C |
-| 20 | TOPRGU 0x10007018: release | `(v & ~BIT(12)) \| 0x88000000` | — | @0x28b4 | `reset_control_deassert` | S / C |
-| 21 | — | — | msleep(20) | @0x5d6c | same | S / C |
-| 22 | IRQ SPI 233 | `request_threaded_irq`, flags = DT cell 8 (IRQF_TRIGGER_LOW), then disabled | — | @0x5fa4 | same, recorded once per power-on | S / C |
+| 18 | CONN MCU 0x18070110 (ACR) | `\|= BIT(18)` | - | @0x2204 | same | S / C |
+| 20 | TOPRGU 0x10007018: release | `(v & ~BIT(12)) \| 0x88000000` | - | @0x28b4 | `reset_control_deassert` | S / C |
+| 21 | - | - | msleep(20) | @0x5d6c | same | S / C |
+| 22 | IRQ SPI 233 | `request_threaded_irq`, flags = DT cell 8 (IRQF_TRIGGER_LOW), then disabled | - | @0x5fa4 | same, recorded once per power-on | S / C |
 
 **Unwind on any failure** (wmt-port-notes §(l), "Unwind"):
 - The steps are undone in reverse order.
@@ -363,7 +366,7 @@ Stock addresses: `@0x…` is an offset in the stock `wmt_drv.ko`, `0xc0…` an a
 - **P5**: the EMI remap, `INFRACFG_AO+0x380 := 0x23BC` after the old-value check.
 - **P6**: `ioremap(base+0x80000, 0x55c00)` and zero it.
 - **P7**: the regulators, looked up before the remap.
-- The stock **P4** (MPU region 22) is not done.
+- **P4**: EMI MPU regions 22 and then 21 through ATF, before the remap, with CONN confirmed stopped (patches 0184-0195; only with `emi_mpu` 1 or 2, not with the default 0). A failure fails the probe (§3.8).
 
 ### 3.2 Power-off (`reg_ctrl(0)`) and reset
 
@@ -397,7 +400,7 @@ All items are C:
 8. VCN18_EN:=0 on the error path of a failed VCN18 power-on.
 9. In the probe, the regulator lookup comes before the remap. A failed remap, ioremap or pinctrl fails the probe. The reservation contract is enforced (I5).
 10. A failed hardware reset fails the whole-chip reset step (755ba7683, 0120). The vendor reported success.
-11. No EMI MPU programming: neither stock P4 (region 22) nor the WLAN region 21 (§3.8).
+11. EMI MPU (patches 0184-0195, §3.8), only with `emi_mpu` 1 or 2: regions 21 and 22 as on stock, but region 22 is not ATF-locked, region 21 is set at the wmt probe right after region 22 instead of at the Wi-Fi start (which only verifies it), and a failed set fails the start (stock ignored the result). With 2, region 23 forbids only D2 where stock forbade D1, D2, D3, D5 and D7, is unlocked, and is set by the shim at the wmt probe and checked before every CONN power-up instead of once at boot. Regions 21, 22 and 23 are withdrawn at module unload and at reboot when CONSYS is confirmed stopped, region 23 first and 21 and 22 only once it reads empty. With the default `emi_mpu=0` nothing is programmed (the behaviour before these patches).
 
 wmt-port-notes §(l) "All differences" covers items 1-10.
 
@@ -419,11 +422,12 @@ wmt-port-notes §(l) "All differences" covers items 1-10.
 
 ### 3.5 Device-tree contract
 
-Full listing: soc-glue §5. These are all `status = "disabled"` in `mt6739.dtsi` and enabled in `mt6739-skyroam-solis-lite-wifi.dts`.
+Full listing: soc-glue §5. The reservation is in the base board tree (`mt6739-skyroam-solis-lite.dts`, patch 0184), so the stage 1, stage 2 and Wi-Fi trees all have it; the central EMI node is in `mt6739-skyroam-solis-lite-wifi.dts` only (patch 0195). The others are all `status = "disabled"` in `mt6739.dtsi` and enabled in `mt6739-skyroam-solis-lite-wifi.dts`.
 
 | Node | Key properties | Why |
 | :-- | :-- | :-- |
-| `/reserved-memory/consys@77800000` (`consys_mem`) | `compatible = "mediatek,consys-reserve-memory"`, `reg = <0 0x77800000 0 0x200000>`, `no-map` | §3.8 |
+| `/reserved-memory/consys@77800000` (`consys_mem`) | `compatible = "mediatek,consys-reserve-memory"`, `reg = <0 0x77800000 0 0x200000>`, `no-map`; the last child of the base tree's `reserved-memory` | §3.8 |
+| `/soc/memory-controller@10219000` | `mediatek,mt6739-emi` (no binding), reg CEN_EMI 0x10219000 size 0x1000, SPI 144 level low | EMI MPU violation status and interrupt (§3.8) |
 | `/soc/syscon@10006000` (SPM, `scpsys`) → `power-controller` (`spm`) | `mediatek,mt6739-power-controller`, `access-controllers = <&infracfg>`, `power-domain@0` = `MT6739_POWER_DOMAIN_CONN` | CONN genpd provider, `MTK_SCPD_KEEP_DEFAULT_OFF` |
 | `/soc/watchdog@10007000` | `#reset-cells = <1>` (board file). `reg` size 0x1000 since Rev 7. | `MT6739_TOPRGU_CONN_MCU_SW_RST` = 12 |
 | `/soc/pwrap@1000d000/pmic` (`pmic`) `regulators` | `ldo-vcn18` 1.8 V, `ldo-vcn28` 2.8 V, `ldo-vcn33-bt` 3.3 V, `ldo-vcn33-wifi` 3.3 V, each with enable-ramp 264 µs, no always-on | the CONSYS supplies |
@@ -479,21 +483,389 @@ Sources: 02 §6, §7 (S); soc-glue §5.
   | SPI 234 L | `AHB_SLAVE_HIF` | wlan |
   | SPI 112 | BTIF | btif |
   | SPI 108, 109 | BTIF TX and RX DMA | btif |
-  | SPI 235 | — | requested by nobody, on stock either |
+  | SPI 235 | - | requested by nobody, on stock either |
 
 ### 3.8 Reserved EMI region, remap, EMI MPU
 
 | Item | Value | Status |
 | :-- | :-- | :-- |
-| Region | 2 MiB at 0x77800000, `no-map`, static. Stock used a dynamic node that always resolved to this slot. | S (pstore "PHY layout", bit-flipped; DT constraints; LK mblocks) |
+| Region | 2 MiB at 0x77800000, `no-map`, static, in the base board tree (patch 0184): the stage 1, stage 2 and Wi-Fi DTBs all reserve 0x77800000-0x779fffff, so no kernel booted with one of them maps or hands out the window. Stock used a dynamic node that always resolved to this slot. | S (pstore "PHY layout", bit-flipped; DT constraints; LK mblocks) |
 | No overlap with LK mblocks | normal boot (live FDT) and recovery boot (mainline trial-3 dmesg) | C (soc-glue §4). Not re-confirmed in a Stage-2 boot, because the Trial #4 captures are not committed. |
 | `no-map` is mandatory | ARM32 `ioremap()` refuses mapped RAM (`arch/arm/mm/ioremap.c:285`) | C |
 | Driver lookup | `memory-region` phandle → `of_reserved_mem_lookup()` → `gConEmiPhyBase`/`gConEmiSize`. The probe fails without it. | C |
 | Contract | 2 MiB aligned, `base >> 21 <= 0x1fff`, size >= 0xd5c00. Checked before the remap and before the clear. | C (I5) |
 | Remap | INFRACFG_AO+0x380 := `((base>>21) & 0x1fff) \| BIT(13)` = 0x23BC. CONN address 0xF0000000 maps to `base`. The firmware EMI base is 0xF0080000 = base + 0x80000. | S (@0x2838) / C |
 | Layout | [base, +0x80000): CONSYS-private (I). [+0x80000, +0x55c00): shared window, ioremapped and zeroed at probe, holding the paged trace and dump, control words and FW info. The rest: use undetermined. | S / I |
-| Stock EMI MPU | Region 22 = [base+0x80000, end]: locked; AP and CONN allowed, others forbidden (wmt probe). Region 21 = [base, base+0x7ffff]: **AP forbidden** (wlan `HifPdmaInit`). Both via ATF SMC 0x82000209. | S (02 §3) |
-| Port EMI MPU | **Not programmed.** Both shims log the assumption once. No MPU region covers the window before the kernel. | I (02 §3: LK's only MPU writer is called only by the modem loader; the default-allow semantics are assumed) |
+| Stock EMI MPU | Region 23 = all DRAM: locked; D2 (CONN) and D1, D3, D5, D7 forbidden (stock kernel, at boot). Region 22 = [base+0x80000, end]: locked; AP and CONN allowed, others forbidden (wmt probe). Region 21 = [base, base+0x7ffff]: **AP forbidden** (wlan `HifPdmaInit`). All via ATF SMC 0x82000209. | S (02 §3) |
+| Port EMI MPU | Patches 0184-0195. The default `emi_mpu=0` programs nothing. Opted in, `emi_mpu=1` programs regions 21 and 22 as on stock (22 without the ATF lock), and `emi_mpu=2` also region 23 with only D2 forbidden (below). Nothing is known to cover the window before the kernel. | C (code); the effect on hardware: I/U (below) |
+
+#### EMI MPU fence and WMT probe mode (13 patches, 0184-0196)
+
+Stock facts, ATF behaviour and the boot-chain regions are in 02 §3 (S). The patches, in series order:
+
+| Patch | Subject |
+| :-- | :-- |
+| 0184 | "ARM: dts: mediatek: mt6739-skyroam-solis-lite: reserve the CONSYS memory in every stage" |
+| 0185 | "misc: mediatek: mtk_wcn_mainline: read the EMI MPU region table through ATF" |
+| 0186 | "misc: mediatek: wmt: fail the consys probe when EMI MPU region 22 fails" |
+| 0187 | "misc: mediatek: wmt: mt6739: program EMI MPU region 22 unlocked" |
+| 0188 | "misc: mediatek: mtk_wcn_mainline: program EMI MPU regions 21 and 22 through ATF" |
+| 0189 | "wlan_gen2: verify EMI MPU region 21 through the shim, refuse the Wi-Fi start on failure" |
+| 0190 | "wlan: ahb: PDMA - log the bounce buffer address at allocation" |
+| 0191 | "btif: log the vFIFO addresses at allocation" |
+| 0192 | "misc: mediatek: mtk_wcn_mainline: withdraw EMI MPU regions 21 and 22 at unload and reboot" |
+| 0193 | "misc: mediatek: mtk_wcn_mainline: fence CONSYS off the rest of DRAM with EMI MPU region 23" |
+| 0194 | "misc: mediatek: mtk_wcn_mainline: report EMI MPU violations" |
+| 0195 | "ARM: dts: mediatek: mt6739-skyroam-solis-lite-wifi: add the central EMI node" |
+| 0196 | "misc: mediatek: wmt: add a wmt_probe_mode device attribute that exists only after a completed probe" |
+
+**Regions** (base = 0x77800000; read-back units are 64 KiB above 0x40000000). None is ATF-locked: the lock bit
+(bit 26 of the SMC's third argument) is never set.
+
+| Region | Range | Word (D0..D7) | Who programs it, when | Modes | Read-back SA, EA, APC |
+| :-- | :-- | :-- | :-- | :-- | :-- |
+| 22 | [base+0x80000, base+0x1fffff] = 0x77880000-0x779fffff | 0x00b6da28 (0-5-0-5-5-5-5-5): the stock word without its lock bit | the wmt probe (`mtk_wmt_probe()`, the consys device's probe) through the stock call, with CONN confirmed stopped, before the remap, the ioremap and the clear | 1, 2 | 0x3788, 0x379f, 0x00b6da28 |
+| 21 | [base, base+0x7ffff] = 0x77800000-0x7787ffff | 0x00b6da2d (5-5-0-5-5-5-5-5), stock | the shim, at the wmt probe right after region 22, in the same stock call and with CONN confirmed stopped; at every Wi-Fi start `HifPdmaInit()`'s stock call only verifies it (a read, no write) before PDMA is enabled | 1, 2 | 0x3780, 0x3787, 0x00b6da2d |
+| 23 | [0x40000000, DRAM end] = 0x40000000-0x7fffffff | 0x00000140 (0-0-5-0-0-0-0-0): only D2 forbidden | the shim, at the wmt probe right after regions 22 and 21, with CONN confirmed stopped; checked before every CONN power-up, and set there if it is missing only with CONN confirmed stopped; set or accepted only while 21 and 22 hold this driver's words, and only when LK's `orig_dram_info` confirms the DRAM end | 2 | 0x0000, 0x3fff, 0x00000140 |
+
+**Design rule** (modes 1 and 2; both hold in the code, and the host harness checks them after every single store):
+- **A.** Every 0x82000209 is issued under the CONN power mutex with CONSYS confirmed stopped (below). The check sits in
+  the function that issues the call, with no exception (`EMI MPU region N not written: <reason>`, -EBUSY); that
+  function also refuses, with a kernel warning, when the CONN power mutex is not held.
+- **B.** The driver never creates or leaves a region 23 that forbids D2 unless regions 21 and 22 both hold its words
+  (a stock region 23 found at load is the stock system's). The wmt probe sets 22, then
+  21, then (mode 2) 23; the fence is set or accepted, at the probe and at every power-up check, only with both in place
+  (`EMI MPU regions 0x... do not hold the CONSYS words: region 23 neither set nor accepted`); a withdrawal removes 23
+  first, and 21 and 22 only once 23 reads empty or at APC 0. A region 23 set rests on one table read: the read on
+  which the whole fence predicate was checked (trusted table, valid window, no region of another owner in the window,
+  no region outside it that leaves D2 open, 21 and 22 holding this driver's words, 23 empty or relaxed) is the last
+  before the SMC, with no other read in between.
+
+Stock sets region 21 at the Wi-Fi start. The port sets it at the wmt probe instead: at a Wi-Fi start CONSYS may be
+running for Bluetooth (rule A), and a fence set before the first Wi-Fi start would stand without 21 until then (rule
+B). The Wi-Fi start keeps the stock call, which now only verifies region 21. Setting it early takes nothing from the
+AP: no AP code maps the first 512 KiB of the window (evidence table below).
+
+**D2 nesting** (mode 2). On the inferred rule that the lower region number decides (02 §3), CONSYS (D2) reaches
+regions 21 and 22, that is the 2 MiB window, and nothing else, from the wmt probe on; region 21 keeps the AP off the
+first 512 KiB. Stock forbade D2 on those 512 KiB until its first Wi-Fi start (region 23 without 21). For D2 the ranges
+and the D2 fields are the stock ones. In mode 1 there is no
+region 23: CONSYS is limited only where LK's regions forbid D2, as before these patches, and regions 21 and 22 keep
+every other domain off the window, except the AP on the shared part above the first 512 KiB.
+
+**Why region 23.** It reproduces, for D2, the only layout this hardware is known to have run (stock). It is the lowest
+priority on the inferred rule, so it cannot change what any earlier region decides (LK's 7..20, the unknown 0..5).
+Flank regions that leave the window uncovered would need a second free region among 0..5, whose preloader use is
+unknown, and a low-numbered fence would override LK's regions. It is set only after a read shows it empty, holding
+this driver's bounds with APC 0 (re-armed) or holding this fence (left as it is), and only with regions 21 and 22 in
+place (rule B); a stock word there is kept and counts as the fence. There is no fallback to another region number.
+
+**Why only D2, and why unlocked.** The stock word also forbade D1, D3, D5 and D7 and limited D6. Which masters sit in
+those domains is not known (02 §3), and this port does not run the stock modem stack. A word that leaves every domain
+except D2 at NO_PROTECTION cannot take access away from any master outside D2, under any overlap rule. None of the
+three regions is locked: the ATF lock does nothing against CONSYS (it cannot issue SMCs), and a locked region could not
+be withdrawn before the reset. ATF answers -4 for a region whose lock flag an earlier call set; no call of this driver
+sets one, and -4 is an error for every region.
+
+**Modes**: `mtk_wcn_mainline.emi_mpu`, int, 0444, read at module load, **default 0**. The forced command line cannot
+carry it, so it is set in `/etc/modprobe.d` (§10.3).
+- **0** (default): no SMC on the shim's own initiative: not at load, at a probe, in the report (pre-flight mode
+  included), at a Wi-Fi start or a power-up, at unload or at a reboot. Only a root read of `emi_mpu_state` reads the
+  table. `emi_mpu_set_region_protection()` logs `EMI MPU not programmed (emi_mpu=0): the CONSYS memory is not fenced`
+  once per module load and returns 0, for region 22 and region 21 alike. CEN_EMI is mapped for reads only (Wi-Fi
+  DTB), the violation IRQ is not requested, nothing is cleared, nothing is withdrawn.
+- **1**: regions 22 and 21, both set at the wmt probe; region 21 is verified, not written, at every Wi-Fi start. At
+  the wmt probe, after regions 22 and 21 and with CONN confirmed stopped, a region 23 that holds
+  this driver's fence or its bounds with APC 0 (left by an earlier `emi_mpu=2` load or boot) is withdrawn in the two
+  steps below (`EMI MPU region 23 withdrawn at the wmt probe (emi_mpu=1)`); a stock region 23, or one with other
+  words, is kept and is no error. CONSYS not confirmed stopped there, a table that cannot be trusted, or a failed
+  withdrawal of this driver's region 23 fails the wmt probe (wmt: `EMI MPU region 23 failed(N)`): mode 1 never
+  starts with this driver's fence in place. This does not mark the driver as going down.
+- **2**: mode 1 plus region 23, set or accepted only when LK's `orig_dram_info` confirms the DRAM end (fail-closed
+  rules below); modes 0 and 1 use the merged span of the memory nodes as it is.
+- Any other value fails the module load (`emi_mpu=N: must be 0, 1 or 2`).
+- **`preflight_only=1`** overrides every mode: no 0x82000209, no violation IRQ, no withdrawal; with 1 or 2 the table is
+  still read for the report. Every set and every CONN power-up is refused in that mode anyway.
+
+**CONSYS confirmed stopped** (the condition of every 0x82000209, rule A: the sets at the wmt probe, a region 23 set at
+a CONN power-up and every withdrawal step, checked under the power lock): nothing holds CONN, no CONN fault, transport fault or quarantine is latched, the consys
+probe has run, and SPM and INFRACFG_AO read back the safe OFF state (§3.4). Otherwise the reason is one of `a
+transport fault is latched, CONN stays powered`, `a CONN fault is latched`, `CONN is held on`, `the CONN power state is
+not readable (no consys probe yet)` or `CONN is not in the safe OFF state`.
+
+**Lifecycle per mode.**
+
+| Event | `emi_mpu=0` (default) | `emi_mpu=1` | `emi_mpu=2` |
+| :-- | :-- | :-- | :-- |
+| Module load | the SMC gate and the DRAM span are evaluated, and whether `orig_dram_info` confirms its end (no SMC); the platform driver for the EMI node and the reboot notifier are registered | as 0 | as 0 |
+| EMI node probe (Wi-Fi DTB, gate open) | CEN_EMI mapped, read only; no IRQ | CEN_EMI mapped, the storm flag and its one-second window reset (a rebind starts clean), then the IRQ requested (`EMI MPU violation IRQ N`; a deferred IRQ lookup defers the probe, any other IRQ error leaves violations unreported: `no violation interrupt (N): violations are not reported`); nothing is written before the IRQ is owned, so a status latched earlier is taken by the handler first, like any violation | as 1 |
+| consys probe | the `memory-region` node is checked (compatible `mediatek,consys-reserve-memory`, `no-map`, not `reusable`, 2 MiB at a 2 MiB boundary inside the DRAM span), and so is the running kernel's exclusion of it (no System RAM resource over it, every page with a struct page marked reserved); then it is published as the CONSYS window; no SMC | as 0; without a valid window no region is set | as 1 |
+| wmt probe | report without the table; the region 22 call logs the line above and returns 0; no region 23 step | report with table and plans; a latched CONN fault fails the probe before any set; with CONN confirmed stopped region 22, then region 21 (else `EMI MPU regions 22 and 21 not programmed: <reason>`, -EBUSY); a failure of either fails the probe (wmt logs `EMI MPU region 22 or 21 failed(N)`); then this driver's region 23, if any, withdrawn, and the probe fails if that cannot be done (wmt logs `EMI MPU region 23 failed(N)`; modes above) | report; regions 22 and 21 as in 1; then the fence check (the DRAM end confirmed by `orig_dram_info`, trusted table, no `FOREIGN`, no region outside the window that leaves D2 open, regions 21 and 22 holding the CONSYS words) and region 23 set, on that same table read, unless it holds this fence or the stock word; a failure is logged (`EMI MPU region 23 fence not set at probe (N): CONN power-ups will be refused`) and the probe goes on |
+| Wi-Fi start (`HifPdmaInit()`) | the region 21 call returns 0, no SMC | no 0x82000209 (CONSYS may be running for Bluetooth): the table is read and region 21 must hold this driver's words (`EMI MPU region 21 0x77800000-0x7787ffff word 0x00b6da2d verified, not programmed`); otherwise, or once a withdrawal began, the start is refused (`EMI MPU region 21 ... NOT verified, not programmed (N)`, then `PDMA: EMI MPU region 21 not verified (N), Wi-Fi start refused`) | as 1 |
+| CONN power-up (Wi-Fi or Bluetooth function on, the fault-recovery cycle) | no EMI check | refused once a withdrawal began (`EMI MPU regions being withdrawn: CONN power-up refused`) | as 1, and the fence check of the wmt probe again under the power lock; a missing region 23 is set only with CONSYS confirmed stopped, otherwise `EMI MPU region 23 does not hold the fence, not programmed: <reason>`; any failure refuses (`EMI MPU fence not verified (N): CONN power-up refused`) |
+| consys unbind | nothing | the regions stay | as 1 |
+| Module unload, restart, halt, power-off | nothing | under the power lock: with CONSYS confirmed stopped, the driver is marked as going down, region 23 is withdrawn first, then regions 21 and 22 if region 23 reads empty or at APC 0 (below); otherwise every region is kept and one line says why | as 1 |
+| Panic, emergency restart (SysRq b), watchdog reset | nothing | nothing runs: the regions stay as far as the hardware keeps them (§10.1 R21) | as 1 |
+| `preflight_only=1` | report only | report with the table; no 0x82000209, no IRQ, no withdrawal; power-ups refused | as 1 |
+
+**Withdrawal** (modes 1 and 2; at module unload and in the reboot notifier, `<when>` being `unload`, `restart`,
+`halt` or `power-off`). Under the power lock, and only with CONSYS confirmed stopped; otherwise every region is kept,
+the driver goes on (sets and power-ups continue), and one line says why: `EMI MPU regions kept at <when>: <reason>`.
+With CONSYS stopped the driver is marked as going down and the table is read (untrusted: `EMI MPU table not trusted
+(N): regions kept at <when>`). Then:
+1. Region 23 first, if it holds this driver's fence or its bounds with APC 0. A stock region 23 is never written
+   (`EMI MPU region 23 holds the stock fence: kept at <when>`).
+2. The table is read again. Only if region 23 is now empty or at this driver's bounds with APC 0 are regions 21 and
+   then 22 withdrawn, each on its own (a failure on 21 does not stop 22). Otherwise both stay: `EMI MPU regions 21 and
+   22 kept at <when>: region 23 <reason>, and they keep the CONSYS window open to D2 under it`, the reason being
+   `holds the stock fence`, `still holds this driver's fence` (its withdrawal failed), `holds other words` or `is not
+   known (table not trusted)`. Region 23 forbids D2 on all DRAM, and only regions 21 and 22 open the window to it: with
+   them gone and region 23 left, a later kernel that does not program them (mode 0, a rescue image) would leave CONSYS
+   without its memory.
+
+Other words in region 21 or 22 are left (`EMI MPU region N left at <when>: not this driver's words`). ATF stores SA,
+then EA, then APC, so zeroing a programmed region in one call would pass through SA 0 with the old EA and APC: for
+region 21, the AP forbidden from the DRAM base up to the window while the other CPUs run. Each region therefore takes
+two steps, and logs `EMI MPU region N withdrawn at <when>` or `EMI MPU region N NOT withdrawn at <when> (ATF A, R)`:
+- **Step 1**: the region's own bounds with APC 0 (skipped when APC is already 0), read back. From here the region
+  spans its old range with every domain at NO_PROTECTION, so on the inferred lower-wins rule its range is open to every
+  domain wherever no lower region decides: for region 23, D2 on all DRAM outside regions 0..22 (the fence is gone, while
+  21 and 22 still decide the window); for region 21, the AP and D1, D3..D7 on the first 512 KiB of the window; for
+  region 22, D1, D3..D7 on the rest of the window.
+- **Step 2**: a read-back of the step-1 state, then 0x82000209 with 0, 0, region << 27, read back as empty. Within this
+  call the first store sets SA 0 with the old EA and APC 0: for a moment region 21 or 22 spans 0x40000000 up to its old
+  end with every domain allowed. No higher region restricts that range any more (region 23 went first, region 22 does
+  not overlap region 21's), so the moment adds no access beyond what uncovered memory allows. Region 23's SA is already
+  0: its call shrinks it to the first 64 KiB at APC 0 before it reads as empty. Afterwards the old range falls to the
+  remaining regions or is uncovered, open to every domain.
+
+Once the driver is marked as going down, every set fails with -ESHUTDOWN and every CONN power-up is refused until the
+module is loaded again or the system resets; `emi_mpu_state` says `withdrawal started: no set and no CONN power-up
+until the reset`.
+
+A withdrawal that stopped after step 1 leaves the **relaxed state**: this driver's bounds with APC 0, every domain at
+NO_PROTECTION. The report flags such a row `consys relaxed`; a later set re-arms it (only APC changes), and a later
+withdrawal completes it with step 2. A relaxed region 23 forbids nothing, so the withdrawal goes on to 21 and 22.
+
+A reset between two ATF stores of one call leaves region 21 or 22 in an **interrupted state**, half of this driver's
+bounds with APC 0: its SA with EA 0 (a set from empty cut after the SA store), or SA 0 with its EA (a zeroing cut
+after the SA store). Both restrict nobody, since ATF stores APC last. The table stays trusted, the report flags the row
+`consys interrupted`, a later set re-arms it, and a later withdrawal completes it with the zeroing step only, also
+after a read-back. Region 23 has no such form: its SA is 0, so a cut leaves it relaxed or empty. Any other half-written
+word stays `FOREIGN` (nothing is programmed).
+
+A new load in the same boot starts from what the hardware holds: empty regions
+after a withdrawal; after a kept unload, this driver's words, which it sets again with the same values (ATF 0), region
+23 read back in mode 2 and withdrawn in mode 1.
+
+**The report** (every consys probe, §3.10). Every mode prints the header (`EMI MPU: emi_mpu=N; ATF SMC enabled; DRAM
+0x40000000-0x7fffffff`), the +0x004 line (`EMI MPU +0x004: no set yet (read only right before a set)` until the first
+set of this module load), the CEN_EMI status as read and the violation counters.
+- Mode 0: `EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)` in place of
+  the table, and no EMI MISMATCH line.
+- Modes 1 and 2: the 24 regions (72 SMCs 0x82000208), a verdict and one plan line each for R22, R21 and R23 with the
+  range, the word and the moment; in pre-flight mode each plan ends in ` (dry run, pre-flight mode writes nothing)`.
+  Row flags: `consys`, `consys relaxed`, `consys interrupted`, `stock fence`, `FOREIGN`, `D2-open`. Healthy verdict:
+  `table plausible; consys 0x..., foreign 0x000000, D2 open outside the window 0x...` (bit masks of region numbers),
+  with `, consys relaxed 0x...` when a region is relaxed and `, consys interrupted 0x...` when one is interrupted.
+- Healthy plans: `empty, would be programmed and read back`; `already set, would be set again and read back` (21, 22);
+  `already set, would be read back` (23); `this driver's bounds with APC 0, would be re-armed and read back`; `half of
+  this driver's bounds with APC 0, would be re-armed and read back` (21, 22); `holds the stock fence, kept` (23, mode 2); with mode 1, R23 `not programmed with this emi_mpu`, or `this driver's words, would
+  be withdrawn` when it holds this driver's fence or its relaxed form. The mode-1 R23 plan is never `REFUSED`; when the
+  wmt probe will not withdraw the region it says `this driver's words, kept: <reason>` (`a transport fault is latched,
+  the wmt probe fails` or `a CONN fault is latched, the wmt probe fails`, whichever is latched; `the regions are being
+  withdrawn`; `the wmt probe fails at R22`), and each of these comes with a
+  line the start scripts reject (a MISMATCH, a refused R22 plan, `not read`).
+- A plan of a region that will not be programmed says `REFUSED, <reason>`, and a MISMATCH line after `---- end ----`
+  gives the cause: `REFUSED, no valid CONSYS window or DRAM span`, `REFUSED, region table check failed`, `REFUSED, CONN
+  is not in the safe OFF state at the wmt probe`, `REFUSED, the regions are being withdrawn`, and with mode 2 (R23)
+  `REFUSED, no orig_dram_info confirms the DRAM end` and `REFUSED, D2 open outside the CONSYS window`.
+- With mode 1 a region outside the window that leaves D2 open is a note after `---- end ----`: `EMI MPU regions 0x...
+  outside the CONSYS window do not forbid D2 (CONSYS)`.
+
+**Read-only node**: `/sys/module/mtk_wcn_mainline/parameters/emi_mpu_state`, 0400, writes return -EPERM. Every read
+issues a fresh table read (72 SMCs 0x82000208) in every mode, pre-flight included, whenever the gate below is open. It
+prints, one item per line: `emi_mpu N` (` (pre-flight mode)`), `smc enabled|disabled`, `dram 0x40000000-0x7fffffff` (or
+`dram unknown`), the window (`window 0x77800000-0x779fffff valid`, `window not known yet (no consys probe)` or `window
+... INVALID: <reason>`), the 24 rows and the verdict as in the report, `RNN sets N last R ATF A` per region this load
+has written (withdrawal steps included), the +0x004 word read before the last set, `withdrawal started: no set and no
+CONN power-up until the reset` once a withdrawal began, the violation counters, and the violation status read now, not
+cleared (without the EMI node: `violation status not read: CEN_EMI not mapped`, in mode 0 `violation status skipped
+(emi_mpu=0): CEN_EMI not mapped`).
+
+**Fail-closed rules** (modes 1 and 2; all C):
+- Every SMC is under one mutex. Every 0x82000209 also holds the power lock and is issued only with CONSYS confirmed
+  stopped (rule A); every set and every power-up check keeps rule B. Arguments are checked
+  before the call (only the exact tuple of the table above, 64 KiB alignment, inside the DRAM span), so ATF's -3 path,
+  which can leave a lock on an unprogrammed region, is unreachable.
+- DRAM span: every available `memory` node, all ranges merged; it must be one interval from 0x40000000 with a 64 KiB
+  aligned end below 4 GiB, and `orig_dram_info` must agree if present. Without a span nothing is programmed. Region 23
+  covers the span up to its end, and the span comes from memory nodes whose `reg` LK writes (kernel7/PORT_NOTES.md,
+  fixups LK insists on); nodes that end short of the DRAM would leave its top open to D2, so mode 2 sets or accepts
+  region 23 only when `orig_dram_info` is present and agrees (`EMI MPU: DRAM ... orig_dram_info agrees` at module load).
+  Otherwise the fence is neither set nor accepted (`EMI MPU region 23 neither set nor accepted: no orig_dram_info
+  confirms the DRAM end 0x...`), the report carries the R23 plan `REFUSED, no orig_dram_info confirms the DRAM end` and
+  `MISMATCH: EMI MPU DRAM end expected confirmed by LK's orig_dram_info (the memory nodes alone may end short of the
+  DRAM): region 23 and every CONN power-up are refused`, and every CONN power-up is refused. Modes 0 and 1 keep the
+  merged span, which only has to contain the window. That LK passes the property to this kernel is inferred, not
+  observed: the tree LK handed to the stock kernel has it in `/memory`, LK's fixup routine writes it into the memory
+  node of the tree it boots, and that fixup passed in a logged port boot; no port kernel has printed the line yet (§10.3
+  step 2).
+- CONSYS window: the `memory-region` checks of the consys probe (lifecycle table). The node's `no-map` alone proves
+  nothing: when the early no-map fails (the range overlaps an earlier reservation), the kernel registers the reserved
+  region all the same and the range stays ordinary memory. So the running kernel's exclusion is checked too: no System
+  RAM resource may intersect the window (`System RAM (the no-map reservation failed)`), and every page of it that has
+  a struct page must be marked reserved (`a page not reserved (the no-map reservation failed)`). A correct no-map
+  range keeps its struct pages, all reserved, and has no System RAM resource. Without a valid window nothing is
+  programmed (`EMI MPU region N not programmed: CONSYS window <reason>`).
+- Before every set the 24 regions are read. Nothing is programmed if the table is untrusted (a word 0xffffffff or
+  0xfffffffd, SA/EA beyond the span, APC above 24 bits, an inverted region), or if a region other than this driver's
+  own overlaps the window, or region 21, 22 or 23 holds other words (`FOREIGN`). The target region must be empty, hold
+  this driver's words, its bounds with APC 0, or (21, 22) the interrupted half of them; an interrupted region's EA below
+  its SA does not make the table untrusted. A region outside the window that does not forbid D2 (`D2-open`)
+  refuses the fence in mode 2, because the lower region decides; in mode 1 it is reported only. For region 23 that
+  read is the one the SMC rests on (rule B): no second read is taken between the check and the call.
+- Read before write: EMI_MPU+0x004 is read right before each set, as stock does. Read-back after each set: SA, EA and
+  APC must equal the tuple, else -EIO (`EMI MPU region N reads back ..., expected ...`).
+- ATF result: only 0 is accepted. -4 (`EMI MPU region N is ATF-locked (ATF -4): not written, and it cannot be withdrawn
+  before the reset`) and any other value (`EMI MPU region N: ATF returned N`) are errors, for every region. A reload
+  sets equal values again and gets 0.
+- Region 22 or 21 failure at the wmt probe: the probe fails (`EMI MPU region 22 or 21 failed(N)`)
+  before the remap, the ioremap and the clear: no Wi-Fi and no Bluetooth. Region 23 is then not set (rule B).
+- Mode 1, this driver's region 23 not withdrawn at the wmt probe (CONSYS not confirmed stopped, an untrusted table, a
+  failed withdrawal): the probe fails (`EMI MPU region 23 failed(N)`), no Wi-Fi and no Bluetooth.
+- Region 21 not verified at a Wi-Fi start: the start is refused (`PDMA: EMI MPU region 21 not verified (N), Wi-Fi start
+  refused`) before PDMA is enabled.
+- Mode 2: every CONN power-up runs the fence check (the DRAM end confirmed by `orig_dram_info` and regions 21 and 22
+  holding the CONSYS words included) and is refused on any failure; a missing region 23 is set there only with CONSYS
+  confirmed stopped (lifecycle table).
+- No automatic withdrawal on violations.
+
+**Violation reporting.** The Wi-Fi DTB gets `memory-controller@10219000` (`mediatek,mt6739-emi`, reg CEN_EMI
+0x10219000 size 0x1000, SPI 144 level low); the stage 1 and stage 2 DTBs do not have it, and EMI_MPU 0x10226000 is not
+described (ATF only). The compatible has no binding (checkpatch warns). The shim's platform driver `mtk_emi_mpu` binds
+to it when the gate is open. In modes 1 and 2 it requests the threaded IRQ `mtk_emi_mpu` (`mtk_emi_mpu
+10219000.memory-controller: EMI MPU violation IRQ N`) and clears nothing before that: a status latched before the
+driver keeps the level line asserted and is taken by the handler first. Each violation is logged rate-limited, cleared
+with the stock sequence, counted, and kept as the last event:
+`EMI MPU violation: MPUS 0x... MPUT 0x... MPUT_2ND 0x...: write|read 0x<address>, master 0xMMMM (<port>, AXI 0xA[, CONNSYS]), domain D, region R[, write/read out of range]`.
+An interrupt with MPUS = 0 counts as spurious and is cleared too. A status that does not clear is logged rate-limited
+(`EMI MPU violation status does not clear: MPUS 0x...`). Storm guard: if the status does not clear, or more than 100
+interrupts come within one second, the IRQ is disabled once (`EMI MPU violation IRQ N disabled (status stuck or over 100
+per second); the regions stay`). Every probe of the EMI node clears the storm flag and starts the one-second window anew
+before it requests the IRQ, so a rebind gets a working IRQ again; the counters are kept. In mode 0 and pre-flight mode
+CEN_EMI is only read. The report prints the status as read in every mode (`CEN_EMI violation status (read, not cleared):
+...`): in modes 1 and 2 after the handler took any latched status, so normally `no violation latched`; in mode 0 and
+pre-flight mode a status latched before the driver stays and is printed decoded. Nothing refuses on it, neither the shim
+nor the start scripts: it is information for the person reading the report (§10.3).
+
+**Report and start-script contract.** The EMI section is printed between the pre-existing rows and `---- end ----`;
+its MISMATCH lines and the mode-1 note follow `---- end ----` with the other MISMATCH lines. Both start scripts judge
+the report with the shared functions of `/usr/lib/solis/consys`, given the mode the loaded kernel reports
+(`consys_emi_mode`: `/sys/module/mtk_wcn_mainline/parameters/emi_mpu`, read while the module is loaded; `none` when
+that file positively does not exist, `unreadable` when it cannot be read):
+- **Pre-flight** (`preflight_run` of `solis-wifi`; the Bluetooth start runs the same pre-flight): `consys_report_ok` on
+  the whole kernel log captured since the pre-flight mark, with the mode read before the unload. `preflight.log` keeps
+  only the `[CONSYS preflight]` lines of that capture; the check does not run on that filtered copy, so a report line
+  without its prefix (for example an `EMI MPU plan R23 ...: REFUSED` line) fails the frame here as it does at a normal
+  load. A failure disables Wi-Fi and Bluetooth (sticky): `CONSYS pre-flight MISMATCH, read failure, or incomplete
+  report (emi_mpu: N; see .../preflight.log)`.
+- **Normal load** (`up` of `solis-wifi` and of `solis-bt`): right before the load that prints the report
+  (`wlan_drv_gen2`, `btmtkstp`), the script records whether the WMT driver has already completed a normal probe of the
+  CONSYS device (`consys_wmt_bound`); such a device is not probed again and prints no report. The only proof is the
+  device attribute `/sys/bus/platform/devices/18070000.consys/wmt_probe_mode`, which the WMT driver declares in its
+  `dev_groups`: the driver core creates it only after `probe()` returned 0, and it reads `normal`, or `preflight` when
+  the shim was loaded with `preflight_only=1`. The result is `yes` only when the attribute reads exactly `normal`, `no`
+  when it is positively absent or reads anything else, `unknown` when it cannot be looked up or read. The driver's
+  link `/sys/bus/platform/drivers/mtk_wmt/18070000.consys` can exist while a probe is still running. The driver
+  core removes it when the probe returns `-EPROBE_DEFER`. The mode read before the load is `none` whenever the shim
+  is not loaded yet, so accepting the link in that mode could let a silent, incomplete probe pass. A kernel without the
+  attribute therefore never counts as bound, and a start that finds the base modules loaded but gets no report fails
+  cleanly. After the load:
+  `BAD` (contains `MISMATCH`) on every kernel line since the start mark, then `consys_load_report_ok`: no `read
+  failed`, `not read` or `no handle` in any `[CONSYS preflight]` line, the frame below over the whole log since the
+  mark, and then either the normal report of this load, after at most one pre-flight report (which `preflight_run` has
+  judged), passing `consys_report_ok` in its normal form, or no report line at all, which passes only with `yes`. A
+  pre-flight report without a normal one fails. A failure fails the start cleanly, not sticky (`kernel during load:
+  <line>`, or `CONSYS normal-load pre-flight report with a MISMATCH or read failure, incomplete, outside its markers,
+  or missing (emi_mpu: N; WMT bound before the load: yes|no|unknown)`); the unit stays failed until the next boot
+  (`Restart=no`). Wi-Fi checks before the radio is switched on, Bluetooth after the `btmtkstp` load, which powers
+  CONSYS at once.
+
+**Frame** (`consys_report_frame`, in both checks). A report line is a `[CONSYS preflight]` line, or a line in one of
+the report's EMI forms without that prefix (header, +0x004, table-skipped line, verdict, row, plan, violation
+counter, CEN_EMI status, begin marker), which the kernel never prints. Every report line lies between a begin marker
+and the next `---- end ----`, or right after an end among the lines the kernel prints there (`MISMATCH: ...` and the
+mode-1 D2 note), up to the next begin. A begin before the previous end, an end without a begin, a begin without an
+end, and any other report line outside a pair fail. A report whose begin marker is missing therefore fails, whatever
+its rows hold and whether or not WMT was bound.
+
+`consys_report_ok <log> <mode> [normal]` requires, in the `[CONSYS preflight]` lines:
+- the frame with exactly one pair, whose begin marker has the expected form (pre-flight: `... before the first CONSYS
+  write); pre-flight mode: nothing will be written ----`; normal load: `... before the first CONSYS write) ----`);
+- no `MISMATCH`, `read failed`, `not read` or `no handle`;
+- the fixed rows (PMIC 0x788 and 0x44a, SPM 0x000, 0x180/0x184 with the CONN ack bits, SPM 0x32c, TOPRGU 0x18,
+  INFRACFG_AO 0x380 and 0x228, the six PMIC op-mode fields) and the four rails as `regulator <name>: enabled 0|1, <N>
+  uV` with N > 0;
+- no plan that says `REFUSED`, in any mode, with or without a header;
+- an EMI section that fits the mode. `none` (an older kernel without the EMI MPU code) allows no `EMI MPU` or
+  `CEN_EMI` line at all. 0, 1 and 2 require exactly one header, naming that mode. With 0: exactly one `EMI MPU table
+  skipped` line and no EMI line besides it, the header, the +0x004 line, the CEN_EMI line and the violation counter
+  (no row, verdict or plan). With 1 and 2: no table-skipped line, and exactly one each of the +0x004 line, the
+  verdict, the rows R00 to R23, the plans R22, R21 and R23, the CEN_EMI line and the violation counter (`EMI MPU
+  violations N, spurious N, not cleared N; ...`, printed right after the CEN_EMI status). `unreadable`, or any other
+  mode, fails.
+
+Only the structure of the EMI lines is judged, not their wording: the healthy states above (kept, relaxed,
+interrupted, stock fence, the mode-1 note) pass, while an EMI section without the parameter, or the parameter without the section, fails.
+These EMI lines stop a start, each only with `emi_mpu` 1 or 2 and only on a real failure:
+
+| Line | Cause | Matches |
+| :-- | :-- | :-- |
+| `MISMATCH: EMI MPU ATF SMC expected on MT6739 (machine compatible, SMCCC conduit SMC); the region table cannot be read` | SMC gate closed | `MISMATCH` |
+| `MISMATCH: EMI MPU DRAM span expected from the memory nodes (their ranges merged into one span from 0x40000000)` | no DRAM span | `MISMATCH` |
+| `MISMATCH: EMI MPU DRAM end expected confirmed by LK's orig_dram_info (the memory nodes alone may end short of the DRAM): region 23 and every CONN power-up are refused` | mode 2, no `orig_dram_info` in the memory node, or one that disagrees | `MISMATCH` |
+| `MISMATCH: EMI MPU table expected plausible: nothing can be programmed` | untrusted table | `MISMATCH` |
+| `MISMATCH: EMI MPU CONSYS window expected (memory-region compatible with ...): nothing can be programmed` | the reservation node fails a check, or the running kernel did not keep the window out of System RAM and the page allocator | `MISMATCH` |
+| `MISMATCH: EMI MPU regions 0x... expected outside the CONSYS window, or equal to the CONSYS words: nothing can be programmed` | a `FOREIGN` region | `MISMATCH` |
+| `MISMATCH: EMI MPU regions 0x... outside the CONSYS window expected to forbid D2 (CONSYS): they override region 23, the fence and every CONN power-up are refused` | mode 2, a `D2-open` region | `MISMATCH` |
+| `MISMATCH: CONN expected in the safe OFF state for the EMI MPU sets at the wmt probe (<reason>): no region is programmed` | a CONN or transport fault latched | `MISMATCH` |
+| `MISMATCH: EMI MPU regions expected in place: a withdrawal began, nothing is programmed until the reset` | a consys probe after a withdrawal began | `MISMATCH` |
+| `EMI MPU plan R.. ...: REFUSED, <reason>` | each of the above, on the plans it stops | `REFUSED` |
+| `EMI MPU table not read (N)` | the table read failed (-19 with the gate closed) | `not read` |
+| `CEN_EMI: not mapped, violation status not read` | no EMI node in the DTB, CEN_EMI not mapped, or the gate closed | `not read` |
+
+In the pre-flight any of them fails the gate: Wi-Fi is disabled (sticky) and so is Bluetooth. In a normal load the start
+fails cleanly before the radio is switched on. In these cases the shim refuses the sets as well, so in a normal load the
+wmt probe fails too, except for three: the CEN_EMI line refuses nothing in the shim, and with a `D2-open` region or an
+unconfirmed DRAM end in mode 2 the probe goes on and every power-up is refused. With `emi_mpu=0` none of these lines can
+appear: the table is skipped, no EMI MISMATCH is printed, and an unmapped CEN_EMI reads `CEN_EMI: not mapped, violation
+status skipped (emi_mpu=0)`. No other line the series adds matches these rules or `BAD_OFF`.
+
+**Gate.** No SMC unless `CONFIG_HAVE_ARM_SMCCC_DISCOVERY`, the machine is compatible with `mediatek,mt6739`, and the
+SMCCC conduit is SMC; evaluated once at load (`EMI MPU: ATF SMC enabled (MT6739, SMCCC conduit SMC); emi_mpu=N`). On
+QEMU virt (`linux,dummy-virt`, PSCI over HVC) the gate is closed, and the vendor modules are not built for the QEMU
+kernel anyway. With the gate closed, modes 1 and 2 fail closed (the wmt probe fails) and the EMI node is not bound;
+mode 0 is unaffected. The gate trusts any MT6739: the SiP calls were verified against this unit's BL31 only.
+
+**Evidence levels.**
+
+| Statement | Class |
+| :-- | :-- |
+| SMC IDs and semantics, the stock words and call sites, LK's regions 7..20 (all forbid D2) | S (02 §3) |
+| The code behaves as described above; the stage 1, stage 2 and Wi-Fi DTBs reserve the window, and only the Wi-Fi DTB has the EMI node | C |
+| The lifecycle per mode and rules A and B | C: the final functions run on the host against a mock ATF, SPM and CONN power domain, for every mode: the sets, the two-step withdrawals, the kept cases, the reload, the relaxed state, a stock region 23, a region that leaves D2 open, every injected ATF failure, and a reset after every single store |
+| Recoverability after a reset at any single store | C: the lifecycle harness cuts every store of the mode-1 and mode-2 lifecycles from several start tables and boots again in modes 0, 1 and 2; every mode-1 and mode-2 boot probes successfully and ends with regions 21 and 22 holding this driver's words and region 23 empty (mode 1) or the fence (mode 2), the interrupted states included |
+| The AP never maps the first 512 KiB of the window | C: every tree reserves the window `no-map`, so it is outside the linear map and the page allocator, and the shim checks that at run time (no System RAM resource over the window, every page of it reserved) before it publishes the window; the only ioremaps of the window (`mtk_wmt_probe()` and `mtk_wcn_consys_hw_restore()` in `mtk_wcn_consys_hw.c`) start at base + 512 KiB and span 0x55c00 bytes, and every firmware-supplied EMI range is checked against that mapping (B5); wlan uses `gConEmiPhyBase` only for a log line and the region 21 arguments; the PDMA and BTIF DMA buffers are coherent allocations from ordinary RAM (their addresses are logged) |
+| The report and start-script contract above | C: the report functions run on the host against a mock ATF and CEN_EMI; the QEMU fixtures of the shared report check (W12b pre-flight, W12d normal load) hold, with this unit's LK regions, exactly the EMI lines those functions print: modes 0, 1 and 2, regions kept from an earlier mode-2 load, the relaxed state, an interrupted region 21 (both forms), a stock region 23, the D2 note and refusal, and an older kernel's report; every frame, mode and no-report rule above has a W12b or W12d case that passes without that rule |
+| LK passes `orig_dram_info` to this kernel (mode 2 depends on it) | I: the tree LK handed to the stock kernel has it in `/memory`, LK's fixup writes it into the tree it boots, and that fixup passed in a logged port boot; U until the first load prints `orig_dram_info agrees` (§10.3 step 2) |
+| Master-to-domain map (preloader or reset defaults) | U: not in the repository, not readable from the normal world |
+| CONSYS = D2; no AP-side DMA master (AP_DMA PDMA and BTIF channels, MSDC0, USB20) in D2 | I (strong): stock ran everything under a D2-forbidden region 23; the port has run on reclaimed memory under LK region 18 (D2 forbidden) since Rev 24 |
+| Lower region number wins | I (02 §3) |
+| An all-zero region is inert; the registers survive a reset; what the hardware does on a violation | U |
+| A read-back equal to the tuple | proves the register contents only, not enforcement (EMI_MPU_CTRL +0x000 is never read) |
+| A withdrawal opens each region's old range to every domain: from step 1 (APC 0) until the next set or the reset, and within the step-2 call, for a moment, from 0x40000000 up to the old end of region 21 or 22 (Withdrawal above) | residual, accepted (I: the lower-wins rule): CONSYS is confirmed stopped at that point, the AP keeps off the window anyway (`no-map`), the step-2 moment adds nothing to what uncovered memory allows, and the modem, which the stock words also keep out, never runs in the port |
+| Any of it on hardware | U until §10.3 |
 
 ### 3.9 CONN power-domain consumer design
 
@@ -522,7 +894,7 @@ Since 0124 the consys probe reads each of these, read-only, before its first wri
 | INFRACFG_AO+0x380 = 0 (cold) or 0x23BC at entry | formula V (02 §12 item 3) | In a normal load, the probe refuses (prints both values) if bits outside 0x23BC are set | `INFRACFG_AO 0x380 EMI remap = 0x…`. MISMATCH if neither 0 nor the value for this region. |
 | CONN MCU reset bit (TOPRGU 0x10007018 bit 12) at entry | **U**: not in any earlier log | Only matters if CONN were powered at entry. The port asserts it before every power-on. | `TOPRGU 0x18 SWSYSRST = …: bit 12 (CONN MCU reset) = …`. Logged only, no MISMATCH: no expected value is known. |
 | Rail states at entry (vcn18/28/33) and the six PMIC op-mode fields | **U** (02 §5, §12 item 7) | Not functional. The regulator core sees the boot state. | `PMIC 0x1a58 = …: … (bit 0) = …` (six lines) and `regulator vcn18: enabled N, NNNNNNN uV` (four lines). Logged only. Also `regulator_summary` (TA4). |
-| EMI MPU: no region over 0x77800000; default allow | LK's MPU writer runs only from the modem loader; ATF only handles AMMS (I) | CONSYS EMI accesses are blocked, so firmware download or the shared memory fails | **Not retired**: not readable from mainline (no MPU driver, not in the report). Only the stock `mpu_config` can show it (02 §12 #9). |
+| EMI MPU at entry (with `emi_mpu` 1 or 2 this series writes regions 21-23; this row is the state it finds): no region over 0x77800000; regions 21-23 empty; LK's 7..20 as in 02 §3; regions 0..5 (preloader) unknown; uncovered addresses allowed | LK's regions come only from the modem loader and all forbid D2; ATF programs nothing at boot (S). Uncovered access works for D0 and CONSYS (live port runs). | A region in the window or an implausible table: modes 1 and 2 refuse every set, so the wmt probe fails (fail closed). A region over the window that forbids D2: CONSYS EMI accesses blocked. | With patches 0184-0195 the report prints, with `emi_mpu` 1 or 2, the 24 regions, a verdict and the plan (dry run in pre-flight mode; §3.8); with the default `emi_mpu=0` it reads no table. Retired for one boot by `EMI MPU table plausible; consys ..., foreign 0x000000, D2 open outside the window 0x000000` with no `MISMATCH: EMI MPU` line, or in any mode by the same verdict in `emi_mpu_state` (§10.3 step 2). |
 | RF pinmux GPIO142-153 mode 1; SRCLKENA GPIO56/57/136 mode 1 | live stock `gpio_state.txt`; stage-2 pinctrl does not change modes (S) | no RF link to the MT6625LN | Not in the report: TA5, debugfs pinctrl |
 
 ---
@@ -537,7 +909,7 @@ Since 0124 the consys probe reads each of these, read-only, before its first wri
 | `ROMv2_lm_patch_1_1_hdr.bin`, `ROMv2_lm_patch_1_0_hdr.bin` | `/vendor/firmware/` | 319 752 B, 179 919 B | Patch search at the first CONSYS power-on; download at every power-on | 28-byte header, no checksum (S, 01 §C.2). In-kernel search (§2.3): size > 28, `hdr[23]` equal to the FW version low byte, same count in all files, seq 1..count each exactly once. Expected on this unit: `_1_1` is seq 1 at addr 0x000af0, `_1_0` is seq 2 at 0x000600 (S); the FW-version low byte 0x00 is I. |
 | `WIFI_RAM_CODE_6755` | `/vendor/firmware/` | 448 480 B | Each Wi-Fi start (`kalFirmwareImageMapping` from `wlanProbe`) | MTKW container, 4 sections, CRC32 over `file[8:]` = 0x67ba1703 (S). Before anything is sent, `wlanFwContainerCheck()` validates header, section table, source and destination ranges, then the CRC (a4a1b6209, 0128, §1.2 I2; host replica `tmp/wlan/fwcheck.py`). The name follows from HIF reg 0x180f0000 & 0xffff = 0x0699 → 0x6755 (I, 01 §C.1). |
 | `nvram/WIFI` | `libcustom_nvram.so` symbol `stWifiCfgDefault`, file offset 0x1290c. Stock runtime path: `/vendor/nvdata/APCFG/APRDEB/WIFI`. | 1024 B | Each Wi-Fi start (`glLoadNvram`) | §4.2 |
-| `wifi.cfg`, `wifi_fw.cfg` (optional) | absent on stock | — | `firmware_request_nowarn` | silently skipped if absent |
+| `wifi.cfg`, `wifi_fw.cfg` (optional) | absent on stock | - | `firmware_request_nowarn` | silently skipped if absent |
 
 Loader behaviour:
 - WMT: one place prepends `mediatek/mt6739/` (`WMT_FW_PREFIX`, `linux/wmt_dev.c:452`) and passes a real device. -EAGAIN is retried at most 10 times, 100 ms apart (the vendor retried forever).
@@ -610,8 +982,8 @@ The output is `out/firmware/lib/firmware/mediatek/mt6739/` (949 258 bytes). See 
 | 2 | 2.4 GHz band edge: NVRAM `fg2G4BandEdgePwrUsed`, `cBandEdgeMaxPwrCCK/OFDM20/OFDM40`, with `cBandEdgeCert = getBandEdgeCert()`. That function returns **KCC** if the first 2.4 GHz run of the channel plan starts at 1 and has 13 channels, else FCC (`wlan_lib.c:3807`). | `CMD_ID_SET_EDGE_TXPWR_LIMIT` | adapter start only; not re-sent on a regulatory change | yes |
 | 3 | 5 GHz band edge: NVRAM `aucEFUSE[10..12]` (valid flag, OFDM20, OFDM40) | `CMD_ID_SET_5G_EDGE_TXPWR_LIMIT` | adapter start only | yes |
 | 4 | Vendor per-country table (`CFG_SUPPORT_PWR_LIMIT_COUNTRY=1`). cfg80211's alpha2 → `glRegCountryCode()`: A-Z pairs only, otherwise `COUNTRY_CODE_NULL` (`gl_init.c:1989`) → `rlmDomainSendPwrLimitCmd()`. It picks an entry of `g_rRlmPowerLimitDefault[]` (`include/mgmt/rlm_txpwr_init.h:47`), with per-sub-band limits for ch 1-14, 36-48, 52-64, 100-144, 149-165, plus per-channel overrides from `g_rRlmPowerLimitConfiguration[]`. The units are 0.5 dB (I, vendor convention). **The world domain or an unlisted country sends country 0 with no channel entries: no country limit.** | `CMD_ID_SET_COUNTRY_POWER_LIMIT` | adapter start and every successful regulatory push (its result now gates, §6) | `glRegCountryCode`, the table location, the send path |
-| 5 | Firmware and efuse defaults | — | — | not visible to the driver (I) |
-| — | User-settable | only `PRIV_CMD_SET_TX_POWER` ("set_txpower", CAP_NET_ADMIN). The station wiphy has no `set_tx_power` op. The P2P op returns -EINVAL ("not implemented yet", `gl_p2p_cfg80211.c`). wext `SIOCSIWTXPOW` only switches the radio state. | — | the station op table has no `set_tx_power` |
+| 5 | Firmware and efuse defaults | - | - | not visible to the driver (I) |
+| - | User-settable | only `PRIV_CMD_SET_TX_POWER` ("set_txpower", CAP_NET_ADMIN). The station wiphy has no `set_tx_power` op. The P2P op returns -EINVAL ("not implemented yet", `gl_p2p_cfg80211.c`). wext `SIOCSIWTXPOW` only switches the radio state. | - | the station op table has no `set_tx_power` |
 
 **Consequences** (stated plainly; also §10.1 R8):
 - The regulatory core's power limits (`max_power`, `max_reg_power`, `max_antenna_gain`, the regdb EIRP rules) never reach the firmware. It influences TX power only through the alpha2, which selects the vendor table of path 4, and through the allowed and passive channel sets.
@@ -627,7 +999,7 @@ The output is `out/firmware/lib/firmware/mediatek/mt6739/` (949 258 bytes). See 
 | Domain at start, staged NVRAM (country 0) | Driver default index 20: 2.4 GHz 1-13; 5 GHz 36-48, 52-64, 100-144, 149-165, **all active**, no DFS flag to the firmware. `wlanUpdateChannelTable` advertised them without NO_IR or RADAR. | **World domain**: 2.4 GHz 12-13 and all of 5 GHz are passive/no-IR, and AP only on 1-11 (bringup §3). The firmware plan is built from cfg80211's flags (`glRegBuildDomains`) and pushed at adapter start, so the firmware never receives the permissive default. |
 | `iw reg set XX` | Changed only cfg80211's view; the firmware kept its own | Core applies → `mtk_reg_notifier` (under RTNL) → `wlanoidSetRegDomain` via `kalIoctl`. It is skipped while Wi-Fi is off or halted, and the next start picks the domain up. |
 | Other country setters | `/proc/net/wlan/country`, wext `COUNTRY`, vendor command, NVRAM/`wifi.cfg` | All of them become `regulatory_hint()` ("wlan: gen2: follow cfg80211's regulatory domain (reg_notifier) (a7b1c07f8)", "wlan: gen2: wext SIOCSIWPRIV "COUNTRY xx" becomes a regulatory hint (7927597da)") |
-| Limits | — | At most 6 runs per band (`MAX_SUBBAND_NUM`); excess runs are dropped (the plan can only shrink). Beacon hints that lift NO_IR do not reach the firmware (more restrictive). The firmware's interpretation of the domain and passive commands is inferred, not tested (I). |
+| Limits | - | At most 6 runs per band (`MAX_SUBBAND_NUM`); excess runs are dropped (the plan can only shrink). Beacon hints that lift NO_IR do not reach the firmware (more restrictive). The firmware's interpretation of the domain and passive commands is inferred, not tested (I). |
 | Failure gating (what happens when the push fails) | Stock: failures only logged; the OID returned success right after queueing | "wlan: regulatory - latch "out of sync" when a push fails, gate scan/connect/AP/TX (a2c2a7ffe, 0130)", §1.2 I4.<br>- **State**: PENDING per instance until the card-ready push succeeds; OK; FAILED after any failed push (allocation, queueing, send failure, OID timeout, card not ready).<br>- **While not OK**: scan, sched scan, connect, assoc, IBSS, ROC, mgmt TX, AP start, TDLS mgmt TX and P2P discovery/connect return -EPERM. The scan/connect OIDs are refused in `kalIoctl`. Data TX is dropped and carrier is off on wlan0 and the P2P interface.<br>- **Retry**: the next regulatory notifier, or the next adapter start.<br>- **Coordinator's decision**: existing links are not torn down, and firmware background scans are not gated. |
 
 Check with `iw reg get` and, as root, `cat /proc/net/wlan/country`. `CONFIG_CFG80211_REQUIRE_SIGNED_REGDB=y`, so user space needs `wireless-regdb` (signed `regulatory.db`).
@@ -674,14 +1046,15 @@ The wifi board `#include`s `mt6739-skyroam-solis-lite-stage2.dts` and depends on
 
 | DTB | Difference from the board team's build of the same name |
 | :-- | :-- |
-| `mt6739-skyroam-solis-lite.dtb` (stage 1) | Adds four **disabled** subtrees (`syscon@10006000` + `power-controller`, `btif`, `consys`, `wifi`). The new `power-controller` phandle renumbers later phandles by +1. A phandle-aware compare gives 0 other differences (soc-glue §11, §13.4). |
-| `…-stage2.dtb` | same |
-| `…-wifi.dtb` (new) | Stage 2 plus the reserved region, the PMIC regulators, `consys`/`wifi`/`btif`/SPM enabled, `#reset-cells` on the watchdog, and a phandle on `pmic`. Against stage 2 there are exactly three differences outside the added or enabled subtrees: watchdog `#reset-cells`, the watchdog phandle and the pmic phandle. pinctrl, pwrap, keys, rtc, mmc0, the static reservations and the overlay sink are identical (soc-glue §13.4). |
+| `mt6739-skyroam-solis-lite.dtb` (stage 1) | Adds four **disabled** subtrees (`syscon@10006000` + `power-controller`, `btif`, `consys`, `wifi`). The new `power-controller` phandle renumbers later phandles by +1. A phandle-aware compare gives 0 other differences (soc-glue §11, §13.4). Patch 0184 adds the CONSYS reservation `/reserved-memory/consys@77800000` (2 MiB `no-map`, the last child) to the base board tree, so a kernel booted with this tree, the rescue images included, leaves 0x77800000-0x779fffff out of its RAM. |
+| `…-stage2.dtb` | same, the reservation included |
+| `…-wifi.dtb` (new) | Stage 2 (with the reservation) plus the PMIC regulators, `consys`/`wifi`/`btif`/SPM enabled, `#reset-cells` on the watchdog, a phandle on `pmic`, and the central EMI node `memory-controller@10219000` (patch 0195). Against stage 2 there are exactly three differences outside the added or enabled subtrees: watchdog `#reset-cells`, the watchdog phandle and the pmic phandle. pinctrl, pwrap, keys, rtc, mmc0, the static reservations and the overlay sink are identical (soc-glue §13.4). |
 
 **ODM overlay check** (LK merges the stock `odmdtbo` into our tree): `tools/check-odm-overlay.sh DTB DTBO KBUILD`.
 - It applies the stock dtbo with `fdtoverlay`.
 - It requires byte-identical `/reserved-memory`, SPM, consys (with `conn-power`), wifi, btif, regulators and watchdog, and a merged size of at most 512 KiB.
 - Final result on the `wifi` build: PASS for all three (55 649 / 56 095 / 56 987 bytes; `logs/final-overlay-check.txt`). The verification build (`logs/verify-summary.txt`) also passes all three.
+- With patches 0184-0195 the check (and `mkbootimg_solis.py check` with the overlay) passes on all three blobs, merged 56 893 / 60 148 / 63 894 bytes. The stock overlay targets no `reserved-memory` node, and the base tree is built without symbols, so the `consys_mem` label is not exported from the stage 1 and stage 2 blobs.
 - Caveat: LK uses libufdt, not libfdt (PORT_NOTES §4.3).
 - The dtbo comes from `../kernel7/phase1/stock_odmdtbo_0.dtbo`, which is not committed at 385747c. Its identity with the factory dump was checked by the SoC worker (soc-glue §13.4).
 
@@ -715,7 +1088,7 @@ The wifi board `#include`s `mt6739-skyroam-solis-lite-stage2.dts` and depends on
 
 1. Append `patches/0017-0133` (117 patches, `patches/series`) after their 0016, or rebase as in §7.2.
 2. Build with `make solis_defconfig solis_wifi.config` and `LOCALVERSION=` exported. The release is then `7.3.6-solis-wifi7`.
-3. Boot with `mt6739-skyroam-solis-lite-wifi.dtb`. Their stage-1/2 DTBs gain disabled nodes (§7.3), and their overlay check still applies.
+3. Boot with `mt6739-skyroam-solis-lite-wifi.dtb`. Their stage-1/2 DTBs gain disabled nodes and the CONSYS reservation (§7.3), and their overlay check still applies.
 4. Put into the initramfs:
    - `lib/modules/7.3.6-solis-wifi7/` (six unstripped modules, 2 435 484 bytes at the final tip, plus `modules.dep`);
    - the firmware tree (§4.1, 949 258 bytes, not redistributable);
@@ -816,8 +1189,8 @@ None was added.
 | `SIOCDEVPRIVATE+1` "DRIVER" commands | CAP_NET_ADMIN (`wlanDoSiocDevPrivate`, `p2pDoSiocDevPrivate`) | same |
 | wext standard SET / nl80211 set, connect, scan, AP and key ops | core: CAP_NET_ADMIN / `GENL_UNS_ADMIN_PERM` | wlan-port-notes §(m) |
 | Unprivileged | wext standard GETs (output bounded by the core's buffers), `SIOCGIWSTATS`, `/proc/net/wireless`, `SIOCGIWPRIV`, nl80211 get/dump | re-checked by the WLAN worker (wlan-port-notes §(m)) |
-| nl80211 vendor commands and events, testmode, `/dev/ampc0`, AHB misc device | not registered, not compiled, or not created | — |
-| Module parameters | `allow_missing_nvram` 0444; `WIFI_major` and `gWmtDetectMajor` perm 0 | C |
+| nl80211 vendor commands and events, testmode, `/dev/ampc0`, AHB misc device | not registered, not compiled, or not created | - |
+| Module parameters | `allow_missing_nvram` 0444; `WIFI_major` and `gWmtDetectMajor` perm 0; `mtk_wcn_mainline`: `preflight_only` and `emi_mpu` 0444, `emi_mpu_state` 0400 (root, read only; each read issues 72 read SMCs to ATF; writes return -EPERM; patches 0184-0195, §3.8) | C |
 
 What each option adds when enabled:
 
@@ -855,7 +1228,7 @@ Sources: wlan-port-notes §(m), §(w), §(x); wmt-port-notes §(h). The WLAN row
 | Remote, associated (P2P GO / BSS peer) | `tdls.c` `MTKTdlsStaAdd` allocates per new source address and never frees; `TdlsexRxFrameHandle` StaRec per setup source | memory / StaRec exhaustion (DoS) | open |
 | Remote, associated / LAN | `qmInsertNoNeedWaitPkt`: one vmalloc per ARP/ICMP/DHCP/DNS frame in a BA session, no cap; a BA window > 255 wraps `ucNumIndPacket`; beacon-report entry per BSSID during an RM measurement | DoS | open |
 | Firmware (semi-trusted) | PMKID event length wrap; header-length check only for DATA; NoA count not clamped; `ucStaRecIdx` unchecked in one path | memory safety if the firmware misbehaves | open |
-| Local, unprivileged | none known in the default configuration (the GET paths were re-checked) | — | — |
+| Local, unprivileged | none known in the default configuration (the GET paths were re-checked) | - | - |
 | Local, CAP_NET_ADMIN or root | `wext_set_encode_ext` key over-read; `_priv_set_string` 4096 bytes without NUL; `CH_ENV_GET` slack overrun; `wmmDumpActiveTspecs` miscount; debug `kalMemCmp` over-reads; `_priv_set_ints` latent negative index; `cfgRead` `%s` of a firmware reply; `kalMet*` uninitialised int | low | open |
 | Local, root (driver lifecycle) | (1) WMT op recycled while `mtk_wmtd` still owns it; (2) HW_RST wait 2 s against a long Wi-Fi function-off, overlapping resets; (3) callback read twice; (4) one RESET_END per RESET_START | memory safety on an op timeout; overlapping resets | **fixed**: (1) 2796b80f9 (0121), (2) 2af1db5ed (0122), (4) 3b5265fb5 (0123); (3) refuted, already covered by 141e04875, 0113; §1.3 F1-F4. Residuals: callers read integer result fields from an op already back in the free pool (vendor pattern), and the derived 90 s HW_RST bound. |
 | Local, root | `/dev/wmtWifi` stranded across RESET_START..END, `powered` stuck at 1 after END_FAIL | hang / unusable device | **fixed** (b35f68a12, 0127, I1) |
@@ -864,8 +1237,9 @@ Sources: wlan-port-notes §(m), §(w), §(x); wmt-port-notes §(h). The WLAN row
 
 - The ROM patches and `WIFI_RAM_CODE_6755` are closed MediaTek binaries.
 - They run on the CONN MCU, which reaches DRAM through the INFRACFG remap window and DMA-capable bus access.
-- On stock, the EMI MPU fenced the 2 MiB window: region 21 kept the AP off the first 512 KiB, and region 22 kept masters other than AP and CONN off the rest.
-- **In this port the EMI MPU is not programmed**, so no hardware fence limits CONSYS beyond what the remap and the CONN bus fabric allow. Exactly what that is, is not known (U).
+- On stock, the EMI MPU confined CONN: region 23 forbade D2 (CONN) on all DRAM, region 22 gave AP and CONN the rest of the 2 MiB window (the shared memory and the remainder) and kept other masters off it, and region 21 gave CONN the first 512 KiB and kept the AP off it (02 §3).
+- **With `emi_mpu=2` (opt-in, patches 0184-0195) the port reproduces this for D2**: regions 21 and 22 as on stock, and region 23 over all DRAM with only D2 forbidden, set only when LK's `orig_dram_info` confirms the DRAM end (§3.8). The fence rests on inferences: that CONSYS is D2, that the lower region number decides, and that the hardware enforces what reads back (I/U). It has not run on hardware (§10.3). With the default `emi_mpu=0`, or with `emi_mpu=1` outside the window, no fence of this port limits CONSYS beyond what the remap, the CONN bus fabric and LK's regions allow, and exactly what that is, is not known (U).
+- Root can get around the fence: by powering the CONN domain through the genpd virtual device's `power/control` (`genpd:0:18070000.consys:conn-power`), which skips the fence check and the rail and reset sequence; and, only with `CONFIG_MTK_COMBO_DEBUG_PROC` (off by default), through the `/proc/driver/wmt_dbg` AP-register commands, which `ioremap` any physical address. Both are root-only and outside the CONSYS threat model (§10.1 R23).
 - The Wi-Fi data path uses an AP-side DMA engine (AP-DMA HIF channel) programmed by the driver. Since B3 it only ever reads or writes one module-lifetime bounce buffer, at a checked 32-bit address. If the engine cannot be proven idle, that buffer stays allocated and mapped (quarantine). The engine's reach is therefore fenced by software, not by hardware.
 
 ### 9.5 FragAttacks status
@@ -892,25 +1266,30 @@ Each residual risk appears once, in one row. Rows marked *accepted* are delibera
 | R1 | **Bus hang** | A CONN register access (chip ID, ACR, HIF) while the domain is not really on. Mitigated by the confirmation in §3.4 (both acks plus `GENPD_NOTIFY_OFF`), but what the acks mean and the **1 s ack bound are unverified** in both directions; stock waits without a bound. Too short a bound gives a false fault latch (R7); a dead domain is reported after 1 s instead of hanging. | Console stops between `CONSYS-HW-REG-CTRL(0x00000001),start` and the chip-ID line. A buddy hard-lockup report from another CPU. | TB2/TC1: SPM 0x180/0x184/0x32c and the chip-ID and finish lines match §3.1 on the first power-on | §3.4 |
 | R2 | Bus hang or fault latch (*accepted*) | **The generic power-domain differences are left untouched** in `mtk-pm-domains`:<br>- D1: power-off clears PWR_ON_2ND before PWR_ON, stock the reverse;<br>- D2: the off poll ends when either ack clears;<br>- the 1 s timeouts abort instead of stock's WARN-and-continue on the bus-protect ack.<br>The shim compensates for D2 (both acks plus `GENPD_NOTIFY_OFF`), but not for D1. The off sequence is not bit-identical to stock; the effect on hardware is unknown (D1 judged low risk in soc-glue §1.4). | "CONN power-off NOT confirmed … fault latched" at `printf 0` | TC3/TC4 off/on cycles clean | §3.2, §3.4; soc-glue §1.4 |
 | R3 | Bus hang | WLAN HIF or PDMA touched with CONN or the clock off. Mitigated by B3: the clock is checked before the engine, and stopped only when proven idle. B6: no entry runs during teardown. `HifAhbProbe` refuses unless STP is up. | freeze or oops at Wi-Fi start or stop; "PDMA … timeout", "channel still active" | TC1-TC4 clean, with no PDMA error lines | §1.1 B3, B6 |
-| R4 | **Memory corruption** (*accepted* for the MPU) | CONSYS writes DRAM outside its window: a wrong remap, a firmware bug or compromise. **The EMI MPU is not programmed**: the closed firmware has unfenced bus-master access. Stock regions 21/22 are not reproduced, although the ATF SMC handlers were verified; this was deferred in phase 1 as a hardening item (02 §3). The AP is not blocked from the CONSYS-private 512 KiB. The MPU state at kernel entry cannot be read from mainline. | random oops after the first power-on | TA1 and the remap log (TB1); the reserved region intact. The MPU itself: only the stock `mpu_config` can show it (02 §12 #9). | §3.8, §9.4 |
+| R4 | **Memory corruption** (unchanged in the default; stock parity for D2 with the opt-in `emi_mpu=2`, not proven) | CONSYS writes DRAM outside its window: a wrong remap, a firmware bug or compromise. **The default `emi_mpu=0` programs nothing**, so a release image keeps the exposure it had before patches 0184-0195: unfenced bus-master access, limited only where LK's regions forbid D2. The fence exists but stays off until the trial of §10.3 passes and the default is changed (§10.4 (b), (e)). With `emi_mpu=2` the shim programs regions 21 and 22 as on stock and region 23 forbidding D2 on all DRAM, the stock region 23 restricted to D2 (§3.8). That is **stock parity for D2, not a proven fence**: a read-back proves register contents only; that CONSYS is D2 and that the lower region number decides are inferences; no blocked access has been observed; **it has never run on hardware**. If an all-zero region is active, empty regions below 23 open 0x40000000-0x4000ffff (swapper_pg_dir, the start of the kernel text) to D2, as on stock (U). With `1`, only the window is restricted for other masters. | random oops after the first power-on; `EMI MPU violation: ... domain 2` (modes 1 and 2 only: mode 0 requests no violation IRQ) | §10.3 steps 2-6, then the default changed to 2. Fully retired only by an observed D2 violation on SPI 144 (or a canary test) that shows enforcement. Also TA1 and the remap log (TB1). | §3.8, §9.4 |
 | R5 | Memory corruption | PDMA DMA to a stale or invalid address. Designed out by B3: one bounce buffer at a checked 32-bit address, quarantined if the engine is not proven idle. The residual is a channel whose EN bit lies about idle (**EN is the only indicator**). A quarantined channel keeps Wi-Fi off until a re-init proves it idle, in the worst case until reboot. | oops or corruption under traffic; "engine not proven idle … deliberate leak" | TC2 traffic, then TC3/TC4 cycles, with no PDMA errors | §1.1 B3 |
 | R6 | Hang (bounded per waiter) | A whole-chip reset during a slow Wi-Fi teardown. The HW_RST wait is 90 s, **derived (35 + 35 + 16 s), not measured**. 90 s bounds one waiter; an abandoned attempt keeps recovery latched until the worker finishes or drops it, so a stuck worker can postpone `RESET_END_FAIL` indefinitely, while resets never overlap. A slow but progressing reset completes. If attempts keep failing with errors, `RESET_END_FAIL` comes at the hard bound of about 18 min (10 × (2 + 90 + 18.5 s)). While a reset is pending, `/dev/wmtWifi` writers get -EBUSY after 30 s (including mutex wait). | "teardown: waited … for the halt lock"; "opId(…) … abandoned to mtk_wmtd"; "[whole chip reset] fail" | TC5 (optional), one reset with a clean RESET_END | §1.3 F2, F7; §1.5 item 1 |
 | R7 | **Rails left on** (*accepted*) | An unconfirmed off latches a fault. CORE (vcn18, vcn33_bt plus op bits), the clock-buffer request and, with TCXO, VCN28 then stay on until a confirmed power-off or a reboot (by design). A false fault from a too-short bound (R1) has the same effect. **A faulted unbind deliberately leaks** the enabled regulator handles. | "CONN power-off NOT confirmed … fault latched, rails kept"; regulator_summary use counts > 0 after `printf 0`; "deliberately leaked" at `rmmod` | TC3/TC4 off/on cycles; record both ack values from the message. After a leak: reboot. | §3.4; wmt-port-notes §(m) |
 | R8 | **Transmit out of regulation** (*accepted*) | **TX power is not tied to the regulatory EIRP limits.** The firmware uses the NVRAM table, the band-edge values and the vendor per-country table. The world domain and unlisted countries get no country limit. The 2.4 GHz band-edge certification is "KCC" for any 1-13 plan, which includes ETSI. Radiated power is the stock-tuned power, whatever `iw reg set` says. | not observable without RF equipment | `iw reg set` before associating; short trial on 2.4 GHz channels 1-11; no AP on DFS (refused by cfg80211) | §5 |
-| R9 | Transmit out of regulation | The world domain leaves 12-13 and 5 GHz passive, but a firmware that ignores the passive plan would probe actively. The firmware's handling of the passive plan is I. | — | U, needs RF measurement | §6 |
+| R9 | Transmit out of regulation | The world domain leaves 12-13 and 5 GHz passive, but a firmware that ignores the passive plan would probe actively. The firmware's handling of the passive plan is I. | - | U, needs RF measurement | §6 |
 | R10 | Transmit out of regulation (*accepted*) | Regulatory gate: existing links are **not torn down** when a push fails (coordinator's decision). Firmware background scans are not gated. "Applied" means handed to the HIF without a bus error. A stale plan may stay in effect for an existing link. | "NOT applied to the firmware" while a link is up | U | §6; §1.2 I4 |
 | R11 | Memory or CPU exhaustion from peers (*accepted*) | **Air-side DoS items remain open**: TDLS per-source allocations and StaRecs; vmalloc per ARP/ICMP/DHCP/DNS frame in a BA session; BA window over 255; beacon-report entries; spoofed-beacon recycling of the connected BssDesc; data accepted before association. Inherited from stock, open by decision. | OOM or soft lockup with hostile peers in range or in the BSS | none in the first trial | §9.3 |
-| R12 | Wrong result value (unlikely) (*accepted*) | WMT lifecycle residual after F1-F4: after a successful wait, callers read integer result fields from an op already back in the FIFO free pool (vendor pattern, 16 ops). | a wrong value only if the pool turned over in between (I: needs 15 allocations first) | — | §1.3 F1 |
+| R12 | Wrong result value (unlikely) (*accepted*) | WMT lifecycle residual after F1-F4: after a successful wait, callers read integer result fields from an op already back in the FIFO free pool (vendor pattern, 16 ops). | a wrong value only if the pool turned over in between (I: needs 15 allocations first) | - | §1.3 F1 |
 | R13 | **Merely fail** | Missing `WMT_SOC.cfg` (module load fails), missing NVRAM (Wi-Fi not started), FW-version byte ≠ 0 (patch search "skipped"), SPM write-enable missing (-ETIMEDOUT), XO_WCN off (chip ID -ETIMEDOUT, I; a bus stall on the chip-ID read cannot be excluded, hence TA3 first), regulator or PMIC errors, BTIF DMA reset > 1 ms ("still busy after 1000 us"), an invalid RAM-code container ("invalid Wi-Fi RAM code"), PDMA setup errors ("Wi-Fi start refused"), a failed regulatory push (carrier off, operations -EPERM: "NOT applied to the firmware") | the named log line, and `printf 1` returns EIO (except the regulatory case: `wlan0` up, carrier off) | each fails cleanly with an error (C) | §10.2 |
 | R14 | Merely fail | wext semantics on wlan0/p2p0 (new dispatch), cfg80211 BSS lookup at connect, P2P ROC holding the wiphy lock for 2 s | `iwconfig` oddities; WARN at connect | use nl80211 tools | wlan-port-notes §(s) |
 | R15 | Merely fail | Hung-task warnings during `func_on` | "blocked for more than 10 seconds" | expected | §7.5 |
 | R16 | Merely fail (*accepted*) | **No dt-schema validation.** `dtschema`/`dt-validate` is not installed (soc-glue §11). The consys, wifi and btif vendor compatibles have no YAML binding. dtc W=1 and the phandle checks are clean. | binding errors would only show at run time, as probe failures | TB1 (all probes succeed) | soc-glue §11 |
-| R17 | Less diagnostics (*accepted*) | **The DEBUG_CR1/CR2 reads (MCU 0x408/0x40c) were dropped** instead of enlarging the 0x200-byte DT resource. | two debug values missing from coredump logs | — | §1.1 B5 |
-| R18 | Unknown state at entry | Unknown until the first pre-flight report: the TOPRGU SWSYSRST bit 12, the rail states, the op-mode fields. | — | TA3, TA4 | §3.10 |
-| R19 | Pre-flight caveat (*accepted*) | The pre-flight mode still lets the generic providers do their own probe-time writes (VCN33 selector, pwrap/MFD IRQ setup, GIC trigger types), and PMIC reads are wrapper command transactions. "Writes nothing" means nothing from this stack, not nothing at all. | — | — | §10.2 TA3 |
-| R20 | Evidence | Function bodies were never compared with the stock binaries (symbols and strings only), and **nothing has run on hardware**. Every run-time statement is I. | — | the first trial (§10.2) | §2.4 |
+| R17 | Less diagnostics (*accepted*) | **The DEBUG_CR1/CR2 reads (MCU 0x408/0x40c) were dropped** instead of enlarging the 0x200-byte DT resource. | two debug values missing from coredump logs | - | §1.1 B5 |
+| R18 | Unknown state at entry | Unknown until the first pre-flight report: the TOPRGU SWSYSRST bit 12, the rail states, the op-mode fields. | - | TA3, TA4 | §3.10 |
+| R19 | Pre-flight caveat (*accepted*) | The pre-flight mode still lets the generic providers do their own probe-time writes (VCN33 selector, pwrap/MFD IRQ setup, GIC trigger types), and PMIC reads are wrapper command transactions. "Writes nothing" means nothing from this stack, not nothing at all. | - | - | §10.2 TA3 |
+| R20 | Evidence | Function bodies were never compared with the stock binaries (symbols and strings only), and **nothing has run on hardware**. Every run-time statement is I. | - | the first trial (§10.2) | §2.4 |
+| R21 | **Regions retained across a reset** (*accepted*; harmless to a rescue boot, since every tree reserves the window) | What can be retained, if the registers survive a reset at all: (1) the kept cases of this driver: every region stays when Wi-Fi or Bluetooth holds CONN at a withdrawal (a forced reboot that skips the service stop: `EMI MPU regions kept at restart: CONN is held on`), when a CONN or transport fault is latched or the table cannot be trusted, and at a panic (`panic=5 oops=panic`), an emergency restart (SysRq b) or a watchdog reset, where nothing runs; regions 21 and 22 also stay, on purpose, when region 23 cannot go (`EMI MPU regions 21 and 22 kept at <when>: region 23 ...`); mode 0 and the pre-flight mode never withdraw. (2) A table left by a reset in the middle of the probe sequence or of a withdrawal: region 22 alone, 22 and 21, all three, a region in its relaxed state (APC 0), or, after a reset between two ATF stores of one call, region 21 or 22 in an interrupted state (half of its bounds, APC 0; §3.8). All of these restrict nobody beyond this driver's words, and the next mode-1 or mode-2 load recognises them and completes or re-arms them. (3) An inherited stock table: stock sets region 23 at boot and 22 at its wmt probe, both locked, and 21 unlocked at its first Wi-Fi start.<br>Why it is harmless now: the stage 1, stage 2 and Wi-Fi trees all reserve 0x77800000-0x779fffff `no-map`, so no kernel maps or hands out the memory that regions 21 and 22 take from the AP and the other masters. This driver never leaves a region 23 that forbids D2 without regions 21 and 22 (§3.8 rule B, checked after every single store), so whatever it leaves keeps the window open to CONSYS. The rescue trees keep CONSYS disabled. No region of this driver is locked, so a later mode-1 or mode-2 load takes them over (22 and 21 set again with ATF 0; 23 read back in mode 2, withdrawn at the wmt probe in mode 1) and its unload withdraws them.<br>What remains unknown: whether the registers survive a reboot, an emergency restart or a power-off at all (U, §10.3 step 6), and whether an all-zero region is inert. A mode-0 boot neither shows nor removes retained regions (only `emi_mpu_state` reads them). Only an inherited stock table can hold region 23 without 21 and 22 (a reset of the stock system before its wmt probe): a mode-0 boot would then leave CONSYS without its memory (I, lower-wins; a functional failure, not corruption), while modes 1 and 2 accept the stock fence and set 22 and 21 under it. | `EMI MPU regions kept at <when>: ...`, `regions 21 and 22 kept` or `NOT withdrawn` on the console or in pstore; R21-R23 not empty in an `emi_mpu_state` read after a reset | §10.3 step 6 | §3.8; §10.4 (a) (settled), (f) |
+| R22 | **Wi-Fi and Bluetooth do not start** (opt-in modes only; *accepted* pending the trial) | Fail-closed applies only to `emi_mpu` 1 and 2, which stay opt-in until the trial of §10.3 passes; the default 0 issues no SMC and refuses nothing. In modes 1 and 2 the shim fails closed on register behaviour that has never been read on the device: an implausible word, a region in the window that is not this driver's, an invalid reservation node or a window the running kernel did not keep out of System RAM, no DRAM span, CONN not confirmed stopped at the wmt probe, a refused SMC (ATF -4 included) or a read-back mismatch fail the wmt probe (no Wi-Fi, no Bluetooth), and a region 21 that does not hold its words refuses the Wi-Fi start; in mode 1 this driver's region 23 that cannot be withdrawn at the wmt probe fails the probe as well; in mode 2 a region outside the window that leaves D2 open refuses every power-up. **Mode 2 also depends on LK's `orig_dram_info`**: region 23 is set or accepted only when that property, in the memory node of the tree LK boots, confirms the DRAM end of the merged span; without it every CONN power-up is refused in mode 2 (modes 0 and 1 are unaffected). The evidence that LK supplies it is indirect (the stock tree LK handed over has it, LK's fixup writes it, and that fixup passed in a logged port boot); the first device load's `EMI MPU: DRAM ... orig_dram_info agrees|absent` line settles it (§10.3 step 2). Recovery: remove the option from `/etc/modprobe.d` (or set 0) and reboot. Two behaviours of the existing start script, not changed by these patches, shape what the owner sees:<br>- **Misleading sticky disable.** When the kernel refuses the CONN power-up of a Wi-Fi start (mode 2, `EMI MPU fence not verified`), or the wmt probe failed on a region 22 or 21 set after a clean report (ATF error or read-back mismatch), `printf 1 > /dev/wmtWifi` fails. The rollback writes `0`, the driver answers `WIFI is already power off!` instead of `WMT turn off WIFI OK!`, and `solis-wifi` records an unconfirmed Wi-Fi power-off for this boot plus `/var/lib/solis/wifi/disabled` with the reason `unconfirmed power-off during rollback after: ...`, although CONN was never powered. Bluetooth skips this boot on the unconfirmed record. `solis-wifi down --unload` writes `0` again and latches again, and `solis-wifi reconcile` refuses while `wlan_drv_gen2` is loaded, so the recovery is: `setmode 0` (§10.3) or fix the cause, `reboot`, then `solis-wifi enable` (and `solis-bt enable` if `/var/lib/solis/bt/disabled` exists).<br>- **No EMI dry run on an upgraded unit.** `/var/lib/solis/wifi/preflight-ok` is not tied to the kernel version, so with `WIFI_PREFLIGHT=first` (the default) a unit that passed a pre-flight under an earlier kernel never runs one again: its first mode-1 or mode-2 load programs the regions without a dry run, and only the shim's own checks and the normal-load rules (§3.8 contract) stand in front of the first set. To force a pre-flight with the mode in `/etc/modprobe.d`: `rm -f /var/lib/solis/wifi/preflight-ok` before the start. | `EMI MPU region 22 or 21 failed`, `EMI MPU region 23 failed`, `not programmed: region table ...`, `orig_dram_info absent`, `no orig_dram_info confirms the DRAM end`, `CONN power-up refused`; `solis-debian: wifi: DISABLED: unconfirmed power-off during rollback after: ...` | §10.3 steps 4-5 | §3.8; decisions (c) and (d) in §10.4 |
+| R23 | Fence bypass by root (*accepted*) | Root can power the CONN domain through the genpd virtual device's `power/control`, skipping the fence check and the rail and reset sequence. With `CONFIG_MTK_COMBO_DEBUG_PROC` (off by default) the `/proc/driver/wmt_dbg` AP-register commands `ioremap` any physical address, so root could make the AP touch the region-21 window or rewrite registers around the fence. | none | none (root-only, outside the CONSYS threat model) | §9.4 |
 
 ### 10.2 First-trial plan
+
+The EMI MPU verification of patches 0184-0195 is a separate plan on the stage 3 Debian + Wi-Fi image: §10.3.
 
 **Prerequisite**: the build identified in §0 (`wifi` `da546ab21`; compare the files on the device with the sha256 table there).
 - Use branch `wifi` built into `out/build-arm` and collected to `out/boot` and `out/modules`, and `out/firmware` from `tools/stage-firmware.sh`.
@@ -959,10 +1338,20 @@ Only then do the normal load (TB), without the parameter. The kernel command lin
 [CONSYS preflight] INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0x%08x: CONN bits 13/14 = %u/%u
 [CONSYS preflight] PMIC 0x%04x = 0x%04x: %s (bit %u) = %u        (six op-mode fields: 0x1a58, 0x1a5a, 0x1b1e, 0x1b24, 0x1b8a, 0x1b90)
 [CONSYS preflight] regulator %s: enabled %d, %d uV               (vcn18, vcn28, vcn33_bt, vcn33_wifi)
+[CONSYS preflight] EMI MPU: emi_mpu=%d; ATF SMC %s; DRAM 0x%llx-0x%llx   (patches 0184-0195; the EMI MPU section, §3.8)
+[CONSYS preflight] EMI MPU +0x004: no set yet (read only right before a set)   (after a set: +0x004 = 0x%08x (read before the last set))
+[CONSYS preflight] EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)   (emi_mpu=0 only, instead of the next three lines)
+[CONSYS preflight] EMI MPU R%02d SA 0x%08x EA 0x%08x APC 0x%08x ...  (24 lines)
+[CONSYS preflight] EMI MPU table plausible; consys 0x%06x, foreign 0x%06x, D2 open outside the window 0x%06x   (, consys relaxed 0x%06x and , consys interrupted 0x%06x when a region is in that state)
+[CONSYS preflight] EMI MPU plan R22|R21|R23 ... (dry run, pre-flight mode writes nothing)   (three lines)
+[CONSYS preflight] CEN_EMI violation status (read, not cleared): MPUS 0x%08x MPUT 0x%08x MPUT_2ND 0x%08x: ...
+[CONSYS preflight] EMI MPU violations %lu, spurious %lu, not cleared %lu; IRQ not requested; last MPUS ...
 [CONSYS preflight] ---- end ----
 ```
 
-A failed read prints `…: read failed (%d)` instead.
+A failed read prints `…: read failed (%d)` instead. The EMI section has its own failure lines (`EMI MPU table not
+read (N)`, `CEN_EMI: not mapped, violation status not read`, the EMI MISMATCH lines, a `REFUSED` plan), all with `emi_mpu` 1 or 2
+only; which of them stop the radios through `solis-wifi`: §3.8 "Report and start-script contract".
 
 **Stop conditions** (the `MISMATCH` lines are `dev_warn`s; updated in Patch `0162` after Live Step 1 silicon verification):
 
@@ -972,9 +1361,10 @@ A failed read prints `…: read failed (%d)` instead.
 | `SPM POWERON_CONFIG_EN bit 0 expected set by the boot firmware …` | SPM power-control writes may be ignored | **stop**. The power-on would only fail with -ETIMEDOUT, but the boot-chain assumption is broken. |
 | `CONN acks expected clear before the first power-on …` | CONN left powered; the glue has latched a fault | **stop** on a first trial and record SPM 0x32c/0x180/0x184. The stack would first retry a confirmed power-off. |
 | `EMI remap expected 0 or 0x… for this memory-region …` | INFRACFG_AO+0x380 was programmed by someone else | **stop**. A normal load would refuse the remap and fail the probe anyway (I5). |
+| `EMI MPU ATF SMC expected on MT6739 ...`, `EMI MPU DRAM span expected ...`, `EMI MPU DRAM end expected confirmed by LK's orig_dram_info ...`, `EMI MPU table expected plausible ...`, `EMI MPU CONSYS window expected ...`, `EMI MPU regions 0x... expected outside the CONSYS window ...`, `EMI MPU regions 0x... outside the CONSYS window expected to forbid D2 ...`, `CONN expected in the safe OFF state for the EMI MPU sets ...` or `EMI MPU regions expected in place ...` (patches 0184-0195; `emi_mpu` 1 and 2 only) | the region table cannot be read or trusted, the reservation node or the running kernel's exclusion of the window fails a check, a region that is not this driver's covers the window, a region leaves D2 open (mode 2), no `orig_dram_info` confirms the DRAM end (mode 2), a CONN fault is latched, or a withdrawal began | **stop**: go back to `emi_mpu=0`; report the EMI MPU lines (§10.3). In modes 1 and 2 a normal load would fail the wmt probe, or with the D2 or DRAM-end case refuse every power-up. |
 | `CONN_PWR_CON bits[4:0] expected 0x12 …` or `CONN bus protect (0x228 bits 13/14) …` (cold-boot `0/0` or `1/1` accepted before first power-on; `1/1` strictly required after any power-on/off attempt) or any required read failed | not the confirmed safe-OFF state. The probe latches `conn_fault`, so a normal load refuses before EMI remap/clear (`-EIO`). | **stop**: no normal load. Record SPM 0x180/0x184/0x32c and INFRACFG 0x228. |
 
-`PMIC 0x44a` (`RG_SRCLKEN_IN3_EN`: `0` at cold boot while CONN is off, driven to `1` by PMIC-WRAP DCXO auto-control when CONN powers on), TOPRGU bit 12, the six op-mode fields and the rails are logged informational.
+`PMIC 0x44a` (`RG_SRCLKEN_IN3_EN`: `0` at cold boot while CONN is off, driven to `1` by PMIC-WRAP DCXO auto-control when CONN powers on), TOPRGU bit 12, the six op-mode fields and the rails are logged informational. So is the CEN_EMI violation status: in pre-flight mode nothing clears it, and a violation latched before the driver is printed decoded with no MISMATCH line and refused by nothing. Read it by hand: record the line, and **stop** if it names domain 2 or an address in 0x77800000-0x779fffff (§10.3).
 
 **Other lines expected in pre-flight mode:**
 - `[CONNADP] memory-region … CONN domain attached (off)`, `in-kernel loader: chip 0x6739, WMT initialised`, `in-kernel launcher: STP mode 0x23 set`, `WMT-CORE: WMT HIF info added`;
@@ -998,7 +1388,7 @@ It also runs in normal mode. **It writes nothing:** only `regmap_read`, `readl`,
 - `mtk_wcn_wmt_func_on()` fails ("pre-flight mode is active (mtk_wcn_mainline.preflight_only=1): function on (type N) refused") and `func_off()` returns success;
 - consys and glue remove do no power operation.
 
-Every other shim export that could write is inert or refused anyway: raw PMIC access, clock buffer, EMI MPU, the MMC hook.
+Every other shim export that could write is inert or refused anyway: raw PMIC access, clock buffer, the MMC hook. EMI MPU region programming is refused with -EPERM, and no 0x82000209 SMC is issued in any `emi_mpu` mode (§3.8); with `emi_mpu` 1 or 2 the pre-flight report reads the region table through ATF (0x82000208), and with `emi_mpu=0` it issues no SMC at all.
 
 **Writes that still happen in pre-flight mode.** None from this stack. The generic providers, independent of these modules, do their own boot-time work (checked; it agrees with the corrected wmt-port-notes §(s)):
 - the MT6357 regulator core may set the shared VCN33 selector to 3.3 V at registration (§3.6);
@@ -1029,9 +1419,188 @@ Every PMIC read is itself a wrapper command transaction (a write to `PWRAP_WACS2
 | TC2 | `iw dev wlan0 scan`, then `wpa_supplicant -Dnl80211`, then DHCP | association, `iw dev wlan0 link` | WARN at connect; repeated chip resets |
 | TC3 | `printf 0 > /dev/wmtWifi` | "WMT turn off WIFI OK!", `conn` off, regulators back to 0, no "NOT confirmed" | fault latched (record both ack values) |
 | TC4 | repeat TC1/TC3 a few times; then `modprobe -r` the chain and load it again | the child device is recreated; no "unbalanced", "enabled at put", hung `kthread_stop` or "Flushing system-wide workqueues" | any of these |
-| TC5 | optional, last: AP mode `printf A`, then `hostapd` on 2.4 GHz channel 1-11; whole-chip reset | bringup §3, §5 | — |
+| TC5 | optional, last: AP mode `printf A`, then `hostapd` on 2.4 GHz channel 1-11; whole-chip reset | bringup §3, §5 | - |
 
 **Capture after each phase:** dmesg, `pm_genpd_summary`, `regulator_summary`, `/proc/interrupts` (SPI 233/234/108/109/112), `/proc/iomem`. After an unexpected reboot, `console-ramoops-0` on the next mainline boot.
+
+### 10.3 EMI MPU hardware verification (patches 0184-0196; not executed)
+
+Nothing in this plan has been run. It is for the stage 3 Debian + Wi-Fi boot image (`-wifi.dtb`) built with patches
+0184-0196, from a root shell (USB serial or SSH).
+
+**First boot: no setting.** The default `emi_mpu=0` programs nothing, so a new image behaves as before these patches
+and its first boot needs no file. The trial opts in through `/etc/modprobe.d`: `solis-wifi.service` and
+`solis-bt.service` start the stack after `multi-user.target` with `modprobe -d /run/solis-modules`, which applies
+`/etc/modprobe.d`; the forced command line cannot carry module parameters (`CONFIG_CMDLINE_FORCE`). The mode is read
+at module load (§3.8), so a mode change needs the whole stack unloaded, or a reboot. An older kernel ignores the option
+(`unknown parameter 'emi_mpu' ignored`).
+
+**Prerequisite for every opt-in (steps 3 to 7).** Every boot image installed on the unit, stage 1, stage 2 and the
+rescue images included, is rebuilt from this series first. An image built before patch 0184 does not reserve the
+window, and a region 21 can be kept across a reboot with CONN on or a panic (§10.1 R21): a kernel from such an image
+would use memory that the region forbids to the AP. A kernel booted from a current image logs the reservation among
+its reserved-memory lines: `OF: reserved mem: 0x77800000..0x779fffff (2048 KiB) nomap non-reusable consys@77800000`
+(`dmesg | grep 'reserved mem'`). Check it once in the boot log of each image.
+
+**Read on the first load: `orig_dram_info`.** At module load, in every mode, the shim logs `EMI MPU: DRAM
+0x40000000-0x7fffffff merged from N range(s) of M memory node(s); orig_dram_info agrees` or `... orig_dram_info
+absent`. No port kernel has printed this line yet, and only it shows whether LK hands `orig_dram_info` to this kernel
+(§3.8, DRAM span). Record it in step 2. `agrees` is a precondition of every mode-2 step (5 and 6, and the default
+change of §10.4 (e)). With `absent`: LK does not pass the property to this kernel after all (also check
+`ls /proc/device-tree/memory*/`); modes 0 and 1 work as described, but mode 2 can only refuse region 23 and every CONN
+power-up (`EMI MPU region 23 neither set nor accepted: no orig_dram_info confirms the DRAM end 0x...`, the R23 plan
+`REFUSED, no orig_dram_info confirms the DRAM end` and its MISMATCH, so a mode-2 start fails), so do not run steps 5
+and 6; run steps 3 and 4, record the memory node's properties, and report: mode 2 then needs a decision on where the
+DRAM end can be confirmed. A line that ends neither way, or no line at all, is a stop.
+
+Which report lines make the start scripts stop the radios: §3.8 "Report and start-script contract" (no EMI line with
+`emi_mpu=0`). `/var/lib/solis/wifi/preflight-ok` from an earlier kernel stays valid, so the start script runs no
+pre-flight of its own on an upgraded unit (§10.1 R22); step 4 removes it on purpose.
+
+Shorthands and the mode change used below:
+
+```sh
+S=/sys/module/mtk_wcn_mainline/parameters
+setmode() { printf 'options mtk_wcn_mainline emi_mpu=%s\n' "$1" > /etc/modprobe.d/solis-emi-mpu.conf; }
+unload_all() {
+	systemctl stop solis-bt solis-wifi
+	solis-wifi down --unload
+	grep -E '^(btmtkstp|wlan_drv_gen2|wmt_chrdev_wifi|wmt_drv|btif|mtk_wcn_mainline) ' /proc/modules
+}   # no output expected; if a module stays loaded, reboot instead of reloading
+```
+
+**Capture in every step:** the full `dmesg`, `cat $S/emi_mpu_state`, `grep mtk_emi_mpu /proc/interrupts`,
+`solis-wifi status`, and after any unexpected reboot `/sys/fs/pstore/console-ramoops-0` on the next boot.
+
+In modes 1 and 2, `unload_all` and a clean reboot withdraw this driver's regions only with CONSYS confirmed stopped,
+each in two steps: region 23 first, then 21 and 22 if region 23 reads empty or at this driver's bounds with APC 0
+(`EMI MPU region N withdrawn at unload|restart`). Otherwise one line keeps them all (`EMI MPU regions kept at <when>:
+<reason>`), or, when region 23 stays, one line keeps 21 and 22 (`EMI MPU regions 21 and 22 kept at <when>: region 23
+<reason>, and they keep the CONSYS window open to D2 under it`).
+
+In steps 4 to 7, a region 23 at this driver's bounds with APC 0 is a permitted, known state: the relaxed state of
+§3.8 (`R23 SA 0x00000000 EA 0x00003fff APC 0x00000000 0x40000000-0x7fffffff D0-7 00000000 consys relaxed`, verdict
+`..., consys relaxed 0x800000`). A withdrawal leaves it when its zeroing call fails (`EMI MPU region 23 NOT withdrawn
+at <when> (ATF A, R)`, then the region 21 and 22 withdrawals, since a relaxed region 23 forbids nothing) or when a
+reset cuts it after step 1 (no line); a mode-2 set of region 23 leaves it when a reset cuts the set before its APC
+store. It is not a refusal and stops no start: the next opt-in re-arms it (`emi_mpu=2`: plan R23 `this driver's
+bounds with APC 0, would be re-armed and read back`) or withdraws it (`emi_mpu=1`: `this driver's words, would be
+withdrawn`). From it a step may conclude only that a withdrawal or a set of region 23 stopped short (the console or
+pstore lines before it may tell which), and, when it is read on the boot after a reset, that the registers survived
+that reset (§10.1 R21). It says nothing about whether the fence was enforced (APC 0 forbids nothing), and a `NOT
+withdrawn` line that came with it is still a stop as in step 4.
+
+| Step | Commands | Expected | Stop and report if |
+| :-- | :-- | :-- | :-- |
+| 1. First boot, mode 0 | Boot the new image from a power-off, not a reboot, so that the read of step 2 is a cold-boot table. No `/etc/modprobe.d` file. | Wi-Fi and Bluetooth start as before; `cat $S/emi_mpu` gives `0`. | Wi-Fi or Bluetooth fail where the previous build worked. |
+| 2. Mode-0 state read | `cat $S/emi_mpu_state`; `dmesg \| grep -E 'EMI MPU\|CEN_EMI\|MPU region 21\|coherent DMA buffer at\|reserved mem'`; `grep mtk_emi_mpu /proc/interrupts` | dmesg: `OF: reserved mem: 0x77800000..0x779fffff (2048 KiB) nomap non-reusable consys@77800000`, `EMI MPU: DRAM 0x40000000-0x7fffffff merged from N range(s) of M memory node(s); orig_dram_info agrees` (record it: `absent` rules out steps 5 and 6, see above), `EMI MPU: ATF SMC enabled (MT6739, SMCCC conduit SMC); emi_mpu=0`, `EMI MPU not programmed (emi_mpu=0): the CONSYS memory is not fenced` (once), `[wlan] MPU region 21, 0x77800000 - 0x7787ffff`; the three DMA buffers, whose addresses are recorded for reading a violation (below): `PDMA: N-byte coherent DMA buffer at 0x...` (first Wi-Fi start of the module load only), `MTK-BTIF: Tx vFIFO: 8192-byte coherent DMA buffer at 0x...` and `MTK-BTIF: Rx vFIFO: ...` (BTIF probe). The consys report has no table in mode 0: `EMI MPU: emi_mpu=0; ATF SMC enabled; DRAM 0x40000000-0x7fffffff`, `EMI MPU +0x004: no set yet (read only right before a set)`, `EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)`, `CEN_EMI violation status (read, not cleared): MPUS 0x00000000 ...: no violation latched`, `EMI MPU violations 0, spurious 0, not cleared 0; IRQ not requested; ...`, and no EMI MISMATCH line. No `violation IRQ` line, no `mtk_emi_mpu` interrupt. The table comes only from `emi_mpu_state`: `emi_mpu 0`, `smc enabled`, `dram 0x40000000-0x7fffffff`, `window 0x77800000-0x779fffff valid`; R07..R20 exactly as in 02 §3 (for example `R18 SA 0x00002200 EA 0x000031ff APC 0x00ba8b60 0x62000000-0x71ffffff D0-7 04550565`); R21, R22, R23 `empty`; R00..R06 recorded (unknown, `empty` expected); `table plausible; consys 0x000000, foreign 0x000000, D2 open outside the window 0x000000`; `+0x004: no set yet (read only right before a set)`; `violations 0, spurious 0, not cleared 0; IRQ not requested; ...`; `violation status now (read, not cleared): MPUS 0x00000000 ...: no violation latched`. | the read hangs (the 0x82000208 assumption is wrong on this unit: power-cycle, stay in mode 0); `smc disabled`; `dram unknown`; no `EMI MPU: DRAM` line, or one without `orig_dram_info agrees` or `absent`; a window that is not `valid`; `table not read` or `UNTRUSTED`; any `FOREIGN` or `D2-open`; R21..R23 not empty after a cold boot; R07..R20 differ from 02 §3; a latched violation in the report or in the state. Mode 0 never clears the status and nothing refuses on it, so this check is by hand. |
+| 3. Optional dry run (`preflight_only=1`) | `unload_all`; check that `cat /sys/module/firmware_class/parameters/path` reads `/run/solis-wifi/firmware` (staged by the start in step 1); `modprobe -d /run/solis-modules mtk_wcn_mainline preflight_only=1 emi_mpu=2` (with `emi_mpu=0` the pre-flight reads no table, so the mode is given); `cat $S/preflight_only $S/emi_mpu` (`Y`, `2`); `modprobe -d /run/solis-modules wmt_drv`; `dmesg \| grep -F '[CONSYS preflight]'`; `cat $S/emi_mpu_state`; `rmmod wmt_drv btif mtk_wcn_mainline`; then `systemctl start solis-wifi solis-bt` (mode 0 again) | The report of §10.2 TA3 with no `MISMATCH` line, and its EMI MPU section: `EMI MPU: emi_mpu=2; ATF SMC enabled; DRAM 0x40000000-0x7fffffff`, `EMI MPU +0x004: no set yet (read only right before a set)`, the 24 regions as in step 2, the same verdict, `EMI MPU plan R22 0x77880000-0x779fffff word 0x00b6da28 at the wmt probe: empty, would be programmed and read back (dry run, pre-flight mode writes nothing)`, the same for R21 (`0x77800000-0x7787ffff word 0x00b6da2d at the wmt probe after R22`) and R23 (`0x40000000-0x7fffffff word 0x00000140 at the wmt probe after R22 and R21, and at every CONN power-up`); the CEN_EMI status and `IRQ not requested`. Nothing is programmed. | any `MISMATCH`, `not read` or `REFUSED` (with `orig_dram_info absent` from step 2 the R23 plan reads `REFUSED, no orig_dram_info confirms the DRAM end`, with its MISMATCH: expected then, record it and go on to step 4 only); a decoded violation in the CEN_EMI status line (pre-flight mode does not clear it and nothing refuses on it: read it by hand). |
+| 4. Mode 1 | Prerequisite above met. `unload_all`; `setmode 1`; `rm -f /var/lib/solis/wifi/preflight-ok`, so that the start script runs its own pre-flight with `emi_mpu=1` and checks the EMI section once on the device; `systemctl start solis-wifi solis-bt`; `cat /var/lib/solis/wifi/preflight.log`; bring Wi-Fi up and pass traffic; then the captures. Reload test: `unload_all`; `systemctl start solis-wifi solis-bt`; captures again. | `solis-debian: wifi: pre-flight load (...)`, then the start; `preflight-ok` written again, and `preflight.log` holds the report of step 3 with `emi_mpu=1` and the R23 plan `not programmed with this emi_mpu`. `mtk_emi_mpu 10219000.memory-controller: EMI MPU violation IRQ N`, and a `mtk_emi_mpu` line in `/proc/interrupts` with count 0. At the wmt probe `EMI MPU region 22 0x77880000-0x779fffff word 0x00b6da28 programmed and read back (ATF 0)`, then `EMI MPU region 21 0x77800000-0x7787ffff word 0x00b6da2d programmed and read back (ATF 0)`; at each Wi-Fi start `EMI MPU region 21 0x77800000-0x7787ffff word 0x00b6da2d verified, not programmed`. State: R21 `SA 0x00003780 EA 0x00003787 APC 0x00b6da2d 0x77800000-0x7787ffff D0-7 55055555 consys`, R22 `SA 0x00003788 EA 0x0000379f APC 0x00b6da28 0x77880000-0x779fffff D0-7 05055555 consys`, R23 `empty`; verdict `table plausible; consys 0x600000, foreign 0x000000, D2 open outside the window 0x000000`; `R21 sets 1 last 0 ATF 0`, `R22 sets 1 last 0 ATF 0`; `+0x004 0x... (read before the last set)` (record; meaning unknown). At the unload: `EMI MPU region 21 withdrawn at unload`, then `EMI MPU region 22 withdrawn at unload` (R23 is empty: no line for it). After the reload: the region 22 and 21 lines again with `(ATF 0)`, and the state shows `R21 sets 1 last 0 ATF 0` and `R22 sets 1 last 0 ATF 0`. Wi-Fi and Bluetooth work as in mode 0. | any `NOT programmed`, `NOT verified`, `not written`, `NOT withdrawn`, `not programmed`, `reads back`, `ATF returned`, `ATF-locked`, `not trusted`, `region 22 or 21 failed`, `region 23 failed`, `region 21 not verified`, `kept at unload`; any `EMI MPU violation` line; Wi-Fi or Bluetooth fail; `solis-debian: wifi: DISABLED: CONSYS pre-flight MISMATCH, read failure, or incomplete report (emi_mpu: 1; ...)` (the pre-flight refused: Wi-Fi and Bluetooth stay disabled until `setmode 0`, `solis-wifi enable` and `solis-bt enable`). Then `setmode 0` and reboot; for a refused start see below. |
+| 5. Mode 2 soak | Only after step 2 read `orig_dram_info agrees` (above). `unload_all`; `setmode 2`; `systemctl start solis-wifi solis-bt`; then a soak whose length the owner sets: Wi-Fi traffic with a checksum-verified transfer, several `systemctl restart solis-wifi` cycles, Bluetooth on and off, AP mode if it is used, eMMC I/O with verification (write a few hundred MiB, `sync`, `echo 3 > /proc/sys/vm/drop_caches`, compare checksums), a USB gadget transfer both ways with checksums. Captures before and after. | At the wmt probe the region 22 and region 21 lines, then right after them `EMI MPU region 23 0x40000000-0x7fffffff word 0x00000140 (D2 forbidden) programmed and read back (ATF 0)`; region 21 `verified, not programmed` at each Wi-Fi start. No `fence not verified`. State: R21, R22, R23 `consys` (R23 `SA 0x00000000 EA 0x00003fff APC 0x00000140 0x40000000-0x7fffffff D0-7 00500000 consys`), verdict `table plausible; consys 0xe00000, foreign 0x000000, D2 open outside the window 0x000000`. After the soak: `violations 0, spurious 0, not cleared 0`, interrupt count 0, no oops, every checksum equal. | any refusal line as in step 4; `fence not verified`, `does not hold the fence`, `do not hold the CONSYS words`, `no orig_dram_info confirms the DRAM end` or `CONN power-up refused`; any `EMI MPU violation` line (below); any oops or checksum difference. Then `setmode 1` or `0`, reboot, report; for a refused start see below. |
+| 6. Persistence | Each case starts from mode 2 with Wi-Fi up (step 5) and ends with `setmode 0` before the reset, so that the next boot reads the table without writing it (`cat $S/emi_mpu_state`, and `grep 'EMI MPU' /sys/fs/pstore/console-ramoops-0` for the lines before the reset). (a) Clean reboot: `reboot`. (b) Forced reboot: `systemctl reboot -ff` (no service stop, so CONN is still held at the restart notifier). (c) Emergency restart: `sync; echo b > /proc/sysrq-trigger` (no notifier at all). (d) `systemctl poweroff -ff`, wait, power on. | (a) The services power CONN off (the modules stay loaded), then the restart notifier withdraws: `EMI MPU region 23 withdrawn at restart`, `EMI MPU region 21 withdrawn at restart`, `EMI MPU region 22 withdrawn at restart`, in this order; the next boot reads R21..R23 `empty`. (b) The notifier finds CONN held: `EMI MPU regions kept at restart: CONN is held on`; (c) prints nothing; (d) `EMI MPU regions kept at power-off: CONN is held on`. (b), (c) and (d) measure whether the registers survive: on the next boot R21..R23 are all `empty` (they do not) or all hold this driver's words, as in step 5 (`consys`, verdict `consys 0xe00000`; they do, §10.1 R21). A region kept this way is harmless to the AP and to a rescue boot (prerequisite above). The next opt-in takes it over: with `emi_mpu=2` the plans read `already set, would be set again and read back` (R21, R22) and `already set, would be read back` (R23), the region 22 and 21 lines end in `(ATF 0)`, and no region 23 line follows; with `emi_mpu=1` the R23 plan reads `this driver's words, would be withdrawn`, and `EMI MPU region 23 withdrawn at the wmt probe (emi_mpu=1)` follows the region 21 line. (d) is expected `empty` (I). | a retained region that is not this driver's words, its relaxed state or (21, 22) its interrupted state (`consys interrupted`, §3.8); a refusal when the next opt-in takes them over. |
+| 7. Rollback | `unload_all` while mode 1 or 2 is loaded (withdraws, see above), `rm /etc/modprobe.d/solis-emi-mpu.conf`, `systemctl start solis-wifi solis-bt`; or remove the file and `reboot` cleanly, or power off. Reading `emi_mpu_state` afterwards shows R21..R23 `empty`. | the behaviour before these patches | |
+
+**A start refused by the kernel in steps 4 and 5.** If the shim refuses the CONN power-up (`EMI MPU fence not verified
+(N): CONN power-up refused`) or the wmt probe failed on region 22 or 21 after a clean report (`EMI MPU region 22 or 21
+failed`), or in mode 1 on region 23 (`EMI MPU region 23 failed`), `solis-wifi` logs `DISABLED: unconfirmed power-off
+during rollback after: ...` although CONN was never on (existing start-script behaviour, §10.1 R22). Take the kernel
+line as the cause, not the rollback reason. Do not use `unload_all` then: `solis-wifi down --unload` latches again.
+Recovery: `setmode 0`; `reboot`; `solis-wifi enable`; and `solis-bt enable` if `/var/lib/solis/bt/disabled` exists.
+
+**The D2-opening refusal** (not provoked; step 2 stops before it). If a region outside the window leaves D2 open
+while `emi_mpu=2` is set, the report carries `EMI MPU plan R23 ...: REFUSED, D2 open outside the CONSYS window` and,
+after `---- end ----`, `MISMATCH: EMI MPU regions
+0x... outside the CONSYS window expected to forbid D2 (CONSYS): they override region 23, the fence and every CONN
+power-up are refused`; the region rows carry `D2-open`. The wmt probe sets regions 22 and 21, then logs `EMI MPU regions 0x... leave D2 (CONSYS)
+open outside the CONSYS window: region 23 cannot fence it` and `EMI MPU region 23 fence not set at probe (-17): CONN
+power-ups will be refused`, and every power-up logs `EMI MPU fence not verified (-17): CONN power-up refused`. The
+start scripts stop on the report (pre-flight: sticky disable; normal load: a clean failure). With `emi_mpu=1` the same
+table gives only the note `EMI MPU regions 0x... outside the CONSYS window do not forbid D2 (CONSYS)` after `---- end
+----` and starts normally. Record the rows, go back to `emi_mpu=0`, report.
+
+Mode 0 never sets or withdraws anything; the withdrawals come from unloading or rebooting a module loaded in mode 1 or
+2. The rescue images (stage 1 and stage 2 trees) have no shim: they can neither read nor withdraw a region; built from
+this series, they keep the window out of RAM.
+
+**Reading a violation line** (modes 1 and 2; in mode 0 only the report and `emi_mpu_state` show a latched status).
+The address is physical. Check it against the CONSYS window 0x77800000-0x779fffff and the three AP-side DMA buffers
+recorded in step 2 (PDMA, BTIF Tx vFIFO, BTIF Rx vFIFO, from the same module load), and read the master and the domain
+decoded in the line. What each result means:
+- `domain 2`, address inside one of the three buffers: the AP DMA engine (its PDMA or BTIF channel) reaching its own
+  buffer, flagged as D2 whatever the master decodes to. That refutes the inference that no AP-side DMA master is in D2
+  (§3.8): `emi_mpu=0` at once; report.
+- `domain 2`, address outside the buffers and the window, the CONNSYS master
+  (`EMI MPU violation: MPUS 0x... MPUT 0x... MPUT_2ND 0x...: write 0x<address>, master 0x0012 (INFRA, AXI 0x2, CONNSYS), domain 2, region 23`):
+  CONSYS outside its window. That is the fence acting (the first observed enforcement) and a firmware access outside
+  the window. Record it; drop to `emi_mpu=1` or `0`; report.
+- `domain 2`, address outside the buffers, another master, for example `master 0x010a (INFRA, AXI 0x21)` (DMA_EXT),
+  `0x000a (INFRA, AXI 0x1)` (MSDC0) or `0x068a (INFRA, AXI 0xd1)` (USB20) in the stock master table: an AP-side master
+  in D2, the same refutation: `emi_mpu=0` at once; report.
+- `domain 2`, address inside the window: CONSYS blocked from its own memory, against the inference that the lower
+  region number decides: `emi_mpu=0` at once; report.
+- Any other domain or region: LK's regions also report (for example the AP writing a read-only modem region). Record.
+
+**Known gaps for this plan.**
+- The PDMA address is printed only on the first Wi-Fi start of a module load (`solis-wifi` lowers the wlan log level
+  after it), and the BTIF addresses only at the BTIF probe: after a reload, take them from the new load.
+- The two start-script behaviours of §10.1 R22 (misleading unconfirmed latch after a kernel refusal; `preflight-ok`
+  not tied to the kernel) are unchanged; decisions (c) and (d) in §10.4.
+
+**Pass criteria for changing the default to `emi_mpu=2`** (decision (e) in §10.4):
+1. The prerequisite: every boot image on the unit logs the `consys@77800000` reservation.
+2. Step 2: `orig_dram_info agrees`, plausible table, R07..R20 equal to 02 §3, R21..R23 empty after a cold boot, no
+   `FOREIGN`, no `D2-open`, no latched violation; R00..R06 recorded.
+3. Step 4: the start script's own pre-flight passes with `emi_mpu=1`. Steps 4 and 5: every set logs `programmed and
+   read back (ATF 0)`, the reload too; every Wi-Fi start logs `verified, not programmed`; every withdrawal of a clean
+   unload or reboot logs `withdrawn` for each region it holds, with no `kept at` line; no refusal line.
+4. Step 5: the soak ends with zero violations and zero spurious interrupts, no oops, equal checksums, and Wi-Fi and
+   Bluetooth behave as in mode 0.
+5. Step 6 is done, and its result is recorded in §10.1 R21.
+
+Even then the fence is stock parity, not proven enforcement (R4): this series has no canary test, so only an observed
+D2 violation would show that the hardware enforces region 23.
+
+### 10.4 Settled and open decisions
+
+(a) and (b) are settled by the code; (c) to (f) are open.
+
+**(a) Settled: region 22 is unlocked, and every tree reserves the window.** Region 22 takes the stock word without the
+ATF lock (0x00b6da28). The lock adds nothing against the firmware, since CONSYS cannot issue SMCs; unlocked, region 22
+is withdrawn at unload and reboot like 21 and 23, and a reload sets the same values again with ATF 0. The base board
+tree carries the 2 MiB `no-map` reservation (patch 0184), so the stage 1, stage 2 and Wi-Fi DTBs all leave
+0x77800000-0x779fffff out of RAM. A region kept across a reset therefore never covers memory a rescue kernel uses,
+whatever step 6 of §10.3 finds; the cost is 2 MiB of RAM in the rescue stages and rescue DTBs that differ from the
+earlier ones (§7.3).
+
+**(b) Settled: the default is `emi_mpu=0`.** Modes 1 and 2 fail closed on register behaviour never read on the device
+(§10.1 R22). With 0 an image behaves as before these patches (R4 unchanged) and needs no setting; the trial opts into
+1, then 2, through `/etc/modprobe.d` (§10.3). When to change the default is (e).
+
+**(c) Whether `solis-wifi` should tell a refused power-up from an unconfirmed power-off.** Today a Wi-Fi start whose
+power-up the kernel refuses (or whose wmt probe failed) is rolled back as if CONN might be on: an unconfirmed record
+for the boot and a sticky disable with the reason `unconfirmed power-off during rollback after: ...` (§10.1 R22). That
+is the cautious reading, and it needs a reboot and `solis-wifi enable` to recover. The script could instead accept
+`WIFI is already power off!` plus CONN and the rails off as a confirmed off when no `WMT turn on WIFI success!` was
+seen after the start mark, giving a clean, non-sticky failure. This applies to any refused power-up, not only to the
+EMI MPU ones.
+
+**(d) Whether a kernel change should invalidate `/var/lib/solis/wifi/preflight-ok`.** The marker records a passed
+pre-flight without the kernel release or build, so with `WIFI_PREFLIGHT=first` an upgraded unit never runs a new
+kernel's pre-flight (here: never the EMI dry run) unless someone removes the marker (§10.1 R22). Tying the marker to
+the kernel would run one pre-flight after each kernel change, at the cost of one more module load and unload at that
+boot and of a sticky disable of Wi-Fi and Bluetooth if the new report fails.
+
+**(e) The default after the trial.** Once the pass criteria of §10.3 are met: change the kernel default to 2, or keep
+it at 0 and ship `options mtk_wcn_mainline emi_mpu=2` in the image's `/etc/modprobe.d`, which one unit can override
+without a kernel change. Mode 1 is the fallback if region 23 is refused on the device (a `D2-open` region) while
+regions 21 and 22 pass.
+
+**(f) Whether a mode-0 load should remove this driver's regions left by an earlier boot.** Mode 0 issues no SMC of its
+own, so regions kept across a reset stay until a mode-1 or mode-2 load takes them over and withdraws them, or a reset
+clears them (§10.1 R21). This driver never leaves region 23 without 21 and 22, so the case that would matter is an
+inherited stock table with region 23 alone, if the registers survive into this boot (§10.3 step 6). Removing regions in
+mode 0 would need the table read and the CONN check that mode 0 avoids on purpose, and the same withdrawal order as at
+unload.
 
 ---
 
@@ -1055,6 +1624,8 @@ Where the code and a note disagree, the code wins. Rows marked **Settled** were 
 | 12 | bringup-sequence §2 lists `patch search: 2 of 2 patches found in mediatek/mt6739/` as an expected success line | `wmt_dev.c:631` prints "N of M patches found" only on failure (`found != num`, -ENOENT). Success shows the per-file "seq 1/2" and "seq 2/2" lines (`wmt_dev.c:619`). **Settled**: corrected in bringup §2 by this author. Also, `mtk_wcn_mainline_conn_pwr_on()` logs only failures: a good power-on shows as `retry(N)consys chipId(0x00000699)` and `CONSYS-HW-REG-CTRL(0x00000001),finish`. |
 | 13 | wmt-port-notes §(s): `preflight_only=1` can go on the kernel command line; the modules may autoload by modalias; mtk-pm-domains writes CONN at probe if it is already on; the unused-clock disable runs. | None of these held on this build: `CMDLINE_FORCE`; no `of:` aliases; the `KEEP_DEFAULT_OFF` branch only reads; `clk_ignore_unused`. **Settled**: the WMT worker corrected §(s) on all four points and on the step name (§1.5 items 2-4, 7). |
 | 14 | `include/wmt_exp.h` contract point 5 and wmt-port-notes §(l): RESET_END_FAIL "at the latest about 90 s" after RESET_START | That holds only for an abandoned attempt; the hard bound is about 18 min. **Settled**: corrected in the code comments (45d9be49e, 0132) and in §(l). |
+| 15 | 02 §3 (before patches 0184-0195): stock programs "two" regions; the dummy SMC 0x82000208 writes "EMI_MPU+0x004 := 0" through handler 0x5b8c; "ATF's only MPU code is the AMMS handler"; "neither stock region gives CONN anything it would otherwise lack"; "skip in phase 1". 02 §12 item 9: "no region covering 0x77800000" after boot. | The stock kernel also sets region 23 over all DRAM (D2 forbidden) at boot, so stock did confine CONN. 0x82000208 is a read (handler 0x5bbc) whose result stock discards; 0x5b8c serves 0x82000207. ATF also has the three SiP handlers, and its lock is latched before the range check. **Settled**: 02 §0, §2, §3, §7, §9, §10, §12 and §13 corrected; the port programs the regions when `emi_mpu` is 1 or 2 (§3.8). |
+| 16 | soc-glue §8, wmt-port-notes §(b), §(j), §(k), §(q) and wlan-port-notes §(f), §(g), §(l), §(r), §(s), §(u), §(w): the EMI MPU shims are inert and region 21 is not programmed | True before patches 0184-0195, and still true with the default `emi_mpu=0`. **Settled**: each place carries a short note pointing to §3.8. |
 
 ---
 
@@ -1098,7 +1669,7 @@ Where the code and a note disagree, the code wins. Rows marked **Settled** were 
 | Sequences as the code performs them, failure table | wmt-port-notes §(l) |
 | CONN consumer recipe | soc-glue §5a |
 | DT contract, reserved memory | soc-glue §4, §5; 02 §2 |
-| EMI MPU | 02 §3 |
+| EMI MPU | 02 §3 (stock, ATF, boot chain); §3.8 (port design); §10.3 (hardware plan) |
 | Regulator votes, deferral | wmt-port-notes §(m) |
 | Firmware loading | 01 §C; wmt-port-notes §(d); wlan-port-notes §(o); `tools/README-firmware.md` |
 | NVRAM, MAC | 01 §E, §G.5; wlan-port-notes §(o) |

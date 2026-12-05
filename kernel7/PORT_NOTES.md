@@ -360,11 +360,11 @@ at all — it does not load the modem in recovery mode — and the kernel report
 `Memory: 1012448K/1048576K available`. On a boot from the `boot` partition the
 modem blocks above are expected to be present.
 
-One vendor reservation is deliberately not reproduced: the vendor tree's
-`consys-reserve-memory` (2 MiB, 2 MiB aligned, `no-map`, allocated dynamically
-by the vendor kernel for the MT6625 connectivity firmware — the 0x77800000 hole in
-the live `/proc/iomem`). Mainline has no consys driver, so that memory is ordinary
-RAM here.
+The vendor tree's `consys-reserve-memory` (2 MiB, 2 MiB aligned, `no-map`,
+allocated dynamically by the vendor kernel for the MT6625 connectivity firmware:
+the 0x77800000 hole in the live `/proc/iomem`) is reproduced statically. The Wi-Fi
+series' patch 0184 adds `consys@77800000` to the base board tree, so every stage,
+the rescue images included, leaves 0x77800000-0x779fffff out of RAM.
 
 ### 3.6 pstore / ramoops
 
