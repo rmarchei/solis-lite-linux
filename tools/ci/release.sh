@@ -4,8 +4,8 @@
 # Release procedure: dispatch .github/workflows/build-deb-kernel.yml for a
 # release, follow the run, then verify what it published.
 #
-#   release.sh [--rev N] [--tag TAG] [--prerelease] [--no-pages] [--yes]
-#   release.sh --verify TAG [--no-pages]
+#   release.sh [--rev N] [--tag TAG] [--prerelease] [--no-pages] [--full] [--yes]
+#   release.sh --verify TAG [--no-pages] [--full]
 #
 # The dispatch needs a clean main that is exactly origin/main, a logged-in gh,
 # and no GitHub Release TAG yet (default r<rev>; rev defaults to SOLIS_REV in
@@ -14,12 +14,13 @@
 # publishes the signed GitHub Release and, unless --no-pages, the apt
 # repository on GitHub Pages; then it verifies both, and the repository must
 # serve exactly this revision.  --verify downloads a release's assets and runs
-# debian/verify.sh --release on them (signature, checksums, boot image, the
-# image's tree, as this tree expects it: run it from the commit the release
-# was built from); a tag r<N> must hold revision N.  Then it fetches the apt
-# repository anew: it must verify against the archive key and serve this
-# revision or, for an older release, a newer one (a warning); --no-pages
-# leaves the repository out.  After a dispatch the release must hold --rev.
+# debian/verify.sh --release --no-unpack on them (signature, checksums, keyring
+# match, and LK boot image check; pass --full to also decompress and unpack the
+# ext4 rootfs under qemu-user, as CI already did before publishing); a tag r<N>
+# must hold revision N.  Then it fetches the apt repository anew: it must verify
+# against the archive key and serve this revision or, for an older release, a
+# newer one (a warning); --no-pages leaves the repository out.  After a dispatch
+# the release must hold --rev.
 set -eu
 HERE=$(cd "$(dirname "$0")" && pwd)
 REPO=$(cd "$HERE/../.." && pwd)
@@ -30,11 +31,12 @@ SOURCE=$(sed -n 's/^SOLIS_RELEASE_SOURCE=//p' "$K7/deb-kernel/pins.env")
 TAG=""
 PRERELEASE=false
 PAGES=true
+FULL=0
 YES=0
 VERIFY=""
 
 usage() {
-	sed -n '3,22p' "$0" >&2
+	sed -n '3,23p' "$0" >&2
 	exit 2
 }
 
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
 	--tag) [ $# -ge 2 ] || usage; TAG=$2; shift 2 ;;
 	--prerelease) PRERELEASE=true; shift ;;
 	--no-pages) PAGES=false; shift ;;
+	--full) FULL=1; shift ;;
 	--yes) YES=1; shift ;;
 	--verify) [ $# -ge 2 ] || usage; VERIFY=$2; shift 2 ;;
 	*) usage ;;
@@ -75,8 +78,13 @@ verify() {
 	W=$(mktemp -d "$REPO/out/ci/release-$1.XXXXXX") || die "cannot create a work directory in $REPO/out/ci"
 	echo "== downloading the assets of $1 into $W"
 	gh release download "$1" -D "$W/assets" || die "cannot download release $1"
-	echo "== debian/verify.sh --release"
-	TMPDIR=$W "$K7/debian/verify.sh" --release "$W/assets" || die "the published release $1 does not verify"
+	if [ "$FULL" = 1 ]; then
+		echo "== debian/verify.sh --release"
+		TMPDIR=$W "$K7/debian/verify.sh" --release "$W/assets" || die "the published release $1 does not verify"
+	else
+		echo "== debian/verify.sh --release --no-unpack"
+		TMPDIR=$W "$K7/debian/verify.sh" --release "$W/assets" --no-unpack || die "the published release $1 does not verify"
+	fi
 	rev=""
 	for z in "$W"/assets/solis-debian-13-armhf-r*.img.zst; do
 		[ -z "$rev" ] || die "$1 has two rootfs images"

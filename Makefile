@@ -14,6 +14,11 @@ RELEASE_YES := --yes
 else
 RELEASE_YES :=
 endif
+ifeq ($(strip $(FULL)),1)
+RELEASE_FULL := --full
+else
+RELEASE_FULL :=
+endif
 .PHONY: help setup backup install restore test check replay packages verify qemu gate release smoke
 
 help:
@@ -29,7 +34,7 @@ help:
 	@printf '  make verify     Build everything locally, run every offline suite\n'
 	@printf '  make qemu       QEMU suite (QEMU_GROUPS="fallback direct ...", default all)\n'
 	@printf '  make gate       Pre-release gate: clean tree, all of the above, live repo checks\n'
-	@printf '  make release    Dispatch the release workflow (dry run; only YES=1 dispatches, REV=N)\n'
+	@printf '  make release    Dispatch the release workflow (dry run; only YES=1 dispatches, REV=N, FULL=1)\n'
 	@printf '  make smoke      Read-only SSH checks of a booted device (SMOKE_ARGS="--wait 300")\n\n'
 	@printf 'Tip: ./install.sh --help and ./backup.sh --help show all CLI flags.\n'
 
@@ -64,7 +69,7 @@ gate:
 	@tools/ci/run.sh gate
 
 release:
-	@tools/ci/release.sh $(if $(REV),--rev $(REV)) $(RELEASE_YES)
+	@tools/ci/release.sh $(if $(REV),--rev $(REV)) $(RELEASE_FULL) $(RELEASE_YES)
 
 smoke:
 	@tools/ci/device-smoke.sh $(SMOKE_ARGS)

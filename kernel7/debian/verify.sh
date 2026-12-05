@@ -5,7 +5,7 @@
 # unprivileged namespace the build uses.  Exit status 0 = all passed.
 #
 #   verify.sh                 the image of debian/build.sh
-#   verify.sh --release DIR [--allow-unsigned]
+#   verify.sh --release DIR [--allow-unsigned] [--no-unpack]
 #                             a release (build-release.sh --out DIR, or its
 #                             downloaded assets).  Before anything of it is
 #                             decompressed, unpacked or run: SHA256SUMS.asc is
@@ -16,24 +16,27 @@
 #                             solis-debs-r<rev>.tar and the keyring, every one
 #                             matches, and no other .deb archive is there;
 #                             RELEASE_META, unsigned, only adds expectations.
-#                             Then the same checks on the tree unpacked from
-#                             its ext4 image.
+#                             Then the LK boot check and, unless --no-unpack,
+#                             the same checks on the tree unpacked from its
+#                             ext4 image.
 here=$(cd "$(dirname "$0")" && pwd)
 ns="$here/ns.sh"
 usage() {
-	sed -n '7,20p' "$0" >&2
+	sed -n '7,21p' "$0" >&2
 	exit 2
 }
 rel=""
 unsigned=0
+no_unpack=0
 while [ $# -gt 0 ]; do
 	case "$1" in
 	--release) [ $# -ge 2 ] || usage; rel=$(cd -- "$2" && pwd) || exit 2; shift 2 ;;
 	--allow-unsigned) unsigned=1; shift ;;
+	--no-unpack) no_unpack=1; shift ;;
 	*) usage ;;
 	esac
 done
-[ -n "$rel" ] || [ "$unsigned" = 0 ] || usage
+[ -n "$rel" ] || { [ "$unsigned" = 0 ] && [ "$no_unpack" = 0 ]; } || usage
 if [ -z "$rel" ]; then
 	out=${SOLIS_DEBIAN_OUT:-$(cd "$here/.." && pwd)/out/debian}
 else
@@ -175,6 +178,14 @@ if [ -n "$rel" ]; then
 		esac || refuse "RELEASE_META $k=$v does not fit this release"
 	done
 	t "$BOOT passes the LK checks" python3 "$here/../tools/mkbootimg_solis.py" check "$rel/$BOOT"
+	if [ "$no_unpack" = 1 ]; then
+		if [ "$fail" = 0 ]; then
+			echo "ALL CHECKS PASSED (--no-unpack)"
+			exit 0
+		fi
+		echo "SOME CHECKS FAILED (--no-unpack)"
+		exit 1
+	fi
 	raw=$(meta ROOTFS_RAW_SHA256)
 	if [ -n "$raw" ]; then
 		t "$ZST decompresses to ROOTFS_RAW_SHA256" sh -c \

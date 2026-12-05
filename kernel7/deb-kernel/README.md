@@ -153,7 +153,7 @@ make release        # dry run
 make release YES=1  # dispatches build-deb-kernel.yml, watches it, and verifies Release + Pages APT repo
 ```
 
-`make release YES=1` runs `tools/ci/release.sh`, which dispatches `build-deb-kernel.yml` on `main` using `SOLIS_RELEASE_SOURCE` and `SOLIS_REV` from `pins.env` with `build_images=true`, `publish_release=true`, and `publish_pages=true`, watches the workflow, and verifies both the signed GitHub Release and the published GitHub Pages APT repository.
+`make release YES=1` runs `tools/ci/release.sh`, which dispatches `build-deb-kernel.yml` on `main` using `SOLIS_RELEASE_SOURCE` and `SOLIS_REV` from `pins.env` with `build_images=true`, `publish_release=true`, and `publish_pages=true`, watches the workflow, and verifies both the signed GitHub Release (with `verify.sh --release --no-unpack` by default, or full rootfs unpack with `FULL=1` / `--full`) and the published GitHub Pages APT repository.
 
 `publish_pages` defaults to `false`, and the publish job runs only on `main`. It holds the only `pages: write` / `id-token: write` permissions (the workflow default stays `contents: read`) and runs one at a time. It checks the built packages against `SHA256SUMS`, imports the key into an ephemeral `0700` `GNUPGHOME`, fetches and verifies the published pool, verifies strict version upgrades via `check-upgrade`, builds the single-release repository (`--date-from`, `SOURCE_DATE_EPOCH` = commit time), signs `InRelease` and `Release.gpg`, exports `solis-archive-keyring.pgp`, verifies both signatures with `gpgv` and every `Release` and `Packages` hash, deletes the key, and deploys.
 

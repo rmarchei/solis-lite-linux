@@ -104,6 +104,11 @@ for y in "" 0 false no yes 11 "1 1"; do
 done
 make -s -n -C "$REPO" release YES=1 | grep -q -- '--yes' && ok "only YES=1 passes --yes (not '', 0, false, no, yes, 11, '1 1')" ||
 	bad "YES=1 does not pass --yes"
+for y in "" 0 false no yes 11 "1 1"; do
+	if make -s -n -C "$REPO" release FULL="$y" | grep -q -- --full; then bad "FULL='$y' enables --full"; fi
+done
+make -s -n -C "$REPO" release FULL=1 | grep -q -- '--full' && ok "only FULL=1 passes --full (not '', 0, false, no, yes, 11, '1 1')" ||
+	bad "FULL=1 does not pass --full"
 make -s -n -C "$REPO" release REV=32 | grep -q -- '--rev 32' && ok "REV=32 passes --rev 32" || bad "REV is not passed"
 
 echo "== workflows and the release source"
@@ -251,6 +256,16 @@ else
 	bad "authentic release: exit $rc, $(grep -E 'FAIL|ok ' "$T/out" | head -n 3 | tr '\n' ' ') zstd args: $(tr '\n' '|' < "$T/exec.log" 2> /dev/null)"
 fi
 expect "verify.sh --allow-unsigned without --release is a usage error" 2 "--allow-unsigned" -- "$K7/debian/verify.sh" --allow-unsigned
+expect "verify.sh --no-unpack without --release is a usage error" 2 "--no-unpack" -- "$K7/debian/verify.sh" --no-unpack
+expect "verify.sh --release --no-unpack stops after LK check on bad boot image without unpacking" 1 "SOME CHECKS FAILED (--no-unpack)" -- vr "$D" --allow-unsigned --no-unpack
+[ ! -e "$T/exec.log" ] && ok "... without calling zstd, debugfs or unshare" || bad "verify.sh --no-unpack ran: $(tr '\n' ' ' < "$T/exec.log")"
+mkdir -p "$T/vbin-ok"
+printf '#!/bin/sh\n[ "$2" = check ] && [ "$3" = "$EXPECT_BOOT" ]\n' > "$T/vbin-ok/python3"
+chmod 755 "$T/vbin-ok/python3"
+rm -f "$T/exec.log"
+expect "verify.sh --release --no-unpack passes when signature/checksums/LK check pass" 0 "ALL CHECKS PASSED (--no-unpack)" -- \
+	env EXPECT_BOOT="$D/$B" PATH="$T/vbin-ok:$T/vbin:$PATH" TMPDIR="$T/vtmp" "$K7/debian/verify.sh" --release "$D" --allow-unsigned --no-unpack
+[ ! -e "$T/exec.log" ] && ok "... and still does not unpack" || bad "verify.sh --no-unpack ran: $(tr '\n' ' ' < "$T/exec.log")"
 
 echo "== release.sh"
 RS=$T/rs
@@ -300,11 +315,19 @@ site() { # site <rev>: the apt repository served is that of solis-system 1.0-sol
 rel() { env PATH="$RS/bin:$PATH" "$RS/repo/tools/ci/release.sh" "$@"; }
 site 31
 expect "--verify on a checkout without out/ (repository on this revision)" 0 "ok: release r31 and the apt repository (solis-system 1.0-solis31) verify" -- rel --verify r31
-if [ -d "$RS/repo/out/ci" ] && grep -q -- "--release $RS/repo/out/ci/release-r31" "$RS/verify.log" 2> /dev/null &&
+if [ -d "$RS/repo/out/ci" ] && grep -q -- "--release $RS/repo/out/ci/release-r31.*--no-unpack" "$RS/verify.log" 2> /dev/null &&
 	! grep -q -- '--allow-unsigned' "$RS/verify.log"; then
-	ok "... ran verify.sh --release on the downloaded assets, without --allow-unsigned"
+	ok "... ran verify.sh --release --no-unpack on the downloaded assets, without --allow-unsigned"
 else
 	bad "verify.sh calls: $(cat "$RS/verify.log" 2> /dev/null)"
+fi
+: > "$RS/verify.log"
+expect "--verify --full runs full verify.sh --release without --no-unpack" 0 "release r31 (r31) verifies" -- rel --verify r31 --no-pages --full
+if grep -q -- "--release $RS/repo/out/ci/release-r31" "$RS/verify.log" 2> /dev/null &&
+	! grep -q -- '--no-unpack' "$RS/verify.log" && ! grep -q -- '--allow-unsigned' "$RS/verify.log"; then
+	ok "... --full omitted --no-unpack"
+else
+	bad "verify.sh --full calls: $(cat "$RS/verify.log" 2> /dev/null)"
 fi
 site 32
 expect "--verify of an older release: the repository has moved on (a warning)" 0 "warning: the apt repository has moved on to r32" -- rel --verify r31
@@ -349,8 +372,13 @@ wait "$SRV" 2> /dev/null || true
 SRV=""
 expect "--verify --no-pages leaves the repository out" 0 "the apt repository was not checked (--no-pages)" -- rel --verify r31 --no-pages
 : > "$RS/dispatch.log"
+: > "$RS/verify.log"
 expect "a --no-pages dispatch verifies the release and leaves the repository out" 0 "not checked (--no-pages)" -- rel --no-pages --yes
 grep -q 'publish_pages=false' "$RS/dispatch.log" && ok "... dispatched with publish_pages=false" || bad "dispatch: $(cat "$RS/dispatch.log")"
+grep -q -- '--no-unpack' "$RS/verify.log" && ok "... default dispatch used --no-unpack" || bad "dispatch verify: $(cat "$RS/verify.log")"
+: > "$RS/verify.log"
+expect "a --full dispatch omits --no-unpack" 0 "not checked (--no-pages)" -- rel --no-pages --full --yes
+! grep -q -- '--no-unpack' "$RS/verify.log" && ok "... --full dispatch ran full verify.sh --release" || bad "full dispatch verify: $(cat "$RS/verify.log")"
 
 echo "== device-smoke.sh"
 mkdir -p "$T/ssh1" "$T/ssh2"
