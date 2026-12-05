@@ -165,3 +165,16 @@
 0181-wlan_gen2-fix-ExtCap-IE-length-and-silence-normal-scan-assoc-warns.patch
 0182-wlan_gen2-skip-WEXT-events-on-unregistered-netdevs.patch
 0183-wlan_gen2-propagate-P2P-registration-failures.patch
+0184-ARM-dts-mediatek-mt6739-skyroam-solis-lite-reserve-the-CONSYS-memory.patch
+0185-misc-mediatek-mtk_wcn_mainline-read-the-EMI-MPU-region-table-through.patch
+0186-misc-mediatek-wmt-fail-the-consys-probe-when-EMI-MPU-region-22-fails.patch
+0187-misc-mediatek-wmt-mt6739-program-EMI-MPU-region-22-unlocked.patch
+0188-misc-mediatek-mtk_wcn_mainline-program-EMI-MPU-regions-21-and-22-thr.patch
+0189-wlan_gen2-verify-EMI-MPU-region-21-through-the-shim-refuse-the-Wi-Fi.patch
+0190-wlan-ahb-PDMA-log-the-bounce-buffer-address-at-allocation.patch
+0191-btif-log-the-vFIFO-addresses-at-allocation.patch
+0192-misc-mediatek-mtk_wcn_mainline-withdraw-EMI-MPU-regions-21-and-22-at.patch
+0193-misc-mediatek-mtk_wcn_mainline-fence-CONSYS-off-the-rest-of-DRAM-wit.patch
+0194-misc-mediatek-mtk_wcn_mainline-report-EMI-MPU-violations.patch
+0195-ARM-dts-mediatek-mt6739-skyroam-solis-lite-wifi-add-the-central-EMI-.patch
+0196-misc-mediatek-wmt-add-a-wmt_probe_mode-device-attribute-that-exists-.patch

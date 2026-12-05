@@ -1,0 +1,786 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 08:43:04 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: read the EMI MPU region
+ table through ATF
+
+The EMI MPU block (0x10226000) is secure: the normal world reaches it only
+through the stock BL31 SiP call 0x82000208, which returns EMI_MPU+off in
+r0 for off <= 0x91c. The handler checks neither alignment nor a whitelist,
+and an EL3 fault ends in a wfi loop, so only the words the stock kernel
+reads are allowed: EMI_MPU_DBG (+0x004, read before every stock set) and
+SA/EA/APC of regions 0..23 at 0x100/0x200/0x300 + 4r. Only res.a0 is used;
+ATF writes nothing else back.
+
+No SMC is issued unless the machine is compatible with "mediatek,mt6739"
+and SMCCC 1.1 discovery reported the SMC conduit, i.e. PSCI probed with
+method "smc" and EL3 firmware answered. QEMU virt (linux,dummy-virt, its
+own DTB) and any other machine never execute an smc instruction; without
+CONFIG_HAVE_ARM_SMCCC_DISCOVERY the call is compiled out. The gate is
+evaluated once at module init.
+
+The DRAM span is read from the memory nodes as the kernel's memory
+setup reads them: every reg range of every available device_type
+"memory" node is collected and the ranges are merged (they may overlap
+or repeat). The result must be one contiguous interval from 0x40000000,
+64 KiB aligned, ending below 4 GiB. LK rewrites the reg of the node
+that "/memory" resolves to (libfdt also matches memory@40000000) and
+creates a "memory" node only when there is none; the merge gives the
+same span for either shape. LK also adds orig_dram_info, its dram_info
+struct copied verbatim (little-endian, 72 bytes: rank count, then four
+{start, size} pairs); wherever present, its ranks must be contiguous
+from 0x40000000 and end where the merged span ends. Anything else
+leaves no span. The span is logged with the number of ranges and
+memory nodes merged.
+
+The CONSYS window is the consys memory-region as the consys probe finds
+it, published under the EMI MPU mutex as one snapshot (base, size,
+validity and the reason when invalid). It is valid only if the node is
+compatible with "mediatek,consys-reserve-memory", has no-map and not
+reusable, and is 2 MiB at a 2 MiB boundary inside the DRAM span: region
+21 will take its first 512 KiB away from the AP, which is safe only for
+memory the kernel never maps or hands out. The node does not prove that:
+when the early no-map fails (early_init_dt_reserve_memory() returns
+-EBUSY for a range that overlaps memory and an earlier reservation), the
+later pass registers the reserved-memory region all the same and the
+range stays System RAM. So the running kernel must show the exclusion
+too: region_intersects() must find the window disjoint from System RAM
+(ARM builds those resources from the memblock memory ranges, which skip
+no-map ones), and every page of it that has a struct page must be
+PageReserved (memblock marks the pages of no-map ranges reserved and
+never frees them; ARM's pfn_valid() stays true for them, so it cannot be
+the test). Either failure is an invalid window with its own reason.
+
+A table snapshot reads all 72 words and is trusted only if no word is
+0xffffffff (call not handled) or 0xfffffffd (ATF -3), SA/EA lie inside
+the span in 64 KiB units, APC fits 24 bits and no non-empty region is
+inverted. The check against the stock CONSYS layout over a valid window
+classifies every region: 21 ([base, base+0x7ffff], 0x00b6da2d) and 22
+([base+0x80000, base+0x1fffff], 0x00b6da28) must be empty or exactly
+those words, any other non-empty region must not overlap the window,
+and regions outside it whose D2 (CONSYS) field is not FORBIDDEN are
+reported as open to CONSYS. Region 23 holding exactly the stock
+kernel's word over the whole span (SA 0, EA = end, APC 0x00ba8b68, D2
+FORBIDDEN; left there by a stock boot if the registers survive a reset)
+is shown as "stock fence" and is not a conflict.
+
+New parameter mtk_wcn_mainline.emi_mpu (0444, default 0). 0 issues no
+SMC on its own: the EMI MPU part of the CONSYS pre-flight report says
+that the table is skipped and flags nothing, whatever the ATF gate, the
+DRAM span or the window look like. 1 also reads the table for the
+report, which then lists the 24 regions (raw words, physical range,
+per-domain codes) and the verdict, with MISMATCH lines for a closed
+gate, a missing span, an implausible table, an invalid window and
+conflicting regions; regions open to D2 outside the window are a note.
+Other values fail the module load with -EINVAL. In every mode the same
+dump is readable by root from
+/sys/module/mtk_wcn_mainline/parameters/emi_mpu_state (0400, writes
+refused), with the window as published. Nothing is programmed yet;
+0x82000209 is not used.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 8106662a10f2deff4c76a29c07b7620c311ff459..4a44e7955cbde652abc5467f19799e7d5ebe96d9 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -356,7 +356,9 @@ struct mtk_wcn_preflight_rail {
+ /*
+  * Read-only report of the boot-chain state CONSYS depends on, logged as one
+  * "[CONSYS preflight]" block, then one dev_warn per assumption that does not
+- * hold. Call after every provider is acquired and before the first write.
++ * hold. With mtk_wcn_mainline.emi_mpu=0 its EMI MPU part is information
++ * only: the region table is not read (no SMC) and nothing is flagged.
++ * Call after every provider is acquired and before the first write.
+  * toprgu: the consys driver's existing mapping of reg[1] (only read here).
+  */
+ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 09cfbcf060728a888deb85e177f3a0bfdbeeb6fd..76d91a00c93c67d25c55396bd28423891538b5e0 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -15,12 +15,15 @@
+  */
+ #define pr_fmt(fmt) "mtk_wcn_mainline: " fmt
+ 
++#include <linux/arm-smccc.h>
+ #include <linux/atomic.h>
+ #include <linux/errno.h>
++#include <linux/ioport.h>
+ #include <linux/iopoll.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mfd/syscon.h>
++#include <linux/mm.h>
+ #include <linux/mutex.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -35,10 +38,13 @@
+ #include <linux/sched.h>
+ #include <linux/sched/debug.h>
+ #include <linux/sched/signal.h>
++#include <linux/sizes.h>
++#include <linux/sort.h>
+ #include <linux/spinlock.h>
+ #include <linux/stdarg.h>
+ #include <linux/string.h>
+ #include <linux/sysfs.h>
++#include <linux/unaligned.h>
+ 
+ #include <mtk_wcn_mainline.h>
+ 
+@@ -266,6 +272,515 @@ EXPORT_SYMBOL(gConEmiPhyBase);
+ unsigned long long gConEmiSize;
+ EXPORT_SYMBOL(gConEmiSize);
+ 
++/* stock ATF SiP calls for an AArch32 caller; only res.a0 is written */
++#define MTK_EMI_SMC_MPU_READ		0x82000208	/* a0 := EMI_MPU[a1] */
++
++#define MTK_EMI_ATF_UNHANDLED		0xffffffffU
++#define MTK_EMI_ATF_EINVAL		0xfffffffdU
++
++#define MTK_EMI_MPU_REGIONS		24
++#define MTK_EMI_MPU_DBG			0x004
++#define MTK_EMI_MPU_SA(r)		(0x100 + 4 * (r))
++#define MTK_EMI_MPU_EA(r)		(0x200 + 4 * (r))
++#define MTK_EMI_MPU_APC(r)		(0x300 + 4 * (r))
++#define MTK_EMI_MPU_APC_MASK		0xffffffU
++#define MTK_EMI_MPU_DOM(apc, d)		(((apc) >> (3 * (d))) & 7)
++#define MTK_EMI_MPU_D2			2	/* CONSYS (inferred) */
++#define MTK_EMI_STOCK_FENCE_APC		0x00ba8b68U
++#define MTK_EMI_DRAM_BASE		0x40000000ULL
++#define MTK_EMI_UNIT_SHIFT		16	/* SA/EA count 64 KiB above the DRAM base */
++#define MTK_EMI_DRAM_INFO_LEN		72
++#define MTK_EMI_DRAM_INFO_RANKS		4
++#define MTK_EMI_DRAM_RANGES		16
++#define MTK_EMI_WINDOW_COMPATIBLE	"mediatek,consys-reserve-memory"
++#define MTK_EMI_LINE			192
++
++static struct mtk_emi_mpu {
++	struct mutex lock;		/* every SMC, the table and the window below */
++	bool smc_ok;
++	bool span_ok;
++	u64 dram_end;
++	struct mtk_emi_window {
++		u64 base, size;
++		bool known, valid;
++		const char *why;	/* why it is not valid */
++	} win;				/* the CONSYS memory-region, set by the consys probe */
++	bool read_ok;
++	bool trusted;
++	u32 bad_off;
++	u32 sa[MTK_EMI_MPU_REGIONS];
++	u32 ea[MTK_EMI_MPU_REGIONS];
++	u32 apc[MTK_EMI_MPU_REGIONS];
++} emi = {
++	.lock = __MUTEX_INITIALIZER(emi.lock),
++};
++
++struct mtk_emi_tuple {
++	u32 sa, ea, apc;
++};
++
++static int emi_mpu_mode;
++module_param_named(emi_mpu, emi_mpu_mode, int, 0444);
++MODULE_PARM_DESC(emi_mpu,
++		 "EMI MPU region table: 0 = issue no SMC on its own (default; emi_mpu_state reads the table on request), 1 = also read and check it for the CONSYS pre-flight report; nothing is programmed");
++
++struct mtk_emi_check {
++	bool window;
++	u32 ours;
++	u32 foreign;
++	u32 stock;
++	u32 holes;
++};
++
++static bool __init mtk_emi_smc_gate(void)
++{
++	return IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY) &&
++	       of_machine_is_compatible("mediatek,mt6739") &&
++	       arm_smccc_1_1_get_conduit() == SMCCC_CONDUIT_SMC;
++}
++
++/*
++ * ATF bounds the offset by 0x91c only and checks no alignment; an EL3 fault
++ * parks the CPU in a wfi loop. Only the words the stock kernel reads.
++ */
++static bool mtk_emi_mpu_off_ok(u32 off)
++{
++	if (off == MTK_EMI_MPU_DBG)
++		return true;
++	if (off < MTK_EMI_MPU_SA(0) || off > MTK_EMI_MPU_APC(MTK_EMI_MPU_REGIONS - 1) ||
++	    (off & 3))
++		return false;
++	return (off & 0xff) < 4 * MTK_EMI_MPU_REGIONS;
++}
++
++static int mtk_emi_mpu_read(u32 off, u32 *val)
++{
++	struct arm_smccc_res res;
++
++	lockdep_assert_held(&emi.lock);
++	if (!emi.smc_ok)
++		return -ENODEV;
++	if (WARN_ON_ONCE(!mtk_emi_mpu_off_ok(off)))
++		return -EINVAL;
++	arm_smccc_smc(MTK_EMI_SMC_MPU_READ, off, 0, 0, 0, 0, 0, 0, &res);
++	*val = (u32)res.a0;
++	return 0;
++}
++
++static u64 mtk_emi_unit_phys(u32 unit)
++{
++	return MTK_EMI_DRAM_BASE + ((u64)unit << MTK_EMI_UNIT_SHIFT);
++}
++
++static u32 mtk_emi_phys_unit(u64 addr)
++{
++	return (u32)((addr - MTK_EMI_DRAM_BASE) >> MTK_EMI_UNIT_SHIFT);
++}
++
++static bool mtk_emi_region_empty(int r)
++{
++	return !emi.sa[r] && !emi.ea[r] && !emi.apc[r];
++}
++
++static bool mtk_emi_stock_fence(void)
++{
++	return emi.span_ok && !emi.sa[23] && emi.ea[23] == mtk_emi_phys_unit(emi.dram_end) &&
++	       emi.apc[23] == MTK_EMI_STOCK_FENCE_APC;
++}
++
++static bool mtk_emi_word_ok(u32 v, u32 max)
++{
++	return v != MTK_EMI_ATF_EINVAL && v != MTK_EMI_ATF_UNHANDLED && v <= max;
++}
++
++static int mtk_emi_mpu_snapshot_locked(void)
++{
++	u32 max_unit;
++	int r, ret = 0;
++
++	emi.read_ok = false;
++	emi.trusted = false;
++	emi.bad_off = 0;
++	for (r = 0; !ret && r < MTK_EMI_MPU_REGIONS; r++) {
++		ret = mtk_emi_mpu_read(MTK_EMI_MPU_SA(r), &emi.sa[r]);
++		if (!ret)
++			ret = mtk_emi_mpu_read(MTK_EMI_MPU_EA(r), &emi.ea[r]);
++		if (!ret)
++			ret = mtk_emi_mpu_read(MTK_EMI_MPU_APC(r), &emi.apc[r]);
++	}
++	if (ret)
++		return ret;
++	emi.read_ok = true;
++	if (!emi.span_ok)
++		return -ENODEV;
++
++	max_unit = mtk_emi_phys_unit(emi.dram_end);
++	for (r = 0; r < MTK_EMI_MPU_REGIONS; r++) {
++		if (!mtk_emi_word_ok(emi.sa[r], max_unit))
++			emi.bad_off = MTK_EMI_MPU_SA(r);
++		else if (!mtk_emi_word_ok(emi.ea[r], max_unit) ||
++			 (!mtk_emi_region_empty(r) && emi.ea[r] < emi.sa[r]))
++			emi.bad_off = MTK_EMI_MPU_EA(r);
++		else if (!mtk_emi_word_ok(emi.apc[r], MTK_EMI_MPU_APC_MASK))
++			emi.bad_off = MTK_EMI_MPU_APC(r);
++		if (emi.bad_off)
++			return -EIO;
++	}
++	emi.trusted = true;
++	return 0;
++}
++
++/*
++ * The node checks of the CONSYS memory-region: region 21 takes the first
++ * 512 KiB away from the AP, which is safe only for memory the kernel never
++ * maps or hands out.
++ */
++static const char *mtk_emi_window_node_check(const struct device_node *node)
++{
++	if (!of_device_is_compatible(node, MTK_EMI_WINDOW_COMPATIBLE))
++		return "not compatible with " MTK_EMI_WINDOW_COMPATIBLE;
++	if (!of_property_read_bool(node, "no-map"))
++		return "no no-map";
++	if (of_property_read_bool(node, "reusable"))
++		return "reusable";
++	return NULL;
++}
++
++static const char *mtk_emi_window_check(u64 base, u64 size)
++{
++	unsigned long pfn;
++
++	if (size != SZ_2M)
++		return "size is not 2 MiB";
++	if (!IS_ALIGNED(base, SZ_2M))
++		return "base is not 2 MiB aligned";
++	if (!emi.span_ok)
++		return "no DRAM span";
++	if (base < MTK_EMI_DRAM_BASE || base + SZ_2M - 1 > emi.dram_end)
++		return "outside the DRAM span";
++	/*
++	 * no-map in the node is no proof: when the early no-map fails (the
++	 * range overlaps an earlier reservation), the region is registered all
++	 * the same and the range stays System RAM.
++	 */
++	if (region_intersects(base, size, IORESOURCE_SYSTEM_RAM, IORES_DESC_NONE) !=
++	    REGION_DISJOINT)
++		return "System RAM (the no-map reservation failed)";
++	for (pfn = PHYS_PFN(base); pfn < PHYS_PFN(base + size); pfn++)
++		if (pfn_valid(pfn) && !PageReserved(pfn_to_page(pfn)))
++			return "a page not reserved (the no-map reservation failed)";
++	return NULL;
++}
++
++static void mtk_emi_window_publish(u64 base, u64 size, const char *why)
++{
++	if (!why)
++		why = mtk_emi_window_check(base, size);
++	mutex_lock(&emi.lock);
++	emi.win.base = base;
++	emi.win.size = size;
++	emi.win.known = true;
++	emi.win.valid = !why;
++	emi.win.why = why;
++	mutex_unlock(&emi.lock);
++}
++
++static bool mtk_emi_tuple(int r, struct mtk_emi_tuple *t)
++{
++	u64 base = emi.win.base;
++
++	lockdep_assert_held(&emi.lock);
++	if (!emi.span_ok || !emi.win.valid)
++		return false;
++	switch (r) {
++	case 21:
++		t->sa = mtk_emi_phys_unit(base);
++		t->ea = mtk_emi_phys_unit(base + MTK_WCN_CONSYS_EMI_FW_SIZE - 1);
++		t->apc = 0x00b6da2d;
++		return true;
++	case 22:
++		t->sa = mtk_emi_phys_unit(base + MTK_WCN_CONSYS_EMI_FW_SIZE);
++		t->ea = mtk_emi_phys_unit(base + SZ_2M - 1);
++		t->apc = 0x00b6da28;
++		return true;
++	default:
++		return false;
++	}
++}
++
++static bool mtk_emi_region_is(int r, const struct mtk_emi_tuple *t)
++{
++	return emi.sa[r] == t->sa && emi.ea[r] == t->ea && emi.apc[r] == t->apc;
++}
++
++static int mtk_emi_mpu_check_locked(struct mtk_emi_check *c)
++{
++	struct mtk_emi_tuple t;
++	u64 wbase, wend;
++	int r;
++
++	memset(c, 0, sizeof(*c));
++	if (!emi.trusted)
++		return -EIO;
++	c->window = emi.win.valid;
++	if (!c->window)
++		return -ENODEV;
++	wbase = emi.win.base;
++	wend = wbase + SZ_2M - 1;
++	for (r = 0; r < MTK_EMI_MPU_REGIONS; r++) {
++		if (mtk_emi_region_empty(r))
++			continue;
++		if (r == 23 && mtk_emi_stock_fence()) {
++			c->stock |= BIT(r);
++		} else if (mtk_emi_tuple(r, &t)) {
++			if (mtk_emi_region_is(r, &t))
++				c->ours |= BIT(r);
++			else
++				c->foreign |= BIT(r);
++		} else if (mtk_emi_unit_phys(emi.sa[r]) <= wend &&
++			   mtk_emi_unit_phys(emi.ea[r]) + SZ_64K - 1 >= wbase) {
++			c->foreign |= BIT(r);
++		} else if (MTK_EMI_MPU_DOM(emi.apc[r], MTK_EMI_MPU_D2) != FORBIDDEN) {
++			c->holes |= BIT(r);
++		}
++	}
++	return c->foreign ? -EEXIST : 0;
++}
++
++static int mtk_emi_fmt_region(char *buf, size_t len, int r, const struct mtk_emi_check *c)
++{
++	u32 apc = emi.apc[r];
++	int n;
++
++	n = scnprintf(buf, len, "R%02d SA 0x%08x EA 0x%08x APC 0x%08x", r, emi.sa[r],
++		      emi.ea[r], apc);
++	if (mtk_emi_region_empty(r))
++		return n + scnprintf(buf + n, len - n, " empty");
++	n += scnprintf(buf + n, len - n, " 0x%llx-0x%llx D0-7 %u%u%u%u%u%u%u%u",
++		       mtk_emi_unit_phys(emi.sa[r]),
++		       mtk_emi_unit_phys(emi.ea[r]) + SZ_64K - 1,
++		       MTK_EMI_MPU_DOM(apc, 0), MTK_EMI_MPU_DOM(apc, 1),
++		       MTK_EMI_MPU_DOM(apc, 2), MTK_EMI_MPU_DOM(apc, 3),
++		       MTK_EMI_MPU_DOM(apc, 4), MTK_EMI_MPU_DOM(apc, 5),
++		       MTK_EMI_MPU_DOM(apc, 6), MTK_EMI_MPU_DOM(apc, 7));
++	if (c->ours & BIT(r))
++		n += scnprintf(buf + n, len - n, " consys");
++	if (c->stock & BIT(r))
++		n += scnprintf(buf + n, len - n, " stock fence");
++	if (c->foreign & BIT(r))
++		n += scnprintf(buf + n, len - n, " FOREIGN");
++	if (c->holes & BIT(r))
++		n += scnprintf(buf + n, len - n, " D2-open");
++	return n;
++}
++
++static int mtk_emi_fmt_verdict(char *buf, size_t len, int ret, const struct mtk_emi_check *c)
++{
++	if (!emi.read_ok)
++		return scnprintf(buf, len, "table not read (%d)", ret);
++	if (!emi.span_ok)
++		return scnprintf(buf, len, "table UNTRUSTED (no DRAM span), nothing is programmed");
++	if (!emi.trusted)
++		return scnprintf(buf, len,
++				 "table UNTRUSTED (implausible word at +0x%03x), nothing is programmed",
++				 emi.bad_off);
++	if (!c->window && !emi.win.known)
++		return scnprintf(buf, len, "table plausible; CONSYS window not known yet");
++	if (!c->window)
++		return scnprintf(buf, len,
++				 "table plausible; CONSYS window INVALID (%s), nothing is programmed",
++				 emi.win.why);
++	return scnprintf(buf, len,
++			 "table plausible; consys 0x%06x, foreign 0x%06x%s, D2 open outside the window 0x%06x",
++			 c->ours, c->foreign, c->foreign ? " (nothing is programmed)" : "",
++			 c->holes);
++}
++
++struct mtk_emi_range {
++	u64 start, end;
++};
++
++static int __init mtk_emi_range_cmp(const void *a, const void *b)
++{
++	const struct mtk_emi_range *x = a, *y = b;
++
++	return x->start < y->start ? -1 : x->start > y->start;
++}
++
++static int __init mtk_emi_dram_info(struct device_node *np, u64 end)
++{
++	u64 a, s, next = MTK_EMI_DRAM_BASE;
++	const u8 *info;
++	int len, ranks, i;
++
++	/* LK copies its dram_info struct verbatim: little-endian, unaligned */
++	info = of_get_property(np, "orig_dram_info", &len);
++	if (!info)
++		return 0;
++	ranks = len == MTK_EMI_DRAM_INFO_LEN ? get_unaligned_le32(info) : 0;
++	if (ranks < 1 || ranks > MTK_EMI_DRAM_INFO_RANKS) {
++		pr_err("EMI MPU: %pOF orig_dram_info (%d bytes, %d ranks) not understood\n", np,
++		       len, ranks);
++		return -EINVAL;
++	}
++	for (i = 0; i < ranks; i++) {
++		a = get_unaligned_le64(info + 8 + 16 * i);
++		s = get_unaligned_le64(info + 16 + 16 * i);
++		if (a != next || !s || !IS_ALIGNED(s, SZ_64K) || s > SZ_4G) {
++			pr_err("EMI MPU: %pOF orig_dram_info rank %d 0x%llx+0x%llx does not continue at 0x%llx\n",
++			       np, i, a, s, next);
++			return -EINVAL;
++		}
++		next += s;
++	}
++	if (next - 1 != end) {
++		pr_err("EMI MPU: %pOF orig_dram_info ranks end at 0x%llx, the memory ranges at 0x%llx\n",
++		       np, next, end + 1);
++		return -EINVAL;
++	}
++	return 1;
++}
++
++static int __init mtk_emi_dram_span(u64 *end)
++{
++	struct mtk_emi_range r[MTK_EMI_DRAM_RANGES];
++	struct device_node *np;
++	int nodes = 0, n = 0, infos = 0, cells, len, i, ret;
++	u64 addr, size, e;
++
++	for_each_node_by_type(np, "memory") {
++		if (!of_device_is_available(np))
++			continue;
++		nodes++;
++		cells = of_n_addr_cells(np) + of_n_size_cells(np);
++		if (cells <= 0 || !of_get_property(np, "reg", &len) || len <= 0 ||
++		    len % (4 * cells)) {
++			pr_err("EMI MPU: %pOF reg is not a list of ranges: no DRAM span\n", np);
++			goto fail;
++		}
++		for (i = 0; i < len / (4 * cells); i++) {
++			if (of_property_read_reg(np, i, &addr, &size)) {
++				pr_err("EMI MPU: %pOF reg range %d not readable: no DRAM span\n",
++				       np, i);
++				goto fail;
++			}
++			if (!size)
++				continue;
++			if (addr < MTK_EMI_DRAM_BASE || addr > U32_MAX ||
++			    size > (u64)U32_MAX + 1 - addr) {
++				pr_err("EMI MPU: %pOF range 0x%llx+0x%llx is not within 0x%llx-0xffffffff: no DRAM span\n",
++				       np, addr, size, MTK_EMI_DRAM_BASE);
++				goto fail;
++			}
++			if (n == ARRAY_SIZE(r)) {
++				pr_err("EMI MPU: more than %d memory ranges: no DRAM span\n", n);
++				goto fail;
++			}
++			r[n].start = addr;
++			r[n++].end = addr + size - 1;
++		}
++	}
++	if (!n) {
++		pr_err("EMI MPU: %d memory node(s), no memory range: no DRAM span\n", nodes);
++		return -EINVAL;
++	}
++
++	sort(r, n, sizeof(*r), mtk_emi_range_cmp, NULL);
++	e = r[0].end;
++	for (i = 1; i < n && r[i].start <= e + 1; i++)
++		e = max(e, r[i].end);
++	if (r[0].start != MTK_EMI_DRAM_BASE || i < n || !IS_ALIGNED(e + 1, SZ_64K)) {
++		pr_err("EMI MPU: %d range(s) of %d memory node(s) do not merge into one 64 KiB aligned span from 0x%llx: no DRAM span\n",
++		       n, nodes, MTK_EMI_DRAM_BASE);
++		return -EINVAL;
++	}
++
++	for_each_node_by_type(np, "memory") {
++		if (!of_device_is_available(np))
++			continue;
++		ret = mtk_emi_dram_info(np, e);
++		if (ret < 0)
++			goto fail;
++		infos += ret;
++	}
++	*end = e;
++	pr_info("EMI MPU: DRAM 0x%llx-0x%llx merged from %d range(s) of %d memory node(s); orig_dram_info %s\n",
++		MTK_EMI_DRAM_BASE, e, n, nodes, infos ? "agrees" : "absent");
++	return 0;
++fail:
++	of_node_put(np);
++	return -EINVAL;
++}
++
++static int __init mtk_emi_mpu_init(void)
++{
++	u64 end;
++
++	if (emi_mpu_mode < 0 || emi_mpu_mode > 1) {
++		pr_err("emi_mpu=%d: must be 0 or 1\n", emi_mpu_mode);
++		return -EINVAL;
++	}
++	emi.smc_ok = mtk_emi_smc_gate();
++	if (!mtk_emi_dram_span(&end)) {
++		emi.dram_end = end;
++		emi.span_ok = true;
++	}
++	pr_info("EMI MPU: ATF SMC %s; emi_mpu=%d%s\n", emi.smc_ok ?
++		"enabled (MT6739, SMCCC conduit SMC)" : "disabled: not MT6739 with EL3 firmware",
++		emi_mpu_mode, preflight_only ? ", pre-flight mode: nothing is programmed" : "");
++	return 0;
++}
++
++static int mtk_emi_mpu_state_get(char *buf, const struct kernel_param *kp)
++{
++	struct mtk_emi_check c = { };
++	char line[MTK_EMI_LINE];
++	int n, r, ret;
++
++	mutex_lock(&emi.lock);
++	n = sysfs_emit(buf, "emi_mpu %d%s\nsmc %s\n", emi_mpu_mode,
++		       preflight_only ? " (pre-flight mode)" : "",
++		       emi.smc_ok ? "enabled" : "disabled");
++	if (emi.span_ok)
++		n += sysfs_emit_at(buf, n, "dram 0x%llx-0x%llx\n", MTK_EMI_DRAM_BASE, emi.dram_end);
++	else
++		n += sysfs_emit_at(buf, n, "dram unknown\n");
++	if (!emi.win.known)
++		n += sysfs_emit_at(buf, n, "window not known yet (no consys probe)\n");
++	else if (emi.win.valid)
++		n += sysfs_emit_at(buf, n, "window 0x%llx-0x%llx valid\n", emi.win.base,
++				   emi.win.base + emi.win.size - 1);
++	else
++		n += sysfs_emit_at(buf, n, "window 0x%llx size 0x%llx INVALID: %s\n", emi.win.base,
++				   emi.win.size, emi.win.why);
++	ret = mtk_emi_mpu_snapshot_locked();
++	if (!ret)
++		ret = mtk_emi_mpu_check_locked(&c);
++	if (emi.read_ok) {
++		for (r = 0; r < MTK_EMI_MPU_REGIONS; r++) {
++			mtk_emi_fmt_region(line, sizeof(line), r, &c);
++			n += sysfs_emit_at(buf, n, "%s\n", line);
++		}
++	}
++	mtk_emi_fmt_verdict(line, sizeof(line), ret, &c);
++	n += sysfs_emit_at(buf, n, "%s\n", line);
++	mutex_unlock(&emi.lock);
++	return n;
++}
++
++static int mtk_emi_mpu_state_set(const char *val, const struct kernel_param *kp)
++{
++	return -EPERM;
++}
++
++static const struct kernel_param_ops mtk_emi_mpu_state_ops = {
++	.set = mtk_emi_mpu_state_set,
++	.get = mtk_emi_mpu_state_get,
++};
++module_param_cb(emi_mpu_state, &mtk_emi_mpu_state_ops, NULL, 0400);
++MODULE_PARM_DESC(emi_mpu_state,
++		 "EMI MPU region table read through ATF and its check against the CONSYS layout (read only, root only)");
++
+ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 				  unsigned long long end_addr, int region,
+ 				  unsigned int access_permission)
+@@ -435,6 +950,7 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 	struct device_node *np = dev->of_node, *child;
+ 	struct platform_device *pmic_pdev, *cpdev;
+ 	struct reserved_mem *rmem;
++	const char *window;
+ 	struct resource res;
+ 	struct device *pd;
+ 	int ret;
+@@ -453,6 +969,7 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 	if (!child)
+ 		return dev_err_probe(dev, -ENODEV, "no memory-region: CONSYS EMI memory is mandatory\n");
+ 	rmem = of_reserved_mem_lookup(child);
++	window = mtk_emi_window_node_check(child);
+ 	of_node_put(child);
+ 	if (!rmem || !rmem->size)
+ 		return dev_err_probe(dev, -ENODEV, "memory-region is not a registered reserved-memory region\n");
+@@ -564,6 +1081,7 @@ int mtk_wcn_mainline_consys_probe(struct platform_device *pdev)
+ 		}
+ 	}
+ 
++	mtk_emi_window_publish(rmem->base, rmem->size, window);
+ 	gConEmiPhyBase = rmem->base;
+ 	gConEmiSize = rmem->size;
+ 	glue.pdev = pdev;
+@@ -629,6 +1147,10 @@ EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
+  *    (INFRA_TOPAXI_PROTECTSTA1).
+  *  - regulator_is_enabled()/regulator_get_voltage(): mt6357-regulator reads
+  *    the enable / vsel registers through the same pwrap regmap.
++ *  - EMI_MPU SA/EA/APC 0x100/0x200/0x300 + 4r through ATF SMC 0x82000208:
++ *    read by the stock emi_mpu driver for its region dump; the ATF handler
++ *    only loads the word. 0x004 is not read here: stock reads it only right
++ *    before a region set.
+  * TOPRGU is read through the consys driver's existing reg[1] mapping, SPM
+  * through the glue's reg[3] mapping, INFRACFG_AO and the PMIC through their
+  * regmaps; no new mapping is created.
+@@ -640,6 +1162,70 @@ EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
+ #define MTK_WCN_TOPRGU_SWSYSRST	0x18
+ #define MTK_WCN_PF_INFRA_EMI_REMAP 0x380	/* = MTK_WCN_INFRA_EMI_REMAP below */
+ 
++struct mtk_emi_preflight {
++	int ret;
++	bool read_ok, trusted;
++	struct mtk_emi_window win;
++	struct mtk_emi_check c;
++};
++
++static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *pf)
++{
++	char line[MTK_EMI_LINE];
++	int r;
++
++	memset(pf, 0, sizeof(*pf));
++	mutex_lock(&emi.lock);
++	if (emi.span_ok)
++		dev_info(dev, MTK_WCN_PF "EMI MPU: emi_mpu=%d; ATF SMC %s; DRAM 0x%llx-0x%llx\n",
++			 emi_mpu_mode, emi.smc_ok ? "enabled" : "disabled", MTK_EMI_DRAM_BASE,
++			 emi.dram_end);
++	else
++		dev_info(dev, MTK_WCN_PF "EMI MPU: emi_mpu=%d; ATF SMC %s; DRAM span unknown\n",
++			 emi_mpu_mode, emi.smc_ok ? "enabled" : "disabled");
++	if (!emi_mpu_mode) {
++		dev_info(dev, MTK_WCN_PF "EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)\n");
++		goto out;
++	}
++	pf->win = emi.win;
++	pf->ret = mtk_emi_mpu_snapshot_locked();
++	if (!pf->ret)
++		pf->ret = mtk_emi_mpu_check_locked(&pf->c);
++	pf->read_ok = emi.read_ok;
++	pf->trusted = emi.trusted;
++	if (emi.read_ok) {
++		for (r = 0; r < MTK_EMI_MPU_REGIONS; r++) {
++			mtk_emi_fmt_region(line, sizeof(line), r, &pf->c);
++			dev_info(dev, MTK_WCN_PF "EMI MPU %s\n", line);
++		}
++	}
++	mtk_emi_fmt_verdict(line, sizeof(line), pf->ret, &pf->c);
++	dev_info(dev, MTK_WCN_PF "EMI MPU %s\n", line);
++out:
++	mutex_unlock(&emi.lock);
++}
++
++static void mtk_emi_mpu_preflight_mismatch(struct device *dev, const struct mtk_emi_preflight *pf)
++{
++	if (!emi_mpu_mode)
++		return;
++	if (!emi.smc_ok)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU ATF SMC expected on MT6739 (machine compatible, SMCCC conduit SMC); the region table cannot be read\n");
++	if (!emi.span_ok)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU DRAM span expected from the memory nodes (their ranges merged into one span from 0x40000000)\n");
++	if (pf->read_ok && !pf->trusted)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU table expected plausible: nothing can be programmed\n");
++	if (!pf->win.valid)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU CONSYS window expected (memory-region compatible with mediatek,consys-reserve-memory, no-map, not reusable, 2 MiB at a 2 MiB boundary inside the DRAM span); base 0x%llx size 0x%llx: %s: nothing can be programmed\n",
++			 pf->win.base, pf->win.size, pf->win.known ? pf->win.why : "not known");
++	if (pf->c.foreign)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU regions 0x%06x expected outside the CONSYS window, or equal to the CONSYS words: nothing can be programmed\n",
++			 pf->c.foreign);
++	if (pf->c.holes)
++		dev_warn(dev, MTK_WCN_PF "EMI MPU regions 0x%06x outside the CONSYS window do not forbid D2 (CONSYS)\n",
++			 pf->c.holes);
++}
++
+ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
+ 				       void __iomem *toprgu, size_t toprgu_size)
+ {
+@@ -648,6 +1234,7 @@ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rail
+ 	unsigned int cw00 = 0, srclken = 0, remap = 0, prot = 0, v;
+ 	int r_cw00, r_srclken, r_remap, r_prot, ret, i;
+ 	bool have_rgu = toprgu && toprgu_size >= MTK_WCN_TOPRGU_SWSYSRST + 4;
++	struct mtk_emi_preflight epf;
+ 	u32 remap_expected;
+ 
+ 	if (!glue.pdev || !glue.spm || !glue.pmic || !glue.infracfg)
+@@ -717,6 +1304,7 @@ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rail
+ 		dev_info(dev, MTK_WCN_PF "regulator %s: enabled %d, %d uV\n", rails[i].name,
+ 			 regulator_is_enabled(rails[i].reg), regulator_get_voltage(rails[i].reg));
+ 	}
++	mtk_emi_mpu_preflight(dev, &epf);
+ 	dev_info(dev, MTK_WCN_PF "---- end ----\n");
+ 
+ 	/* assumptions of the stock analysis (phase1/02-soc-dependencies.md) + live MT6739 cold-boot calibration */
+@@ -755,6 +1343,7 @@ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rail
+ 	if (!r_remap && remap != 0 && remap != remap_expected)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI remap expected 0 or 0x%08x for this memory-region (02 section 12 item 3); read 0x%08x (the remap write refuses an old value with bits outside the expected one)\n",
+ 			 remap_expected, remap);
++	mtk_emi_mpu_preflight_mismatch(dev, &epf);
+ 	/* acks set: mtk_wcn_mainline_consys_probe() has latched the CONN fault already */
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_consys_preflight);
+@@ -1510,7 +2099,7 @@ EXPORT_SYMBOL(wmt_export_mtk_wcn_cmb_sdio_disable_eirq);
+ /* ---------------------------------------------------------------------- */
+ static int __init mtk_wcn_mainline_init(void)
+ {
+-	return 0;
++	return mtk_emi_mpu_init();
+ }
+ 
+ static void __exit mtk_wcn_mainline_exit(void)

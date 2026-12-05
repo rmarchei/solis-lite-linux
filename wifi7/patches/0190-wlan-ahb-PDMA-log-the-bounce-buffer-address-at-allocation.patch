@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 4 Dec 2026 22:11:16 +0100
+Subject: [PATCH] wlan: ahb: PDMA - log the bounce buffer address at allocation
+
+The PDMA (AP-DMA HIF channel) bounce buffer is allocated once per binding
+with dma_alloc_coherent() and its bus address was printed only on the
+refusal, quarantine and quarantined-unload paths. Print it on success as
+well (INIT INFO, enabled by default), so a boot log shows where the AP
+DMA engine reads and writes: ordinary kernel memory, outside the CONSYS
+memory-region that EMI MPU regions 21 and 22 cover.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+index 9188f5293c164f03c37593b9d64e202563f2d591..944a7f471fd3d4f230086b58bc120a73aa644f05 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+@@ -243,6 +243,8 @@ INT_32 HifPdmaBufGet(struct device *Dev)
+ 	gPdmaBufVa = Va;
+ 	gPdmaBufPa = Pa;
+ 	gPdmaBufDev = Dev;
++	DBGLOG(INIT, INFO, "PDMA: %u-byte coherent DMA buffer at %pad\n",
++	       (UINT_32)HIF_PDMA_BUF_SIZE, &gPdmaBufPa);
+ 	return 0;
+ }
+ 

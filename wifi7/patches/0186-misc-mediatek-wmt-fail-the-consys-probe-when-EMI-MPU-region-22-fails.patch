@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Fri, 4 Dec 2026 22:07:22 +0100
+Subject: [PATCH] misc: mediatek: wmt: fail the consys probe when EMI MPU
+ region 22 fails
+
+The stock wmt_drv programs EMI MPU region 22 over the CONSYS shared
+memory ([base+0x80000, base+size-1], AP and CONSYS allowed, every other
+domain forbidden, locked) at the start of the EMI setup in mtk_wmt_probe,
+before the EMI remap, the ioremap and the clear, and ignores the result;
+the platform hook consys_emi_mpu_set_region_protection() always returned
+0.
+
+Return the result of emi_mpu_set_region_protection() from the mt6739
+hook and fail the probe through the existing error path when it is not
+0, so the remap register is never written, the shared window never
+mapped or cleared and CONN never powered by this binding without the
+region. The shim still returns 0 here, so behaviour does not change yet.
+The pinctrl -EPROBE_DEFER path later in the probe repeats the call on the
+next attempt.
+
+mtk_wcn_consys_hw_restore() keeps ignoring the result: it is registered
+only with CONFIG_MTK_HIBERNATION, which mainline does not have.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index 83d3bddb154c0f306c4182c7d237f8a8e8c719ec..2044082361a1335825f7c0d9743ffa5e7fcdb8c6 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -1158,13 +1158,14 @@ static INT32 consys_emi_mpu_set_region_protection(VOID)
+ 	WMT_PLAT_INFO_FUNC("setting MPU for EMI share memory\n");
+ 
+ 	/* 5 = Forbidden, 0 = No_protect */
+-	emi_mpu_set_region_protection(gConEmiPhyBase + SZ_1M / 2,
++	return emi_mpu_set_region_protection(gConEmiPhyBase + SZ_1M / 2,
+ 			gConEmiPhyBase + gConEmiSize - 1,
+ 			22,
+ 			SET_ACCESS_PERMISSON(LOCK, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+ 				FORBIDDEN, NO_PROTECTION, FORBIDDEN, NO_PROTECTION));
+-#endif
++#else
+ 	return 0;
++#endif
+ }
+ 
+ static INT32 consys_emi_set_remapping_reg(VOID)
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index 6ecca2da59ab7a82350a306a23d67d0e2ef2a02e..6286e824c90b17d408d3a45660faba02e7059a76 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -237,8 +237,13 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 		goto err;
+ 	}
+ 	if (gConEmiPhyBase) {
+-		if (wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection)
+-			wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection();
++		if (wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection) {
++			iRet = wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection();
++			if (iRet) {
++				WMT_PLAT_ERR_FUNC("EMI MPU region 22 failed(%d)\n", iRet);
++				goto err;
++			}
++		}
+ 		if (wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg) {
+ 			iRet = wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg();
+ 			if (iRet) {

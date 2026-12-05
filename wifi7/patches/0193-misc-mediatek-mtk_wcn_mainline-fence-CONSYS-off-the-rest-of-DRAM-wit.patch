@@ -1,0 +1,572 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 08:43:05 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: fence CONSYS off the rest
+ of DRAM with EMI MPU region 23
+
+Regions 21 and 22 only describe the 2 MiB CONSYS window; outside it the
+CONSYS bus master is limited by nothing but the INFRACFG remap and the
+CONN fabric. The stock kernel covered all of DRAM with region 23
+(0x04ba8b68, locked, D1/D2/D3/D5/D7 forbidden) at device_initcall.
+Reproduce its D2 part only: region 23 over the DRAM span, [0x40000000,
+dram_end] (SMC a1 0x4000, a2 0x7fff for 1 GiB), word 0x00000140: D2
+FORBIDDEN, every other domain NO_PROTECTION, unlocked.
+
+Two inferences, not documented anywhere available, underlie this. First,
+CONSYS is EMI MPU domain D2: the stock region 21 word leaves only D2
+open on the CONSYS firmware memory, which nothing but the CONSYS MCU
+uses, and stock region 22 opens the shared rest to D0 (AP) and D2 only.
+Second, where regions overlap the lower region number decides: stock
+nests region 23, which forbids D2 everywhere, under regions 22 and 21,
+which allow D2 on the window, and that only works under this rule; LK's
+overlapping regions 7..20 point the same way. On these inferences
+region 23 changes nothing any other region decides, its word takes
+access away from nothing outside D2, and for D2 the result is the stock
+configuration bit for bit. By the same rule a region below 21 that
+leaves D2 open somewhere outside the window overrides region 23 there.
+
+New mode emi_mpu=2 (the default stays 0). The wmt probe calls the new
+mtk_wcn_mainline_emi_mpu_probe() right after regions 22 and 21, so the
+pre-flight report has shown the table as found and the probe has already
+failed if CONN was not found in the safe OFF state. It works only with
+CONSYS confirmed stopped, under the CONN power mutex, and checks the
+fence: a plausible table, regions 21 and 22 both with this driver's
+words, no region opening D2 outside the window, and region 23 with this
+driver's fence or the stock kernel's word (SA 0, EA = end, APC
+0x00ba8b68), which counts as the fence and is never relaxed, cleared or
+rewritten; an empty region 23, or this driver's bounds with APC 0, is
+set through the argument checks of regions 21 and 22. The whole check
+runs on one table snapshot under the EMI MPU mutex, and that snapshot is
+the last one before the region 23 SMC: no second snapshot in between
+could let a change of another region (a lower one opening D2, say)
+through unchecked. A failure is logged. Before every CONN power-up, the
+fault-recovery power cycle included, the same check runs under the CONN
+power mutex, and anything but a verified fence refuses the power-up with
+the error of the check, before conn_ever_powered is set or genpd is
+called. There region 23 is set only when CONSYS is confirmed stopped at
+that moment, by the same confirmation under the same mutex; with a fault
+latched (the recovery power cycle) or anything else unconfirmed the
+fence is only verified, and a region 23 without it refuses the power-up
+(-EBUSY). A D2 opening outside the window refuses the fence and every
+power-up (-EEXIST); with emi_mpu=1 it stays a note in the report.
+
+Region 23 ends at the end of the DRAM span, and the memory nodes alone
+do not prove that end: a /memory range shorter than the DRAM would leave
+the rest open to CONSYS. With emi_mpu=2 region 23 is therefore set or
+accepted only when LK's orig_dram_info is present and agrees with the
+span; without it the fence is refused (-ENODEV, logged) and so is every
+CONN power-up. emi_mpu 0 and 1 keep the merged span.
+
+Region 23 is set or accepted only while regions 21 and 22 both hold this
+driver's words. Under a region 23 that forbids D2, they are what keeps
+the window open to CONSYS; without one of them CONSYS is denied part of
+its own memory, and if the registers survive a reset, a later boot that
+programs nothing (emi_mpu=0) leaves Wi-Fi failing with nothing reporting
+it. The wmt probe therefore sets 22, then 21, then 23, each store with
+CONSYS confirmed stopped, and the withdrawal below takes them in the
+reverse order, so that after no single store does this driver leave a
+region 23 that forbids D2 over a window that 21 and 22 do not hold. A
+reset between two stores of region 23 leaves it empty or at its own
+bounds with APC 0, since its SA is 0: states this driver already
+completes.
+
+emi_mpu=1 keeps regions 21 and 22 only. At the same point of the wmt
+probe, with CONSYS confirmed stopped, it withdraws a fence this driver
+left there in an earlier emi_mpu=2 load, in the same two steps as the
+other regions; this does not mark the driver as going down. If that
+withdrawal fails, or the table does not read as plausible, or CONSYS is
+not confirmed stopped, the wmt probe fails with that error, so that
+emi_mpu=1 never runs on with this driver's fence in place; a stock or
+other region 23 is left alone and is not an error. The withdrawal at
+unload, restart, halt and power-off now takes region 23 first and leaves
+a stock region 23 alone. It then reads the table again and takes regions
+21 and 22 only when region 23 reads APC 0: empty, or this driver's
+bounds with APC 0 after a failed step 2. A region 23 that still forbids
+D2 (the stock word, this driver's fence after a failed step 1, other
+words, or a table that no longer reads as plausible) keeps 21 and 22,
+with one line logged, so that no later kernel finds the window closed to
+CONSYS. emi_mpu values other than 0, 1 and 2 fail the module load.
+
+The pre-flight report prints the region 23 plan as well. With emi_mpu=2
+a D2 opening outside the window, or a DRAM end that orig_dram_info does
+not confirm, makes the region 23 plan line say REFUSED, and a MISMATCH
+line says why. With emi_mpu=1 the region 23 line never says REFUSED: it
+says that the region is not programmed, that this driver's words there
+would be withdrawn, or that they are kept and why (a CONN fault or a
+transport fault latched, named as such, a withdrawal under way, or a wmt
+probe that fails at region 22, which comes first).
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index d086c54e28f710c9c2e0351a123ee0f80b725926..bc1638a786fade8acfe2425580bfec8e92906f0e 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -244,6 +244,11 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 				goto err;
+ 			}
+ 		}
++		iRet = mtk_wcn_mainline_emi_mpu_probe();
++		if (iRet) {
++			WMT_PLAT_ERR_FUNC("EMI MPU region 23 failed(%d)\n", iRet);
++			goto err;
++		}
+ 		if (wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg) {
+ 			iRet = wmt_consys_ic_ops->consys_ic_emi_set_remapping_reg();
+ 			if (iRet) {
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 25d1500bd9c8c40e133742280f0711938ca1c949..55fc7b423bb7f378d747da7e244aa9d9d6e77cc8 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -255,21 +255,45 @@ extern unsigned long long gConEmiSize;
+  * must end exactly at the last DRAM unit: a gap, a second bank or memory
+  * at or above 4 GiB cannot be described, and then nothing is set.
+  *
+- * With emi_mpu=1, outside pre-flight mode, module unload, restart, halt
+- * and power-off withdraw regions 21 and 22 when they hold this driver's
+- * words, only with CONSYS confirmed stopped (CONN power state read back
+- * off, nothing held, no fault latched); otherwise every region stays and
+- * the driver goes on. A region 23 that is not empty (the stock fence) keeps
+- * them as well: it forbids D2 (CONSYS) on all DRAM, and without 21 and 22 a
+- * later kernel that does not program them would leave CONSYS without its
+- * memory. A withdrawal first rewrites the region's bounds with APC 0, then
+- * zeroes them after a read-back; half of them with APC 0, left by a reset
+- * between two ATF stores, are only zeroed, also after a read-back. Once it
+- * began, every set fails with -ESHUTDOWN, and so does every CONN power-up.
++ * With emi_mpu=2 the shim also keeps region 23 over all DRAM with only D2
++ * (CONSYS) forbidden, set by mtk_wcn_mainline_emi_mpu_probe() and checked
++ * before every CONN power-up (mtk_wcn_mainline_conn_pwr_on()), where it is
++ * set again only with CONSYS confirmed stopped; the stock kernel's word
++ * there is accepted as the fence and never touched. Region 23 is set or
++ * accepted only while regions 21 and 22 both hold this driver's words, and
++ * only when LK's orig_dram_info confirms the DRAM end: the memory nodes
++ * alone may end short of it. A region below 21 that opens DRAM outside the
++ * window to D2 overrides region 23, so it refuses the fence and every
++ * power-up.
++ *
++ * With emi_mpu 1 or 2, outside pre-flight mode, module unload, restart,
++ * halt and power-off withdraw the regions that hold this driver's words,
++ * only with CONSYS confirmed stopped (CONN power state read back off,
++ * nothing held, no fault latched); otherwise every region stays and the
++ * driver goes on. Region 23 goes first; regions 21 and 22 follow only when
++ * the table, read again, shows region 23 empty or at this driver's bounds
++ * with APC 0. A region 23 that still forbids D2 (the stock fence, or a
++ * failed withdrawal) keeps 21 and 22 as well: without them a later kernel
++ * that does not program them would leave CONSYS without its memory. A
++ * withdrawal first rewrites the region's bounds with APC 0, then zeroes
++ * them after a read-back; half of them with APC 0, left by a reset between
++ * two ATF stores, are only zeroed, also after a read-back. Once it began,
++ * every set fails with -ESHUTDOWN, and so does every CONN power-up.
+  */
+ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 				  unsigned long long end_addr, int region,
+ 				  unsigned int access_permission);
++/*
++ * EMI MPU region 23 at the wmt probe, after regions 22 and 21, only with
++ * CONSYS confirmed stopped: with emi_mpu=2 set it (a failure is logged and
++ * every CONN power-up is then refused); with emi_mpu=1 withdraw this
++ * driver's fence left by an earlier load. Nothing in pre-flight mode or
++ * with emi_mpu=0. Returns a negative errno with emi_mpu=1 unless region 23
++ * is shown not to hold this driver's words (CONSYS not confirmed stopped,
++ * the table not trusted, a failed withdrawal), on which the wmt probe
++ * fails; otherwise 0.
++ */
++int mtk_wcn_mainline_emi_mpu_probe(void);
+ 
+ /* ---------------------------------------------------------------------------
+  * F. MT6739 CONSYS platform glue (consys node, soc-glue-notes.md section 5)
+@@ -308,8 +332,11 @@ struct device *mtk_wcn_mainline_consys_dev(void);
+  *        its error (e.g. -ETIMEDOUT from the power ack). If an earlier
+  *        power-off was rejected, one more power-off is tried first; if CONN
+  *        is still on, -EBUSY (a power cycle cannot be guaranteed). With
+- *        emi_mpu=1 nothing is powered once an EMI MPU withdrawal began
+- *        (-ESHUTDOWN).
++ *        emi_mpu 1 or 2 nothing is powered once an EMI MPU withdrawal
++ *        began (-ESHUTDOWN); with emi_mpu=2 also not unless EMI MPU
++ *        regions 21, 22 and 23 read back as the CONSYS fence and no lower
++ *        region opens DRAM to D2 outside the window (the errno of that
++ *        check).
+  *  _off: pm_runtime_put_sync(), then confirms the domain is really off
+  *        (genpd notifier and SPM 0x180/0x184 bit 1); -EIO, logged loudly,
+  *        if it is still on.
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 39ce499d656b91d2aac7be6f0c58641fb209f13e..b5669d0ac12eac07835e7ce0b04d6620c835d31d 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -302,6 +302,7 @@ EXPORT_SYMBOL(gConEmiSize);
+ #define MTK_EMI_MPU_DOM(apc, d)		(((apc) >> (3 * (d))) & 7)
+ #define MTK_EMI_MPU_D2			2	/* CONSYS (inferred) */
+ #define MTK_EMI_STOCK_FENCE_APC		0x00ba8b68U
++#define MTK_EMI_FENCE_APC		(FORBIDDEN << (3 * MTK_EMI_MPU_D2))
+ #define MTK_EMI_DRAM_BASE		0x40000000ULL
+ #define MTK_EMI_UNIT_SHIFT		16	/* SA/EA count 64 KiB above the DRAM base */
+ #define MTK_EMI_DRAM_INFO_LEN		72
+@@ -314,6 +315,7 @@ static struct mtk_emi_mpu {
+ 	struct mutex lock;		/* every SMC, the table and the window below */
+ 	bool smc_ok;
+ 	bool span_ok;
++	bool span_confirmed;		/* by LK's orig_dram_info */
+ 	bool down;			/* a withdrawal began: no set, no CONN power-up */
+ 	u64 dram_end;
+ 	struct mtk_emi_window {
+@@ -345,7 +347,7 @@ struct mtk_emi_tuple {
+ static int emi_mpu_mode;
+ module_param_named(emi_mpu, emi_mpu_mode, int, 0444);
+ MODULE_PARM_DESC(emi_mpu,
+-		 "EMI MPU fencing of the CONSYS memory: 0 = issue no SMC on its own and program nothing (default), 1 = stock regions 22 (only AP and CONSYS in the shared rest) and 21 (AP off the CONSYS-private 512 KiB), set at the wmt probe with CONN confirmed off, 21 verified at the Wi-Fi start; a failed region fails the Wi-Fi/CONSYS start; with 1 the regions are withdrawn at module unload, restart, halt and power-off when CONN is confirmed off");
++		 "EMI MPU fencing of the CONSYS memory: 0 = issue no SMC on its own and program nothing (default), 1 = stock regions 22 (only AP and CONSYS in the shared rest) and 21 (AP off the CONSYS-private 512 KiB), set at the wmt probe with CONN confirmed off, 21 verified at the Wi-Fi start, 2 = also region 23 (CONSYS off all other DRAM), set after them and verified at every CONN power-up; a failed region fails the Wi-Fi/CONSYS start; with 1 or 2 the regions are withdrawn at module unload, restart, halt and power-off when CONN is confirmed off");
+ 
+ struct mtk_emi_check {
+ 	bool window;
+@@ -519,7 +521,7 @@ static bool mtk_emi_tuple(int r, struct mtk_emi_tuple *t)
+ 	u64 base = emi.win.base;
+ 
+ 	lockdep_assert_held(&emi.lock);
+-	if (!emi.span_ok || !emi.win.valid)
++	if (!emi.span_ok || (r != 23 && !emi.win.valid))
+ 		return false;
+ 	switch (r) {
+ 	case 21:
+@@ -532,6 +534,11 @@ static bool mtk_emi_tuple(int r, struct mtk_emi_tuple *t)
+ 		t->ea = mtk_emi_phys_unit(base + SZ_2M - 1);
+ 		t->apc = 0x00b6da28;
+ 		return true;
++	case 23:
++		t->sa = 0;
++		t->ea = mtk_emi_phys_unit(emi.dram_end);
++		t->apc = MTK_EMI_FENCE_APC;
++		return true;
+ 	default:
+ 		return false;
+ 	}
+@@ -714,9 +721,61 @@ static int mtk_emi_mpu_set_locked(int r, u64 start, u64 end, u32 word)
+ 	return mtk_emi_mpu_smc_locked(r, start, end, word, &want);
+ }
+ 
+-/* before every CONN power-up, the fault-recovery power cycle included */
++static int mtk_emi_mpu_fence_locked(const char *busy)
++{
++	const u32 inner = BIT(21) | BIT(22);
++	struct mtk_emi_check c = { };
++	struct mtk_emi_tuple t;
++	int ret;
++
++	lockdep_assert_held(&emi.lock);
++	if (emi.span_ok && !emi.span_confirmed) {
++		pr_err("EMI MPU region 23 neither set nor accepted: no orig_dram_info confirms the DRAM end 0x%llx\n",
++		       emi.dram_end);
++		return -ENODEV;
++	}
++	ret = mtk_emi_mpu_snapshot_locked();
++	if (!ret)
++		ret = mtk_emi_mpu_check_locked(&c);
++	if (!ret && c.holes) {
++		/* the lower region decides: one that opens DRAM to D2 overrides region 23 */
++		pr_err("EMI MPU regions 0x%06x leave D2 (CONSYS) open outside the CONSYS window: region 23 cannot fence it\n",
++		       c.holes);
++		ret = -EEXIST;
++	}
++	if (!ret && (c.ours & inner) != inner) {
++		/* region 23 forbids D2 everywhere: only 21 and 22 keep the window open */
++		pr_err("EMI MPU regions 0x%06x do not hold the CONSYS words: region 23 neither set nor accepted\n",
++		       inner & ~c.ours);
++		ret = -EIO;
++	}
++	if (ret || (c.ours | c.stock) & BIT(23))
++		return ret;
++	if (busy) {
++		pr_err("EMI MPU region 23 does not hold the fence, not programmed: %s\n", busy);
++		return -EBUSY;
++	}
++	/* no second snapshot: the one checked above authorizes the write */
++	ret = mtk_emi_mpu_args_locked(23, MTK_EMI_DRAM_BASE, emi.dram_end, MTK_EMI_FENCE_APC, &t);
++	if (!ret && !mtk_emi_region_empty(23) && !(c.relaxed & BIT(23)))
++		ret = -EEXIST;
++	if (!ret)
++		ret = mtk_emi_mpu_smc_locked(23, MTK_EMI_DRAM_BASE, emi.dram_end, t.apc, &t);
++	if (!ret)
++		pr_info("EMI MPU region 23 0x%llx-0x%llx word 0x%08x (D2 forbidden) programmed and read back (ATF %d)\n",
++			MTK_EMI_DRAM_BASE, emi.dram_end, t.apc, (int)emi.res[23].atf);
++	return ret;
++}
++
++/*
++ * Before every CONN power-up, the fault-recovery power cycle included.
++ * Region 23 is set only with CONSYS confirmed stopped; otherwise it is only
++ * verified.
++ */
+ static int mtk_emi_mpu_powerup_check(void)
+ {
++	const char *busy = NULL;
++	bool stopped;
+ 	int ret = 0;
+ 
+ 	lockdep_assert_held(&glue.lock);
+@@ -724,12 +783,17 @@ static int mtk_emi_mpu_powerup_check(void)
+ 		return 0;
+ 	if (preflight_only)
+ 		return -EPERM;
++	stopped = emi_mpu_mode == 2 && mtk_wcn_conn_stopped_locked(&busy);
+ 	mutex_lock(&emi.lock);
+ 	if (emi.down)
+ 		ret = -ESHUTDOWN;
++	else if (emi_mpu_mode == 2)
++		ret = mtk_emi_mpu_fence_locked(stopped ? NULL : busy);
+ 	mutex_unlock(&emi.lock);
+-	if (ret)
++	if (ret == -ESHUTDOWN)
+ 		pr_err("EMI MPU regions being withdrawn: CONN power-up refused\n");
++	else if (ret)
++		pr_err("EMI MPU fence not verified (%d): CONN power-up refused\n", ret);
+ 	return ret;
+ }
+ 
+@@ -751,7 +815,7 @@ static int mtk_emi_mpu_zero_locked(int r, const struct mtk_emi_tuple *relaxed)
+  * would forbid the AP from the DRAM base up to the CONSYS memory while the
+  * other CPUs run. Step 1 rewrites the region's own bounds with APC 0, so
+  * only APC changes; step 2 zeroes the bounds and follows only a read-back
+- * of APC 0.
++ * of APC 0. A stock region 23 is never touched.
+  */
+ static int mtk_emi_mpu_withdraw_region_locked(int r, const char *why)
+ {
+@@ -761,6 +825,10 @@ static int mtk_emi_mpu_withdraw_region_locked(int r, const char *why)
+ 	lockdep_assert_held(&emi.lock);
+ 	if (mtk_emi_region_empty(r))
+ 		return 0;
++	if (r == 23 && mtk_emi_stock_fence()) {
++		pr_info("EMI MPU region 23 holds the stock fence: kept at %s\n", why);
++		return 0;
++	}
+ 	if (!mtk_emi_tuple(r, &t) ||
+ 	    (!mtk_emi_region_is(r, &t) && !mtk_emi_region_relaxed(r, &t) &&
+ 	     !mtk_emi_region_interrupted(r))) {
+@@ -786,19 +854,27 @@ static int mtk_emi_mpu_withdraw_region_locked(int r, const char *why)
+ 
+ static const char *mtk_emi_mpu_fence_left(void)
+ {
++	struct mtk_emi_tuple t;
++
+ 	if (mtk_emi_region_empty(23))
+ 		return NULL;
+-	return mtk_emi_stock_fence() ? "holds the stock fence" : "holds other words";
++	if (mtk_emi_stock_fence())
++		return "holds the stock fence";
++	if (!mtk_emi_tuple(23, &t))
++		return "holds other words";
++	if (mtk_emi_region_relaxed(23, &t))
++		return NULL;
++	return mtk_emi_region_is(23, &t) ? "still holds this driver's fence" : "holds other words";
+ }
+ 
+ /*
+- * A region 23 forbids D2 (CONSYS) on all DRAM, and regions 21 and 22 keep
+- * the CONSYS window open to it: with 23 left and 21 or 22 gone, a later
+- * kernel that does not program them leaves CONSYS without its memory. So 21
+- * and 22 go only while region 23 is empty. Only with CONSYS confirmed
+- * stopped: each step 2 opens the region's old range to every domain for a
+- * moment. Otherwise every region stays, and so does the driver: sets and
+- * power-ups go on.
++ * Region 23 forbids D2 (CONSYS) on all DRAM, and regions 21 and 22 keep the
++ * CONSYS window open to it: with 23 left and 21 or 22 gone, a later kernel
++ * that does not program them leaves CONSYS without its memory. So 23 goes
++ * first, and 21 and 22 only once the table, read again, shows 23 at APC 0.
++ * Only with CONSYS confirmed stopped: each step 2 opens the region's old
++ * range to every domain for a moment. Otherwise every region stays, and so
++ * does the driver: sets and power-ups go on.
+  */
+ static void mtk_emi_mpu_withdraw(const char *why)
+ {
+@@ -819,7 +895,9 @@ static void mtk_emi_mpu_withdraw(const char *why)
+ 		pr_err("EMI MPU table not trusted (%d): regions kept at %s\n", ret, why);
+ 		goto unlock;
+ 	}
+-	fence = mtk_emi_mpu_fence_left();
++	mtk_emi_mpu_withdraw_region_locked(23, why);
++	ret = mtk_emi_mpu_snapshot_locked();
++	fence = ret ? "is not known (table not trusted)" : mtk_emi_mpu_fence_left();
+ 	if (fence) {
+ 		pr_warn("EMI MPU regions 21 and 22 kept at %s: region 23 %s, and they keep the CONSYS window open to D2 under it\n",
+ 			why, fence);
+@@ -1011,6 +1089,7 @@ static int __init mtk_emi_dram_span(u64 *end)
+ 		infos += ret;
+ 	}
+ 	*end = e;
++	emi.span_confirmed = infos > 0;
+ 	pr_info("EMI MPU: DRAM 0x%llx-0x%llx merged from %d range(s) of %d memory node(s); orig_dram_info %s\n",
+ 		MTK_EMI_DRAM_BASE, e, n, nodes, infos ? "agrees" : "absent");
+ 	return 0;
+@@ -1023,8 +1102,8 @@ static int __init mtk_emi_mpu_init(void)
+ {
+ 	u64 end;
+ 
+-	if (emi_mpu_mode < 0 || emi_mpu_mode > 1) {
+-		pr_err("emi_mpu=%d: must be 0 or 1\n", emi_mpu_mode);
++	if (emi_mpu_mode < 0 || emi_mpu_mode > 2) {
++		pr_err("emi_mpu=%d: must be 0, 1 or 2\n", emi_mpu_mode);
+ 		return -EINVAL;
+ 	}
+ 	emi.smc_ok = mtk_emi_smc_gate();
+@@ -1548,6 +1627,46 @@ void mtk_wcn_mainline_consys_remove(struct platform_device *pdev)
+ }
+ EXPORT_SYMBOL(mtk_wcn_mainline_consys_remove);
+ 
++int mtk_wcn_mainline_emi_mpu_probe(void)
++{
++	struct device *dev;
++	const char *busy;
++	int ret;
++
++	if (!glue.pdev || preflight_only || !emi_mpu_mode || !emi.smc_ok)
++		return 0;
++	dev = &glue.pdev->dev;
++	mutex_lock(&glue.lock);
++	if (!mtk_wcn_conn_stopped_locked(&busy)) {
++		dev_err(dev, "EMI MPU region 23 left as it is at the wmt probe: %s\n", busy);
++		ret = emi_mpu_mode == 1 ? -EBUSY : 0;
++		goto out;
++	}
++	mutex_lock(&emi.lock);
++	if (emi_mpu_mode == 2) {
++		ret = mtk_emi_mpu_fence_locked(NULL);
++		if (ret)
++			dev_err(dev, "EMI MPU region 23 fence not set at probe (%d): CONN power-ups will be refused\n",
++				ret);
++		ret = 0;
++	} else {
++		ret = mtk_emi_mpu_snapshot_locked();
++		if (ret)
++			dev_err(dev, "EMI MPU table not trusted (%d): region 23 left as it is\n",
++				ret);
++		else
++			ret = mtk_emi_mpu_withdraw_region_locked(23, "the wmt probe (emi_mpu=1)");
++		/* -EEXIST: not this driver's words, which stay */
++		if (ret == -EEXIST)
++			ret = 0;
++	}
++	mutex_unlock(&emi.lock);
++out:
++	mutex_unlock(&glue.lock);
++	return ret;
++}
++EXPORT_SYMBOL(mtk_wcn_mainline_emi_mpu_probe);
++
+ bool mtk_wcn_mainline_preflight_only(void)
+ {
+ 	return preflight_only;
+@@ -1601,17 +1720,34 @@ EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
+ 
+ struct mtk_emi_preflight {
+ 	int ret;
+-	bool read_ok, trusted, down;
++	bool read_ok, trusted, down, transport;
+ 	const char *conn;		/* why CONN is not confirmed off */
+ 	struct mtk_emi_window win;
+ 	struct mtk_emi_check c;
+ };
+ 
++/* with emi_mpu=1 the wmt probe withdraws this driver's region 23 once R22 and R21 are set */
++static const char *mtk_emi_mpu_plan_unused(int r, const struct mtk_emi_tuple *t,
++					   const struct mtk_emi_preflight *pf)
++{
++	if (!pf->read_ok || (!mtk_emi_region_is(r, t) && !mtk_emi_region_relaxed(r, t)))
++		return "not programmed with this emi_mpu";
++	if (pf->conn)
++		return pf->transport ?
++		       "this driver's words, kept: a transport fault is latched, the wmt probe fails"
++		       : "this driver's words, kept: a CONN fault is latched, the wmt probe fails";
++	if (pf->down)
++		return "this driver's words, kept: the regions are being withdrawn";
++	if (pf->ret)
++		return "this driver's words, kept: the wmt probe fails at R22";
++	return "this driver's words, would be withdrawn";
++}
++
+ /*
+  * A region of this mode that will not be programmed or kept says REFUSED,
+  * and mtk_emi_mpu_preflight_mismatch() prints a MISMATCH line for it.
+  */
+-static void mtk_emi_mpu_plan(struct device *dev, int r, const char *when,
++static void mtk_emi_mpu_plan(struct device *dev, int r, const char *when, int mode,
+ 			     const struct mtk_emi_preflight *pf)
+ {
+ 	const char *dry = preflight_only ? " (dry run, pre-flight mode writes nothing)" : "";
+@@ -1620,20 +1756,30 @@ static void mtk_emi_mpu_plan(struct device *dev, int r, const char *when,
+ 
+ 	lockdep_assert_held(&emi.lock);
+ 	if (!mtk_emi_tuple(r, &t)) {
+-		dev_info(dev, MTK_WCN_PF "EMI MPU plan R%d %s: REFUSED, no valid CONSYS window or DRAM span%s\n",
+-			 r, when, dry);
++		dev_info(dev, MTK_WCN_PF "EMI MPU plan R%d %s: %s%s\n", r, when,
++			 emi_mpu_mode < mode ? "not programmed with this emi_mpu" :
++			 "REFUSED, no valid CONSYS window or DRAM span", dry);
+ 		return;
+ 	}
+-	if (pf->down)
++	if (emi_mpu_mode < mode)
++		what = mtk_emi_mpu_plan_unused(r, &t, pf);
++	else if (pf->down)
+ 		what = "REFUSED, the regions are being withdrawn";
+ 	else if (pf->conn)
+ 		what = "REFUSED, CONN is not in the safe OFF state at the wmt probe";
+ 	else if (pf->ret)
+ 		what = "REFUSED, region table check failed";
++	else if (r == 23 && !emi.span_confirmed)
++		what = "REFUSED, no orig_dram_info confirms the DRAM end";
++	else if (r == 23 && pf->c.holes)
++		what = "REFUSED, D2 open outside the CONSYS window";
++	else if (pf->c.stock & BIT(r))
++		what = "holds the stock fence, kept";
+ 	else if (mtk_emi_region_empty(r))
+ 		what = "empty, would be programmed and read back";
+ 	else if (pf->c.ours & BIT(r))
+-		what = "already set, would be set again and read back";
++		what = r == 23 ? "already set, would be read back" :
++				 "already set, would be set again and read back";
+ 	else if (pf->c.interrupted & BIT(r))
+ 		what = "half of this driver's bounds with APC 0, would be re-armed and read back";
+ 	else
+@@ -1668,7 +1814,8 @@ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *
+ 	}
+ 	pf->win = emi.win;
+ 	pf->down = emi.down;
+-	if (READ_ONCE(transport_fault))
++	pf->transport = READ_ONCE(transport_fault);
++	if (pf->transport)
+ 		pf->conn = "a transport fault is latched";
+ 	else if (READ_ONCE(conn_fault))
+ 		pf->conn = "a CONN fault is latched";
+@@ -1685,8 +1832,10 @@ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *
+ 	}
+ 	mtk_emi_fmt_verdict(line, sizeof(line), pf->ret, &pf->c);
+ 	dev_info(dev, MTK_WCN_PF "EMI MPU %s\n", line);
+-	mtk_emi_mpu_plan(dev, 22, "at the wmt probe", pf);
+-	mtk_emi_mpu_plan(dev, 21, "at the wmt probe after R22", pf);
++	mtk_emi_mpu_plan(dev, 22, "at the wmt probe", 1, pf);
++	mtk_emi_mpu_plan(dev, 21, "at the wmt probe after R22", 1, pf);
++	mtk_emi_mpu_plan(dev, 23, "at the wmt probe after R22 and R21, and at every CONN power-up",
++			 2, pf);
+ out:
+ 	mutex_unlock(&emi.lock);
+ }
+@@ -1699,6 +1848,8 @@ static void mtk_emi_mpu_preflight_mismatch(struct device *dev, const struct mtk_
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU ATF SMC expected on MT6739 (machine compatible, SMCCC conduit SMC); the region table cannot be read\n");
+ 	if (!emi.span_ok)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU DRAM span expected from the memory nodes (their ranges merged into one span from 0x40000000)\n");
++	else if (!emi.span_confirmed && emi_mpu_mode == 2)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU DRAM end expected confirmed by LK's orig_dram_info (the memory nodes alone may end short of the DRAM): region 23 and every CONN power-up are refused\n");
+ 	if (pf->read_ok && !pf->trusted)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU table expected plausible: nothing can be programmed\n");
+ 	if (!pf->win.valid)
+@@ -1707,7 +1858,10 @@ static void mtk_emi_mpu_preflight_mismatch(struct device *dev, const struct mtk_
+ 	if (pf->c.foreign)
+ 		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU regions 0x%06x expected outside the CONSYS window, or equal to the CONSYS words: nothing can be programmed\n",
+ 			 pf->c.foreign);
+-	if (pf->c.holes)
++	if (pf->c.holes && emi_mpu_mode == 2)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: EMI MPU regions 0x%06x outside the CONSYS window expected to forbid D2 (CONSYS): they override region 23, the fence and every CONN power-up are refused\n",
++			 pf->c.holes);
++	else if (pf->c.holes)
+ 		dev_warn(dev, MTK_WCN_PF "EMI MPU regions 0x%06x outside the CONSYS window do not forbid D2 (CONSYS)\n",
+ 			 pf->c.holes);
+ 	if (pf->conn)

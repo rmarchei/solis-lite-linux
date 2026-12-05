@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 08:43:05 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739-skyroam-solis-lite-wifi: add the
+ central EMI node
+
+Describe CEN_EMI at 0x10219000 (4 KiB, reg[0] of the vendor emi node)
+with its first vendor interrupt, the EMI MPU violation: SPI 144
+(0x90), level low, through the root interrupt parent (the MT6739 sysirq
+polarity inverter), as in the live LK-patched vendor tree. Only the
+violation status registers (EMI_MPUS/MPUT/MPUT_2ND and the per-domain
+MPUD_ST/MPUD_ST2) are used, by mtk_wcn_mainline; the EMI_MPU block itself
+stays reachable through ATF only and is not described.
+
+The node belongs in mt6739.dtsi. It goes into the Wi-Fi tree only,
+without a label, so that the stage 1 and stage 2 blobs stay
+byte-identical and the stock ODM overlay (no fragment targets an EMI
+node) cannot reach it: check-odm-overlay.sh passes with the node watched
+as well, merged tree 63894 bytes.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+index fbef21bd559c4477543ede2fce2ff7154b23578a..c0c821abf7c9ba90054df7c1f15bade8ac90f8d0 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+@@ -164,6 +164,14 @@ map0 {
+ 			};
+ 		};
+ 	};
++
++	soc {
++		memory-controller@10219000 {
++			compatible = "mediatek,mt6739-emi";
++			reg = <0 0x10219000 0 0x1000>;
++			interrupts = <GIC_SPI 144 IRQ_TYPE_LEVEL_LOW>;
++		};
++	};
+ };
+ 
+ /*

@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 00:53:52 +0100
+Subject: [PATCH] btif: log the vFIFO addresses at allocation
+
+The BTIF Tx and Rx vFIFOs are allocated with dma_alloc_coherent() at
+probe, and the BTIF DMA engine reads and writes them directly. The
+message meant to report their addresses was never useful: it went
+through BTIF_INFO_FUNC(), which ends in pr_debug(), and its format was
+split across two literals, so %p consumed the second literal and neither
+address was formatted.
+
+Print one info line per vFIFO instead, in the style of the PDMA buffer
+line: direction, size and DMA address (dma_addr_t, through %pad), so a
+boot log shows where the BTIF DMA engine reads and writes.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/btif/common/mtk_btif.c b/drivers/misc/mediatek/btif/common/mtk_btif.c
+index e104a1a019f466391b9fe4e2ad00c03ea6f7902e..77c4f69d109f0fc99047cbb92ec33567a3c5f9d8 100644
+--- a/drivers/misc/mediatek/btif/common/mtk_btif.c
++++ b/drivers/misc/mediatek/btif/common/mtk_btif.c
+@@ -2244,12 +2244,8 @@ static int _btif_vfifo_init(p_mtk_btif_dma p_dma)
+ 		return E_BTIF_FAIL;
+ 	}
+ 
+-	if (sizeof(dma_addr_t) == sizeof(unsigned long long))
+-		BTIF_INFO_FUNC("alloc vFIFO for BTIF succeed in arch64,vir addr:0x%p,",
+-		"phy addr:0x%llx\n", p_vfifo->p_vir_addr, p_vfifo->phy_addr);
+-	else
+-		BTIF_INFO_FUNC("alloc vFIFO for BTIF succeed in arch32,vir addr:0x%p,",
+-		"phy addr:0x%08x\n",	p_vfifo->p_vir_addr, p_vfifo->phy_addr);
++	pr_info(DFT_TAG ": %s vFIFO: %u-byte coherent DMA buffer at %pad\n",
++		p_dma->dir == BTIF_TX ? "Tx" : "Rx", p_vfifo->vfifo_size, &p_vfifo->phy_addr);
+ 
+ 	return 0;
+ }

@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 08:43:05 +0100
+Subject: [PATCH] wlan_gen2: verify EMI MPU region 21 through the shim, refuse
+ the Wi-Fi start on failure
+
+The stock HifPdmaInit programs EMI MPU region 21 over the first 512 KiB
+of the CONSYS memory with only D2 (CONSYS) allowed and the AP (D0)
+forbidden, word 0x00b6da2d, unlocked, and ignores the result. The port
+replaced it with a static inline that programmed nothing.
+
+Drop the inline and call mtk_wcn_mainline's
+emi_mpu_set_region_protection(). The shim sets region 21 itself at the
+wmt probe, right after region 22 and with CONSYS confirmed stopped. For
+this call, made at the Wi-Fi start while CONSYS may already run for
+Bluetooth, it issues no SMC 0x82000209: it checks the arguments against
+the region 21 tuple, reads the region table and returns 0 only when
+region 21 holds exactly these words.
+
+A non-zero result now fails HifPdmaInit through its existing error path,
+after the channel was proven idle and its clock released and before DMA
+is enabled, so Wi-Fi does not start without the region. With
+mtk_wcn_mainline.emi_mpu=0 the call returns 0 without an SMC and the
+start proceeds as before. The call runs from wlanProbe in process
+context, after CONN is on and before the first DMA.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+index 032d7436b66dafb1e77e895a8823568f62a87a3f..9188f5293c164f03c37593b9d64e202563f2d591 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/hif/ahb/mt6739/ahb_pdma.c
+@@ -320,9 +320,14 @@ INT_32 HifPdmaInit(GL_HIF_INFO_T *HifInfo)
+ 	DBGLOG(INIT, INFO, "[wlan] MPU region 21, 0x%08x - 0x%08x\n", (UINT_32) gConEmiPhyBase,
+ 	       (UINT_32) (gConEmiPhyBase + 512 * 1024));
+ 
+-	emi_mpu_set_region_protection(gConEmiPhyBase, gConEmiPhyBase + 512 * 1024 - 1, 21,
++	ret = emi_mpu_set_region_protection(gConEmiPhyBase, gConEmiPhyBase + 512 * 1024 - 1, 21,
+ 		SET_ACCESS_PERMISSON(UNLOCK, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+ 			NO_PROTECTION, FORBIDDEN, FORBIDDEN));
++	if (ret) {
++		DBGLOG(INIT, ERROR,
++		       "PDMA: EMI MPU region 21 not verified (%d), Wi-Fi start refused\n", ret);
++		goto err_unmap;
++	}
+ 
+ 	HifInfo->DmaBufVa = gPdmaBufVa;
+ 	HifInfo->DmaBufPa = gPdmaBufPa;
+diff --git a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+index ebfe32dc4ef6726e7bca5f65385170bfd47058b0..192cdf5fe47596281e5c4058a72f0b91cb9ab5fe 100644
+--- a/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
++++ b/drivers/misc/mediatek/connectivity/wlan/gen2/os/linux/include/gl_mainline_compat.h
+@@ -230,14 +230,11 @@ static inline void mt_ppm_sysboost_freq(enum ppm_sysboost_user user,
+ /*
+  * Stock (hif/ahb/mt6739 HifPdmaInit): programs EMI MPU region 21 over the
+  * first 512 KiB of the CONSYS reserved memory with the AP domain forbidden
+- * (permission word 0x00b6da2d), through the ATF SMC 0x82000209. Mainline has
+- * no emi_mpu driver. Function is not affected (the region only REMOVES AP
+- * access). Assumption, stated once at run time: region 21 is not programmed,
+- * and the boot chain leaves the range open (LK programs EMI MPU regions only
+- * for the modem, ATF only AMMS; nothing covers the CONSYS reservation before
+- * the kernel; wifi7/phase1/02-soc-dependencies.md section 3). Reproducing it
+- * (SMC 0x82000209 from the CONSYS glue) is a hardening item. The macros are
+- * the MT6739 ones, so the call site computes the identical permission word.
++ * (permission word 0x00b6da2d), through the ATF SMC 0x82000209. Provided by
++ * mtk_wcn_mainline.ko (include/mtk_wcn_mainline.h section E), which sets
++ * region 21 at the wmt probe, right after region 22, and for this call only
++ * verifies that it holds these words. The macros are the MT6739 ones, so
++ * the call site computes the identical permission word.
+  */
+ #define NO_PROTECTION	0
+ #define SEC_RW		1
+@@ -253,15 +250,9 @@ static inline void mt_ppm_sysboost_freq(enum ppm_sysboost_user user,
+ (((unsigned int) d4)  << 12) | (((unsigned int) d3) <<  9) | (((unsigned int) d2) <<  6) | \
+ (((unsigned int) d1)  <<  3) | ((unsigned int) d0) | ((unsigned long long) lock << 26))
+ 
+-static inline int emi_mpu_set_region_protection(unsigned long long start_addr,
+-						unsigned long long end_addr,
+-						int region,
+-						unsigned int access_permission)
+-{
+-	pr_info_once("wlan_gen2: EMI MPU region %d (0x%llx-0x%llx, apc 0x%08x) not programmed: no EMI MPU driver on mainline; assuming the boot chain left the range open, AP access to it is not blocked\n",
+-		     region, start_addr, end_addr, access_permission);
+-	return -ENODEV;
+-}
++int emi_mpu_set_region_protection(unsigned long long start_addr,
++				  unsigned long long end_addr, int region,
++				  unsigned int access_permission);
+ 
+ /*
+  * gConEmiPhyBase: physical base of the 2 MiB "mediatek,consys-reserve-memory"

@@ -1,0 +1,619 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 08:43:04 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: program EMI MPU regions 21
+ and 22 through ATF
+
+Replace the inert emi_mpu_set_region_protection() with the stock BL31
+call 0x82000209: a1 = start >> 16, a2 = end >> 16 (inclusive), a3 =
+region << 27 | lock << 26 | APC (3 bits per domain, D0 in bits 2:0).
+ATF returns -3 for region > 23, -4 when its lock flag for the region is
+set (nothing is written, also for identical words), and -3 for end <
+start; otherwise it subtracts 0x4000 from both bounds and stores SA,
+then EA, then APC, each after a dsb, and returns 0.
+
+ATF sets the lock flag from bit 26 before its range check, and the flag
+stays until the reset. Bit 26 is therefore never set: the word must
+equal one of the two stock CONSYS words exactly, and only the two stock
+CONSYS calls are accepted, over the CONSYS window:
+ - region 22 [base+0x80000, base+0x1fffff], 0x00b6da28 (D0 and D2
+   NO_PROTECTION, every other domain FORBIDDEN), from the wmt probe;
+ - region 21 [base, base+0x7ffff], 0x00b6da2d (only D2 allowed, the AP
+   (D0) forbidden), from the wlan HifPdmaInit, which only verifies it.
+Start and end + 1 must be 64 KiB aligned, inside the DRAM span, end >
+start and equal to the window's bounds; without a valid window nothing
+is set (-ENODEV) and the reason is logged.
+
+Every 0x82000209 is issued only with CONSYS confirmed stopped: under the
+CONN power mutex, nothing holds CONN, no CONN or transport fault and no
+quarantine is latched, and SPM and INFRACFG_AO read back the safe OFF
+state (both power acks clear, CONN_PWR_CON[4:0] 0x12, bus protection
+bits 13/14 as the consys probe checks them). The caller checks this
+first, and the function that issues the SMC checks it again, the CONN
+power mutex included at run time with a warning, since a build without
+lockdep drops the lock assertion; otherwise no SMC is issued and the set
+fails with -EBUSY. The wmt probe's region 22 call sets region 22 and
+then, in the same section, region 21 with the window's own tuple; a
+failure of either fails the call, and so the wmt probe through its
+existing error path, whose message now names both regions.
+
+Region 21 forbids the AP the first 512 KiB of the window from the wmt
+probe on. Nothing on the AP side maps or touches them: wmt_drv maps 343
+KiB at base + 512 KiB, and every EMI access of wmt goes through that
+mapping, bounded by mtk_wcn_consys_emi_range_get(); the wlan driver only
+logs the base; its PDMA bounce buffer and the BTIF vFIFOs come from
+dma_alloc_coherent(); the wmt_dbg operations that ioremap an address
+given from user space are refused in this build (WMT_DBG_SUPPORT=0 lets
+only operation 0x15 through); and the window is a no-map reservation.
+
+The wlan HifPdmaInit call for region 21 comes at the Wi-Fi start, where
+CONSYS may run for Bluetooth, and issues no 0x82000209: its arguments
+must be exactly the region 21 tuple, the table is read and checked as
+for a set, and the call returns 0 only when region 21 holds exactly
+these words; otherwise it fails and is logged as not verified.
+
+Under the EMI MPU mutex: the whole table is read and must be plausible,
+no region other than 21/22 (and nothing with other words in 21/22) may
+overlap the window, and the target region must be empty or already hold
+exactly these words. EMI_MPU+0x004 is read right before the SMC, as
+stock does, and nowhere else. After the SMC only 0 is accepted and
+SA/EA/APC must read back as requested; there is no retry and no
+fallback to another region. ATF -4 is never a success: it is logged as
+the region being ATF-locked, not written and not withdrawable before
+the reset, and the set fails with -EACCES. A reload in the same boot
+finds this driver's words and sets them again, which ATF writes as the
+same values and returns 0.
+
+mtk_wcn_mainline.emi_mpu=1 now programs regions 22 and 21. 0, the
+default, programs nothing, returns 0 as before and issues no SMC on its
+own. preflight_only=1 refuses every set with -EPERM; with emi_mpu 1 it
+still reads and checks the table. The pre-flight report prints the last
++0x004 value, or that no set has happened yet, and one plan line per
+region, as a dry run in pre-flight mode. A plan line says REFUSED when
+the region will not be programmed (no valid window or DRAM span, a
+failed table check, a CONN or transport fault latched at the wmt probe)
+and each such line comes with a MISMATCH line. emi_mpu_state shows the
+last result of each set and the last +0x004 value.
+
+The report and emi_mpu_state word the states that are not failures
+without "not read", which the Wi-Fi start scripts reserve for read
+failures: "+0x004: no set yet" and "table skipped".
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/Kconfig b/drivers/misc/mediatek/Kconfig
+index 5659772f1bf19aaffb5925a0ffc126f78f2c79da..43e32e998e98399107141ffdc3799f3389450ac8 100644
+--- a/drivers/misc/mediatek/Kconfig
++++ b/drivers/misc/mediatek/Kconfig
+@@ -15,8 +15,9 @@ config MTK_WCN_MAINLINE
+ 	  Mainline replacements for the MediaTek-only kernel services used by
+ 	  the BTIF, WMT and CONSYS Wi-Fi vendor drivers: the MT6739 CONSYS
+ 	  platform glue (reserved memory, CONN power domain, CONN MCU reset,
+-	  EMI remap, PMIC op-mode bits) and inert stand-ins for the rest
+-	  (clock buffer, RTC 32k, EMI MPU, SPM/PPM, AEE, conn_md).
++	  EMI remap, PMIC op-mode bits, EMI MPU regions of the CONSYS memory
++	  through ATF) and inert stand-ins for the rest (clock buffer,
++	  RTC 32k, SPM/PPM, AEE, conn_md).
+ 	  Selected by the drivers that need it.
+ 
+ config MTK_BTIF
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index 6286e824c90b17d408d3a45660faba02e7059a76..d086c54e28f710c9c2e0351a123ee0f80b725926 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -240,7 +240,7 @@ static INT32 mtk_wmt_probe(struct platform_device *pdev)
+ 		if (wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection) {
+ 			iRet = wmt_consys_ic_ops->consys_ic_emi_mpu_set_region_protection();
+ 			if (iRet) {
+-				WMT_PLAT_ERR_FUNC("EMI MPU region 22 failed(%d)\n", iRet);
++				WMT_PLAT_ERR_FUNC("EMI MPU region 22 or 21 failed(%d)\n", iRet);
+ 				goto err;
+ 			}
+ 		}
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 4a44e7955cbde652abc5467f19799e7d5ebe96d9..56aea3debf6fc4a3e69513ad114d77a184080465 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -17,12 +17,13 @@
+  * contract in phase2/soc-glue-notes.md section 5): the CONSYS reserved
+  * memory (memory-region), the CONN power domain (conn-power child, genpd),
+  * the CONN MCU reset (reset controller "conn"), the EMI remap register
+- * (mediatek,infracfg syscon) and the six MT6357 PMIC op-mode fields
+- * (mediatek,pmic regmap).
++ * (mediatek,infracfg syscon), the six MT6357 PMIC op-mode fields
++ * (mediatek,pmic regmap) and the EMI MPU regions of the CONSYS memory (ATF
++ * SMCs 0x82000208/0x82000209, section E).
+  *
+  * Services the stock kernel provided but that need no action here (clock
+- * buffer, RTC 32k, EMI MPU, SPM register write enable) stay inert: no SMC,
+- * no PMIC write; each states its assumption once with pr_info().
++ * buffer, RTC 32k, SPM register write enable) stay inert: no PMIC write;
++ * each states its assumption once with pr_info().
+  * The remaining stubs never touch hardware and warn once.
+  * Entries marked [HW] change hardware state on the stock system; [DBG] are
+  * debug/diagnostic only.
+@@ -224,12 +225,34 @@ extern unsigned long long gConEmiSize;
+ (((unsigned int) d1)  <<  3) | ((unsigned int) d0) | ((unsigned long long) lock << 26))
+ 
+ /*
+- * [HW] emi_mpu_set_region_protection(): program EMI MPU region "region"
+- * over [start_addr, end_addr] with the given per-domain permissions, via
+- * the ATF SMCs 0x82000208/0x82000209. Callers (wmt probe, wlan HifPdmaInit)
+- * ignore the result. No SMC, returns 0, pr_info once: no region covers the
+- * CONSYS memory before the kernel and access outside regions is open
+- * (02-soc-dependencies.md section 3, soc-glue-notes.md section 8).
++ * [HW] emi_mpu_set_region_protection(): the two stock CONSYS calls of the
++ * EMI MPU, through the ATF SMCs 0x82000208/0x82000209, unlocked; any other
++ * call is refused.
++ *  - Region 22 [base + 512 KiB, base + 2 MiB - 1] word 0x00b6da28, from the
++ *    wmt probe: only with CONSYS confirmed stopped, region 22 and then
++ *    region 21 [base, base + 512 KiB - 1] word 0x00b6da2d (only D2 allowed,
++ *    the AP forbidden; nothing on the AP side maps those 512 KiB) are set,
++ *    each onto an empty or equal region, and read back. ATF -4 (region
++ *    locked) is a failure.
++ *  - Region 21 with its stock arguments, from the wlan HifPdmaInit, where
++ *    CONSYS may run for Bluetooth: no SMC 0x82000209; the table is read and
++ *    region 21 must hold exactly these words.
++ * Every 0x82000209 of this driver is issued under the CONN power mutex with
++ * CONSYS confirmed stopped. Returns 0 when the regions read back as
++ * expected; 0 without any SMC with mtk_wcn_mainline.emi_mpu=0 (default);
++ * -EPERM in pre-flight mode; otherwise a negative errno, on which both
++ * callers fail.
++ *
++ * The CONSYS window is the consys memory-region as the consys probe found
++ * it: compatible "mediatek,consys-reserve-memory", no-map, not reusable,
++ * 2 MiB at a 2 MiB boundary, inside the DRAM span, and kept out of System
++ * RAM and the page allocator by the running kernel. Without it no region
++ * is set. The DRAM span comes from the memory nodes: their reg ranges must
++ * merge into one interval from 0x40000000, ending 64 KiB aligned below
++ * 4 GiB, and agree with LK's orig_dram_info where present. ATF takes
++ * addresses in 64 KiB units and subtracts the DRAM base, and region 23
++ * must end exactly at the last DRAM unit: a gap, a second bank or memory
++ * at or above 4 GiB cannot be described, and then nothing is set.
+  */
+ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 				  unsigned long long end_addr, int region,
+@@ -357,8 +380,11 @@ struct mtk_wcn_preflight_rail {
+  * Read-only report of the boot-chain state CONSYS depends on, logged as one
+  * "[CONSYS preflight]" block, then one dev_warn per assumption that does not
+  * hold. With mtk_wcn_mainline.emi_mpu=0 its EMI MPU part is information
+- * only: the region table is not read (no SMC) and nothing is flagged.
+- * Call after every provider is acquired and before the first write.
++ * only: the region table is not read (no SMC) and nothing is flagged. With
++ * emi_mpu 1 or 2 the plan line of a region the mode programs says REFUSED
++ * exactly when that region will not be programmed or kept, and each such
++ * line comes with a MISMATCH line. Call after every provider is acquired
++ * and before the first write.
+  * toprgu: the consys driver's existing mapping of reg[1] (only read here).
+  */
+ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index 76d91a00c93c67d25c55396bd28423891538b5e0..72d4bbd14753b2db1f9ab5065f2aac6fe5ee4a17 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -5,9 +5,10 @@
+  *
+  * See include/mtk_wcn_mainline.h for the per-service contract. Section F is
+  * the real MT6739 CONSYS platform glue (memory-region, CONN power domain,
+- * CONN MCU reset, EMI remap, PMIC op-mode fields); clock buffer, RTC 32k
+- * and EMI MPU stay inert by design (configured by the boot chain, as on
+- * stock); the other services are stubs that warn once.
++ * CONN MCU reset, EMI remap, PMIC op-mode fields, the stock EMI MPU regions
++ * of the CONSYS memory through ATF); clock buffer and RTC 32k stay inert by
++ * design (configured by the boot chain, as on stock); the other services are
++ * stubs that warn once.
+  *
+  * Partly derived from the MT6739 BSP connectivity/common/
+  * {connectivity_build_in_adapter,wmt_build_in_adapter}.c
+@@ -274,9 +275,11 @@ EXPORT_SYMBOL(gConEmiSize);
+ 
+ /* stock ATF SiP calls for an AArch32 caller; only res.a0 is written */
+ #define MTK_EMI_SMC_MPU_READ		0x82000208	/* a0 := EMI_MPU[a1] */
++#define MTK_EMI_SMC_MPU_SET		0x82000209	/* a1 start >> 16, a2 end >> 16, a3 word */
+ 
+ #define MTK_EMI_ATF_UNHANDLED		0xffffffffU
+ #define MTK_EMI_ATF_EINVAL		0xfffffffdU
++#define MTK_EMI_ATF_ELOCKED		0xfffffffcU
+ 
+ #define MTK_EMI_MPU_REGIONS		24
+ #define MTK_EMI_MPU_DBG			0x004
+@@ -284,6 +287,7 @@ EXPORT_SYMBOL(gConEmiSize);
+ #define MTK_EMI_MPU_EA(r)		(0x200 + 4 * (r))
+ #define MTK_EMI_MPU_APC(r)		(0x300 + 4 * (r))
+ #define MTK_EMI_MPU_APC_MASK		0xffffffU
++#define MTK_EMI_MPU_REGION_SHIFT	27
+ #define MTK_EMI_MPU_DOM(apc, d)		(((apc) >> (3 * (d))) & 7)
+ #define MTK_EMI_MPU_D2			2	/* CONSYS (inferred) */
+ #define MTK_EMI_STOCK_FENCE_APC		0x00ba8b68U
+@@ -308,9 +312,16 @@ static struct mtk_emi_mpu {
+ 	bool read_ok;
+ 	bool trusted;
+ 	u32 bad_off;
++	bool dbg_read;
++	u32 dbg;
+ 	u32 sa[MTK_EMI_MPU_REGIONS];
+ 	u32 ea[MTK_EMI_MPU_REGIONS];
+ 	u32 apc[MTK_EMI_MPU_REGIONS];
++	struct mtk_emi_result {
++		unsigned int sets;
++		int ret;
++		u32 atf;
++	} res[MTK_EMI_MPU_REGIONS];
+ } emi = {
+ 	.lock = __MUTEX_INITIALIZER(emi.lock),
+ };
+@@ -322,7 +333,7 @@ struct mtk_emi_tuple {
+ static int emi_mpu_mode;
+ module_param_named(emi_mpu, emi_mpu_mode, int, 0444);
+ MODULE_PARM_DESC(emi_mpu,
+-		 "EMI MPU region table: 0 = issue no SMC on its own (default; emi_mpu_state reads the table on request), 1 = also read and check it for the CONSYS pre-flight report; nothing is programmed");
++		 "EMI MPU fencing of the CONSYS memory: 0 = issue no SMC on its own and program nothing (default), 1 = stock regions 22 (only AP and CONSYS in the shared rest) and 21 (AP off the CONSYS-private 512 KiB), set at the wmt probe with CONN confirmed off, 21 verified at the Wi-Fi start; a failed region fails the Wi-Fi/CONSYS start");
+ 
+ struct mtk_emi_check {
+ 	bool window;
+@@ -332,6 +343,8 @@ struct mtk_emi_check {
+ 	u32 holes;
+ };
+ 
++static bool mtk_wcn_conn_stopped_locked(const char **why);
++
+ static bool __init mtk_emi_smc_gate(void)
+ {
+ 	return IS_ENABLED(CONFIG_HAVE_ARM_SMCCC_DISCOVERY) &&
+@@ -547,6 +560,117 @@ static int mtk_emi_mpu_check_locked(struct mtk_emi_check *c)
+ 	return c->foreign ? -EEXIST : 0;
+ }
+ 
++static int mtk_emi_mpu_readback_locked(int r, const struct mtk_emi_tuple *t)
++{
++	u32 sa, ea, apc;
++
++	if (mtk_emi_mpu_read(MTK_EMI_MPU_SA(r), &sa) || mtk_emi_mpu_read(MTK_EMI_MPU_EA(r), &ea) ||
++	    mtk_emi_mpu_read(MTK_EMI_MPU_APC(r), &apc))
++		return -EIO;
++	emi.sa[r] = sa;
++	emi.ea[r] = ea;
++	emi.apc[r] = apc;
++	if (!mtk_emi_region_is(r, t)) {
++		pr_err("EMI MPU region %d reads back SA 0x%08x EA 0x%08x APC 0x%08x, expected 0x%08x 0x%08x 0x%08x\n",
++		       r, sa, ea, apc, t->sa, t->ea, t->apc);
++		return -EIO;
++	}
++	return 0;
++}
++
++/*
++ * One 0x82000209, then the read-back. ATF writes nothing and returns -4
++ * while its lock flag for the region is set (a3 bit 26 of an earlier call,
++ * kept until the reset); otherwise it stores SA, then EA, then APC, each
++ * after a dsb, and returns 0. Each store can take memory away from CONSYS
++ * or open it, so none is issued unless CONSYS is confirmed stopped, under
++ * the CONN power mutex.
++ */
++static int mtk_emi_mpu_smc_locked(int r, u64 start, u64 end, u32 apc,
++				  const struct mtk_emi_tuple *want)
++{
++	struct arm_smccc_res res;
++	const char *busy;
++	u32 atf;
++	int ret;
++
++	lockdep_assert_held(&glue.lock);
++	lockdep_assert_held(&emi.lock);
++	if (WARN_ON_ONCE(!mutex_is_locked(&glue.lock)))
++		return -EBUSY;
++	if (!mtk_wcn_conn_stopped_locked(&busy)) {
++		pr_err("EMI MPU region %d not written: %s\n", r, busy);
++		return -EBUSY;
++	}
++	/* stock reads +0x004 right before every set and nowhere else */
++	emi.dbg_read = !mtk_emi_mpu_read(MTK_EMI_MPU_DBG, &emi.dbg);
++	arm_smccc_smc(MTK_EMI_SMC_MPU_SET, start >> MTK_EMI_UNIT_SHIFT, end >> MTK_EMI_UNIT_SHIFT,
++		      (u32)r << MTK_EMI_MPU_REGION_SHIFT | apc, 0, 0, 0, 0, &res);
++	atf = (u32)res.a0;
++	emi.res[r].sets++;
++	emi.res[r].atf = atf;
++	if (atf == MTK_EMI_ATF_ELOCKED) {
++		pr_err("EMI MPU region %d is ATF-locked (ATF -4): not written, and it cannot be withdrawn before the reset\n",
++		       r);
++		ret = -EACCES;
++	} else if (atf) {
++		pr_err("EMI MPU region %d: ATF returned %d\n", r, (int)atf);
++		ret = -EIO;
++	} else {
++		ret = mtk_emi_mpu_readback_locked(r, want);
++	}
++	emi.res[r].ret = ret;
++	return ret;
++}
++
++static int mtk_emi_mpu_args_locked(int r, u64 start, u64 end, u32 word,
++				   struct mtk_emi_tuple *want)
++{
++	lockdep_assert_held(&emi.lock);
++	if (preflight_only || !emi_mpu_mode)
++		return -EPERM;
++	if (!emi.smc_ok || !emi.span_ok)
++		return -ENODEV;
++	if (!mtk_emi_tuple(r, want)) {
++		pr_err("EMI MPU region %d not programmed: CONSYS window %s\n", r,
++		       emi.win.known ? emi.win.why : "not known yet");
++		return -ENODEV;
++	}
++	/*
++	 * a3 bit 26 would set ATF's lock flag for the region until the reset,
++	 * before ATF even checks the range; every later call for the region,
++	 * the withdrawal included, would then get -4.
++	 */
++	if (word != want->apc || !IS_ALIGNED(start, SZ_64K) || !IS_ALIGNED(end + 1, SZ_64K) ||
++	    start < MTK_EMI_DRAM_BASE || end <= start || end > emi.dram_end ||
++	    start != mtk_emi_unit_phys(want->sa) || end != mtk_emi_unit_phys(want->ea) + SZ_64K - 1)
++		return -EINVAL;
++	return 0;
++}
++
++static int mtk_emi_mpu_set_locked(int r, u64 start, u64 end, u32 word)
++{
++	struct mtk_emi_tuple want;
++	struct mtk_emi_check c;
++	int ret;
++
++	ret = mtk_emi_mpu_args_locked(r, start, end, word, &want);
++	if (ret)
++		return ret;
++	ret = mtk_emi_mpu_snapshot_locked();
++	if (!ret)
++		ret = mtk_emi_mpu_check_locked(&c);
++	if (ret) {
++		pr_err("EMI MPU region %d not programmed: region table %s (%d)\n", r,
++		       ret == -EEXIST ? "conflicts with the CONSYS layout" :
++		       emi.trusted ? "has no valid CONSYS window" : "not trusted", ret);
++		return ret;
++	}
++	if (!mtk_emi_region_empty(r) && !(c.ours & BIT(r)))
++		return -EEXIST;
++	return mtk_emi_mpu_smc_locked(r, start, end, word, &want);
++}
++
+ static int mtk_emi_fmt_region(char *buf, size_t len, int r, const struct mtk_emi_check *c)
+ {
+ 	u32 apc = emi.apc[r];
+@@ -764,6 +888,14 @@ static int mtk_emi_mpu_state_get(char *buf, const struct kernel_param *kp)
+ 	}
+ 	mtk_emi_fmt_verdict(line, sizeof(line), ret, &c);
+ 	n += sysfs_emit_at(buf, n, "%s\n", line);
++	for (r = 0; r < MTK_EMI_MPU_REGIONS; r++)
++		if (emi.res[r].sets)
++			n += sysfs_emit_at(buf, n, "R%02d sets %u last %d ATF %d\n", r,
++					   emi.res[r].sets, emi.res[r].ret, (int)emi.res[r].atf);
++	if (emi.dbg_read)
++		n += sysfs_emit_at(buf, n, "+0x004 0x%08x (read before the last set)\n", emi.dbg);
++	else
++		n += sysfs_emit_at(buf, n, "+0x004: no set yet (read only right before a set)\n");
+ 	mutex_unlock(&emi.lock);
+ 	return n;
+ }
+@@ -781,14 +913,99 @@ module_param_cb(emi_mpu_state, &mtk_emi_mpu_state_ops, NULL, 0400);
+ MODULE_PARM_DESC(emi_mpu_state,
+ 		 "EMI MPU region table read through ATF and its check against the CONSYS layout (read only, root only)");
+ 
++static int mtk_emi_mpu_set(int r, u64 start, u64 end, u32 word)
++{
++	u32 atf = 0;
++	int ret;
++
++	mutex_lock(&emi.lock);
++	ret = mtk_emi_mpu_set_locked(r, start, end, word);
++	if (emi.res[r].sets)
++		atf = emi.res[r].atf;
++	mutex_unlock(&emi.lock);
++	if (ret)
++		pr_err("EMI MPU region %d 0x%llx-0x%llx word 0x%08x NOT programmed (%d)\n",
++		       r, start, end, word, ret);
++	else
++		pr_info("EMI MPU region %d 0x%llx-0x%llx word 0x%08x programmed and read back (ATF %d)\n",
++			r, start, end, word, (int)atf);
++	return ret;
++}
++
++static int mtk_emi_mpu_set21(void)
++{
++	struct mtk_emi_tuple t;
++	bool known;
++
++	mutex_lock(&emi.lock);
++	known = mtk_emi_tuple(21, &t);
++	mutex_unlock(&emi.lock);
++	if (!known)
++		return -ENODEV;
++	return mtk_emi_mpu_set(21, mtk_emi_unit_phys(t.sa), mtk_emi_unit_phys(t.ea) + SZ_64K - 1,
++			       t.apc);
++}
++
++/* the Wi-Fi start, CONSYS may run for Bluetooth: region 21 is only read */
++static int mtk_emi_mpu_verify21(u64 start, u64 end, u32 word)
++{
++	struct mtk_emi_tuple want;
++	struct mtk_emi_check c;
++	int ret;
++
++	mutex_lock(&emi.lock);
++	ret = mtk_emi_mpu_args_locked(21, start, end, word, &want);
++	if (!ret)
++		ret = mtk_emi_mpu_snapshot_locked();
++	if (!ret)
++		ret = mtk_emi_mpu_check_locked(&c);
++	if (!ret && !(c.ours & BIT(21))) {
++		pr_err("EMI MPU region 21 reads SA 0x%08x EA 0x%08x APC 0x%08x, expected 0x%08x 0x%08x 0x%08x\n",
++		       emi.sa[21], emi.ea[21], emi.apc[21], want.sa, want.ea, want.apc);
++		ret = -EIO;
++	}
++	mutex_unlock(&emi.lock);
++	if (ret)
++		pr_err("EMI MPU region 21 0x%llx-0x%llx word 0x%08x NOT verified, not programmed (%d)\n",
++		       start, end, word, ret);
++	else
++		pr_info("EMI MPU region 21 0x%llx-0x%llx word 0x%08x verified, not programmed\n",
++			start, end, word);
++	return ret;
++}
++
+ int emi_mpu_set_region_protection(unsigned long long start_addr,
+ 				  unsigned long long end_addr, int region,
+ 				  unsigned int access_permission)
+ {
+-	pr_info_once("EMI MPU not programmed (no SMC): no region covers the CONSYS memory before the kernel, as on stock\n");
+-	pr_debug("emi_mpu region %d [0x%llx-0x%llx] apc 0x%08x not programmed\n",
+-		 region, start_addr, end_addr, access_permission);
+-	return 0;
++	const char *busy;
++	int ret;
++
++	ret = mtk_wcn_preflight_refuse("EMI MPU region programming");
++	if (ret)
++		return ret;
++	if (!emi_mpu_mode) {
++		pr_info_once("EMI MPU not programmed (emi_mpu=0): the CONSYS memory is not fenced\n");
++		return 0;
++	}
++	if (region == 21)
++		return mtk_emi_mpu_verify21(start_addr, end_addr, access_permission);
++	if (region != 22) {
++		pr_err("EMI MPU region %d refused: not a region of the CONSYS layout\n", region);
++		return -EINVAL;
++	}
++	/* the wmt probe, before the first CONN power-up of the binding */
++	mutex_lock(&glue.lock);
++	if (mtk_wcn_conn_stopped_locked(&busy)) {
++		ret = mtk_emi_mpu_set(22, start_addr, end_addr, access_permission);
++		if (!ret)
++			ret = mtk_emi_mpu_set21();
++	} else {
++		pr_err("EMI MPU regions 22 and 21 not programmed: %s\n", busy);
++		ret = -EBUSY;
++	}
++	mutex_unlock(&glue.lock);
++	return ret;
+ }
+ EXPORT_SYMBOL(emi_mpu_set_region_protection);
+ 
+@@ -867,6 +1084,37 @@ static bool mtk_wcn_conn_hw_safe_off(bool require_prot,
+ 	       r_prot == 0 && prot_ok;
+ }
+ 
++/*
++ * CONSYS confirmed stopped, for an EMI MPU change it must not meet while it
++ * runs: nothing holds CONN, no fault or quarantine is latched, and the
++ * power state read back from SPM and INFRACFG_AO is the safe OFF state.
++ */
++static bool mtk_wcn_conn_stopped_locked(const char **why)
++{
++	lockdep_assert_held(&glue.lock);
++	if (READ_ONCE(transport_fault) || quarantined_conn_pd) {
++		*why = "a transport fault is latched, CONN stays powered";
++		return false;
++	}
++	if (READ_ONCE(conn_fault)) {
++		*why = "a CONN fault is latched";
++		return false;
++	}
++	if (glue.conn_held) {
++		*why = "CONN is held on";
++		return false;
++	}
++	if (!glue.spm) {
++		*why = "the CONN power state is not readable (consys not bound)";
++		return false;
++	}
++	if (!mtk_wcn_conn_hw_safe_off(READ_ONCE(conn_ever_powered), NULL, NULL, NULL, NULL)) {
++		*why = "CONN is not in the safe OFF state";
++		return false;
++	}
++	return true;
++}
++
+ static void mtk_wcn_set_conn_confirmed_on(bool on)
+ {
+ 	unsigned long flags;
+@@ -1165,10 +1413,41 @@ EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
+ struct mtk_emi_preflight {
+ 	int ret;
+ 	bool read_ok, trusted;
++	const char *conn;		/* why CONN is not confirmed off */
+ 	struct mtk_emi_window win;
+ 	struct mtk_emi_check c;
+ };
+ 
++/*
++ * A region of this mode that will not be programmed or kept says REFUSED,
++ * and mtk_emi_mpu_preflight_mismatch() prints a MISMATCH line for it.
++ */
++static void mtk_emi_mpu_plan(struct device *dev, int r, const char *when,
++			     const struct mtk_emi_preflight *pf)
++{
++	const char *dry = preflight_only ? " (dry run, pre-flight mode writes nothing)" : "";
++	struct mtk_emi_tuple t;
++	const char *what;
++
++	lockdep_assert_held(&emi.lock);
++	if (!mtk_emi_tuple(r, &t)) {
++		dev_info(dev, MTK_WCN_PF "EMI MPU plan R%d %s: REFUSED, no valid CONSYS window or DRAM span%s\n",
++			 r, when, dry);
++		return;
++	}
++	if (pf->conn)
++		what = "REFUSED, CONN is not in the safe OFF state at the wmt probe";
++	else if (pf->ret)
++		what = "REFUSED, region table check failed";
++	else if (mtk_emi_region_empty(r))
++		what = "empty, would be programmed and read back";
++	else
++		what = "already set, would be set again and read back";
++	dev_info(dev, MTK_WCN_PF "EMI MPU plan R%d 0x%llx-0x%llx word 0x%08x %s: %s%s\n", r,
++		 mtk_emi_unit_phys(t.sa), mtk_emi_unit_phys(t.ea) + SZ_64K - 1, t.apc, when, what,
++		 dry);
++}
++
+ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *pf)
+ {
+ 	char line[MTK_EMI_LINE];
+@@ -1183,11 +1462,20 @@ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *
+ 	else
+ 		dev_info(dev, MTK_WCN_PF "EMI MPU: emi_mpu=%d; ATF SMC %s; DRAM span unknown\n",
+ 			 emi_mpu_mode, emi.smc_ok ? "enabled" : "disabled");
++	if (emi.dbg_read)
++		dev_info(dev, MTK_WCN_PF "EMI MPU +0x004 = 0x%08x (read before the last set)\n",
++			 emi.dbg);
++	else
++		dev_info(dev, MTK_WCN_PF "EMI MPU +0x004: no set yet (read only right before a set)\n");
+ 	if (!emi_mpu_mode) {
+ 		dev_info(dev, MTK_WCN_PF "EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)\n");
+ 		goto out;
+ 	}
+ 	pf->win = emi.win;
++	if (READ_ONCE(transport_fault))
++		pf->conn = "a transport fault is latched";
++	else if (READ_ONCE(conn_fault))
++		pf->conn = "a CONN fault is latched";
+ 	pf->ret = mtk_emi_mpu_snapshot_locked();
+ 	if (!pf->ret)
+ 		pf->ret = mtk_emi_mpu_check_locked(&pf->c);
+@@ -1201,6 +1489,8 @@ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *
+ 	}
+ 	mtk_emi_fmt_verdict(line, sizeof(line), pf->ret, &pf->c);
+ 	dev_info(dev, MTK_WCN_PF "EMI MPU %s\n", line);
++	mtk_emi_mpu_plan(dev, 22, "at the wmt probe", pf);
++	mtk_emi_mpu_plan(dev, 21, "at the wmt probe after R22", pf);
+ out:
+ 	mutex_unlock(&emi.lock);
+ }
+@@ -1224,6 +1514,9 @@ static void mtk_emi_mpu_preflight_mismatch(struct device *dev, const struct mtk_
+ 	if (pf->c.holes)
+ 		dev_warn(dev, MTK_WCN_PF "EMI MPU regions 0x%06x outside the CONSYS window do not forbid D2 (CONSYS)\n",
+ 			 pf->c.holes);
++	if (pf->conn)
++		dev_warn(dev, MTK_WCN_PF "MISMATCH: CONN expected in the safe OFF state for the EMI MPU sets at the wmt probe (%s): no region is programmed\n",
++			 pf->conn);
+ }
+ 
+ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,

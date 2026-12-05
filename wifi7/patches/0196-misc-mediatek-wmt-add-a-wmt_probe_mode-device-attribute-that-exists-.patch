@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 09:58:50 +0100
+Subject: [PATCH] misc: mediatek: wmt: add a wmt_probe_mode device attribute
+ that exists only after a completed probe
+
+The link of the CONSYS device under the mtk_wmt driver is created
+before probe() runs and stays while a probe is deferred, so it does not
+show that the probe completed and printed its report. Attributes in
+dev_groups are added by the driver core only after probe() returned 0.
+
+Add the read-only device attribute wmt_probe_mode, "preflight" when the
+shim was loaded with preflight_only=1 and "normal" otherwise, so that
+the start scripts can tell a completed normal probe from a pending,
+deferred or pre-flight one.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+index bc1638a786fade8acfe2425580bfec8e92906f0e..49946e46d506c77b783186753d10a62520230150 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mtk_wcn_consys_hw.c
+@@ -41,7 +41,9 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/pinctrl/consumer.h>
+ #include <linux/bitops.h>
++#include <linux/device.h>
+ #include <linux/mutex.h>
++#include <linux/sysfs.h>
+ #include <mtk_wcn_mainline.h>
+ 
+ /*******************************************************************************
+@@ -95,12 +97,31 @@ const struct of_device_id apwmt_of_ids[] = {
+ struct CONSYS_BASE_ADDRESS conn_reg;
+ #endif
+ 
++static ssize_t wmt_probe_mode_show(struct device *dev, struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%s\n", mtk_wcn_mainline_preflight_only() ? "preflight" : "normal");
++}
++static DEVICE_ATTR_RO(wmt_probe_mode);
++
++static struct attribute *mtk_wmt_dev_attrs[] = {
++	&dev_attr_wmt_probe_mode.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(mtk_wmt_dev);
++
+ static struct platform_driver mtk_wmt_dev_drv = {
+ 	.probe = mtk_wmt_probe,
+ 	.remove = mtk_wmt_remove,
+ 	.driver = {
+ 		   .name = "mtk_wmt",
+ 		   .owner = THIS_MODULE,
++		   /*
++		    * The driver core adds these only after probe() returned 0,
++		    * unlike the driver link, which exists during the probe and
++		    * while it is deferred: userspace reads wmt_probe_mode as
++		    * the proof of a completed probe.
++		    */
++		   .dev_groups = mtk_wmt_dev_groups,
+ 		   /*
+ 		    * Mainline port: no manual unbind through sysfs. The CONSYS
+ 		    * device is the parent of the Bluetooth HCI device and of

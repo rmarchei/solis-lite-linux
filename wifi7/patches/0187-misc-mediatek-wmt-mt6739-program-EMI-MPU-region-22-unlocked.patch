@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 02:46:47 +0100
+Subject: [PATCH] misc: mediatek: wmt: mt6739: program EMI MPU region 22
+ unlocked
+
+The stock wmt platform code passes EMI MPU region 22 with the ATF lock
+bit set (a3 bit 26, word 0x04b6da28). BL31 latches its per-region lock
+flag from that bit before it even checks the range, and keeps it until
+the reset: every later 0x82000209 for the region returns -4 and writes
+nothing. A locked region 22 could then neither be withdrawn before the
+kernel goes down nor rewritten by a reload, and would outlive the kernel
+into whatever boots next. The lock does nothing against CONSYS, which
+issues no SMC.
+
+Pass UNLOCK instead: word 0x00b6da28, with the same per-domain
+permissions (D0 and D2 NO_PROTECTION, every other domain FORBIDDEN). The
+shim still programs nothing, so behaviour does not change yet.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+index 2044082361a1335825f7c0d9743ffa5e7fcdb8c6..db2a59f0a6dd6c6e75834ccca3b9badef8505a54 100644
+--- a/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
++++ b/drivers/misc/mediatek/connectivity/wmt/common_main/platform/mt6739.c
+@@ -1161,7 +1161,7 @@ static INT32 consys_emi_mpu_set_region_protection(VOID)
+ 	return emi_mpu_set_region_protection(gConEmiPhyBase + SZ_1M / 2,
+ 			gConEmiPhyBase + gConEmiSize - 1,
+ 			22,
+-			SET_ACCESS_PERMISSON(LOCK, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
++			SET_ACCESS_PERMISSON(UNLOCK, FORBIDDEN, FORBIDDEN, FORBIDDEN, FORBIDDEN,
+ 				FORBIDDEN, NO_PROTECTION, FORBIDDEN, NO_PROTECTION));
+ #else
+ 	return 0;

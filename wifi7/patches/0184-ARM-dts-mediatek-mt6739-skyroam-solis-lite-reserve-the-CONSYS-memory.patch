@@ -1,0 +1,82 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 02:46:03 +0100
+Subject: [PATCH] ARM: dts: mediatek: mt6739-skyroam-solis-lite: reserve the
+ CONSYS memory in every stage
+
+The CONSYS memory-region (consys@77800000, 2 MiB, compatible
+"mediatek,consys-reserve-memory", no-map) was reserved in the Wi-Fi
+board tree only, so a kernel booted with the stage 1 or stage 2 tree,
+the rescue system included, used those 2 MiB as ordinary RAM. The EMI
+MPU regions the Wi-Fi kernel will program over them (region 21 forbids
+the AP the first 512 KiB) live in the EMI MPU block and may outlive that
+kernel: whether a warm reset clears them is not known, and a panic or
+an emergency restart withdraws nothing.
+
+Move the node, with its label and comment, into the reserved-memory
+node of the base tree, which the stage 2 and Wi-Fi trees include. It
+stays the last child there, and the consys node of the Wi-Fi tree keeps
+its memory-region phandle, so the Wi-Fi blob is byte-identical; the
+stage 1 and stage 2 blobs gain the node. The base tree is built without
+symbols, so the label is not exported, and the stock ODM overlay
+targets no reserved-memory node: mkbootimg_solis.py check (with the
+overlay) and check-odm-overlay.sh pass on all three blobs, merged trees
+56893, 60148 and 63774 bytes.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+index e21048fee32556b1f357510ecb1fe35e0453b50f..fbef21bd559c4477543ede2fce2ff7154b23578a 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite-wifi.dts
+@@ -164,22 +164,6 @@ map0 {
+ 			};
+ 		};
+ 	};
+-
+-	reserved-memory {
+-		/*
+-		 * CONSYS EMI window.  The vendor tree asks for 2 MiB, 2 MiB
+-		 * aligned, no-map, anywhere below 0x78000000, which the vendor
+-		 * kernel always places here: the highest free slot below LK's
+-		 * MCUPM/SPM/framebuffer blocks at 0x77ab0000.  Static here, so
+-		 * the address does not depend on how this kernel allocates.
+-		 * CONSYS sees it at 0xf0000000 once INFRACFG_AO+0x380 is set.
+-		 */
+-		consys_mem: consys@77800000 {
+-			compatible = "mediatek,consys-reserve-memory";
+-			reg = <0 0x77800000 0 0x200000>;
+-			no-map;
+-		};
+-	};
+ };
+ 
+ /*
+diff --git a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+index 1591d74a068983a3f2f73d2a758e2f5152aa2f86..af534704207feac8d9db962d09360c5961079ed3 100644
+--- a/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
++++ b/arch/arm/boot/dts/mediatek/mt6739-skyroam-solis-lite.dts
+@@ -97,6 +97,23 @@ vendor-minirdump@444f0000 {
+ 			reg = <0 0x444f0000 0 0x10000>;
+ 			no-map;
+ 		};
++
++		/*
++		 * CONSYS EMI window.  The vendor tree asks for 2 MiB, 2 MiB
++		 * aligned, no-map, anywhere below 0x78000000, which the vendor
++		 * kernel always places here: the highest free slot below LK's
++		 * MCUPM/SPM/framebuffer blocks at 0x77ab0000.  Static here, so
++		 * the address does not depend on how this kernel allocates.
++		 * CONSYS sees it at 0xf0000000 once INFRACFG_AO+0x380 is set.
++		 * Reserved in every stage: the Wi-Fi kernel's EMI MPU regions
++		 * over it may outlive that kernel (a warm reset is not known to
++		 * clear them), and region 21 forbids the AP its first 512 KiB.
++		 */
++		consys_mem: consys@77800000 {
++			compatible = "mediatek,consys-reserve-memory";
++			reg = <0 0x77800000 0 0x200000>;
++			no-map;
++		};
+ 	};
+ 
+ 	/* LK's modem loader looks this node up by compatible */

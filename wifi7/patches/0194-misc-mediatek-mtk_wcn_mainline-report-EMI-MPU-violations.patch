@@ -1,0 +1,394 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+Date: Sat, 5 Dec 2026 08:43:05 +0100
+Subject: [PATCH] misc: mediatek: mtk_wcn_mainline: report EMI MPU violations
+
+An access an EMI MPU region forbids is latched in CEN_EMI (0x10219000)
+and raised on SPI 144, level low, to the normal world; ATF registers no
+handler for it. The status is plain MMIO, decoded as the stock
+mpu_check_violation() does: EMI_MPUS (+0x1f0) master ID [15:0] (port
+[2:0]: 0 APMCU, 1 MM, 2 INFRA, 3 MDMCU, 4 MDDMA, 5 MFG; AXI ID above,
+CONNSYS = 0x12), region [20:16], domain [24:21], out-of-range [28:27],
+read/write [30:29]; the address is EMI_MPUT (+0x1f8) plus EMI_MPUT_2ND
+(+0x1fc) bits [3:0] as bits [35:32], plus 0x40000000. The stock clear
+sequence writes 0xffffffff to MPUD_ST(d) (+0x160 + 4d) and 3 to
+MPUD_ST2(d) (+0x200 + 4d) for d = 0..7, then 0x80000000 to EMI_MPUS,
+and the status must read back 0.
+
+A platform driver, "mtk_emi_mpu", binds to the "mediatek,mt6739-emi"
+node when the ATF gate is open and maps its first reg through the
+device. With emi_mpu 1 or 2, outside pre-flight mode, it takes the
+interrupt with platform_get_irq() and devm_request_threaded_irq()
+(threaded, oneshot: the line stays masked until the handler returns).
+A probe deferral from platform_get_irq() is passed on; any other
+failure leaves the block mapped for sampling, without the interrupt,
+and is logged.
+Nothing is written to the status registers before the interrupt is
+owned: a status latched before the driver keeps the level line
+asserted, and the handler takes it first. With emi_mpu=0 and in
+pre-flight mode the driver only maps the block and reads it.
+
+The handler, under the mutex that also guards the mapping and the
+counters, reads EMI_MPUS (and MPUT/MPUT_2ND when it is set), counts an
+event or a spurious interrupt, runs the clear sequence on every
+interrupt as the stock handler does, and reads the status back. A storm
+guard, given that real post-clear status, disables the IRQ once when the
+status does not clear (the level line would fire again at once) or when
+more than 100 interrupts arrive within one second: an endless stream of
+blocked CONSYS accesses must not keep a CPU in the handler. The guard
+belongs to one binding: every probe resets it, and its one-second
+window, under the mutex before the interrupt is requested, so a rebound
+device whose IRQ starts enabled is guarded again. Each event, and each
+status that does not clear, is logged rate-limited, raw and decoded,
+after the mutex is released. The guard never touches the regions; the
+fence stays. On unbind the devm actions free the IRQ, then withdraw the
+mapping under the mutex, then unmap the block; the IRQ mapping belongs
+to the OF core and is not disposed of.
+
+Whenever the block is mapped, in every mode, the pre-flight report and
+emi_mpu_state take one sample under the same mutex, so it never
+interleaves with the handler's read and clear: EMI_MPUS/MPUT/MPUT_2ND
+as they are (plain reads, nothing cleared) decoded with the handler's
+helper, the counters, the IRQ state and the last event. All of it is
+information, never a mismatch: whether the boot chain leaves a status
+latched is not known. When the block is not mapped, the report and
+emi_mpu_state say that the status was not read with emi_mpu 1 or 2,
+and that it was skipped with emi_mpu=0, which does not need it.
+
+Signed-off-by: Ruggero Marchei <ruggero.marchei@daemonzone.net>
+
+diff --git a/drivers/misc/mediatek/include/mtk_wcn_mainline.h b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+index 55fc7b423bb7f378d747da7e244aa9d9d6e77cc8..44ec4f71642f57c02c27c685a5ef9a5789d37b88 100644
+--- a/drivers/misc/mediatek/include/mtk_wcn_mainline.h
++++ b/drivers/misc/mediatek/include/mtk_wcn_mainline.h
+@@ -425,8 +425,9 @@ struct mtk_wcn_preflight_rail {
+  * only: the region table is not read (no SMC) and nothing is flagged. With
+  * emi_mpu 1 or 2 the plan line of a region the mode programs says REFUSED
+  * exactly when that region will not be programmed or kept, and each such
+- * line comes with a MISMATCH line. Call after every provider is acquired
+- * and before the first write.
++ * line comes with a MISMATCH line. The CEN_EMI violation status and
++ * counters are information in every mode, never a mismatch. Call after
++ * every provider is acquired and before the first write.
+  * toprgu: the consys driver's existing mapping of reg[1] (only read here).
+  */
+ void mtk_wcn_mainline_consys_preflight(const struct mtk_wcn_preflight_rail *rails, int nr_rails,
+diff --git a/drivers/misc/mediatek/mtk_wcn_mainline.c b/drivers/misc/mediatek/mtk_wcn_mainline.c
+index b5669d0ac12eac07835e7ce0b04d6620c835d31d..281d4e45d19ad96ca63cd993cc001365017485d1 100644
+--- a/drivers/misc/mediatek/mtk_wcn_mainline.c
++++ b/drivers/misc/mediatek/mtk_wcn_mainline.c
+@@ -19,8 +19,10 @@
+ #include <linux/arm-smccc.h>
+ #include <linux/atomic.h>
+ #include <linux/errno.h>
++#include <linux/interrupt.h>
+ #include <linux/ioport.h>
+ #include <linux/iopoll.h>
++#include <linux/jiffies.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/mfd/syscon.h>
+@@ -922,6 +924,218 @@ static struct notifier_block mtk_emi_mpu_reboot_nb = {
+ 	.notifier_call = mtk_emi_mpu_reboot,
+ };
+ 
++/* CEN_EMI violation status, plain MMIO (stock mpu_check_violation()) */
++#define MTK_EMI_MPUD_ST(d)		(0x160 + 4 * (d))
++#define MTK_EMI_MPUS			0x1f0
++#define MTK_EMI_MPUT			0x1f8
++#define MTK_EMI_MPUT_2ND		0x1fc
++#define MTK_EMI_MPUD_ST2(d)		(0x200 + 4 * (d))
++#define MTK_EMI_MPUS_CLEAR		0x80000000U
++#define MTK_EMI_VIO_DOMAINS		8
++#define MTK_EMI_MASTER_CONNSYS		0x12	/* port 2 (INFRA), AXI ID 0x2 */
++#define MTK_EMI_VIO_STORM		100
++
++static struct mtk_emi_vio {
++	struct mutex lock;		/* the status registers, cen, irq and the counters */
++	void __iomem *cen;		/* while the EMI device is bound */
++	int irq;			/* owned, 0: none */
++	bool storm;
++	unsigned long events, spurious, clear_failed;
++	u32 mpus, mput, mput2;
++	unsigned long win_start;
++	unsigned int win_events;
++} vio = {
++	.lock = __MUTEX_INITIALIZER(vio.lock),
++};
++
++static int mtk_emi_vio_decode(char *buf, size_t len, u32 s, u32 t, u32 t2)
++{
++	static const char * const port[8] = {
++		"APMCU", "MM", "INFRA", "MDMCU", "MDDMA", "MFG", "port 6", "port 7"
++	};
++	u32 master = s & 0xffff, wr = (s >> 29) & 3, oo = (s >> 27) & 3;
++	int n;
++
++	n = scnprintf(buf, len, "MPUS 0x%08x MPUT 0x%08x MPUT_2ND 0x%08x", s, t, t2);
++	if (!s)
++		return n + scnprintf(buf + n, len - n, ": no violation latched");
++	return n + scnprintf(buf + n, len - n,
++			     ": %s 0x%llx, master 0x%04x (%s, AXI 0x%x%s), domain %u, region %u%s",
++			     wr == 1 ? "write" : wr == 2 ? "read" : "access",
++			     t + ((u64)(t2 & 0xf) << 32) + MTK_EMI_DRAM_BASE, master,
++			     port[master & 7], master >> 3,
++			     master == MTK_EMI_MASTER_CONNSYS ? ", CONNSYS" : "",
++			     (s >> 21) & 0xf, (s >> 16) & 0x1f,
++			     oo == 1 ? ", write out of range" :
++			     oo == 2 ? ", read out of range" : "");
++}
++
++/* the write sequence of the stock __clear_emi_mpu_vio() */
++static u32 mtk_emi_vio_clear(void __iomem *cen)
++{
++	int d;
++
++	for (d = 0; d < MTK_EMI_VIO_DOMAINS; d++) {
++		mt_reg_sync_writel(0xffffffff, cen + MTK_EMI_MPUD_ST(d));
++		mt_reg_sync_writel(0x3, cen + MTK_EMI_MPUD_ST2(d));
++	}
++	mt_reg_sync_writel(MTK_EMI_MPUS_CLEAR, cen + MTK_EMI_MPUS);
++	return readl(cen + MTK_EMI_MPUS);
++}
++
++static bool mtk_emi_vio_storm_locked(bool stuck)
++{
++	if (vio.storm)
++		return false;
++	if (time_after(jiffies, vio.win_start + HZ)) {
++		vio.win_start = jiffies;
++		vio.win_events = 0;
++	}
++	vio.storm = stuck || ++vio.win_events > MTK_EMI_VIO_STORM;
++	return vio.storm;
++}
++
++static irqreturn_t mtk_emi_vio_thread(int irq, void *data)
++{
++	char line[MTK_EMI_LINE];
++	u32 s, t = 0, t2 = 0, left;
++	bool storm;
++
++	mutex_lock(&vio.lock);
++	s = readl(vio.cen + MTK_EMI_MPUS);
++	if (s) {
++		t = readl(vio.cen + MTK_EMI_MPUT);
++		t2 = readl(vio.cen + MTK_EMI_MPUT_2ND);
++		vio.events++;
++		vio.mpus = s;
++		vio.mput = t;
++		vio.mput2 = t2;
++	} else {
++		vio.spurious++;
++	}
++	/* stock clears on every interrupt, MPUS set or not */
++	left = mtk_emi_vio_clear(vio.cen);
++	if (left)
++		vio.clear_failed++;
++	storm = mtk_emi_vio_storm_locked(left);
++	mutex_unlock(&vio.lock);
++
++	if (s) {
++		mtk_emi_vio_decode(line, sizeof(line), s, t, t2);
++		pr_err_ratelimited("EMI MPU violation: %s\n", line);
++	}
++	if (left)
++		pr_err_ratelimited("EMI MPU violation status does not clear: MPUS 0x%08x\n", left);
++	if (storm) {
++		disable_irq_nosync(irq);
++		pr_err("EMI MPU violation IRQ %d disabled (status stuck or over %d per second); the regions stay\n",
++		       irq, MTK_EMI_VIO_STORM);
++	}
++	return s ? IRQ_HANDLED : IRQ_NONE;
++}
++
++/*
++ * The status and the counters as one sample, against the handler's
++ * read-and-clear: plain reads, nothing cleared. -ENODEV: not mapped.
++ */
++static int mtk_emi_vio_sample(char *status, size_t slen, char *count, size_t clen)
++{
++	u32 s, t, t2;
++	int n;
++
++	mutex_lock(&vio.lock);
++	if (!vio.cen) {
++		mutex_unlock(&vio.lock);
++		return -ENODEV;
++	}
++	s = readl(vio.cen + MTK_EMI_MPUS);
++	t = readl(vio.cen + MTK_EMI_MPUT);
++	t2 = readl(vio.cen + MTK_EMI_MPUT_2ND);
++	n = scnprintf(count, clen, "violations %lu, spurious %lu, not cleared %lu; ",
++		      vio.events, vio.spurious, vio.clear_failed);
++	if (!vio.irq)
++		n += scnprintf(count + n, clen - n, "IRQ not requested");
++	else
++		n += scnprintf(count + n, clen - n, "IRQ %d%s", vio.irq,
++			       vio.storm ? " DISABLED by the storm guard" : "");
++	scnprintf(count + n, clen - n, "; last MPUS 0x%08x MPUT 0x%08x MPUT_2ND 0x%08x",
++		  vio.mpus, vio.mput, vio.mput2);
++	mutex_unlock(&vio.lock);
++	mtk_emi_vio_decode(status, slen, s, t, t2);
++	return 0;
++}
++
++static void mtk_emi_vio_unpublish(void *data)
++{
++	mutex_lock(&vio.lock);
++	vio.cen = NULL;
++	vio.irq = 0;
++	mutex_unlock(&vio.lock);
++}
++
++/*
++ * Nothing is written before the interrupt is owned: a status latched
++ * earlier keeps the level line asserted, and the handler takes it first.
++ */
++static int mtk_emi_vio_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	void __iomem *cen;
++	int irq, ret;
++
++	if (!emi.smc_ok)
++		return -ENODEV;
++	cen = devm_platform_ioremap_resource(pdev, 0);
++	if (IS_ERR(cen))
++		return dev_err_probe(dev, PTR_ERR(cen),
++				     "cannot map CEN_EMI, violations are not reported\n");
++	mutex_lock(&vio.lock);
++	vio.cen = cen;
++	vio.storm = false;
++	vio.win_start = jiffies;
++	vio.win_events = 0;
++	mutex_unlock(&vio.lock);
++	/* released after the interrupt: the handler never sees cen go */
++	ret = devm_add_action_or_reset(dev, mtk_emi_vio_unpublish, NULL);
++	if (ret)
++		return ret;
++	if (preflight_only || !emi_mpu_mode)
++		return 0;
++
++	irq = platform_get_irq(pdev, 0);
++	if (irq == -EPROBE_DEFER)
++		return irq;
++	if (irq < 0) {
++		dev_err(dev, "no violation interrupt (%d): violations are not reported\n", irq);
++		return 0;
++	}
++	ret = devm_request_threaded_irq(dev, irq, NULL, mtk_emi_vio_thread, IRQF_ONESHOT,
++					"mtk_emi_mpu", &vio);
++	if (ret) {
++		dev_err(dev, "violation IRQ %d not requested (%d): violations are not reported\n",
++			irq, ret);
++		return 0;
++	}
++	mutex_lock(&vio.lock);
++	vio.irq = irq;
++	mutex_unlock(&vio.lock);
++	dev_info(dev, "EMI MPU violation IRQ %d\n", irq);
++	return 0;
++}
++
++static const struct of_device_id mtk_emi_vio_of_match[] = {
++	{ .compatible = "mediatek,mt6739-emi" },
++	{ }
++};
++
++static struct platform_driver mtk_emi_vio_driver = {
++	.probe = mtk_emi_vio_probe,
++	.driver = {
++		.name = "mtk_emi_mpu",
++		.of_match_table = mtk_emi_vio_of_match,
++	},
++};
++
+ static int mtk_emi_fmt_region(char *buf, size_t len, int r, const struct mtk_emi_check *c)
+ {
+ 	u32 apc = emi.apc[r];
+@@ -1120,7 +1334,7 @@ static int __init mtk_emi_mpu_init(void)
+ static int mtk_emi_mpu_state_get(char *buf, const struct kernel_param *kp)
+ {
+ 	struct mtk_emi_check c = { };
+-	char line[MTK_EMI_LINE];
++	char line[MTK_EMI_LINE], count[MTK_EMI_LINE];
+ 	int n, r, ret;
+ 
+ 	mutex_lock(&emi.lock);
+@@ -1162,6 +1376,13 @@ static int mtk_emi_mpu_state_get(char *buf, const struct kernel_param *kp)
+ 		n += sysfs_emit_at(buf, n,
+ 				   "withdrawal started: no set and no CONN power-up until the reset\n");
+ 	mutex_unlock(&emi.lock);
++	if (mtk_emi_vio_sample(line, sizeof(line), count, sizeof(count))) {
++		n += sysfs_emit_at(buf, n, "violation status %s: CEN_EMI not mapped\n",
++				   emi_mpu_mode ? "not read" : "skipped (emi_mpu=0)");
++	} else {
++		n += sysfs_emit_at(buf, n, "%s\n", count);
++		n += sysfs_emit_at(buf, n, "violation status now (read, not cleared): %s\n", line);
++	}
+ 	return n;
+ }
+ 
+@@ -1176,7 +1397,7 @@ static const struct kernel_param_ops mtk_emi_mpu_state_ops = {
+ };
+ module_param_cb(emi_mpu_state, &mtk_emi_mpu_state_ops, NULL, 0400);
+ MODULE_PARM_DESC(emi_mpu_state,
+-		 "EMI MPU region table read through ATF and its check against the CONSYS layout (read only, root only)");
++		 "EMI MPU region table read through ATF, its check against the CONSYS layout and the CEN_EMI violation status (read only, root only)");
+ 
+ static int mtk_emi_mpu_set(int r, u64 start, u64 end, u32 word)
+ {
+@@ -1707,6 +1928,9 @@ EXPORT_SYMBOL(mtk_wcn_mainline_preflight_only);
+  *    read by the stock emi_mpu driver for its region dump; the ATF handler
+  *    only loads the word. 0x004 is not read here: stock reads it only right
+  *    before a region set.
++ *  - CEN_EMI 0x1f0/0x1f8/0x1fc (EMI_MPUS, EMI_MPUT, EMI_MPUT_2ND): read by
++ *    stock mpu_check_violation(); cleared only by writes (0x80000000 to
++ *    0x1f0), never by a read.
+  * TOPRGU is read through the consys driver's existing reg[1] mapping, SPM
+  * through the glue's reg[3] mapping, INFRACFG_AO and the PMIC through their
+  * regmaps; no new mapping is created.
+@@ -1791,7 +2015,7 @@ static void mtk_emi_mpu_plan(struct device *dev, int r, const char *when, int mo
+ 
+ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *pf)
+ {
+-	char line[MTK_EMI_LINE];
++	char line[MTK_EMI_LINE], count[MTK_EMI_LINE];
+ 	int r;
+ 
+ 	memset(pf, 0, sizeof(*pf));
+@@ -1838,6 +2062,15 @@ static void mtk_emi_mpu_preflight(struct device *dev, struct mtk_emi_preflight *
+ 			 2, pf);
+ out:
+ 	mutex_unlock(&emi.lock);
++	if (mtk_emi_vio_sample(line, sizeof(line), count, sizeof(count))) {
++		if (emi_mpu_mode)
++			dev_info(dev, MTK_WCN_PF "CEN_EMI: not mapped, violation status not read\n");
++		else
++			dev_info(dev, MTK_WCN_PF "CEN_EMI: not mapped, violation status skipped (emi_mpu=0)\n");
++		return;
++	}
++	dev_info(dev, MTK_WCN_PF "CEN_EMI violation status (read, not cleared): %s\n", line);
++	dev_info(dev, MTK_WCN_PF "EMI MPU %s\n", count);
+ }
+ 
+ static void mtk_emi_mpu_preflight_mismatch(struct device *dev, const struct mtk_emi_preflight *pf)
+@@ -2753,6 +2986,9 @@ static int __init mtk_wcn_mainline_init(void)
+ {
+ 	int ret = mtk_emi_mpu_init();
+ 
++	if (ret)
++		return ret;
++	ret = platform_driver_register(&mtk_emi_vio_driver);
+ 	if (ret)
+ 		return ret;
+ 	register_reboot_notifier(&mtk_emi_mpu_reboot_nb);
+@@ -2763,6 +2999,7 @@ static void __exit mtk_wcn_mainline_exit(void)
+ {
+ 	unregister_reboot_notifier(&mtk_emi_mpu_reboot_nb);
+ 	mtk_emi_mpu_withdraw("unload");
++	platform_driver_unregister(&mtk_emi_vio_driver);
+ 	if (conn_hw.spm)
+ 		iounmap(conn_hw.spm);
+ }
