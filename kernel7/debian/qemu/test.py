@@ -1313,7 +1313,8 @@ echo LAST=$(dmesg | grep 'wifi: FAILED:' | tail -n1)
                   and "FWPATH_TXT=/run/solis-wifi/firmware" in o and "0a0a" not in o
                   and "ATT=no" in o and "DIS=no" in o and "FAILED: modprobe wlan_drv_gen2 failed" in o, o)
 
-            # W12b: strict preflight gate (missing preflight_only=Y + validator unit tests on complete vs truncated/error reports)
+            # W12b: strict preflight gate (missing preflight_only=Y + validator unit tests on complete vs truncated/error reports,
+            # with the EMI MPU section as the kernel prints it with emi_mpu=2 and with emi_mpu=0)
             rc, o = m.script("""
 cat > /usr/local/sbin/modprobe <<'EOF'
 #!/bin/sh
@@ -1327,16 +1328,25 @@ echo DIS=$([ -e /var/lib/solis/wifi/disabled ] && echo yes || echo no)
 echo DISTXT=$(cat /var/lib/solis/wifi/disabled 2>/dev/null)
 solis-wifi enable >/dev/null
 sed -i 's/^WIFI_PREFLIGHT=always/WIFI_PREFLIGHT=never/' /etc/solis/wifi.conf
-# Directly exercise preflight_report_ok() inside Debian's ARM sh/grep on a complete silicon report vs bad mutations
+# preflight_run validates its whole capture (not only the lines it keeps in preflight.log) with the shared
+# consys_report_ok and the emi_mpu it read before the unload
+echo PFCALL=$(grep -cF 'pf_raw=$(kmsg_since "$pf_mark")' /usr/lib/solis/wifi),$(grep -cF 'consys_report_ok "$pf_raw" "$pf_emi"' /usr/lib/solis/wifi)
+# consys_report_ok inside Debian's ARM sh/grep on a complete silicon report vs bad mutations; pf <report> <emi_mpu>
+# gives the kernel's emi_mpu parameter through the SOLIS_CONSYS_EMI_MPU hook ("-": none, a kernel without the EMI MPU code)
 sh -c '
-  eval "$(sed -n "/^preflight_report_ok()/,/^}/p" /usr/lib/solis/wifi)"
+  SOLIS_CONSYS_EMI_MPU=/run/pf.emi_mpu
+  . /usr/lib/solis/consys
+  pf() {
+    if [ "$2" = - ]; then rm -f /run/pf.emi_mpu; else echo "$2" > /run/pf.emi_mpu; fi
+    consys_report_ok "$(cat "$1")" "$(consys_emi_mode)" && echo pass || echo fail
+  }
   cat > /run/pf.good <<PFEOF
 [    2.981056] mtk_wmt 18070000.consys: [CONSYS preflight] ---- begin (read only, before the first CONSYS write); pre-flight mode: nothing will be written ----
 [    2.981076] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x788 DCXO_CW00 = 0x4e1d: XO_EXTBUF2_MODE as [4:3] = 3, as [5:3] = 3; bit 5 (XO_EXTBUF2_EN_M) = 0
 [    2.981094] mtk_wmt 18070000.consys: [CONSYS preflight] PMIC 0x44a = 0x0000: RG_SRCLKEN_IN3_EN (bit 0) = 0
 [    2.981107] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x000 POWERON_CONFIG_EN = 0x00000001: bit 0 = 1
 [    2.981121] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x180 = 0x30005f4c, 0x184 = 0x30005f4c: CONN ack bit 1 = 0 / 0
-[    2.981137] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x32c CONN_PWR_CON = 0x00000032: bits[4:0] = 0x12
+[    2.981137] mtk_wmt 18070000.consys: [CONSYS preflight] SPM 0x32c CONN_PWR_CON = 0x00000032: bits[4:0] = 0x12 (RST_B 0, ISO 1, PWR_ON 0, PWR_ON_2ND 0, CLK_DIS 1), bits[15:8] = 0x00
 [    2.981157] mtk_wmt 18070000.consys: [CONSYS preflight] TOPRGU 0x18 SWSYSRST = 0x00008000: bit 12 (CONN MCU reset) = 0
 [    2.981171] mtk_wmt 18070000.consys: [CONSYS preflight] INFRACFG_AO 0x380 EMI remap = 0x00000000
 [    2.981184] mtk_wmt 18070000.consys: [CONSYS preflight] INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0xfe1f99b8: CONN bits 13/14 = 0/0
@@ -1350,21 +1360,127 @@ sh -c '
 [    2.981512] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn28: enabled 0, 2800000 uV
 [    2.981575] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn33_bt: enabled 0, 3300000 uV
 [    2.981636] mtk_wmt 18070000.consys: [CONSYS preflight] regulator vcn33_wifi: enabled 0, 3300000 uV
-[    2.981652] mtk_wmt 18070000.consys: [CONSYS preflight] ---- end ----
+[    2.981671] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU: emi_mpu=2; ATF SMC enabled; DRAM 0x40000000-0x7fffffff
+[    2.981684] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU +0x004: no set yet (read only right before a set)
+[    2.983902] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R00 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.983925] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R01 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.983948] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R02 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.983971] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R03 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.983994] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R04 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.984017] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R05 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.984040] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R06 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.984063] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R07 SA 0x00002660 EA 0x00002660 APC 0x0096db64 0x66600000-0x6660ffff D0-7 44555554
+[    2.984086] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R08 SA 0x00002200 EA 0x00002325 APC 0x0096db64 0x62000000-0x6325ffff D0-7 44555554
+[    2.984109] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R09 SA 0x00002480 EA 0x000025c8 APC 0x0096db44 0x64800000-0x65c8ffff D0-7 40555554
+[    2.984132] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R10 SA 0x000023c0 EA 0x00002400 APC 0x0016db64 0x63c00000-0x6400ffff D0-7 44555550
+[    2.984155] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R11 SA 0x00002900 EA 0x0000296f APC 0x0096db64 0x69000000-0x696fffff D0-7 44555554
+[    2.984178] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R12 SA 0x00002970 EA 0x000029c4 APC 0x0016db44 0x69700000-0x69c4ffff D0-7 40555550
+[    2.984201] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R13 SA 0x000025c9 EA 0x00002650 APC 0x0016db44 0x65c90000-0x6650ffff D0-7 40555550
+[    2.984224] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R14 SA 0x00002900 EA 0x000029c4 APC 0x0016db44 0x69000000-0x69c4ffff D0-7 40555550
+[    2.984247] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R15 SA 0x00002660 EA 0x00002660 APC 0x0016db44 0x66600000-0x6660ffff D0-7 40555550
+[    2.984270] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R16 SA 0x00002652 EA 0x00002652 APC 0x0016db44 0x66520000-0x6652ffff D0-7 40555550
+[    2.984293] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R17 SA 0x00002654 EA 0x00002656 APC 0x0016db44 0x66540000-0x6656ffff D0-7 40555550
+[    2.984316] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R18 SA 0x00002200 EA 0x000031ff APC 0x00ba8b60 0x62000000-0x71ffffff D0-7 04550565
+[    2.984339] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R19 SA 0x00003600 EA 0x000036bf APC 0x0016db40 0x76000000-0x76bfffff D0-7 00555550
+[    2.984362] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R20 SA 0x00003200 EA 0x0000320f APC 0x0016db40 0x72000000-0x720fffff D0-7 00555550
+[    2.984385] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R21 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.984408] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R22 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.984431] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU R23 SA 0x00000000 EA 0x00000000 APC 0x00000000 empty
+[    2.984454] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU table plausible; consys 0x000000, foreign 0x000000, D2 open outside the window 0x000000
+[    2.984477] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU plan R22 0x77880000-0x779fffff word 0x00b6da28 at the wmt probe: empty, would be programmed and read back (dry run, pre-flight mode writes nothing)
+[    2.984500] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU plan R21 0x77800000-0x7787ffff word 0x00b6da2d at the wmt probe after R22: empty, would be programmed and read back (dry run, pre-flight mode writes nothing)
+[    2.984523] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU plan R23 0x40000000-0x7fffffff word 0x00000140 at the wmt probe after R22 and R21, and at every CONN power-up: empty, would be programmed and read back (dry run, pre-flight mode writes nothing)
+[    2.984546] mtk_wmt 18070000.consys: [CONSYS preflight] CEN_EMI violation status (read, not cleared): MPUS 0x00000000 MPUT 0x00000000 MPUT_2ND 0x00000000: no violation latched
+[    2.984569] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU violations 0, spurious 0, not cleared 0; IRQ not requested; last MPUS 0x00000000 MPUT 0x00000000 MPUT_2ND 0x00000000
+[    2.984603] mtk_wmt 18070000.consys: [CONSYS preflight] ---- end ----
 PFEOF
-  preflight_report_ok /run/pf.good && echo PF_GOOD=pass || echo PF_GOOD=fail
+  echo PF_GOOD=$(pf /run/pf.good 2)
   grep -v "SPM 0x180" /run/pf.good > /run/pf.no180
-  preflight_report_ok /run/pf.no180 && echo PF_NO180=pass || echo PF_NO180=fail
+  echo PF_NO180=$(pf /run/pf.no180 2)
   grep -v "PMIC 0x1a58" /run/pf.good > /run/pf.nopmic
-  preflight_report_ok /run/pf.nopmic && echo PF_NOPMIC=pass || echo PF_NOPMIC=fail
+  echo PF_NOPMIC=$(pf /run/pf.nopmic 2)
   sed "s/enabled 0, 1800000 uV/enabled -5, -5 uV/" /run/pf.good > /run/pf.neg
-  preflight_report_ok /run/pf.neg && echo PF_NEG=pass || echo PF_NEG=fail
-  rm -f /run/pf.good /run/pf.no180 /run/pf.nopmic /run/pf.neg
+  echo PF_NEG=$(pf /run/pf.neg 2)
+  sed "s/EMI MPU table plausible; .*/EMI MPU table not read (-19)/" /run/pf.good > /run/pf.eminotread
+  echo PF_EMINOTREAD=$(pf /run/pf.eminotread 2)
+  sed -e "s/CEN_EMI violation status (read, not cleared): .*/CEN_EMI: not mapped, violation status not read/" -e "/EMI MPU violations 0, /d" /run/pf.good > /run/pf.cenemi
+  echo PF_CENEMI=$(pf /run/pf.cenemi 2)
+  { cat /run/pf.good; echo "[    2.984650] mtk_wmt 18070000.consys: [CONSYS preflight] MISMATCH: EMI MPU regions 0x000008 expected outside the CONSYS window, or equal to the CONSYS words: nothing can be programmed"; } > /run/pf.emimis
+  echo PF_EMIMIS=$(pf /run/pf.emimis 2)
+  sed -e "s/EMI MPU: emi_mpu=2; /EMI MPU: emi_mpu=0; /" -e "/EMI MPU R[0-9][0-9] SA /d" -e "/EMI MPU plan R/d" -e "s/EMI MPU table plausible; .*/EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)/" /run/pf.good > /run/pf.mode0
+  echo PF_MODE0=$(pf /run/pf.mode0 0)
+  sed -e "s/EMI MPU: emi_mpu=2; /EMI MPU: emi_mpu=1; /" -e "/EMI MPU plan R23 /s/: empty, would be programmed and read back/: not programmed with this emi_mpu/" /run/pf.good > /run/pf.mode1
+  echo PF_MODE1=$(pf /run/pf.mode1 1) PF_MODEMIS=$(pf /run/pf.good 1)
+  Q=$(printf "\\047")
+  sed -e "s/EMI MPU R21 SA .*/EMI MPU R21 SA 0x00003780 EA 0x00000000 APC 0x00000000 0x77800000-0x4000ffff D0-7 00000000 consys interrupted/" -e "s/EMI MPU R22 SA .*/EMI MPU R22 SA 0x00003788 EA 0x0000379f APC 0x00b6da28 0x77880000-0x779fffff D0-7 05055555 consys/" -e "s/; consys 0x000000,/; consys 0x400000,/" -e "s/D2 open outside the window 0x000000\\$/&, consys interrupted 0x200000/" -e "/EMI MPU plan R22 /s/: empty, would be programmed and read back/: already set, would be set again and read back/" -e "/EMI MPU plan R21 /s/: empty, would be programmed and read back/: half of this driver${Q}s bounds with APC 0, would be re-armed and read back/" /run/pf.good > /run/pf.intr21
+  echo PF_INTR21=$(pf /run/pf.intr21 2)
+  grep -v -e "EMI MPU" -e "CEN_EMI" /run/pf.good > /run/pf.old
+  echo PF_OLD=$(pf /run/pf.old -) PF_NOEMI=$(pf /run/pf.old 2) PF_NOEMI0=$(pf /run/pf.old 0)
+  echo PF_EMINOPARAM=$(pf /run/pf.good -) PF_EMIUNK=$(pf /run/pf.good 7)
+  grep -v "EMI MPU R06 " /run/pf.good > /run/pf.nor06
+  echo PF_NOR06=$(pf /run/pf.nor06 2)
+  sed "/EMI MPU: emi_mpu=2; /p" /run/pf.good > /run/pf.duphdr
+  sed "/EMI MPU: emi_mpu=2; /{p;s/emi_mpu=2;/emi_mpu=0;/;}" /run/pf.good > /run/pf.twohdr
+  echo PF_DUPHDR=$(pf /run/pf.duphdr 2) PF_TWOHDR=$(pf /run/pf.twohdr 2)
+  sed "/EMI MPU plan R23 /s/: empty, would be programmed and read back/: REFUSED, D2 open outside the CONSYS window/" /run/pf.good > /run/pf.refused
+  echo PF_REFUSED=$(pf /run/pf.refused 2) REFUSED_MISMATCH=$(grep -c REFUSED /run/pf.refused),$(grep -c MISMATCH /run/pf.refused)
+  grep -vF "[CONSYS preflight] ---- begin" /run/pf.refused > /run/pf.nobeginrefused
+  grep -vF "[CONSYS preflight] ---- begin" /run/pf.nor06 > /run/pf.nobeginnor06
+  echo PF_NOBEGIN_REFUSED=$(pf /run/pf.nobeginrefused 2) PF_NOBEGIN_NOR06=$(pf /run/pf.nobeginnor06 2)
+  grep -vF "[CONSYS preflight] ---- end ----" /run/pf.good > /run/pf.noend
+  sed "s/; pre-flight mode: nothing will be written ----/ ----/" /run/pf.good > /run/pf.nlform
+  { grep -F "regulator vcn18" /run/pf.good; cat /run/pf.good; } > /run/pf.orphan
+  { cat /run/pf.good; grep -F "regulator vcn18" /run/pf.good; } > /run/pf.trailer
+  echo PF_NOEND=$(pf /run/pf.noend 2) PF_NLFORM=$(pf /run/pf.nlform 2) PF_ORPHAN=$(pf /run/pf.orphan 2) PF_TRAILER=$(pf /run/pf.trailer 2)
+  R=$(grep -F "EMI MPU plan R23 " /run/pf.refused)
+  awk -v r="$R" "/---- end ----/ { print r } { print }" /run/pf.old > /run/pf.nonerefused
+  awk -v r="$R" "/---- end ----/ { print r } { print }" /run/pf.mode0 > /run/pf.m0refused
+  echo PF_NONE_REFUSED=$(pf /run/pf.nonerefused -) PF_M0_REFUSED=$(pf /run/pf.m0refused 0)
+  awk -v r="$(grep -F "EMI MPU R06 " /run/pf.good)" "/---- end ----/ { print r } { print }" /run/pf.old > /run/pf.nonerow
+  awk -v r="$(grep -F "EMI MPU plan R23 " /run/pf.good)" "/---- end ----/ { print r } { print }" /run/pf.mode0 > /run/pf.m0plan
+  sed "s/EMI MPU table plausible; .*/EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)/" /run/pf.good > /run/pf.m2skip
+  echo PF_NONE_ROW=$(pf /run/pf.nonerow -) PF_M0_PLAN=$(pf /run/pf.m0plan 0) PF_M2_SKIP=$(pf /run/pf.m2skip 2)
+  grep -vF "EMI MPU violations " /run/pf.good > /run/pf.noviol2
+  grep -vF "EMI MPU violations " /run/pf.mode1 > /run/pf.noviol1
+  echo PF_NOVIOL=$(pf /run/pf.noviol2 2),$(pf /run/pf.noviol1 1)
+  { cat /run/pf.good; grep -F "EMI MPU plan R23 " /run/pf.refused | sed "s/.CONSYS preflight. //"; } > /run/pf.barerefused
+  grep -F "[CONSYS preflight]" /run/pf.barerefused > /run/pf.barefiltered
+  echo PF_BARE_REFUSED=$(pf /run/pf.barerefused 2) PF_BARE_FILTERED=$(pf /run/pf.barefiltered 2)
+  c=
+  for t in "EMI MPU +0x004" "EMI MPU table " "EMI MPU plan R22 " "EMI MPU plan R21 " "EMI MPU plan R23 " "CEN_EMI"; do
+    grep -vF "$t" /run/pf.good > /run/pf.cut
+    c="$c$(pf /run/pf.cut 2),"
+  done
+  grep -vF "EMI MPU table skipped" /run/pf.mode0 > /run/pf.cut
+  echo PF_CUT=$c$(pf /run/pf.cut 0)
+  rm -f /run/pf.emi_mpu /run/pf.no180 /run/pf.nopmic /run/pf.neg /run/pf.eminotread /run/pf.cenemi /run/pf.emimis /run/pf.mode0 /run/pf.mode1 /run/pf.intr21 /run/pf.old /run/pf.nor06 /run/pf.duphdr /run/pf.twohdr /run/pf.refused /run/pf.cut \\
+    /run/pf.nobeginrefused /run/pf.nobeginnor06 /run/pf.noend /run/pf.nlform /run/pf.orphan /run/pf.trailer /run/pf.nonerefused \\
+    /run/pf.m0refused /run/pf.nonerow /run/pf.m0plan /run/pf.m2skip /run/pf.noviol2 /run/pf.noviol1 \\
+    /run/pf.barerefused /run/pf.barefiltered
 '
 """)
-            check("W12b: preflight gate refuses missing preflight_only=Y and validator accepts complete silicon report while rejecting missing/negative rows",
-                  "PFOK=no" in o and "DIS=yes" in o and "preflight_only parameter is not Y" in o
-                  and "PF_GOOD=pass" in o and "PF_NO180=fail" in o and "PF_NOPMIC=fail" in o and "PF_NEG=fail" in o, o)
+            check("W12b: preflight gate refuses missing preflight_only=Y; preflight_run's validator (consys_report_ok, with emi_mpu through its hook) "
+                  "accepts the complete silicon report for emi_mpu=2, 1 and 0, one with an interrupted region 21, and an older kernel's report "
+                  "without EMI MPU section and parameter, "
+                  "and rejects missing/negative rows, EMI not-read lines, an EMI MISMATCH, a missing R06 row, a missing EMI MPU section with the "
+                  "parameter, an EMI MPU section without it, an unknown mode, a duplicated, second or mode-mismatched header, a REFUSED plan "
+                  "without MISMATCH, and each missing +0x004, verdict, plan, CEN_EMI or (emi_mpu=0) table-skipped line; rejects a report "
+                  "without its begin marker (with a REFUSED plan, with R06 missing), without its end marker or with the normal-load begin, "
+                  "a report line before the begin or after the end, a REFUSED plan without the header of modes 1 and 2 (no EMI MPU code, "
+                  "emi_mpu=0), a row without EMI MPU code, a plan with emi_mpu=0, the table-skipped line with emi_mpu=2, a missing "
+                  "violation counter line with emi_mpu=2 and 1, and a capture with a REFUSED plan line that lost its prefix (which the "
+                  "lines kept in preflight.log alone would pass)",
+                  "PFOK=no" in o and "DIS=yes" in o and "preflight_only parameter is not Y" in o and "PFCALL=1,1" in o
+                  and "PF_BARE_REFUSED=fail" in o and "PF_BARE_FILTERED=pass" in o
+                  and "PF_GOOD=pass" in o and "PF_NO180=fail" in o and "PF_NOPMIC=fail" in o and "PF_NEG=fail" in o
+                  and "PF_EMINOTREAD=fail" in o and "PF_CENEMI=fail" in o and "PF_EMIMIS=fail" in o and "PF_MODE0=pass" in o
+                  and "PF_MODE1=pass" in o and "PF_INTR21=pass" in o and "PF_MODEMIS=fail" in o and "PF_OLD=pass" in o and "PF_NOEMI=fail" in o
+                  and "PF_NOEMI0=fail" in o and "PF_EMINOPARAM=fail" in o and "PF_EMIUNK=fail" in o and "PF_NOR06=fail" in o
+                  and "PF_DUPHDR=fail" in o and "PF_TWOHDR=fail" in o and "PF_REFUSED=fail" in o and "REFUSED_MISMATCH=1,0" in o
+                  and "PF_CUT=fail,fail,fail,fail,fail,fail,fail" in o
+                  and "PF_NOBEGIN_REFUSED=fail" in o and "PF_NOBEGIN_NOR06=fail" in o and "PF_NOEND=fail" in o and "PF_NLFORM=fail" in o
+                  and "PF_ORPHAN=fail" in o and "PF_TRAILER=fail" in o and "PF_NONE_REFUSED=fail" in o and "PF_M0_REFUSED=fail" in o
+                  and "PF_NONE_ROW=fail" in o and "PF_M0_PLAN=fail" in o and "PF_M2_SKIP=fail" in o and "PF_NOVIOL=fail,fail" in o, o)
 
             # W12c: unconfirmed power-off during down() sets durable disabled and exits non-zero
             rc, o = m.script("""
@@ -1379,6 +1495,181 @@ solis-wifi enable >/dev/null
 """)
             check("W12c: unconfirmed power-off during down() returns non-zero and writes durable disabled marker",
                   "DOWNRC=1" in o and "DIS=yes" in o and "power-off unconfirmed during down" in o, o)
+
+            # W12d: up()'s normal-load rules, taken from the installed scripts (BAD on the kernel log, then the shared
+            # report check that solis-wifi up and solis-bt up run after the load), in Debian's sh, on normal-load
+            # EMI MPU reports built from W12b's /run/pf.good; nl_verdict <log> <emi_mpu> as pf in W12b
+            rc, o = m.script("""
+eval "$(grep '^BAD=' /usr/lib/solis/wifi)"
+echo RULES_SET=$([ -n "$BAD" ] && echo yes || echo no)
+echo NLCALLS=$(grep -cF 'consys_load_report_ok "$kl" "$emi" "$wmt"' /usr/lib/solis/wifi),$(grep -cF 'consys_load_report_ok "$kl" "$emi" "$wmt"' /usr/lib/solis/bt)
+# the WMT binding is recorded right before the load that would print the report
+echo WMTCALLS=$(grep -A1 -F 'wmt=$(consys_wmt_bound)' /usr/lib/solis/wifi | grep -cF '$M wlan_drv_gen2'),$(grep -A1 -F 'wmt=$(consys_wmt_bound)' /usr/lib/solis/bt | grep -cF 'modprobe -d "$MODROOT" btmtkstp')
+# the driver's link to the device is not looked at: neither its path nor its former hook is in the shared file
+echo WMTLINK=$(grep -c -e 'drivers/mtk_wmt' -e 'CONSYS_WMT_DEV' /usr/lib/solis/consys)
+SOLIS_CONSYS_EMI_MPU=/run/nl.emi_mpu
+SOLIS_CONSYS_WMT_DEV=/run/nl.wmt/drv/18070000.consys
+SOLIS_CONSYS_WMT_PROBE_MODE=/run/nl.wmt/dev/wmt_probe_mode
+. /usr/lib/solis/consys
+# nl_verdict <log> <emi_mpu> [<WMT bound before the load>, default no]
+nl_verdict() {
+	if [ "$2" = - ]; then rm -f /run/nl.emi_mpu; else echo "$2" > /run/nl.emi_mpu; fi
+	if grep -E -e "$BAD" "$1" | grep -qv 'solis-debian: wifi:'; then echo bad
+	elif consys_load_report_ok "$(cat "$1")" "$(consys_emi_mode)" "${3:-no}"; then echo pass
+	else echo reject; fi
+}
+sed -e 's/; pre-flight mode: nothing will be written ----/ ----/' -e 's/ (dry run, pre-flight mode writes nothing)//' /run/pf.good > /run/nl.rep
+{
+cat <<'EOF'
+[    2.712410] mtk_wcn_mainline: EMI MPU: DRAM 0x40000000-0x7fffffff merged from 1 range(s) of 1 memory node(s); orig_dram_info agrees
+[    2.712433] mtk_wcn_mainline: EMI MPU: ATF SMC enabled (MT6739, SMCCC conduit SMC); emi_mpu=2
+[    2.712502] mtk_emi_mpu 10219000.memory-controller: EMI MPU violation IRQ 64
+[    2.843117] MTK-BTIF: Tx vFIFO: 8192-byte coherent DMA buffer at 0x7e5f0000
+[    2.843162] MTK-BTIF: Rx vFIFO: 8192-byte coherent DMA buffer at 0x7e5f2000
+EOF
+sed 's/; IRQ not requested; /; IRQ 64; /' /run/nl.rep
+cat <<'EOF'
+[    2.984702] mtk_wcn_mainline: EMI MPU region 22 0x77880000-0x779fffff word 0x00b6da28 programmed and read back (ATF 0)
+[    2.984721] mtk_wcn_mainline: EMI MPU region 21 0x77800000-0x7787ffff word 0x00b6da2d programmed and read back (ATF 0)
+[    2.984741] mtk_wcn_mainline: EMI MPU region 23 0x40000000-0x7fffffff word 0x00000140 (D2 forbidden) programmed and read back (ATF 0)
+EOF
+} > /run/nl.m2
+sed -e 's/emi_mpu=2/emi_mpu=1/' -e '/plan R23 /s/: empty, would be programmed and read back/: not programmed with this emi_mpu/' -e '/EMI MPU region 23 /d' /run/nl.m2 > /run/nl.m1
+{
+cat <<'EOF'
+[    2.712410] mtk_wcn_mainline: EMI MPU: DRAM 0x40000000-0x7fffffff merged from 1 range(s) of 1 memory node(s); orig_dram_info agrees
+[    2.712433] mtk_wcn_mainline: EMI MPU: ATF SMC enabled (MT6739, SMCCC conduit SMC); emi_mpu=0
+[    2.843117] MTK-BTIF: Tx vFIFO: 8192-byte coherent DMA buffer at 0x7e5f0000
+[    2.843162] MTK-BTIF: Rx vFIFO: 8192-byte coherent DMA buffer at 0x7e5f2000
+EOF
+sed -e 's/EMI MPU: emi_mpu=2; /EMI MPU: emi_mpu=0; /' -e '/EMI MPU R[0-9][0-9] SA /d' -e '/EMI MPU plan R/d' -e 's/EMI MPU table plausible; .*/EMI MPU table skipped: emi_mpu=0 issues no SMC on its own (emi_mpu_state reads it on request)/' /run/nl.rep
+echo '[    2.984702] mtk_wcn_mainline: EMI MPU not programmed (emi_mpu=0): the CONSYS memory is not fenced'
+} > /run/nl.m0
+sed -e 's/CEN_EMI violation status (read, not cleared): .*/CEN_EMI: not mapped, violation status skipped (emi_mpu=0)/' -e '/EMI MPU violations 0, /d' /run/nl.m0 > /run/nl.m0nocen
+sed 's/EMI MPU table plausible; .*/EMI MPU table not read (-19)/' /run/nl.m2 > /run/nl.notread
+sed -e 's/CEN_EMI violation status (read, not cleared): .*/CEN_EMI: not mapped, violation status not read/' -e '/EMI MPU violations 0, /d' /run/nl.m2 > /run/nl.cenemi
+{ cat /run/nl.m2; echo '[    2.984650] mtk_wmt 18070000.consys: [CONSYS preflight] MISMATCH: EMI MPU regions 0x000008 expected outside the CONSYS window, or equal to the CONSYS words: nothing can be programmed'; } > /run/nl.mis
+grep -v -e 'EMI MPU' -e 'CEN_EMI' /run/nl.m2 > /run/nl.old
+grep -vF '[CONSYS preflight]' /run/nl.m2 > /run/nl.none
+cat /run/pf.good /run/nl.m2 > /run/nl.afterpf
+grep -v 'EMI MPU R06 ' /run/nl.m2 > /run/nl.nor06
+sed '/EMI MPU: emi_mpu=2; /p' /run/nl.m2 > /run/nl.duphdr
+sed '/EMI MPU: emi_mpu=2; /{p;s/emi_mpu=2;/emi_mpu=0;/;}' /run/nl.m2 > /run/nl.twohdr
+sed '/EMI MPU plan R23/s/: empty, would be programmed and read back/: REFUSED, D2 open outside the CONSYS window/' /run/nl.m2 > /run/nl.refused
+# healthy states other than an empty table: regions 21 to 23 kept from an earlier emi_mpu=2 load or boot (loaded again
+# with 2, or with 1, which withdraws region 23), the relaxed state, the stock fence in region 23; a region outside the
+# window that leaves D2 open is a note with emi_mpu=1 and a refusal with 2
+sed -e 's/EMI MPU R21 SA .*/EMI MPU R21 SA 0x00003780 EA 0x00003787 APC 0x00b6da2d 0x77800000-0x7787ffff D0-7 55055555 consys/' \\
+	-e 's/EMI MPU R22 SA .*/EMI MPU R22 SA 0x00003788 EA 0x0000379f APC 0x00b6da28 0x77880000-0x779fffff D0-7 05055555 consys/' \\
+	-e 's/EMI MPU R23 SA .*/EMI MPU R23 SA 0x00000000 EA 0x00003fff APC 0x00000140 0x40000000-0x7fffffff D0-7 00500000 consys/' \\
+	-e 's/; consys 0x000000,/; consys 0xe00000,/' -e '/plan R2[12] /s/: empty, would be programmed and read back/: already set, would be set again and read back/' \\
+	-e '/plan R23 /s/: empty, would be programmed and read back/: already set, would be read back/' -e '/EMI MPU region 23 /d' /run/nl.m2 > /run/nl.kept2
+{ sed -e 's/emi_mpu=2/emi_mpu=1/' -e "/plan R23 /s/: already set, would be read back/: this driver's words, would be withdrawn/" /run/nl.kept2
+echo '[    2.984790] mtk_wcn_mainline: EMI MPU region 23 withdrawn at the wmt probe (emi_mpu=1)'; } > /run/nl.kept1
+sed -e 's/EMI MPU R21 SA .*/EMI MPU R21 SA 0x00003780 EA 0x00003787 APC 0x00000000 0x77800000-0x7787ffff D0-7 00000000 consys relaxed/' \\
+	-e 's/EMI MPU R22 SA .*/EMI MPU R22 SA 0x00003788 EA 0x0000379f APC 0x00000000 0x77880000-0x779fffff D0-7 00000000 consys relaxed/' \\
+	-e 's/EMI MPU R23 SA .*/EMI MPU R23 SA 0x00000000 EA 0x00003fff APC 0x00000000 0x40000000-0x7fffffff D0-7 00000000 consys relaxed/' \\
+	-e 's/D2 open outside the window 0x000000$/&, consys relaxed 0xe00000/' \\
+	-e "/plan R2[123] /s/: empty, would be programmed and read back/: this driver's bounds with APC 0, would be re-armed and read back/" /run/nl.m2 > /run/nl.relaxed2
+sed -e 's/EMI MPU R23 SA .*/EMI MPU R23 SA 0x00000000 EA 0x00003fff APC 0x00ba8b68 0x40000000-0x7fffffff D0-7 05550565 stock fence/' \\
+	-e '/plan R23 /s/: empty, would be programmed and read back/: holds the stock fence, kept/' -e '/EMI MPU region 23 /d' /run/nl.m2 > /run/nl.stock2
+D2ROW='s/EMI MPU R05 SA .*/EMI MPU R05 SA 0x00000000 EA 0x000000ff APC 0x00000001 0x40000000-0x40ffffff D0-7 10000000 D2-open/'
+D2VERDICT='s/D2 open outside the window 0x000000$/D2 open outside the window 0x000020/'
+sed -e "$D2ROW" -e "$D2VERDICT" /run/nl.m1 | awk '{ print } index($0, "---- end ----") {
+	print "[    2.984650] mtk_wmt 18070000.consys: [CONSYS preflight] EMI MPU regions 0x000020 outside the CONSYS window do not forbid D2 (CONSYS)" }' > /run/nl.d2note1
+{ sed -e "$D2ROW" -e "$D2VERDICT" -e '/plan R23 /s/: empty, would be programmed and read back/: REFUSED, D2 open outside the CONSYS window/' -e '/EMI MPU region 23 /d' /run/nl.m2 |
+	awk '{ print } index($0, "---- end ----") { print "[    2.984650] mtk_wmt 18070000.consys: [CONSYS preflight] MISMATCH: EMI MPU regions 0x000020 outside the CONSYS window expected to forbid D2 (CONSYS): they override region 23, the fence and every CONN power-up are refused" }'
+echo '[    2.984810] mtk_wcn_mainline: EMI MPU regions 0x000020 leave D2 (CONSYS) open outside the CONSYS window: region 23 cannot fence it'
+echo '[    2.984830] mtk_wmt 18070000.consys: EMI MPU region 23 fence not set at probe (-17): CONN power-ups will be refused'; } > /run/nl.d2refused2
+sed -e 's/EMI MPU R21 SA .*/EMI MPU R21 SA 0x00000000 EA 0x00003787 APC 0x00000000 0x40000000-0x7787ffff D0-7 00000000 consys interrupted/' \\
+	-e 's/EMI MPU R22 SA .*/EMI MPU R22 SA 0x00003788 EA 0x0000379f APC 0x00b6da28 0x77880000-0x779fffff D0-7 05055555 consys/' \\
+	-e 's/; consys 0x000000,/; consys 0x400000,/' -e 's/D2 open outside the window 0x000000$/&, consys interrupted 0x200000/' \\
+	-e '/plan R22 /s/: empty, would be programmed and read back/: already set, would be set again and read back/' \\
+	-e "/plan R21 /s/: empty, would be programmed and read back/: half of this driver's bounds with APC 0, would be re-armed and read back/" /run/nl.m2 > /run/nl.intr21
+echo NL_MODE2=$(nl_verdict /run/nl.m2 2) NL_MODE1=$(nl_verdict /run/nl.m1 1) NL_INTR21=$(nl_verdict /run/nl.intr21 2)
+echo NL_KEPT2=$(nl_verdict /run/nl.kept2 2) NL_KEPT1=$(nl_verdict /run/nl.kept1 1) NL_RELAXED2=$(nl_verdict /run/nl.relaxed2 2) NL_STOCK2=$(nl_verdict /run/nl.stock2 2)
+echo NL_D2NOTE1=$(nl_verdict /run/nl.d2note1 1) NL_D2REFUSED2=$(nl_verdict /run/nl.d2refused2 2)
+echo NL_MODE0=$(nl_verdict /run/nl.m0 0)
+echo NL_MODE0_NOCEN=$(nl_verdict /run/nl.m0nocen 0)
+echo NL_OLD=$(nl_verdict /run/nl.old -) NL_NOEMI=$(nl_verdict /run/nl.old 2)
+echo NL_NOREPORT=$(nl_verdict /run/nl.none 2 yes) NL_AFTERPF=$(nl_verdict /run/nl.afterpf 2)
+echo NL_NOTREAD=$(nl_verdict /run/nl.notread 2)
+echo NL_CENEMI=$(nl_verdict /run/nl.cenemi 2)
+echo NL_MISMATCH=$(nl_verdict /run/nl.mis 2)
+echo NL_NOR06=$(nl_verdict /run/nl.nor06 2)
+echo NL_DUPHDR=$(nl_verdict /run/nl.duphdr 2) NL_TWOHDR=$(nl_verdict /run/nl.twohdr 2) NL_MODEMIS=$(nl_verdict /run/nl.m2 1)
+echo NL_REFUSED=$(nl_verdict /run/nl.refused 2)
+# no report: only with WMT bound before the load and no report line at all; report lines only within begin-to-end pairs
+# (and the MISMATCH lines and the D2 note after an end); no EMI MPU line where the mode has none, no REFUSED plan
+echo NL_NOREPORT_UNBOUND=$(nl_verdict /run/nl.none 2 no) NL_NOREPORT_UNKNOWN=$(nl_verdict /run/nl.none 2 unknown)
+# WMT counts as bound only after a completed normal probe: the device attribute wmt_probe_mode, which exists only
+# once probe() returned 0, reading "normal". The driver's link to the device is there during a pending or deferred
+# probe and proves nothing, with the EMI MPU parameter or without it (emi_mpu "-", as before the shim is loaded); a
+# pre-flight probe does not count either. wmt_case <emi_mpu>: consys_wmt_bound, and its verdict on a log without report
+wmt_case() {
+	if [ "$1" = - ]; then rm -f /run/nl.emi_mpu; else echo "$1" > /run/nl.emi_mpu; fi
+	wb=$(consys_wmt_bound)
+	echo "$wb:$(nl_verdict /run/nl.none "$1" "$wb")"
+}
+mkdir -p /run/nl.wmt/drv /run/nl.wmt/dev
+ln -s ../dev /run/nl.wmt/drv/18070000.consys
+WP=$(wmt_case 2),$(wmt_case -)
+echo preflight > /run/nl.wmt/dev/wmt_probe_mode
+WP=$WP,$(wmt_case 2)
+echo normal > /run/nl.wmt/dev/wmt_probe_mode
+echo WMT_PROBE=$WP,$(wmt_case 2)
+rm -rf /run/nl.wmt
+{ cat /run/nl.none; grep -F 'plan R23' /run/nl.refused; } > /run/nl.orphan
+{ cat /run/pf.good /run/nl.none; } > /run/nl.pfonly
+echo NL_NOREPORT_ORPHAN=$(nl_verdict /run/nl.orphan 2 yes) NL_PFONLY=$(nl_verdict /run/nl.pfonly 2 yes)
+grep -vF '[CONSYS preflight] ---- begin' /run/nl.refused > /run/nl.nobeginrefused
+grep -vF '[CONSYS preflight] ---- begin' /run/nl.nor06 > /run/nl.nobeginnor06
+echo NL_NOBEGIN_REFUSED=$(nl_verdict /run/nl.nobeginrefused 2 no),$(nl_verdict /run/nl.nobeginrefused 2 yes)
+echo NL_NOBEGIN_NOR06=$(nl_verdict /run/nl.nobeginnor06 2 no),$(nl_verdict /run/nl.nobeginnor06 2 yes)
+awk '!d && index($0, "---- end ----") { d = 1; next } { print }' /run/nl.afterpf > /run/nl.pfnoend
+awk '{ print } index($0, "---- end ----") { print }' /run/nl.m2 > /run/nl.endend
+{ cat /run/nl.m2; grep -F 'regulator vcn18' /run/nl.m2; } > /run/nl.trailer
+{ cat /run/nl.m2; grep -F 'plan R22' /run/nl.m2 | sed 's/.CONSYS preflight. //'; } > /run/nl.bare
+echo NL_PFNOEND=$(nl_verdict /run/nl.pfnoend 2) NL_ENDEND=$(nl_verdict /run/nl.endend 2) NL_TRAILER=$(nl_verdict /run/nl.trailer 2) NL_BARE=$(nl_verdict /run/nl.bare 2)
+R=$(grep -F 'plan R23' /run/nl.refused)
+awk -v r="$R" '/---- end ----/ { print r } { print }' /run/nl.old > /run/nl.nonerefused
+awk -v r="$R" '/---- end ----/ { print r } { print }' /run/nl.m0 > /run/nl.m0refused
+echo NL_NONE_REFUSED=$(nl_verdict /run/nl.nonerefused -) NL_M0_REFUSED=$(nl_verdict /run/nl.m0refused 0)
+grep -vF 'EMI MPU violations ' /run/nl.m2 > /run/nl.noviol2
+grep -vF 'EMI MPU violations ' /run/nl.m1 > /run/nl.noviol1
+echo NL_NOVIOL=$(nl_verdict /run/nl.noviol2 2),$(nl_verdict /run/nl.noviol1 1)
+rm -f /run/pf.good /run/nl.emi_mpu /run/nl.rep /run/nl.m2 /run/nl.m1 /run/nl.m0 /run/nl.m0nocen /run/nl.notread /run/nl.cenemi /run/nl.mis \\
+	/run/nl.old /run/nl.none /run/nl.afterpf /run/nl.nor06 /run/nl.duphdr /run/nl.twohdr /run/nl.refused \\
+	/run/nl.kept2 /run/nl.kept1 /run/nl.relaxed2 /run/nl.stock2 /run/nl.d2note1 /run/nl.d2refused2 /run/nl.intr21 \\
+	/run/nl.orphan /run/nl.pfonly /run/nl.nobeginrefused /run/nl.nobeginnor06 /run/nl.pfnoend /run/nl.endend /run/nl.trailer \\
+	/run/nl.bare /run/nl.nonerefused /run/nl.m0refused /run/nl.noviol2 /run/nl.noviol1
+""", shell="sh")
+            check("W12d: the normal-load report check that solis-wifi up and solis-bt up share passes the emi_mpu=2, 1 and 0 reports, "
+                  "regions 21 to 23 kept from an earlier emi_mpu=2 load (loaded with 2 or 1), the relaxed state, an interrupted region 21, a stock region 23, an "
+                  "emi_mpu=1 report noting a region that leaves D2 open, an older kernel's report without EMI MPU section and parameter, "
+                  "a log without report when WMT was bound before the load, and one after a pre-flight report; rejects the not-read lines, a "
+                  "missing EMI MPU section or R06 row, a duplicated, second or mode-mismatched header and a REFUSED plan without "
+                  "MISMATCH; BAD rejects an EMI MISMATCH and the emi_mpu=2 refusal of a region that leaves D2 open; rejects a log "
+                  "without report when WMT was not (or not positively) bound, or with a report line (an orphan plan, a pre-flight "
+                  "report alone), a report without its begin marker (with a REFUSED plan, with R06 missing; WMT bound or not), a "
+                  "pre-flight report without its end before the normal one, a second end, a report line after the end, an EMI MPU "
+                  "report line without its prefix, a REFUSED plan without the header of modes 1 and 2 (no EMI MPU code, emi_mpu=0), "
+                  "and a missing violation counter line with emi_mpu=2 and 1; WMT counts as bound, and a log without report passes, "
+                  "only with wmt_probe_mode reading normal: not with the driver link alone (with the emi_mpu parameter or without "
+                  "it), not with preflight; the shared file does not look at the driver link",
+                  "RULES_SET=yes" in o and "NLCALLS=1,1" in o and "WMTCALLS=1,1" in o and "WMTLINK=0" in o
+                  and "WMT_PROBE=no:reject,no:reject,no:reject,yes:pass" in o
+                  and "NL_MODE2=pass" in o and "NL_MODE1=pass" in o and "NL_INTR21=pass" in o and "NL_MODE0=pass" in o
+                  and "NL_KEPT2=pass" in o and "NL_KEPT1=pass" in o and "NL_RELAXED2=pass" in o and "NL_STOCK2=pass" in o
+                  and "NL_D2NOTE1=pass" in o and "NL_D2REFUSED2=bad" in o
+                  and "NL_MODE0_NOCEN=pass" in o and "NL_OLD=pass" in o and "NL_NOEMI=reject" in o
+                  and "NL_NOREPORT=pass" in o and "NL_AFTERPF=pass" in o and "NL_NOTREAD=reject" in o and "NL_CENEMI=reject" in o
+                  and "NL_MISMATCH=bad" in o and "NL_NOR06=reject" in o and "NL_DUPHDR=reject" in o and "NL_TWOHDR=reject" in o and "NL_MODEMIS=reject" in o
+                  and "NL_REFUSED=reject" in o and "NL_NOREPORT_UNBOUND=reject" in o and "NL_NOREPORT_UNKNOWN=reject" in o
+                  and "NL_NOREPORT_ORPHAN=reject" in o and "NL_PFONLY=reject" in o and "NL_NOBEGIN_REFUSED=reject,reject" in o
+                  and "NL_NOBEGIN_NOR06=reject,reject" in o and "NL_PFNOEND=reject" in o and "NL_ENDEND=reject" in o
+                  and "NL_TRAILER=reject" in o and "NL_BARE=reject" in o and "NL_NONE_REFUSED=reject" in o and "NL_M0_REFUSED=reject" in o
+                  and "NL_NOVIOL=reject,reject" in o, o)
 
             m.send("dmesg -n 7; systemctl reboot\n")
             shutdown_checks(m, "wifi W14b")

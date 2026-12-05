@@ -441,42 +441,9 @@ power_off_clean() {
 	return 0
 }
 
-# Verify a captured pre-flight report is fresh, complete, error-free, and mismatch-free.
-# Every required hardware row (PMIC, SPM, TOPRGU, INFRACFG, 6 PMIC fields, 4 regulators)
-# must be present with a valid non-error numeric value.
-preflight_report_ok() {
-	pf=$1
-	[ -s "$pf" ] || return 1
-	grep -qF -e '---- begin (read only, before the first CONSYS write); pre-flight mode: nothing will be written ----' "$pf" || return 1
-	grep -qF -e '---- end ----' "$pf" || return 1
-	! grep -qE -e 'MISMATCH|read failed|not read|no handle' "$pf" || return 1
-	for req in \
-		'PMIC 0x788 DCXO_CW00 = 0x' \
-		'PMIC 0x44a = 0x' \
-		'SPM 0x000 POWERON_CONFIG_EN = 0x' \
-		'SPM 0x180 = 0x' \
-		'CONN ack bit 1 =' \
-		'SPM 0x32c CONN_PWR_CON = 0x' \
-		'TOPRGU 0x18 SWSYSRST = 0x' \
-		'INFRACFG_AO 0x380 EMI remap = 0x' \
-		'INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0x' \
-		'PMIC 0x1a58 = 0x' \
-		'PMIC 0x1a5a = 0x' \
-		'PMIC 0x1b1e = 0x' \
-		'PMIC 0x1b24 = 0x' \
-		'PMIC 0x1b8a = 0x' \
-		'PMIC 0x1b90 = 0x'; do
-		grep -qF -e "$req" "$pf" || return 1
-	done
-	for rail in vcn18 vcn28 vcn33_bt vcn33_wifi; do
-		grep -qE -e "regulator $rail: enabled [01], [1-9][0-9]* uV" "$pf" || return 1
-	done
-	return 0
-}
-
 # CONSYS pre-flight: mtk_wcn_mainline preflight_only=1 + wmt_drv, keep the
-# read-only report, unload, validate. 0 = passed; 1 = failed cleanly (WHY);
-# 2 = must disable (WHY).
+# read-only report, unload, validate (consys_report_ok). 0 = passed; 1 =
+# failed cleanly (WHY); 2 = must disable (WHY).
 preflight_run() {
 	M="modprobe -d $MODROOT"
 	pf_mark="solis-wifi-pf-$(cat /proc/sys/kernel/random/uuid)"
@@ -493,7 +460,10 @@ preflight_run() {
 		WHY="pre-flight wmt_drv load failed"
 		return 1
 	fi
-	kmsg_since "$pf_mark" | grep -F '[CONSYS preflight]' > "$STATE/preflight.log.tmp"
+	# judged whole below: a report line that lost its prefix is not filtered away
+	pf_raw=$(kmsg_since "$pf_mark")
+	printf '%s\n' "$pf_raw" | grep -F '[CONSYS preflight]' > "$STATE/preflight.log.tmp"
+	pf_emi=$(consys_emi_mode)
 	# one module at a time, each checked against /proc/modules
 	for m in $CONSYS_BASE; do
 		if ! consys_rmmod "$m" 20; then
@@ -510,10 +480,12 @@ preflight_run() {
 		esac
 	done
 	mv -f "$STATE/preflight.log.tmp" "$STATE/preflight.log" || { WHY="cannot keep the pre-flight report"; return 2; }
-	if ! preflight_report_ok "$STATE/preflight.log"; then
-		WHY="CONSYS pre-flight MISMATCH, read failure, or incomplete report (see $STATE/preflight.log)"
+	if ! consys_report_ok "$pf_raw" "$pf_emi"; then
+		pf_raw=
+		WHY="CONSYS pre-flight MISMATCH, read failure, or incomplete report (emi_mpu: $pf_emi; see $STATE/preflight.log)"
 		return 2
 	fi
+	pf_raw=
 	if ! { : > "$PF_OK" && sync -f "$STATE"; }; then
 		WHY="cannot record the passed pre-flight"
 		return 2
@@ -641,6 +613,7 @@ up() {
 	1) fail "$WHY" ;;
 	*) disable "$WHY"; exit 2 ;;
 	esac
+	wmt=$(consys_wmt_bound)
 	consys_run 60 "$RESERVE" $M wlan_drv_gen2 || fail "modprobe wlan_drv_gen2 failed"
 	# shellcheck disable=SC2016  # evaluated by wait_for
 	wait_for 5 '[ -c "$WMTWIFI" ]' || fail "no $WMTWIFI after the load"
@@ -649,9 +622,9 @@ up() {
 	fi
 	bad_lines "$mark" || fail "kernel during load: $BAD_LINE"
 	kl=$(kmsg_since "$mark") || fail "kernel log unreadable, or the mark $mark rotated out of it"
-	if printf '%s\n' "$kl" | grep -F '[CONSYS preflight]' | grep -qE -e 'read failed|not read|no handle'; then
-		fail "CONSYS normal-load pre-flight reported read failure"
-	fi
+	emi=$(consys_emi_mode)
+	consys_load_report_ok "$kl" "$emi" "$wmt" ||
+		fail "CONSYS normal-load pre-flight report with a MISMATCH or read failure, incomplete, outside its markers, or missing (emi_mpu: $emi; WMT bound before the load: $wmt)"
 	kl=
 	consys_run 15 "$RESERVE" iw reg reload || fail "the kernel did not accept /lib/firmware/regulatory.db"
 	consys_run 15 "$RESERVE" iw reg set "$WIFI_COUNTRY" || fail "iw reg set $WIFI_COUNTRY failed"

@@ -54,6 +54,8 @@ CONSYS_BT_FWREC=mediatek/mt6739/nvram/BT_Addr
 CONSYS_REG_ROOT=${SOLIS_CONSYS_REG_ROOT:-${SOLIS_WIFI_REG_ROOT:-/sys/class/regulator}}
 CONSYS_GENPD_SUMMARY=${SOLIS_CONSYS_GENPD_SUMMARY:-${SOLIS_WIFI_GENPD_SUMMARY:-/sys/kernel/debug/pm_genpd/pm_genpd_summary}}
 CONSYS_BT_STATE=${SOLIS_CONSYS_BT_STATE:-/sys/module/mtk_wcn_mainline/parameters/bt_state}
+CONSYS_EMI_MPU=${SOLIS_CONSYS_EMI_MPU:-/sys/module/mtk_wcn_mainline/parameters/emi_mpu}
+CONSYS_WMT_PROBE_MODE=${SOLIS_CONSYS_WMT_PROBE_MODE:-/sys/bus/platform/devices/18070000.consys/wmt_probe_mode}
 CONSYS_MODULES=${SOLIS_CONSYS_MODULES:-/proc/modules}
 # this file and the shell its bounded children (consys_ask) run it with
 CONSYS_SELF=${SOLIS_CONSYS_SELF:-${SOLIS_LIB:-/usr/lib/solis}/consys}
@@ -758,6 +760,153 @@ consys_rails_stable() {
 	done
 	CONSYS_POLL_END=$cs_pouter
 	return "$cs_rs"
+}
+
+# ---- the CONSYS pre-flight report (printed when the CONSYS base loads) -------------
+CONSYS_REPORT_BEGIN='---- begin (read only, before the first CONSYS write)'
+# consys_emi_mode: the EMI MPU mode of the loaded mtk_wcn_mainline (0, 1 or 2;
+# read while it is loaded), "none" when it positively has no such parameter (a
+# kernel without the EMI MPU code: its report has no EMI MPU section), else
+# "unreadable"
+consys_emi_mode() {
+	consys_path_state "$CONSYS_EMI_MPU"
+	case $CS_PATH in
+	absent) echo none; return 0 ;;
+	unreadable) echo unreadable; return 0 ;;
+	esac
+	consys_get "$CONSYS_EMI_MPU"
+	case "$CS_GOT" in
+	0 | 1 | 2) echo "$CS_GOT" ;;
+	*) echo unreadable ;;
+	esac
+}
+# consys_wmt_bound: "yes" when the WMT platform driver has completed a normal
+# probe of the CONSYS device (a load then probes nothing and prints no
+# report). The only proof is the device attribute wmt_probe_mode, which
+# exists only after probe() returned 0 and reads "normal" or "preflight"; the
+# driver's link to the device exists already during a pending or deferred
+# probe and is not looked at. "no" when the attribute is positively absent or
+# reads anything else, "unknown" when it cannot be looked up or read.
+consys_wmt_bound() {
+	consys_path_state "$CONSYS_WMT_PROBE_MODE"
+	case $CS_PATH in
+	absent) echo no; return 0 ;;
+	unreadable) echo unknown; return 0 ;;
+	esac
+	consys_get "$CONSYS_WMT_PROBE_MODE" || { echo unknown; return 0; }
+	case "$CS_GOT" in
+	normal) echo yes ;;
+	*) echo no ;;
+	esac
+}
+# consys_report_frame <log>: every report line of the kernel log text <log>
+# (a "[CONSYS preflight]" line, or a line of the report's EMI MPU forms
+# without that prefix) lies within a begin-to-end pair, or among the
+# MISMATCH lines and the mode-1 D2 note that the kernel prints right after
+# "---- end ----"; no begin without its end, no end without its begin.
+# CS_FRAME: the pairs in order, "p" (pre-flight form) or "n" (normal form).
+consys_report_frame() {
+	CS_FRAME=$(printf '%s\n' "$1" | awk -v b="[CONSYS preflight] $CONSYS_REPORT_BEGIN" '
+		function no() { e = 1; exit }
+		index($0, b " ----") || index($0, b "; pre-flight mode: nothing will be written ----") {
+			if (s == 1) no()
+			s = 1
+			f = f (index($0, b " ----") ? "n" : "p")
+			next
+		}
+		index($0, "[CONSYS preflight] ---- end ----") { if (s != 1) no(); s = 2; next }
+		index($0, "[CONSYS preflight]") {
+			if (s == 1) next
+			if (s == 2 && index($0, "[CONSYS preflight] MISMATCH: ")) next
+			if (s == 2 && index($0, "[CONSYS preflight] EMI MPU regions 0x") && index($0, " outside the CONSYS window do not forbid D2 (CONSYS)")) next
+			no()
+		}
+		/EMI MPU(: emi_mpu=| [+]0x004| table (skipped|not read|UNTRUSTED|plausible)| R[0-9][0-9] | plan R| violations )|CEN_EMI( violation status|: not mapped)|---- begin [(]read only/ { no() }
+		END { if (e || s == 1) print "bad"; else print "ok" f }')
+	case $CS_FRAME in
+	ok*) CS_FRAME=${CS_FRAME#ok} ;;
+	*) return 1 ;;
+	esac
+}
+# consys_report_ok <log> <mode> [normal]: the kernel log text <log> holds one
+# complete report and nothing else of one (consys_report_frame), with no
+# failed read and no mismatch, for the EMI MPU mode <mode> (consys_emi_mode;
+# "none": no EMI MPU line at all); printed in the pre-flight mode or, with
+# "normal", at a normal load. The EMI MPU section is judged by its structure
+# (the mode in its header, the row and plan tags, REFUSED), not by its
+# wording.
+consys_report_ok() {
+	consys_report_frame "$1" || return 1
+	[ "$CS_FRAME" = "$([ "${3:-}" = normal ] && echo n || echo p)" ] || return 1
+	cs_rp=$(printf '%s\n' "$1" | grep -F '[CONSYS preflight]')
+	! printf '%s\n' "$cs_rp" | grep -qE -e 'MISMATCH|read failed|not read|no handle' || return 1
+	for cs_rq in \
+		'PMIC 0x788 DCXO_CW00 = 0x' \
+		'PMIC 0x44a = 0x' \
+		'SPM 0x000 POWERON_CONFIG_EN = 0x' \
+		'SPM 0x180 = 0x' \
+		'CONN ack bit 1 =' \
+		'SPM 0x32c CONN_PWR_CON = 0x' \
+		'TOPRGU 0x18 SWSYSRST = 0x' \
+		'INFRACFG_AO 0x380 EMI remap = 0x' \
+		'INFRACFG_AO 0x228 TOPAXI_PROTECTSTA1 = 0x' \
+		'PMIC 0x1a58 = 0x' \
+		'PMIC 0x1a5a = 0x' \
+		'PMIC 0x1b1e = 0x' \
+		'PMIC 0x1b24 = 0x' \
+		'PMIC 0x1b8a = 0x' \
+		'PMIC 0x1b90 = 0x'; do
+		consys_report_has "$cs_rq" || return 1
+	done
+	for cs_rq in vcn18 vcn28 vcn33_bt vcn33_wifi; do
+		printf '%s\n' "$cs_rp" | grep -qE -e "regulator $cs_rq: enabled [01], [1-9][0-9]* uV" || return 1
+	done
+	! printf '%s\n' "$cs_rp" | grep -F '[CONSYS preflight] EMI MPU plan R' | grep -qF REFUSED || return 1
+	case "$2" in
+	none)
+		! printf '%s\n' "$cs_rp" | grep -qE -e '\[CONSYS preflight\] (EMI MPU|CEN_EMI)'
+		return ;;
+	0 | 1 | 2) ;;
+	*) return 1 ;;
+	esac
+	[ "$(consys_report_n 'EMI MPU: emi_mpu=')" = 1 ] && [ "$(consys_report_n "EMI MPU: emi_mpu=$2;")" = 1 ] || return 1
+	if [ "$2" = 0 ]; then
+		[ "$(consys_report_n 'EMI MPU table skipped')" = 1 ] || return 1
+		! printf '%s\n' "$cs_rp" | grep -E -e '\[CONSYS preflight\] (EMI MPU|CEN_EMI)' |
+			grep -qvE -e '\[CONSYS preflight\] (EMI MPU(: emi_mpu=0;| [+]0x004| table skipped:| violations )|CEN_EMI( violation status|: not mapped))'
+		return
+	fi
+	[ "$(consys_report_n 'EMI MPU table skipped')" = 0 ] || return 1
+	for cs_rq in +0x004 table \
+		R00 R01 R02 R03 R04 R05 R06 R07 R08 R09 R10 R11 \
+		R12 R13 R14 R15 R16 R17 R18 R19 R20 R21 R22 R23 \
+		'plan R22' 'plan R21' 'plan R23' violations; do
+		[ "$(consys_report_n "EMI MPU $cs_rq")" = 1 ] || return 1
+	done
+	[ "$(consys_report_n CEN_EMI)" = 1 ]
+}
+# within consys_report_ok: the report holds <text> / the number of its lines
+# that start with <tag>
+consys_report_has() { printf '%s\n' "$cs_rp" | grep -qF -e "$1"; }
+consys_report_n() { printf '%s\n' "$cs_rp" | grep -cF -e "[CONSYS preflight] $1"; }
+# consys_load_report_ok <log> <mode> <bound>: the kernel log text <log> of a
+# normal load, <bound> being consys_wmt_bound right before that load, has no
+# failed read in its "[CONSYS preflight]" lines and passes
+# consys_report_frame with the normal report of that load, after at most one
+# pre-flight report (not judged again here), and consys_report_ok <mode>
+# normal passes for that report. Only with <bound> "yes" may <log> hold no
+# report line at all (the load probed nothing).
+consys_load_report_ok() {
+	cs_lr=$(printf '%s\n' "$1" | grep -F '[CONSYS preflight]')
+	! printf '%s\n' "$cs_lr" | grep -qE -e 'read failed|not read|no handle' || return 1
+	consys_report_frame "$1" || return 1
+	case $CS_FRAME in
+	'') [ "${3:-}" = yes ]; return ;;
+	n | pn) ;;
+	*) return 1 ;;
+	esac
+	cs_lr=$(printf '%s\n' "$cs_lr" | awk -v m="[CONSYS preflight] $CONSYS_REPORT_BEGIN ----" 'index($0, m) { f = 1 } f')
+	consys_report_ok "$cs_lr" "$2" normal
 }
 
 # ---- the CONSYS base modules ------------------------------------------------------

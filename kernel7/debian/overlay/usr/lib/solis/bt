@@ -856,10 +856,16 @@ up() {
 	# loading registers the controller and the core powers it on at once
 	consys_user_add bt on || fail "cannot record the Bluetooth CONSYS user"
 	LOADED=1
+	wmt=$(consys_wmt_bound)
 	consys_run 60 "$RESERVE" modprobe -d "$MODROOT" btmtkstp || fail "modprobe btmtkstp failed"
 	if [ "$(cat "$PREFLIGHT_ONLY" 2>/dev/null)" != N ]; then
 		fail "mtk_wcn_mainline preflight_only is not N during normal load"
 	fi
+	kl=$(kmsg_since "$mark") || fail "kernel log unreadable, or the mark $mark rotated out of it"
+	emi=$(consys_emi_mode)
+	consys_load_report_ok "$kl" "$emi" "$wmt" ||
+		fail "CONSYS normal-load pre-flight report with a MISMATCH or read failure, incomplete, outside its markers, or missing (emi_mpu: $emi; WMT bound before the load: $wmt)"
+	kl=
 	bt_wait_index "$(consys_budget "${SOLIS_BT_INDEX_WAIT:-60}" "$RESERVE")" || fail "$WHY"
 	if [ "$BT_KIND" = configured ]; then
 		say "address: programmed and verified (never shown)"
